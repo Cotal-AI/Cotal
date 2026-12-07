@@ -233,4 +233,75 @@ check(fileGap({ ...privateFile(SELF), reparse: true })?.reason === "is a link, j
 // Two have cells where they live, in connector-retention-win32.smoke.ts, which need a real file system: W16 the set lock and
 // W17 a selection record with a second link. The copy marker's file gate has no cell that reaches it.
 
-console.log(`windows-writer-gap: ${checks} checks passed`);
+// The owner a first run from an elevated shell leaves on Cotal's private folders and files. These cells describe what the rule
+// has to accept; each one is red until the rule does, and each is its own named assertion. The descriptor is the one a hosted
+// Windows run recorded for %APPDATA%\\Cotal before and at the failure: owner S-1-5-32-544, and the access list
+// SYSTEM, Administrators and the account, each full control with object and container inheritance. It is a child of Roaming,
+// whose list is the same, so its own entries carry the inherited bit. The runner's account is its built-in administrator, so SELF
+// stands for that account's SID. The folders above are as a hosted control run read them: Roaming owned by
+// Administrators with the same list, the profile owned by SYSTEM with the same list, then Users and the stock C:\\.
+const MEASURED = [allow(SYSTEM, FULL, CI_OI | INHERITED), allow(ADMINS, FULL, CI_OI | INHERITED), allow(SELF, FULL, CI_OI | INHERITED)];
+const EXPLICIT = [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI)];
+// The folders carry the paths the hosted run read, so a failing cell prints the settings folder and not a placeholder.
+const PROFILE = "C:\\Users\\runneradmin";
+const CONFIG_PATHS = [`${PROFILE}\\AppData\\Roaming\\Cotal`, `${PROFILE}\\AppData\\Roaming`, PROFILE, "C:\\Users", "C:\\"];
+const onPaths = (...securities: WindowsSecurity[]) => securities.map((security, index) => ({ path: CONFIG_PATHS[index]!, security }));
+const configChain = (owner: string, list: WindowsAce[] = MEASURED, profileList: WindowsAce[] = EXPLICIT) => onPaths(dir(owner, list), dir(ADMINS, profileList), dir(SYSTEM, profileList), users, root);
+const accepted = (owner: string, list?: WindowsAce[], profileList?: WindowsAce[]) => windowsWriterGap(configChain(owner, list, profileList), SELF, true);
+
+// A red cell reports its own name and what the rule returned, and the run goes on, so each one fails on its own line.
+const redFailures: string[] = [];
+function red(name: string, ok: boolean, detail: unknown): void {
+  if (ok) { checks++; return; }
+  redFailures.push(name);
+  console.error(`RED ${name}: the rule returned ${JSON.stringify(detail) ?? "no gap"}`);
+}
+// r1: the measured case. An entry owned by Administrators with the private list and clean ancestors has no gap.
+red("r1 the measured config folder, owned by Administrators with SYSTEM, Administrators and the account, is accepted", accepted(ADMINS) === undefined, accepted(ADMINS));
+// r2: the same list owned by SYSTEM.
+red("r2 the same folder owned by SYSTEM is accepted", accepted(SYSTEM) === undefined, accepted(SYSTEM));
+// The same two without the inherited bit on the entry's own entries, as a folder made with an explicit list would carry them.
+red("r1b the same folder with explicit entries and no inherited bit, owned by Administrators, is accepted", accepted(ADMINS, EXPLICIT) === undefined, accepted(ADMINS, EXPLICIT));
+red("r2b the same with explicit entries, owned by SYSTEM, is accepted", accepted(SYSTEM, EXPLICIT) === undefined, accepted(SYSTEM, EXPLICIT));
+// r3 and r4: with Administrators accepted as owner, the refusal for another account's write or delete-child has to come from
+// those rights and not from the owner. A fix that ties delete-child to the owner test fails r4.
+red("r3 Users with modify on an entry owned by Administrators is refused for the write, not for the owner",
+  accepted(ADMINS, [...MEASURED, allow(USERS, MODIFY)])?.reason?.startsWith("lets another account write") === true, accepted(ADMINS, [...MEASURED, allow(USERS, MODIFY)]));
+red("r4 Users with delete-child only on an entry owned by Administrators is refused for delete-child, not for the owner",
+  accepted(ADMINS, [...MEASURED, allow(USERS, DELETE_CHILD)])?.reason === "lets another account delete its contents", accepted(ADMINS, [...MEASURED, allow(USERS, DELETE_CHILD)]));
+// r5: the Windows Server 2025 profile folder carries a capability SID with synchronize and execute only. It grants nothing that
+// replaces the path, so it is not a gap. With an Administrators-owned entry this was refused for the owner before the change; r5b, the account's own
+// folder, held before it.
+const WITH_CAPABILITY = [...EXPLICIT, allow(CAPABILITY, 0x00100020, CI_OI)];
+red("r5 a capability SID with synchronize and execute only on the profile folder above the measured folder is not a gap", accepted(ADMINS, MEASURED, WITH_CAPABILITY) === undefined, accepted(ADMINS, MEASURED, WITH_CAPABILITY));
+red("r5b the same capability entry under a folder this account owns is not a gap either", windowsWriterGap(chain(own(SELF), dir(SELF, WITH_CAPABILITY), users, root), SELF, true) === undefined, windowsWriterGap(chain(own(SELF), dir(SELF, WITH_CAPABILITY), users, root), SELF, true));
+
+// One predicate for every private entry: the account, Administrators or SYSTEM own it, and nothing else does.
+red("s1 the account owning the folder is still accepted", accepted(SELF) === undefined, accepted(SELF));
+red("s2 TrustedInstaller as the owner of a private entry is refused", accepted(TRUSTED_INSTALLER)?.reason === "is owned by another account", accepted(TRUSTED_INSTALLER));
+for (const [what, owner] of [["another account", OTHER], ["Users", USERS], ["Everyone", EVERYONE], ["Network Service", NETWORK_SERVICE]] as const)
+  red(`s3 ${what} as the owner of a private entry is refused`, accepted(owner)?.reason === "is owned by another account", accepted(owner));
+red("s4 a reparse point owned by Administrators is still refused", windowsWriterGap(onPaths(dir(ADMINS, MEASURED, true), dir(ADMINS, EXPLICIT), dir(SYSTEM, EXPLICIT), users, root), SELF, true)?.reason === "is a link, junction or other reparse point", "reparse");
+red("s5 a folder above owned by another account is still refused", windowsWriterGap(onPaths(dir(ADMINS, MEASURED), dir(OTHER, EXPLICIT), dir(SYSTEM, EXPLICIT), users, root), SELF, true)?.path === CONFIG_PATHS[1], "ancestor");
+red("s6 Users with add-file on an Administrators-owned folder is refused", accepted(ADMINS, [...MEASURED, allow(USERS, ADD_FILE)]) !== undefined, "no gap");
+red("s7 a null access list on an Administrators-owned folder is refused", windowsWriterGap(onPaths(dir(ADMINS, null), dir(ADMINS, EXPLICIT), dir(SYSTEM, EXPLICIT), users, root), SELF, true) !== undefined, "no gap");
+// The shared rule (requireEntryOwner false) is not touched: it still trusts Administrators, SYSTEM and TrustedInstaller as owners.
+red("s8 the shared rule still accepts an Administrators-owned entry", windowsWriterGap(configChain(ADMINS), SELF, false) === undefined, windowsWriterGap(configChain(ADMINS), SELF, false));
+red("s8b and a TrustedInstaller-owned one", windowsWriterGap(configChain(TRUSTED_INSTALLER), SELF, false) === undefined, windowsWriterGap(configChain(TRUSTED_INSTALLER), SELF, false));
+
+// The same for a private FILE (a record, marker, lock or reclaim sentinel). The access list is the measured one inherited from
+// the folder that holds it.
+const adminFile = (owner: string, extra: WindowsAce[] = []) => file(owner, [...MEASURED, ...extra]);
+// A record under the settings folder: the file first, then the folders above it as the config folder chain has them.
+const fileChain = (entry: WindowsSecurity) => windowsWriterGap([{ path: `${CONFIG_PATHS[0]}\\installs\\key\\sets\\1.0.0\\selection.json`, security: entry }, ...configChain(ADMINS)], SELF, true);
+red("p1 a private file owned by Administrators with the measured list is accepted", fileChain(adminFile(ADMINS)) === undefined, fileChain(adminFile(ADMINS)));
+red("p2 a private file owned by SYSTEM with the measured list is accepted", fileChain(adminFile(SYSTEM)) === undefined, fileChain(adminFile(SYSTEM)));
+red("p3 a private file owned by another account is refused", fileChain(adminFile(OTHER))?.reason === "is owned by another account", fileChain(adminFile(OTHER)));
+red("p4 a private file owned by TrustedInstaller is refused", fileChain(adminFile(TRUSTED_INSTALLER))?.reason === "is owned by another account", fileChain(adminFile(TRUSTED_INSTALLER)));
+red("p5 Users with write on a private file owned by Administrators is refused for the write, not for the owner",
+  fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)]))?.reason?.startsWith("lets another account write") === true, fileChain(adminFile(ADMINS, [allow(USERS, MODIFY)])));
+
+if (redFailures.length) {
+  console.error(`windows-writer-gap: ${checks} checks passed, ${redFailures.length} red: ${redFailures.map(name => name.split(" ")[0]).join(", ")}`);
+  process.exitCode = 1;
+} else console.log(`windows-writer-gap: ${checks} checks passed`);
