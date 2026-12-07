@@ -282,7 +282,7 @@ try {
   const a = grant(alpha, "cli", [], [">"]);
   const old = await connectAs(alpha, a);
   const upgrade = await cli("tags", "list", channel, "--json");
-  suite.check("an older credential is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
+  suite.check("a freshly exchanged credential without tags is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   const seed = await cli("channel", "set", channel, "--desc", "Shared display labels", "--plain");
   assert.equal(seed.code, 0, seed.out);
@@ -336,6 +336,7 @@ try {
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
+  else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
 } finally {
@@ -345,4 +346,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
+const expected = process.argv[2] ? 92 : 90;
+const count = suite.passed() + suite.failed();
+if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
