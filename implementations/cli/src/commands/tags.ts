@@ -6,6 +6,7 @@ import { CommandFailure, connectUserControlOrThrow, isConnectRefusal, jsonFlag, 
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
 
 const flags = [spaceFlag, serverFlag, jsonFlag, plainFlag] as const;
+const labelRefusal = "You are not authorized to use display labels on that channel.";
 type Action = keyof typeof DISPLAY_LABEL_COMMANDS;
 type TagResult = { action: Action; channel: string; labelVersion: number; status?: "stored" | "unchanged"; labels?: string[] };
 
@@ -44,8 +45,8 @@ function failure(error: unknown, target: { space: string; channel: string }, act
   const detail = native && { code: native.code, outcome: native.outcome, detail: native.details };
   if (!invoked && unansweredRequest(error))
     return new CommandFailure("refused", "TARGET_UNAVAILABLE", "The auth service for display labels did not answer discovery.", { target, native: detail });
-  if (native?.outcome === "executed" && native.code === "permission-denied")
-    return new CommandFailure("refused", "PERMISSION_DENIED", native.message, { target, native: detail });
+  if (invoked && native?.code === "permission-denied" && (native.outcome === "not-executed" || native.outcome === "executed"))
+    return new CommandFailure("refused", "PERMISSION_DENIED", labelRefusal, { target, native: { code: native.code, outcome: native.outcome } });
   if (invoked && action === "list" && native?.details?.some(item => item.kind === DISPLAY_LABEL_READ_FAILED_DETAIL))
     return new CommandFailure("failed", "OPERATION_FAILED", "The display label request did not complete.", { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
