@@ -2,7 +2,7 @@ import { delimiter, isAbsolute } from "node:path";
 import { oneLine, registry, rejectionText } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
 import { extensionConnectors, loadExtensionsManifest, logicalExecutionEntry, OFFICIAL_CONNECTORS } from "@cotal-ai/workspace";
-import { prepareExecutionConnector, type ConnectorExecution } from "./execution-connector.js";
+import { prepareExecutionConnector, resolveExecutionConnector, type ConnectorExecution } from "./execution-connector.js";
 import { resolveHarness } from "./harness-resolution.js";
 import type { ManagerConnectorStatus } from "./manager-service-contract.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -85,7 +85,7 @@ export class ConnectorInventory {
     }]));
     for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
       const { binaries, reason: missing, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
-      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
+      const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries, true) : undefined);
       const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
@@ -103,13 +103,17 @@ export class ConnectorInventory {
   }
 
   /** Install and verify the hosted Claude wake channel, or report the cause and remedy. */
-  private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>): Promise<string | undefined> {
+  private async prepareClaudeWake(resolvedBinaries: Readonly<Record<string, string>>, atBoot = false): Promise<string | undefined> {
     try {
       const cotal = bearerEntryArgv();
       cotal[cotal.length - 1] = logicalExecutionEntry() ?? cotal.at(-1)!;
-      if (this.settings.hostedExecution) await this.settings.hostedExecution.prepareConnector("claude", cotal, resolvedBinaries);
+      if (this.settings.hostedExecution && !atBoot) await this.settings.hostedExecution.prepareConnector("claude", cotal, resolvedBinaries);
       else {
-        const connector = await this.parts.harnessResolution.resolveConnector("claude");
+        // Native startup may already hold delegated installation authority in the front.
+        // Run only stock Claude boot setup here; the executor has no update capability.
+        const connector = this.settings.hostedExecution
+          ? await resolveExecutionConnector("claude", this.settings.installedExtensions, this.settings.expectedConnectorGeneration)
+          : await this.parts.harnessResolution.resolveConnector("claude");
         await prepareExecutionConnector(connector, this.settings.expectedConnectorGeneration, cotal, resolvedBinaries);
       }
     } catch (error) {
