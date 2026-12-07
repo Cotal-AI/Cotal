@@ -28,7 +28,7 @@
  * the pty-launched agent child imports @cotal-ai/core from dist).
  * Set COTAL_SMOKE_RETAIN_FIXTURES=1 to keep the private fixture directories after processes stop.
  */
-import { SMOKE_BROKER_TOKEN, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // ---------- SELF-DISPATCH (must be the FIRST thing that runs) ----------
 // The manager builds the agent's bearer argv from `process.argv[1]` — which, in this in-process smoke,
@@ -187,9 +187,9 @@ const cliEnv = {
   COTAL_SKIP_CONNECTOR_SEED: "1",
   ...smokeTelemetryOff,
 };
-function cotal(args: string[], timeoutMs = 20_000): Promise<{ status: number | null; out: string; timedOut: boolean; launchError?: string }> {
+function cotal(args: string[], timeoutMs = 20_000, env: NodeJS.ProcessEnv = cliEnv): Promise<{ status: number | null; out: string; timedOut: boolean; launchError?: string }> {
   return new Promise((resolve) => {
-    const child = spawn(TSX, [CLI_BIN, ...args], { cwd: root, env: cliEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const child = spawn(TSX, [CLI_BIN, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out = "";
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -891,8 +891,8 @@ try {
   // missing `--name` request proves the generic targeted resolver uses the authorized name-keyed inspect path, not
   // manager-wide ps, without creating a session or changing a managed seat.
   console.log("B1g) the shipped generic endpoint CLI rides the user bearer without widening it");
-  const cliResult = async (args: string[], timeoutMs?: number) => {
-    const result = await cotal(args, timeoutMs);
+  const cliResult = async (args: string[], timeoutMs?: number, env?: NodeJS.ProcessEnv) => {
+    const result = await cotal(args, timeoutMs, env);
     return { ...result, plain: result.out.replace(/\x1b\[[0-9;]*m/g, "") };
   };
   const described = await cliResult(["describe", "manager", "--space", SPACE]);
@@ -1042,6 +1042,30 @@ try {
   check("native narrow user history refuses a channel outside its grant without content",
     deniedHistory.status === 2 && parseHistory(deniedHistory)?.error?.code === "PERMISSION_DENIED" && parseHistory(deniedHistory)?.result === null,
     deniedHistory);
+  // `channel members` reads membership on the admin view and `channel set` writes on the
+  // channel-writer view. This sign-in holds neither. Each refusal is classified like any other, and
+  // its telemetry event names the code.
+  const sink = await openTelemetryIntake();
+  try {
+    const telemetryEnv = { ...cliEnv, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: sink.url };
+    const refusedView = async (args: string[]) => {
+      const after = sink.received.length;
+      const result = await cliResult(args, undefined, telemetryEnv);
+      await sink.waitForCommand(after, (body) => body.command === "channel");
+      return { result, event: sink.received.slice(after).find((body) => body.event === "command" && body.command === "channel") };
+    };
+    for (const [label, args] of [
+      ["channel members without the admin view", ["channel", "members", "general", "--json", "--space", SPACE]],
+      ["channel set without the channel-writer view", ["channel", "set", "general", "--desc", "narrow", "--json", "--space", SPACE]],
+    ] as const) {
+      const { result, event } = await refusedView([...args]);
+      check(`${label} is refused PERMISSION_DENIED, not a bare exit 1`,
+        !result.timedOut && result.status === 2 && parseHistory(result)?.error?.code === "PERMISSION_DENIED", result);
+      check(`…and the telemetry event for ${label} carries that code`, event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED", event);
+    }
+  } finally {
+    sink.server.close();
+  }
   } finally {
     grantActor(dir, cliRow0); // subsequent manager tests still need the original spawn grant
   }
