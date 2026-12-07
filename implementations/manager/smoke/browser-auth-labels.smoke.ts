@@ -23,7 +23,7 @@ import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./br
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
 import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
-import { nodeLabelReplies, overlappingLabelCluster, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
+import { nodeLabelBudget, nodeLabelReplies, overlappingLabelCluster, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -42,7 +42,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 52);
+assert.equal(suite.passed() + suite.failed(), 53);
 suite.finish();
 
 function browserExecutable() {
@@ -362,6 +362,11 @@ async function live() {
           const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config, replies: replies.browser },
             exchange, principal => seedBatchRows(account, fx.servers, principal), restartAuth, marker);
           gradeReplies(node, result.fixtureReplies, replies.seen);
+          const budget = await nodeLabelBudget(replies);
+          suite.check("slow Node discovery leaves only the remaining budget for the accepted read", budget.result instanceof EpEnvelopeError &&
+            budget.result.code === "deadline-exceeded" && budget.result.outcome === "not-executed" &&
+            budget.readCount === 1 && budget.timeout !== undefined && budget.timeout > 0 && budget.timeout < 500 &&
+            budget.elapsedMs < budget.deadlineMs + 250, budget);
           grade(result);
           gradeBatch(result.allowed?.batch, reads);
           await gradeRetirement(result, retirement);

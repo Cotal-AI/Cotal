@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { acceptedBucket, acceptedKey, buildClusterArtifacts, contractArtifactCanonicalBytes, contractStoreContext, ensureContractStore, epInstanceServeFilter, epReplySubject,
   isReachable, listingAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject, publishContractArtifact,
   resolveDisplayLabelCall, spacePrefix } from "@cotal-ai/core";
@@ -87,10 +88,35 @@ function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnTy
       const { actor } = req.caller;
       const data = req.command !== "describe" ? replyData(req.command, args)
         : actor === "partial" || actor === "overlap" ? scoped(actor) : describe(older ? old : current);
-      nc.publish(subject, enc.encode(JSON.stringify({ v: 1, id, ok: true, data })));
+      const publish = () => nc.publish(subject, enc.encode(JSON.stringify({ v: 1, id, ok: true, data })));
+      if (actor === "slow" && req.command === "describe") void delay(600).then(() => { if (!nc.isClosed()) publish(); });
+      else publish();
     },
   });
   return instanceId;
+}
+
+export async function nodeLabelBudget(fixture: Awaited<ReturnType<typeof startLabelReplyFixture>>) {
+  const { nc, browser: { listing: { exp } } } = fixture;
+  const bearer = `fixture.${Buffer.from(JSON.stringify({ exp })).toString("base64url")}.fixture`;
+  const request = nc.request;
+  const sink = nc.subscribe("fixture.held-accepted-row");
+  await nc.flush();
+  let readCount = 0;
+  let timeout: number | undefined;
+  const deadlineMs = 1000;
+  const started = performance.now();
+  nc.request = (subject, data, opts) => {
+    if (!subject.startsWith("$JS.API.DIRECT.GET.KV_cotal_accepted_")) return request.call(nc, subject, data, opts);
+    readCount++;
+    timeout = opts?.timeout;
+    return request.call(nc, sink.getSubject(), data, opts);
+  };
+  try {
+    const result = await resolveDisplayLabelCall(nc, space, { bearer, caller: { ...caller, actor: "slow" }, connId }, "list", deadlineMs)
+      .then(() => "opened", (error: unknown) => error);
+    return { result, readCount, timeout, elapsedMs: performance.now() - started, deadlineMs };
+  } finally { nc.request = request; sink.unsubscribe(); }
 }
 
 export async function nodeLabelReplies(fixture: Awaited<ReturnType<typeof startLabelReplyFixture>>, channel: string) {
