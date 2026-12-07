@@ -69,7 +69,7 @@ import {
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
 import { clearDisplayLabels, openDisplayLabelBucket, preflightDisplayLabelPurge } from "./display-label-kv.js";
-import { ChannelLabelPurgeError, purgeDisplayLabelsOnAuth } from "./display-label-client.js";
+import { ChannelLabelPurgeError, labelReadback, purgeDisplayLabelsOnAuth } from "./display-label-client.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { decodeBearerPrincipal } from "./endpoint-dial.js";
 import { userInboxConnId } from "./subject-grammar.js";
@@ -1091,7 +1091,7 @@ export class ChannelHistoryRemovalFailed extends Error {
 /** The history and registry steps finished, but the display label fence was not confirmed. */
 export class ChannelLabelCleanupUnconfirmed extends Error {
   constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown,
-    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`) {
+    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, readonly readback?: string) {
     super(message, { cause });
   }
 }
@@ -1204,7 +1204,7 @@ export async function clearChannel(opts: {
     if (labels === "cleared" && !existingOnly && servicePurge)
       await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId!).catch(error => {
         throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error,
-          "History and any saved channel metadata were removed. The final display label clearing was not confirmed.");
+          "History and any saved channel metadata were removed. The final display label clearing was not confirmed.", labelReadback(opts.space, opts.channel));
       });
     if (labels === "restored-empty") return { channel: opts.channel, purged, removed, displayLabels: labels };
     if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };

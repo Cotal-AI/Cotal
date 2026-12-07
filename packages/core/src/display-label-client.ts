@@ -13,9 +13,22 @@ import { connectOperation } from "./standalone-connect.js";
 
 export const DISPLAY_LABEL_UPGRADE = "Display labels require a supported auth service and your own signed-in session with tags and channel read access.";
 
+/** The sentence that tells a person outside a terminal how to look at a channel's labels after an unconfirmed clearing. */
+export function labelReadback(space: string, channel: string): string {
+  return `To check the labels, run \`cotal tags list ${channel.startsWith("-") ? `#${channel}` : channel} --space ${space}\` in a terminal.`;
+}
+
+/** What a caller that shows only text tells the person after a failed purge: the message and, when the outcome needs one, how to look at the labels. */
+export function purgeFailureText(error: unknown): string {
+  const { message, readback } = error as Error & { readback?: string };
+  return readback ? `${message} ${readback}` : message;
+}
+
+/** The message is the whole truthful sentence for the outcome. `readback` says how to look at the labels when the outcome is not known. */
 export class ChannelLabelPurgeError extends Error {
-  constructor(readonly outcome: "not-executed" | "executed" | "unknown", readonly code: string, message: string, cause?: unknown) {
-    super(`${message} ${outcome === "not-executed" ? "Nothing was removed." : "Nothing else was removed."}`, { cause });
+  constructor(readonly outcome: "not-executed" | "executed" | "unknown", readonly code: string, message: string, cause?: unknown, readonly readback?: string) {
+    super(outcome === "executed" ? "Display labels: cleared. History and channel metadata were not removed."
+      : `${message} ${outcome === "not-executed" ? "Nothing was removed." : "Nothing else was removed."}`, { cause });
   }
 }
 
@@ -63,7 +76,7 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
     if (!reply.ok) {
       const outcome = reply.error.outcome ?? "unknown";
       throw new ChannelLabelPurgeError(outcome, reply.error.code, outcome === "unknown"
-        ? "Display label clearing could not be confirmed." : reply.error.message);
+        ? "Display label clearing could not be confirmed." : reply.error.message, undefined, outcome === "unknown" ? labelReadback(space, channel) : undefined);
     }
     return (reply.data as { result: "cleared" | "restored-empty" }).result;
   } catch (error) {
@@ -71,7 +84,7 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
     const native = error instanceof EpEnvelopeError ? error : undefined;
     const outcome = !invoked ? "not-executed" : native?.outcome ?? "unknown";
     if (outcome === "unknown")
-      throw new ChannelLabelPurgeError(outcome, native?.code ?? "unavailable", "Display label clearing could not be confirmed.", error);
+      throw new ChannelLabelPurgeError(outcome, native?.code ?? "unavailable", "Display label clearing could not be confirmed.", error, labelReadback(space, channel));
     throw new ChannelLabelPurgeError(outcome, native?.code ?? "unavailable",
       native?.message ?? "Display label support could not be checked.", error);
   }

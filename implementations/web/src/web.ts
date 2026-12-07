@@ -15,6 +15,7 @@ import {
   mintLifecycleUid,
   newIdentity,
   clearChannel,
+  purgeFailureText,
   hardenPrivate,
   openPrivateAppend,
   writePrivateRecord,
@@ -839,7 +840,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         return json(res, { ok: true, ...result });
       } catch (e) {
         res.writeHead(400, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: (e as Error).message }));
+        res.end(JSON.stringify({ error: purgeFailureText(e) }));
         return;
       }
     }
