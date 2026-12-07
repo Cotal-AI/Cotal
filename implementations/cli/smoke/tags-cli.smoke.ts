@@ -6,12 +6,15 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { DISPLAY_LABEL_RESTORE_EMPTY, DISPLAY_LABEL_RESTORE_PREFIX, DISPLAY_LABEL_RESTORE_UNKNOWN_CUT,
+  displayLabelStream, displayLabelStreamConfig, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
 import { startHostedAuthFixture, type HostedAuthFixture } from "../../auth/smoke/_hosted-auth-fixture.js";
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../../auth/src/index.js";
 import { saveIdpSession } from "../../auth/src/login.js";
+import { openAuthorityClient } from "../../auth/src/authority-client.js";
 
 const suite = createSuite();
 const channel = "labels.shared";
@@ -39,7 +42,7 @@ try {
   try { await checkRefusals(fixture); }
   finally { await fixture.close(); }
 } finally { await new Promise<void>(resolve => idp.close(() => resolve())); }
-assert.equal(suite.passed() + suite.failed(), 10);
+assert.equal(suite.passed() + suite.failed(), 15);
 suite.finish();
 
 async function checkRefusals(fixture: HostedAuthFixture) {
@@ -76,7 +79,48 @@ async function checkRefusals(fixture: HostedAuthFixture) {
     await gradeRefusals(space, root, env);
     assert.ok(writer);
     await gradeFaults({ space, root, env, server: fixture.servers, sentinelCredsPath, sentinelCreds, writer });
+    await gradeRestored(fixture, root, env);
   } finally { await service.close(); }
+}
+
+async function gradeRestored(fixture: HostedAuthFixture, root: string, env: NodeJS.ProcessEnv) {
+  const { space, accountPublicKey, auth } = fixture.accounts[0]!;
+  const stream = displayLabelStream(space);
+  const client = await openAuthorityClient({ server: fixture.servers, space, log: console.error, label: "smoke:tags-cli-restored",
+    dataAccount: { pub: accountPublicKey, signingSeed: auth.account.signingSeed! },
+    grants: id => ({ publish: ["$JS.API.INFO", ...["INFO", "CREATE", "DELETE", "UPDATE"].map(verb => `$JS.API.STREAM.${verb}.${stream}`)],
+      subscribe: [`_INBOX_${id}.>`] }) });
+  const list = (format: string) => runCli(root, env, [], ["list", channel, "--space", space, format]);
+  const cut = "2026-10-12T10:20:30.456Z";
+  try {
+    const jsm = await jetstreamManager(client.nc);
+    for (const [description, expected] of [
+      [`${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`, `Display labels are read-only. This restore includes labels as of ${cut}.`],
+      [DISPLAY_LABEL_RESTORE_UNKNOWN_CUT, "Display labels are read-only. The backup did not record an as-of time for these labels."],
+      [DISPLAY_LABEL_RESTORE_EMPTY, "Display labels are read-only. Labels started empty when this space was restored."],
+    ] as const) {
+      assert.equal(await jsm.streams.delete(stream), true);
+      const config = displayLabelStreamConfig(space);
+      await jsm.streams.add(config);
+      const sealed = { ...config, sealed: true, description };
+      await jsm.streams.update(stream, sealed);
+      const result = await list("--plain");
+      const lines = result.text.trim().split("\n").map(line => line.trim());
+      suite.check(`plain list prints the recorded restore status after labels: ${description}`, result.code === 0 &&
+        lines.at(-2) === "No display labels." && lines.at(-1) === expected && lines.filter(line => line === expected).length === 1, result);
+    }
+    const json = await list("--json");
+    const listed = JSON.parse(json.text).result;
+    suite.check("JSON list includes the restore member as received", json.code === 0 &&
+      JSON.stringify(listed) === JSON.stringify({ action: "list", channel, labelVersion: 0, labels: [],
+        restore: { restored: true, readOnly: true, history: "empty", cut: null } }), json);
+    const result = await runCli(root, env, [], ["add", channel, "new", "--space", space, "--json"]);
+    const { error } = JSON.parse(result.text);
+    const { state } = await jsm.streams.info(stream);
+    suite.check("an authorized edit in the sealed space exits 2 with the exact refusal and no write", result.code === 2 &&
+      error?.message === "Display labels are read-only in this restored space." && error?.cause?.code === "failed-precondition" &&
+      error.cause.outcome === "not-executed" && state.messages === 0 && state.last_seq === 0 && state.bytes === 0, result);
+  } finally { await client.close(); }
 }
 
 async function gradeRefusals(space: string, root: string, env: NodeJS.ProcessEnv) {

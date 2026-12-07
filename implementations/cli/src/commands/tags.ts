@@ -1,6 +1,6 @@
 import { assertValidChannel, dialerFor, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_UPGRADE, EpEnvelopeError, isAuthRejection, isConcreteChannel,
   resolveDisplayLabelCall, standaloneConnectOpts, unansweredRequest, validDisplayLabel, type Command, type EpAttributedReply,
-  type FlagValues, type ParsedArgs, type Subcommand } from "@cotal-ai/core";
+  type DisplayLabelEditData, type DisplayLabelListData, type FlagValues, type ParsedArgs, type Subcommand } from "@cotal-ai/core";
 import { CommandFailure, connectUserControlOrThrow, isConnectRefusal, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf,
   serverFlag, spaceFlag, writeResult, type Report } from "@cotal-ai/workspace";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
@@ -10,7 +10,7 @@ import { shellWord } from "../lib/endpoint-errors.js";
 const flags = [spaceFlag, serverFlag, jsonFlag, plainFlag] as const;
 const labelRefusal = "You are not authorized to use display labels on that channel.";
 type Action = keyof typeof DISPLAY_LABEL_COMMANDS;
-type TagResult = { action: Action; channel: string; labelVersion: number; status?: "stored" | "unchanged"; labels?: string[] };
+type TagResult = { action: Action } & (DisplayLabelListData | DisplayLabelEditData);
 
 const subcommands = [
   { name: "list", summary: "list a channel's display labels", operands: "<channel>", example: "cotal tags list general", reads: true },
@@ -36,10 +36,17 @@ function parse(args: ParsedArgs) {
 }
 
 function view(result: TagResult): Report {
-  const { labels, channel, labelVersion, status } = result;
-  const title = labels ? `#${channel} (label version ${labelVersion})`
-    : `Display labels ${status === "unchanged" ? "unchanged" : "saved"} for #${channel} (label version ${labelVersion}).`;
-  return { sections: [{ title, blocks: labels ? [{ kind: "lines", lines: labels.length ? labels : ["No display labels."] }] : [] }] };
+  const { channel, labelVersion } = result;
+  if ("status" in result) return { sections: [{
+    title: `Display labels ${result.status === "unchanged" ? "unchanged" : "saved"} for #${channel} (label version ${labelVersion}).`, blocks: [],
+  }] };
+  const lines = result.labels.length ? [...result.labels] : ["No display labels."];
+  const { restore } = result;
+  if (restore) lines.push(restore.history === "empty"
+    ? "Display labels are read-only. Labels started empty when this space was restored."
+    : restore.cut === null ? "Display labels are read-only. The backup did not record an as-of time for these labels."
+    : `Display labels are read-only. This restore includes labels as of ${restore.cut}.`);
+  return { sections: [{ title: `#${channel} (label version ${labelVersion})`, blocks: [{ kind: "lines", lines }] }] };
 }
 
 function failure(error: unknown, target: { space: string; channel: string }, action: Action, invoked: boolean, server?: string, reply?: EpAttributedReply): CommandFailure {
@@ -93,13 +100,13 @@ async function run(args: ParsedArgs) {
     const call = await resolveDisplayLabelCall(nc, connection.space,
       { bearer: connection.bearer, caller: connection.epCaller, connId: String(connectOpts.name) }, action);
     invoked = true;
-    reply = await call(input);
-    if (!reply.reply.ok) throw failure(undefined, target, action, invoked, server, reply);
-    const data = reply.reply.data as Omit<TagResult, "action">;
-    if (data?.channel !== target.channel || !Number.isSafeInteger(data.labelVersion) || data.labelVersion < 0 ||
-      (action === "list" ? !Array.isArray(data.labels) || !data.labels.every(validDisplayLabel) : data.status !== "stored" && data.status !== "unchanged"))
+    const response = await call(input);
+    reply = response;
+    if (!response.reply.ok) throw failure(undefined, target, action, invoked, server, response);
+    const data = response.reply.data;
+    if (!data || data.channel !== target.channel || (action === "list" ? !("labels" in data) : !("status" in data)))
       throw new Error("display label reply shape mismatch");
-    writeResult(presentation, { command: "tags", target, result: { action, ...data }, noOp: data.status === "unchanged" }, view);
+    writeResult(presentation, { command: "tags", target, result: { action, ...data }, noOp: "status" in data && data.status === "unchanged" }, view);
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
     throw failure(error, target, action, invoked, server, reply);

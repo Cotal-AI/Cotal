@@ -16,6 +16,7 @@ const space = "labels-replies";
 const caller = { owner: "local", actor: "browser", uid: mintLifecycleUid() };
 const connId = "labels-fixture";
 const enc = new TextEncoder(), dec = new TextDecoder();
+export const restoredReply = { restored: true, readOnly: true, history: "snapshot", cut: "2026-10-12T10:20:30.456Z" } as const;
 
 export function overlappingLabelCluster(current: ReturnType<typeof authClusterArtifacts>) {
   return buildClusterArtifacts({ ...current.document, urn: "ai.cotal.fixture", commands: current.document.commands.map(row =>
@@ -66,13 +67,13 @@ function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnTy
     ...(actor === "overlap" ? [{ digest: overlap.closureDigest, commands: ["retire-lifecycle"] }] : []),
   ] } });
   const row = (name: string) => ({ channel: name, labelVersion: 1, labels: [] });
-  const replyData = (command: string, args: { channels?: string[] }) => {
+  const replyData = (command: string, args: { channel?: string; channels?: string[] }) => {
     if (command === "label-add") return { channel: "unrequested", labelVersion: 1, status: "stored" };
-    if (command === "label-list") return row("unrequested");
+    if (command === "label-list") return args.channel === "restored" ? { ...row("restored"), restore: restoredReply } : row("unrequested");
     const [first, second] = args.channels!;
     const rows = first === "unrequested-case" ? ["unrequested"] : first === "repeated-case" ? [first, first] :
       first === "reordered-case" ? [second!, first] : [channel];
-    return { channels: rows.map(row) };
+    return first === "restored" ? { channels: [row("restored")], restore: restoredReply } : { channels: rows.map(row) };
   };
   const prefix = spacePrefix(space);
   for (const subject of [`${prefix}.ep.one.auth.describe.>`, `${prefix}.ep.v1.one.auth.>`, epInstanceServeFilter(space, "auth", instanceId)]) nc.subscribe(subject, {

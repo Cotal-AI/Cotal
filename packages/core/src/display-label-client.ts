@@ -1,7 +1,8 @@
 import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { bearerExpiryMs } from "./endpoint-dial.js";
 import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
-import { DISPLAY_LABEL_CONTRACTS } from "./display-label-contract.js";
+import { DISPLAY_LABEL_CONTRACTS, type DisplayLabelEditData, type DisplayLabelListData } from "./display-label-contract.js";
+import type { EpAttributedReply } from "./endpoint-call.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY } from "./endpoint-grants.js";
 import { invokeCommand, resolveService } from "./endpoint-invoke.js";
@@ -11,8 +12,10 @@ import { registryListingCaller } from "./registry-client.js";
 export const DISPLAY_LABEL_UPGRADE = "Display labels require a supported auth service and your own signed-in session with tags and channel read access.";
 
 /** Prepare a single bound call on the ordinary user credential's accepted generation. */
-export async function resolveDisplayLabelCall(nc: NatsConnection, space: string, credential: { bearer: string; connId: string; caller: EpCaller },
-  action: keyof typeof DISPLAY_LABEL_COMMANDS, deadlineMs = 10_000) {
+export async function resolveDisplayLabelCall<Action extends keyof typeof DISPLAY_LABEL_COMMANDS>(nc: NatsConnection, space: string,
+  credential: { bearer: string; connId: string; caller: EpCaller }, action: Action, deadlineMs = 10_000): Promise<
+    (args: Record<string, unknown>) => Promise<EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } }>
+  > {
   const command = DISPLAY_LABEL_COMMANDS[action];
   const deadline = performance.now() + deadlineMs;
   const remaining = () => {
@@ -38,6 +41,6 @@ export async function resolveDisplayLabelCall(nc: NatsConnection, space: string,
   remaining();
   if (!caller)
     throw new EpEnvelopeError("permission-denied", `The credential cannot use display labels. ${DISPLAY_LABEL_UPGRADE}`, undefined, "not-executed");
-  return (args: Record<string, unknown>) =>
-    invokeCommand(nc, space, service, command, args, { caller, deadlineMs: remaining(), noInstanceRepair: true });
+  return async (args) => await invokeCommand(nc, space, service, command, args, { caller, deadlineMs: remaining(), noInstanceRepair: true }) as
+    EpAttributedReply & { reply: { data?: Action extends "list" ? DisplayLabelListData : DisplayLabelEditData } };
 }

@@ -23,6 +23,11 @@ export type DisplayLabelRestore = { restored: true; readOnly: true } & (
   { history: "snapshot"; cut: string | null } | { history: "empty"; cut: null }
 );
 
+export type DisplayLabelRow = { channel: string; labelVersion: number; labels: string[] };
+export type DisplayLabelListData = DisplayLabelRow & { restore?: DisplayLabelRestore };
+export type DisplayLabelBatchData = { channels: DisplayLabelRow[]; restore?: DisplayLabelRestore };
+export type DisplayLabelEditData = { channel: string; labelVersion: number; status: "stored" | "unchanged" };
+
 const restore = closed({
   restored: { const: true }, readOnly: { const: true }, history: { enum: ["snapshot", "empty"] },
   cut: { anyOf: [{ type: "null" }, { type: "string", pattern: "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$" }] },

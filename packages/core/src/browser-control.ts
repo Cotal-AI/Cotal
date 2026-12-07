@@ -18,6 +18,7 @@
  */
 import { credsAuthenticator, tokenAuthenticator, wsconnect, type NatsConnection } from "@nats-io/nats-core";
 import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
+import type { DisplayLabelBatchData, DisplayLabelListData } from "./display-label-contract.js";
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
 import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
@@ -34,6 +35,7 @@ import { userInboxConnId } from "./subjects.js";
 // The stock classifiers, from THIS entry's own module instance: a host that imported them from the
 // package root would hold a second EpEnvelopeError class, and `instanceof` would miss every error.
 export { EpEnvelopeError, unansweredRequest, replyRefusedBeforeEffect } from "./endpoint-error.js";
+export type { DisplayLabelBatchData, DisplayLabelListData, DisplayLabelRestore } from "./display-label-contract.js";
 
 /** One validator prepared from a build-time checked schema closure. */
 export type BrowserValidator = import("./contract-validator.js").ContractValidator;
@@ -105,6 +107,15 @@ export interface BrowserEndpointCaller {
   invoke(command: string, args?: Record<string, unknown>, opts?: BrowserInvokeOptions): Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome }>;
 }
 
+export interface BrowserAuthCaller extends BrowserEndpointCaller {
+  invoke(command: "label-list", args: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome; reply: { data?: DisplayLabelListData } }>;
+  invoke(command: "label-list-many", args: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome; reply: { data?: DisplayLabelBatchData } }>;
+  invoke(command: string, args?: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome }>;
+}
+
 /** The host validator for one closure digest, or `unsupported-version` when the host has none. */
 function contractOf(set: BrowserContractSet, closureDigest: string): CompiledContract {
   const validate = Object.hasOwn(set.validators, closureDigest) ? set.validators[closureDigest] : undefined;
@@ -142,6 +153,8 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
 }
 
 /** Describe the endpoint on the requested route and return a caller bound to the answering instance and epoch. */
+export function openBrowserEndpointCaller(opts: (BrowserEndpointCallerOptions | BrowserClassCallerOptions) & { endpoint: typeof AUTH_ENDPOINT }): Promise<BrowserAuthCaller>;
+export function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller>;
 export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller> {
   const started = performance.now();
   opts.signal?.throwIfAborted();

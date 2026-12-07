@@ -23,7 +23,7 @@ import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./br
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
 import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
-import { nodeLabelBudget, nodeLabelReplies, overlappingLabelCluster, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
+import { nodeLabelBudget, nodeLabelReplies, overlappingLabelCluster, restoredReply, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -38,7 +38,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 55);
+assert.equal(suite.passed() + suite.failed(), 57);
 suite.finish();
 
 function browserExecutable() {
@@ -112,7 +112,7 @@ type BrowserResult = Observation & ReviewResult & {
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
-  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; timeout?: Observation;
+  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; timeout?: Observation; restored?: Observation[];
     scoped?: (Observation & { names?: string[]; capability?: string })[] };
 };
 
@@ -387,8 +387,8 @@ async function live() {
 }
 
 function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"], seen: string[]) {
-  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many"), "label-add"];
-  suite.check("the fixture service received all nine label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
+  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many"), "label-add", "label-list", "label-list-many"];
+  suite.check("the fixture service received all eleven label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
   for (const [i, action] of ["list", "add"].entries()) {
     const error = node[i];
     suite.check(`Node refuses a wrong-channel ${action} reply`, error instanceof EpEnvelopeError && error.code === "internal" &&
@@ -403,6 +403,12 @@ function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"],
   const valid = observations[5];
   suite.check("browser accepts a batch that omits an earlier requested channel", valid?.outcome === "replied" && valid.reply?.ok === true &&
     JSON.stringify(valid.reply.data) === JSON.stringify({ channels: [{ channel: CHANNEL, labelVersion: 1, labels: [] }] }), valid ?? browser);
+  const row = { channel: "restored", labelVersion: 1, labels: [] };
+  for (const [index, data] of [{ ...row, restore: restoredReply }, { channels: [row], restore: restoredReply }].entries()) {
+    const restored = browser?.restored?.[index];
+    suite.check(`browser preserves the top-level restore member on ${index === 0 ? "single" : "batch"} reads`,
+      restored?.outcome === "replied" && restored.reply?.ok === true && JSON.stringify(restored.reply.data) === JSON.stringify(data), restored);
+  }
   for (const [i, host] of ["current", "also has revision 1"].entries()) {
     const older = browser?.older?.[i];
     suite.check(`revision 1 Auth tells the browser host (${host}) to update the service`, older?.code === "unimplemented" &&
