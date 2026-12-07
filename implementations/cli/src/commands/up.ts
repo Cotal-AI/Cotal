@@ -130,6 +130,7 @@ import {
   preservedSourceState,
   resumeInterruptedRestore,
   completeRestoreLabelRecovery,
+  LabelRecoveryRefusal,
   assertActiveRestoreLabels,
   deferRestoreLabelSeal,
   journaledMaxFileStore,
@@ -945,7 +946,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           }, lock);
         } catch (error) {
           // The nested `up` released the inherited lock on its way out, so this takes its own.
-          markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
+          if (!(error instanceof LabelRecoveryRefusal)) markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
           throw error;
         }
         return;

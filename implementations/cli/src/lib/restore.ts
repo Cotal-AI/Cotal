@@ -238,6 +238,14 @@ async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRe
  *  nothing else holds the store and before any listener starts: the sealed stream this release recorded is
  *  reopened cold; an earlier release's is sealed empty. */
 export async function completeRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: MaintenanceLock): Promise<void> {
+  try { await checkRestoreLabelRecovery(prepared, heldLock); }
+  catch (error) { throw new LabelRecoveryRefusal((error as Error).message, { cause: error }); }
+}
+
+/** A refusal of the label storage check: the attempt is left as it was, not marked degraded. */
+export class LabelRecoveryRefusal extends Error {}
+
+async function checkRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: MaintenanceLock): Promise<void> {
   if (!prepared.labelRecovery) return;
   const journal = readMaintenanceJournal(prepared.root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
