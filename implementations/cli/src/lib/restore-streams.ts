@@ -369,7 +369,7 @@ async function assertRestoredInventory(broker: IsolatedBroker, wanted: readonly 
 }
 
 /** Seal on the isolated broker, read the persisted config back and prove the data state unchanged. */
-async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, cut: string, record: BackupManifest["streams"][number] | undefined): Promise<void> {
+async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, cut: string | null, record: BackupManifest["streams"][number] | undefined): Promise<void> {
   const name = displayLabelStream(space);
   const login = await broker.addLogin({ profile: "infrastructure", streams: [name], updateStreams: [name] });
   const nc = await connectIsolatedBroker(broker, login);
