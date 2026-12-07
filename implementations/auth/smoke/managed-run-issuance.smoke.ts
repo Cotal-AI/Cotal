@@ -24,7 +24,7 @@ import { mkdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  displayLabelBucket, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
+  displayLabelBucket, displayLabelStream, isStreamNotFound, isJetStreamMissing, issuedUserCaller, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts,
   resolveService, invokeCommand, readRunAdmission, withIssuerSession, actorLedgerSource, importNativeSubjectPermissions,
   permissionsFor, connectionAcceptedToken, mintGeneration, writeAcceptedRow, EP_UNBOUND_CALLER_AUTHORITY,
   type EpCaller, type RemoteManagerAuthorityMaterial, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
@@ -361,14 +361,14 @@ try {
       assert.equal(reply.ok, false);
       assert.deepEqual(reply.error, { code: "permission-denied", outcome: "not-executed",
         message: "You are not authorized to use display labels on that channel." });
-      const bucket = displayLabelBucket(a.space), stream = `KV_${bucket}`;
+      const bucket = displayLabelBucket(a.space), stream = displayLabelStream(a.space);
       const reader = await openAuthorityClient({ server: fx.servers, space: a.space, log: console.error,
         dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! }, label: "smoke:attested-label-reader",
         grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
       try {
         const jsm = await jetstreamManager(reader.nc);
         const stored = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.${bucket}.channel.${actor}` })
-          .catch(error => { if (!isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
+          .catch(error => { if (!isStreamNotFound(error) && !isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
         assert.equal(stored ?? null, null);
       } finally { await reader.close(); }
     } finally { await child.close(); }
