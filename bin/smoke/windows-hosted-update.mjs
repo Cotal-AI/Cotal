@@ -28,6 +28,8 @@ const releasePath = process.env.PROOF_RELEASE_PATH && process.env.PROOF_RELEASE_
 assert.ok(!releasePath || ['update-self', 'automatic', 'reinstall'].includes(releasePath));
 assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath));
 assert.ok(!releasePath || published === '0.198.0', 'a release path run starts from published 0.198.0');
+const settingsState = process.env.PROOF_SETTINGS_STATE && process.env.PROOF_SETTINGS_STATE !== 'no-set' ? process.env.PROOF_SETTINGS_STATE : undefined;
+assert.ok(!settingsState || settingsState === 'set-then-admin' && releasePath, 'set-then-admin applies to a release path run');
 const scratch = mkdtempSync(join(process.env.LOCALAPPDATA, 'cu-'));
 const machineHome = homeCotalDir();
 const taskReceipt = join(machineHome, 'daemon', 'service-unit.json');
@@ -239,8 +241,45 @@ const releaseStep = async (name, args) => {
   row.newProcessVersion = scrub(String(fresh.stdout ?? '').trim()).slice(0, 80);
   return row;
 };
+// The case where a connector set already exists under an Administrators-owned settings folder. The folders are made the account's
+// own, the installed release runs `ext seed` so it can make the set, and the folders are given back to Administrators. The set is
+// then checked on disk. If it does not exist the run says so and stops without an error: it never reports a run with no set as
+// one with a set. `ext seed --repair` is tried only if the plain `ext seed` made no set. Test set-up only.
+const BUILTIN_ADMINISTRATORS = 'S-1-5-32-544';
+const setOwner = (folder, sid, recursive = false) => {
+  try { execFileSync(join(process.env.SystemRoot, 'System32', 'icacls.exe'), [folder, '/setowner', `*${sid}`, ...(recursive ? ['/T', '/C'] : [])], { windowsHide: true, stdio: 'pipe' }); return { ok: true }; }
+  catch (error) { return { error: scrub(error.message).slice(0, 200) }; }
+};
+const setFolders = () => setOwners().sets.filter(row => row.selection !== null);
+const constructSet = async () => {
+  const self = native.userSid();
+  const record = { owners: { start: roots() } };
+  const config = globalConfigDir();
+  record.account = ['', 'seed', 'extensions'].filter(name => existsSync(name ? join(config, name) : config)).map(name => ({ folder: name || 'config', ...setOwner(name ? join(config, name) : config, self) }));
+  record.owners.afterAccount = roots();
+  for (const [step, args] of [['ext seed', ['ext', 'seed']], ['ext seed --repair', ['ext', 'seed', '--repair']]]) {
+    if (setFolders().length) break;
+    const result = await run(args, fixture.participant);
+    const first = String(result.stderr ?? '').split(/\r?\n/).find(line => line.trim());
+    (record.seeds ??= []).push({ step, exit: result.code, firstStderrLine: first ? scrub(first).slice(0, 300) : null });
+  }
+  record.setsAfterSeed = setOwners();
+  record.setExists = setFolders().length > 0;
+  if (record.setExists) {
+    const installs = join(config, 'installs');
+    record.administrators = [{ folder: 'config', ...setOwner(config, BUILTIN_ADMINISTRATORS) }, { folder: 'installs (and below)', ...setOwner(installs, BUILTIN_ADMINISTRATORS, true) }];
+  }
+  record.owners.afterAdministrators = roots();
+  record.setsAfterAdministrators = setOwners();
+  return record;
+};
 const releasePathRun = async mode => {
-  note('releasePathRun', { mode, source: published, fixedRelease: registry.after, before: { version: installedRelease(), owners: roots() } });
+  if (settingsState) {
+    const built = await constructSet();
+    note('settingsStateSetup', { state: settingsState, ...built });
+    if (!built.setExists) { note('releasePathResult', { mode, state: settingsState, outcome: 'P2 not constructed: ext seed made no connector set, so no route was run' }); throw pairComplete; }
+  }
+  note('releasePathRun', { mode, state: settingsState ?? 'no-set', source: published, fixedRelease: registry.after, before: { version: installedRelease(), owners: roots() } });
   const rows = [];
   if (mode === 'update-self') rows.push(await releaseStep('update --self', ['update', '--self', '--plain']));
   if (mode === 'reinstall') {
