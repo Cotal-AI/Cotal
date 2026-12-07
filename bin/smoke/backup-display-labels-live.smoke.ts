@@ -25,13 +25,13 @@ const space = "label_backup";
 const name = `KV_cotal_display_labels_${space}`;
 const subject = `$KV.cotal_display_labels_${space}.channel.team.ops`;
 const absentKey = `$KV.cotal_display_labels_${space}.channel.team.other`;
+const OPEN_LABEL_WARNING = "This space runs without authentication: any client can replace the display label store.";
 const server = `nats://127.0.0.1:${await freePort()}`;
 const bodies = [
   '{"version":1,"labels":["before"],"audit":{"owner":"original","actor":"person","uid":"old-uid"}}',
   '{ "version": 2, "labels": ["edited"], "generation": 0 }',
   '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
 ];
-const OPEN_LABEL_WARNING = "This space runs without authentication: any client can replace the display label store.";
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
@@ -518,6 +518,12 @@ try {
     const cut = restore(full, false);
     await purgeAfterLabelCut(cut);
     assert.equal(cells, 9);
+  } else if (process.argv.includes("--space-name-only")) {
+    await dottedSpaceScenario();
+    assert.equal(cells, 1);
+  } else if (process.argv.includes("--empty-fallback-only")) {
+    await emptyFallbackScenario(legacySource());
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -599,6 +605,42 @@ async function damagedReceipt(path: string, unreadable = false): Promise<void> {
   }
   assert.match(report.warnings.find(({ code }: { code: string }) => code === "DISPLAY_LABEL_RECEIPT_UNAVAILABLE")?.message ?? "", /display label receipt.*invalid display label cut/i);
   pass("a damaged post-activation label receipt warns without failing the completed restore");
+}
+
+async function dottedSpaceScenario(): Promise<void> {
+  const invalid = run("up", "--detach", "--open", "--server", server, "--space", "label.dot");
+  const startup = invalid.stdout + invalid.stderr;
+  if (invalid.status !== 0) {
+    assert.equal(await isReachable(server), false);
+    assert.equal(readMaintenanceJournal(root), undefined);
+    assert.match(startup, /space|label\.dot/i);
+    console.log(startup);
+    pass("an explicit space with a dot is refused before a listener opens");
+    return;
+  }
+  stop();
+  const path = backup("dotted-space");
+  const result = run("backup", "restore", path, "--store-dir", join(root, "dotted-target"), "--json");
+  assert.fail(`a dotted space reached restore: ${result.stdout + result.stderr}`);
+}
+
+async function emptyFallbackScenario(path: string): Promise<void> {
+  must("up", "--detach");
+  await seed("empty");
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const manifest = manifestAt(path);
+  manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
+  writeFileSync(join(path, "manifest.json"), JSON.stringify(manifest));
+  const { result } = JSON.parse(must("backup", "restore", path, "--store-dir", join(root, "empty-fallback-target"), "--json"));
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  assert.equal(active.launch.previousLabelsEmpty, true);
+  must("backup", "cleanup-fallback", result.attemptId, "--yes", "--json");
+  assert.equal(existsSync(ready.source.path), false);
+  await assertSealed([], null, "empty");
+  pass("a previous bucket proved initially empty can be cleaned without discarding history");
 }
 
 async function damagedPreviousStore(absent: string, failClone: boolean): Promise<void> {
