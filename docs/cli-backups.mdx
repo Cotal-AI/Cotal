@@ -371,6 +371,10 @@ owner and actor subjects without widening payload read permissions. Registry-onl
 EVP empty, as they do the other message streams.
 New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
 release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
+A restore that an earlier release began and left interrupted, before it committed its listener, did not
+record a label seal, so bare `up` refuses it and starts nothing. This release has no command that
+finishes, rolls back or retires such a restore; finish it with `cotal up` from the release that began
+it, then upgrade. An earlier release's active or degraded restore starts as before.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one

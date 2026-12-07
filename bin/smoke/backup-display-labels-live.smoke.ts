@@ -525,12 +525,51 @@ async function missingSourceJson(path: string): Promise<void> {
   pass("missing-source registry restore reports no retained store and seals empty label history");
 }
 
+/** The default run starts each of these modes in a process of its own, with its own root and broker,
+ *  and asserts the cells they print; a flag only selects one of them. */
+const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
+  [["--old-intent-only"], 1],
+  [["--old-active-only"], 1],
+  [["--unreadable-label-only"], 1],
+  [["--unreadable-label-only", "--capture"], 2],
+  [["--older-label-cut-only"], 1],
+  [["--invalid-label-subject-only"], 2],
+  [["--disaster-receipt-only"], 2],
+  [["--damaged-receipt-only"], 1],
+  [["--damaged-previous-only"], 1],
+  [["--damaged-previous-only", "--fail-previous-clone"], 1],
+  [["--unknown-previous-only"], 1],
+  [["--operator-output-only"], 3],
+  [["--open-receipt-only"], 2],
+  [["--space-name-only"], 1],
+  [["--empty-fallback-only"], 1],
+  [["--receipts-only"], 11],
+];
+
+function runFocusedModes(): number {
+  let total = 0;
+  for (const [flags, expected] of FOCUSED_MODES) {
+    const child = spawnSync(process.execPath, [...process.execArgv, process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
+    const output = `${child.stdout}${child.stderr}`;
+    assert.equal(child.status, 0, `${flags.join(" ")}\n${output}`);
+    const reported = /^COTAL_SMOKE_SENTINEL cells=(\d+) passed=(\d+) failed=0$/m.exec(child.stdout);
+    assert.ok(reported && reported[1] === reported[2], `${flags.join(" ")} printed no sentinel\n${output}`);
+    assert.equal(Number(reported[1]), expected, `${flags.join(" ")} ran ${reported[1]} cells`);
+    for (const line of output.split("\n")) if (!line.startsWith("COTAL_SMOKE_SENTINEL")) console.log(line);
+    total += expected;
+  }
+  return total;
+}
+
 try {
   if (process.argv.includes("--seal-metadata-only")) {
     must("up", "--detach", "--open", "--server", server, "--space", space);
     await seed("full");
     stop();
     await sealMetadataFailure(backup("full"));
+    assert.equal(cells, 1);
+  } else if (process.argv.includes("--old-active-only")) {
+    await recoverOldActiveRestore(legacySource());
     assert.equal(cells, 1);
   } else if (process.argv.includes("--old-intent-only")) {
     await recoverOldCommitIntent(legacySource());
@@ -617,6 +656,8 @@ try {
     assert.equal(cells, 57);
     await trustDrift();
     assert.equal(cells, 59);
+    cells += runFocusedModes();
+    assert.equal(cells, 59 + FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0));
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -756,8 +797,8 @@ async function labelOperatorOutput(absent: string): Promise<void> {
     ["label snapshot in full create output", populated, /Display labels\s*[: ]\s*snapshot/i],
     ["labels in the newer-cut warning", JSON.stringify(receipt.warnings), /Later changes to [^.]*display labels[^.]* are not restored/i],
   ] as const) {
-    if (!pattern.test(output)) console.error(`${label} missing:\n${output}`);
-    else pass(label);
+    assert.match(output, pattern, `${label} missing`);
+    pass(label);
   }
 }
 
@@ -766,8 +807,8 @@ async function openLabelReceipt(path: string): Promise<void> {
     const output = must("backup", "restore", path, format);
     await assertSealed([], null, "empty");
     const notes = format === "--json" ? JSON.parse(output).result.displayLabels.notes.join(" ") : output.replace(/\s+/g, " ");
-    if (notes.includes(OPEN_LABEL_WARNING)) pass(`open restore gives the replacement warning in ${format}`);
-    else console.error(`missing open-mode warning in ${format}: ${notes}`);
+    assert.ok(notes.includes(OPEN_LABEL_WARNING), `missing open-mode warning in ${format}: ${notes}`);
+    pass(`open restore gives the replacement warning in ${format}`);
     retireRestore();
     stop();
   }
@@ -967,11 +1008,34 @@ async function recoverOldCommitIntent(absent: string): Promise<void> {
   }
   const report = recovered.stdout + recovered.stderr;
   assert.match(report, new RegExp(`${name}.*${older.restore.attemptId}|${older.restore.attemptId}.*${name}`));
-  assert.match(report, /same Cotal version/i);
+  assert.match(report, /no command that finishes, rolls back or retires an interrupted restore of an earlier release/);
+  for (const args of [["backup", "recover", older.restore.attemptId, "--yes"], ["clean", "restore-attempt", "--attempt", older.restore.attemptId, "--force"], ["backup", "cleanup-fallback", older.restore.attemptId, "--yes"], ["down", "--yes"]]) {
+    assert.notEqual(run(...args).status, 0, `${args.join(" ")} must refuse an interrupted restore of an earlier release`);
+    assert.deepEqual(readMaintenanceJournal(root), older);
+  }
   assert.equal(await isReachable(server), false);
   assert.deepEqual(readMaintenanceJournal(root), older);
   assert.equal(existsSync(labelDir), false);
   pass("bare up refuses pre-label restore commit intent before opening a listener");
+}
+
+async function recoverOldActiveRestore(absent: string): Promise<void> {
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  await assertSealed([], restore(legacyArtifact(absent, 3), true), "empty");
+  must("down", "--yes");
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  const launch = { ...active.launch };
+  delete launch.displayLabelCut;
+  delete launch.previousLabelsEmpty;
+  writeFileSync(journalPath, JSON.stringify({ ...active, launch }));
+  assert.equal(await isReachable(server), false);
+  const started = run("up", "--detach");
+  assert.equal(started.status, 0, started.stdout + started.stderr);
+  assert.equal(await isReachable(server), true);
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  await assertSealed([], null, "empty");
+  pass("bare up starts a stopped active restore that an earlier release journaled, as it does on main");
 }
 
 async function unreadableLabelStore(absent: string, captureOnly: boolean): Promise<void> {

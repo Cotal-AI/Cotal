@@ -141,11 +141,12 @@ type RecoverableRestoreRecord = CommitIntentRecord | RestoreManagerCommittedReco
 
 export function assertRestoreLabelRecovery(root: string, journal: ReturnType<typeof readMaintenanceJournal>): void {
   if (!journal || !("restore" in journal) || !("launch" in journal) || journal.launch.displayLabelCut !== undefined) return;
+  if (journal.state !== "commit-intent" && journal.state !== "manager-committed") return;
   const attemptId = journal.restore.attemptId;
   throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
     `restore attempt ${attemptId} did not record a seal for ${displayLabelStream(journal.space)}; nothing was started`, {
       target: { root, attemptId, space: journal.space },
-      remedy: "finish recovery and retire the restore with the same Cotal version that started it, then upgrade and restore a backup with this version",
+      remedy: "this version has no command that finishes, rolls back or retires an interrupted restore of an earlier release: finish it with the version that started it by running `cotal up` there, then upgrade",
     });
 }
 
