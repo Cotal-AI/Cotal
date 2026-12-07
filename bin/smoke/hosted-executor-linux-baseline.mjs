@@ -11,13 +11,16 @@ import {userInfo} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
-import {dialerFor, invokeCommand, issuedUserCaller, partsToText, resolveService, standaloneConnectOpts} from '@cotal-ai/core';
+import * as core from '@cotal-ai/core';
+import {liveUpdateClosureOwner, resolveControlTarget} from '@cotal-ai/workspace';
+import {openTerminalSession} from '@cotal-ai/workspace/attach';
 import {processBirth} from '../daemon/lifetime.ts';
 import {daemonManagerRoot} from '../daemon/manager-root.ts';
 import {prepareUpdateParticipant} from '../../implementations/auth/smoke/update-participant.fixture.ts';
 import {configureCandidateRegistry} from '../../scripts/automatic-update-platform-baseline.mjs';
 import {registryFromUpgradeFixtures} from './hosted-executor-registry.mjs';
-import {liveUpdateClosureOwner} from '../../packages/workspace/src/update-closure.ts';
+
+const {dialerFor, invokeCommand, issuedUserCaller, partsToText, resolveService, standaloneConnectOpts} = core;
 
 const exec = promisify(execFile);
 const [fixtures, work, cell, native] = process.argv.slice(2).map((text, index) => index < 2 ? resolve(text) : text);
@@ -263,15 +266,13 @@ async function callerPs() {
 }
 
 async function observeGap(before) {
-  const control = await import('../../packages/workspace/src/control-target.ts');
-  const core = await import('@cotal-ai/core');
   const published = join(work, 'published');
   await run('npm', ['install', '-g', '--prefix', published, '--registry=https://registry.npmjs.org/', '--ignore-scripts', 'cotal-ai@0.195.0']);
   const oldCli = join(published, 'lib/node_modules/cotal-ai/dist/cotal.js');
   const oldCore = await import(join(published, 'lib/node_modules/cotal-ai/node_modules/@cotal-ai/core/dist/index.js'));
   assert.equal((await run(process.execPath, [oldCli, '--version'])).split('\n')[0], 'cotal-ai 0.195.0');
   const connect = async api => {
-    const t = await control.resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
+    const t = await resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
     const opts = api.standaloneConnectOpts({tls: false, sentinelCreds: t.auth.sentinelCreds, bearer: t.auth.bearer});
     const nc = await api.dialerFor(t.server)({servers:t.server, ...opts, maxReconnectAttempts: 0});
     const caller = await api.issuedUserCaller(nc, space, String(opts.name), t.auth.epCaller);
@@ -354,11 +355,10 @@ async function observeUpdate(before) {
     write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
     await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
     if (nativeContinuity) {
-      const {updateViaDaemon} = await import('../daemon/client.ts');
-      const {daemonPaths} = await import('../daemon/endpoint.ts');
       const initialAttempt = read(attempt);
-      const discovered = await updateViaDaemon({paths: daemonPaths()}, {op: 'update-check'});
-      assert.equal(discovered.update?.latest, B, 'the real daemon registry check discovers the candidate');
+      // The scheduler checks the registry before applying its randomized attempt time.
+      const discovered = await until(status, row => row.update?.latest === B, 180_000);
+      assert.equal(discovered.version, A);
       const check = await until(() => read(join(cotalHome, 'update-check.json')), row => row.latest === B && Number.isFinite(row.firstSeenAt));
       releaseDue = check.firstSeenAt + 3_600_000;
       assert(initialAttempt.next <= releaseDue, 'initial scheduling jitter must fit within the registry hold');
@@ -511,7 +511,6 @@ function startupTrace(recovery, attempt) {
 }
 
 async function openTerminal() {
-  const {openTerminalSession} = await import('../../packages/workspace/src/attach/attach-seat.ts');
   const opened = await openTerminalSession({space, name: initial}, {
     control: {versionSkew: text => text, roster: async () => []}, notice() {},
   });
@@ -557,7 +556,6 @@ async function proveSuccessor(manager) {
 }
 
 async function meshListings() {
-  const {resolveControlTarget} = await import('../../packages/workspace/src/control-target.ts');
   const target = await resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
   const opts = standaloneConnectOpts({tls: false, sentinelCreds: target.auth.sentinelCreds, bearer: target.auth.bearer});
   const nc = await dialerFor(target.server)({servers: target.server, ...opts, maxReconnectAttempts: 0});
