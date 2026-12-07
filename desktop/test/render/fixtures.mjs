@@ -163,6 +163,10 @@ export function nativeStub(scenario) {
         if (state.repairPlanFails) return fail("OPERATION_FAILED", "The background service couldn't be checked.");
         return ok((state.repairPlanAgain && state.repairPlans > 1 ? state.repairPlanAgain : state.repairPlan) ?? { digest: "0".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }] });
       }
+      if (request.op === "manager-start" && state.managerStartRefusal) {
+        (state.managerStarts ??= []).push(request);
+        return fail(state.managerStartRefusal.code, state.managerStartRefusal.message, state.managerStartRefusal.native);
+      }
       if (request.op === "repair-apply" && state.repairApplyRefusal) {
         (state.repairApplies ??= []).push(request);
         return fail(state.repairApplyRefusal.code, state.repairApplyRefusal.message, state.repairApplyRefusal.native);
@@ -1880,6 +1884,29 @@ export const scenarios = [
     assert.ok(heights.every(height => height < 70), "short names retain natural compact row heights");
     assert.equal(heights.length, 6, "all six short-name rows are rendered");
   } },
+  // A start the daemon never admitted because Cotal was still starting. It arrives as the top-level code on the app's own path
+  // and as the native field when a command line client's refusal is forwarded; both end in the same screen.
+  ...[["top-level", { code: "MANAGER_START_NOT_ADMITTED" }], ["native", { code: "LIFECYCLE_BLOCKED", native: "MANAGER_START_NOT_ADMITTED" }]].map(([form, refusal]) => ({ name: `manager-start-not-admitted-${form}`, state: {
+    installed: true, signedIn: true, connected: true,
+    account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." }] },
+    managerStartRefusal: { ...refusal, message: "Cotal was still starting up, so the Manager was not started. Try again in a minute." },
+  }, act: async page => {
+    await page.locator('[data-space="acme-team"] button', { hasText: "Check again" }).click();
+    await page.waitForFunction(() => (window.__renderState.managerStarts ?? []).length === 1);
+    await page.locator("#recovery-panel:not([hidden])").waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator("#connection-title").textContent(), "The agent host can't start yet");
+    assert.equal(await page.locator("#connection-description").textContent(), "Cotal was still starting up, so the agent host for this space was not started.");
+    assert.deepEqual(await page.locator("#recovery-panel").getByRole("button").allTextContents(), ["Check again"], "one way on");
+    assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0, "no Repair button");
+    assert.doesNotMatch(await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.map(node => node.textContent).join("\n")), /MANAGER_START_NOT_ADMITTED|LIFECYCLE_BLOCKED|needs fixing/);
+    const before = await page.evaluate(() => [...window.__renderState.daemonOps]);
+    await page.locator("#recovery-panel").getByRole("button", { name: "Check again" }).click();
+    await page.waitForFunction(count => window.__renderState.daemonOps.filter(op => op === "status").length > count, before.filter(op => op === "status").length);
+    const sent = (await page.evaluate(() => [...window.__renderState.daemonOps])).slice(before.length);
+    assert.ok(sent.includes("status"), "Check again reads the service again");
+    assert.equal(sent.filter(op => op === "manager-start" || op === "repair-plan" || op === "repair-apply").length, 0, "Check again starts nothing and asks for no repair");
+  } })),
   { name: "account-manager-starting", state: { installed: true, signedIn: true, connected: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "research", desired: true, observed: "connected" }] } }, expect: async page => {
     assert.equal(await page.locator('[data-space="research"] .space-state').textContent(), "Starting", "a space without a ready Manager must not claim Connected");
   } },

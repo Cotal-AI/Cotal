@@ -187,6 +187,26 @@ test("the version mismatch says what happened, what the button does and what it 
   });
 });
 
+test("a Manager start that was never admitted is Cotal still starting, with Check again and no Repair", () => {
+  const expected = {
+    title: "The agent host can't start yet",
+    description: "Cotal was still starting up, so the agent host for this space was not started.",
+    action: "refresh",
+    label: "Check again",
+  };
+  assert.deepEqual(refusalView("MANAGER_START_NOT_ADMITTED"), expected);
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").action, "repair");
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").title, refusalView("SOME_UNKNOWN_CODE").title, "not the default screen");
+});
+
+test("the not-admitted code is read from the top-level code and from the native field", () => {
+  const frame = (error: Record<string, unknown>) => ({ v: 1 as const, event: "result" as const, ok: false as const, error: { message: "Cotal was still starting up, so the Manager was not started. Try again in a minute.", ...error } });
+  const top = (() => { try { requireResult(frame({ code: "MANAGER_START_NOT_ADMITTED" })); } catch (error) { return error as DaemonRefusal; } })();
+  const native = (() => { try { requireResult(frame({ code: "LIFECYCLE_BLOCKED", native: { code: "MANAGER_START_NOT_ADMITTED" } })); } catch (error) { return error as DaemonRefusal; } })();
+  assert.equal(top?.native ?? top?.code, "MANAGER_START_NOT_ADMITTED");
+  assert.equal(native?.native ?? native?.code, "MANAGER_START_NOT_ADMITTED");
+});
+
 test("a Manager that could not start because the service manager was silent offers Check again with a fixed sentence", () => {
   const view = refusalView("SERVICE_MANAGER_SILENT");
   assert.deepEqual(view, {
