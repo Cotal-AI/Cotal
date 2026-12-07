@@ -913,6 +913,13 @@ function preflightDetail(error: unknown): string {
   return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
 }
 
+/** The refusal for a release archive check whose npm call ran out of time. Nothing was replaced, the automatic path records why, and the person is told to run the update again. */
+function reportReleaseCheckTimeout(error: ReleaseCheckTimedOut, targetVersion: string, rt: UpdateRuntime): number {
+  recordUpdateDeferral(targetVersion, "release archive check timed out");
+  rt.err(c.red(`✗ ${message(error)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
+  return 1;
+}
+
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
@@ -958,11 +965,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.err(c.red(`✗ ${message(e)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
       return 1;
     }
-    if (e instanceof ReleaseCheckTimedOut) {
-      recordUpdateDeferral(targetVersion, "release archive check timed out");
-      rt.err(c.red(`✗ ${message(e)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
-      return 1;
-    }
+    if (e instanceof ReleaseCheckTimedOut) return reportReleaseCheckTimeout(e, targetVersion, rt);
     if (e instanceof DependencyCheckNoSpace) {
       recordUpdateDeferral(targetVersion, "temporary filesystem is out of space", true);
       rt.err(c.red(`✗ ${message(e)}. No global install was attempted. Free space on the temporary filesystem, then run \`cotal update --self\` again.`));
