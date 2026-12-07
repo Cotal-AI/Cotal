@@ -332,7 +332,7 @@ async function observeUpdate(before) {
   catch (error) { await mesh?.close(); throw error; }
   const listings = mesh ? (async () => {
     while (pending) {
-      await Promise.all([
+      await settleChecks([
         requireLiveListing('CLI', seats, before.seat),
         requireLiveListing('mesh', mesh.list, before.seat),
       ]);
@@ -351,6 +351,7 @@ async function observeUpdate(before) {
   void samples.catch(() => {});
   let service;
   let releaseDue;
+  let updateError;
   try {
     write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
     await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
@@ -384,11 +385,21 @@ async function observeUpdate(before) {
     }, nativeContinuity ? 4_260_000 : 660_000, 2_000);
     assert(releaseDue === undefined || service.observedAt >= releaseDue, 'automatic activation must respect the registry hold');
     service = service.row;
+  } catch (error) {
+    updateError = error;
+    throw error;
   } finally {
     pending = false;
-    try { await Promise.all([samples, listings]); } finally {
-      try { await terminal?.check(exchanges + 1); } finally { await Promise.all([terminal?.close(), mesh?.close()]); }
+    let probeError;
+    try { await settleChecks([samples, listings]); }
+    catch (error) { probeError = error; }
+    try {
+      if (!updateError && !probeError) await terminal?.check(exchanges + 1);
+    } finally {
+      const closed = await Promise.allSettled([terminal?.close(), mesh?.close()]);
+      for (const result of closed) if (result.status === 'rejected') console.error(cell, 'PROBE CLOSE FAILED', result.reason?.name);
     }
+    if (probeError && !updateError) throw probeError;
   }
   if (watchListings) console.log(cell, 'COMPLETE LISTING PAIRS', listingPairs);
   if (occupied) {
@@ -423,6 +434,12 @@ async function observeUpdate(before) {
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
   if (nativeContinuity) await proveSuccessor(after.manager);
+}
+
+async function settleChecks(checks) {
+  const results = await Promise.allSettled(checks);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) throw failure.reason;
 }
 
 function exposeClaudeStub() {
@@ -559,13 +576,20 @@ async function meshListings() {
   const target = await resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
   const opts = standaloneConnectOpts({tls: false, sentinelCreds: target.auth.sentinelCreds, bearer: target.auth.bearer});
   const nc = await dialerFor(target.server)({servers: target.server, ...opts, maxReconnectAttempts: 0});
+  let closing = false;
+  let closedReason;
+  void nc.closed().then(reason => {
+    closedReason = reason?.name ?? 'normal close';
+    if (!closing) console.log(cell, 'MESH LISTING CONNECTION CLOSED', JSON.stringify({at: Date.now(), reason: closedReason}));
+  });
   try {
     const caller = await issuedUserCaller(nc, space, String(opts.name), target.auth.epCaller);
   const service = await resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps']});
     return {
       epoch: service.responder.epoch,
-      close: () => nc.close(),
+      close() { closing = true; return nc.close(); },
       async list() {
+        assert(!nc.isClosed(), `mesh listing connection closed before fixture cleanup: ${closedReason ?? 'reason unavailable'}`);
         const {reply} = await invokeCommand(nc, space, service, 'ps', undefined, {deadlineMs: 3000});
         assert(reply.ok, `mesh ps refused: ${reply.code}`);
         return reply.data;
