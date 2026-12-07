@@ -1,5 +1,5 @@
 import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError,
-  displayLabelBucket, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
+  DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -17,9 +17,9 @@ import { claimAuthInstanceIdentity } from "./store.js";
 type Wiring = Omit<DisplayLabelAuthorityDeps, "records"> & Pick<AuthorityClientOpts, "server" | "dataAccount" | "log" | "onConnection">;
 
 function grants(space: string, connId: string) {
-  const bucket = displayLabelBucket(space), stream = `KV_${bucket}`;
+  const bucket = displayLabelBucket(space), stream = displayLabelStream(space);
   return { publish: ["$JS.API.INFO", `$JS.API.STREAM.CREATE.${stream}`, `$JS.API.STREAM.INFO.${stream}`,
-    `$JS.API.STREAM.MSG.GET.${stream}`, `$KV.${bucket}.channel.>`,
+    `$JS.API.STREAM.MSG.GET.${stream}`, `$KV.${bucket}.${DISPLAY_LABEL_KEY_PREFIX}>`,
     `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`, `$JS.API.STREAM.INFO.${chatStream(space)}`,
     `$JS.API.STREAM.MSG.GET.KV_${recordsBucket(space)}`],
   subscribe: [`_INBOX_${assertInboxConnId(connId)}.>`] };

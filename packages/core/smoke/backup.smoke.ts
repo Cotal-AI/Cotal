@@ -278,6 +278,7 @@ const inspectRegistry = backupProfilePermissions(space, connId, {
 }) as { pub: { allow: string[] } };
 assert.deepEqual(inspectRegistry.pub.allow, [
   "$JS.API.STREAM.NAMES",
+  `$JS.API.STREAM.INFO.KV_cotal_display_labels_${space}`,
   `$JS.API.STREAM.INFO.${inventory.registry[0]}`,
   `$JS.API.CONSUMER.LIST.${inventory.registry[0]}`,
 ]);
@@ -286,7 +287,8 @@ const inspectFull = backupProfilePermissions(space, connId, {
   operation: "inspect",
   selection: "full",
 }) as { pub: { allow: string[] } };
-assert.equal(inspectFull.pub.allow.length, 1 + inventory.full.length * 2);
+assert.equal(inspectFull.pub.allow.length, 1 + (inventory.full.length + 1) * 2);
+assert.ok(inspectFull.pub.allow.includes(`$JS.API.CONSUMER.LIST.KV_cotal_display_labels_${space}`));
 
 const restoreInit = restoreProfilePermissions(space, connId, {
   operation: "initiate",

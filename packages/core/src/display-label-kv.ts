@@ -1,16 +1,15 @@
-import { DiscardPolicy, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
+import { jetstreamManager, PubHeaders } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { isCasLoss } from "./endpoint-records.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
-import { spaceStreamCreationBase } from "./space-resource-creation.js";
+import { displayLabelStreamConfig, validateCanonicalBackupStreamConfig } from "./backup-config.js";
 import { token } from "./subject-grammar.js";
+import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord } from "./display-label-record.js";
 
-const MAX_WIRE_BYTES = 16_384;
 const STREAM_MESSAGE_TOO_LARGE = 10054;
 const encoder = new TextEncoder();
-export const displayLabelBucket = (space: string) => `cotal_display_labels_${space}`;
 
 type Store = {
   kv: KV;
@@ -21,27 +20,15 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string, 
   if (typeof space !== "string" || space.length === 0 || token(space) !== space)
     throw new Error("display labels: invalid-space");
   const bucket = displayLabelBucket(space);
-  const name = `KV_${bucket}`;
-  const subject = `$KV.${bucket}.>`;
-  const expected = {
-    ...spaceStreamCreationBase(name, [subject]),
-    discard: DiscardPolicy.New, max_msg_size: MAX_WIRE_BYTES, deny_delete: true, deny_purge: true,
-  };
+  const name = displayLabelStream(space);
+  const expected = displayLabelStreamConfig(space);
   const jsm = await jetstreamManager(nc);
   const existing = await jsm.streams.info(name).catch(error => {
     if (!create || !isStreamNotFound(error)) throw error;
     return undefined;
   });
   const { config } = existing ?? await jsm.streams.add(expected);
-  const invariant = [
-    "name", "storage", "retention", "discard", "max_msg_size", "max_msgs_per_subject", "max_age", "max_bytes", "max_msgs",
-    "allow_direct", "deny_delete", "deny_purge", "allow_rollup_hdrs",
-  ] as const;
-  if (config.subjects?.length !== 1 || config.subjects[0] !== subject || config.mirror || config.sources?.length ||
-    config.subject_transform || config.republish ||
-    config.sealed || config.no_ack || config.allow_msg_ttl || config.subject_delete_marker_ttl ||
-    invariant.some(key => config[key] !== expected[key]))
-    throw new Error("display labels: invalid-label-bucket");
+  validateCanonicalBackupStreamConfig(space, name, { ...config });
   return {
     kv: await new Kvm(nc).open(bucket, { allow_direct: false }),
     maxWireBytes: () => {
@@ -54,7 +41,7 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string, 
 }
 
 export async function readDisplayLabels(store: Store, space: string, channel: string) {
-  const entry = await store.kv.get(`channel.${channel}`);
+  const entry = await store.kv.get(`${DISPLAY_LABEL_KEY_PREFIX}${channel}`);
   if (!entry) return { revision: 0, version: 0, generation: 0, labels: [] as string[] };
   if (entry.operation !== "PUT" || !Number.isSafeInteger(entry.revision) || entry.revision < 1) return "invalid-label-record";
   let value: unknown;
@@ -71,7 +58,7 @@ export async function writeDisplayLabels(store: Store, record: DisplayLabelRecor
   const overhead = `NATS/1.0\r\n${PubHeaders.ExpectedLastSubjectSequenceHdr}: ${revision}\r\n\r\n`.length;
   if (bytes.length + overhead > store.maxWireBytes()) return "label-byte-limit";
   try {
-    await store.kv.put(`channel.${record.channel}`, bytes, { previousSeq: revision });
+    await store.kv.put(`${DISPLAY_LABEL_KEY_PREFIX}${record.channel}`, bytes, { previousSeq: revision });
     return "stored";
   } catch (error) {
     if (isCasLoss(error)) return "conflict";

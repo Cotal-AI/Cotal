@@ -2,8 +2,8 @@
 // provision-permissions.ts. Each returns one profile's NATS permission object. provision-permissions.ts
 // re-exports the ones other modules import, so their import paths are unchanged.
 import { isOptionalSpaceDeletionStream, spaceDeletionStreams } from "./space-deletion-targets.js";
-import { displayLabelBucket } from "./display-label-kv.js";
 import { BROKER_USER_INFO_SUBJECT } from "./broker-identity.js";
+import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { spacePrefix, chatSubject, principalKey, unicastSubject, anycastSubject, controlServiceSubject, CONTROL_DELIVERY_ADMIN, chatStream, presenceBucket, presenceAsleepKeySubject, channelBucket, assertLifecycleToken, membershipBucket, deliveryBucket, managerBucket, MANAGER_LEASE_KEY, MANAGER_RENEWAL_LEASE_KEY, livenessServeFilter, livenessReplyGrant } from "./subjects.js";
 import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnCallerCapabilities, runCallerCapabilities, epRequestGrantRows, operatorInstrumentCapabilities, personSeatCapabilities, instanceOnlyManagerCapabilities, epDescribeAllGrantRow, epPrincipalOwnerGrantRows, BASELINE_LIFECYCLE_ENDPOINT, MANAGER_VITALS_COMMAND, MANAGER_VITALS_SCOPE, type EpCapability } from "./endpoint-grants.js";
 import { assertServeGrantMintable } from "./endpoint-service.js";
@@ -461,9 +461,9 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal): Reco
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages
-        `$JS.API.STREAM.INFO.KV_${labels}`, // verify the label bucket without creating it
-        `$JS.API.STREAM.MSG.GET.KV_${labels}`, // leader read for the purge's revision CAS
-        `$KV.${labels}.channel.>`, // append a channel-local empty generation
+        `$JS.API.STREAM.INFO.${displayLabelStream(space)}`, // verify the label bucket without creating it
+        `$JS.API.STREAM.MSG.GET.${displayLabelStream(space)}`, // leader read for the purge's revision CAS
+        `$KV.${labels}.${DISPLAY_LABEL_KEY_PREFIX}>`, // append a channel-local empty generation
       ],
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`] },
@@ -490,9 +490,9 @@ export function teardownPermissions(space: string, pr: MintPrincipal, transferSt
   const MSHIP = `KV_${membershipBucket(space)}`;
   const RECORDS = `KV_${recordsBucket(space)}`;
   // The deletion path and the exact per-stream grants use one target list. Reject any caller-
-  // supplied name unless it is an optional deletion target of this space.
+  // supplied name outside this space’s optional owned streams.
   for (const name of transferStreams)
-    if (!isOptionalSpaceDeletionStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not an optional deletion target of ${space}`);
+    if (!isOptionalSpaceDeletionStream(space, name)) throw new Error(`permissionsFor: teardown transferStreams names ${JSON.stringify(name)}, not one of ${space}'s transfer streams`);
   const del = spaceDeletionStreams(space, transferStreams)
     .flatMap((s) => [`$JS.API.STREAM.INFO.${s}`, `$JS.API.STREAM.DELETE.${s}`]);
   return {

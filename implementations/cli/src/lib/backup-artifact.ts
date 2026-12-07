@@ -21,6 +21,7 @@ import {
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 import {
   hardenPrivate,
+  displayLabelStream,
   eventPayloadStream,
   type BackupStreamState,
   type PersistentConsumerCheckpoint,
@@ -33,7 +34,8 @@ import { codeSpan, CommandFailure, oneLine, protectedLocalEntries, readLocalReco
 import { shellWord } from "./endpoint-errors.js";
 import type { AuthorityFingerprint } from "./maintenance-files.js";
 
-export const BACKUP_MANIFEST_FORMAT = "cotal-space-backup/v3" as const;
+export const BACKUP_MANIFEST_FORMAT = "cotal-space-backup/v4" as const;
+export const BACKUP_MANIFEST_FORMAT_V3 = "cotal-space-backup/v3" as const;
 /** The format before full backups held the event payload stream. */
 export const BACKUP_MANIFEST_FORMAT_V2 = "cotal-space-backup/v2" as const;
 /** The format before full backups held workflow runs. Such an artifact still restores; its full
@@ -59,8 +61,12 @@ export interface BackupStreamRecord {
 }
 
 export interface BackupManifest {
-  format: typeof BACKUP_MANIFEST_FORMAT | typeof BACKUP_MANIFEST_FORMAT_V2 | typeof BACKUP_MANIFEST_FORMAT_V1;
+  format: typeof BACKUP_MANIFEST_FORMAT | typeof BACKUP_MANIFEST_FORMAT_V3 | typeof BACKUP_MANIFEST_FORMAT_V2 | typeof BACKUP_MANIFEST_FORMAT_V1;
   createdAt: string;
+  sourceCutAt?: string;
+  displayLabels?: "absent" | "snapshot" | "omitted";
+  /** Omitted for an ordinary source; null for an explicitly undated sealed snapshot. */
+  displayLabelCutAt?: string | null;
   space: string;
   selection: SpaceBackupSelection;
   mode: MaintenanceAuthMode;
@@ -75,7 +81,7 @@ export interface ArtifactWriter {
   directory: string;
   identity: { dev: bigint; ino: bigint };
   writeFile(name: string, kind: BackupFileRecord["kind"], source: AsyncIterable<Uint8Array> | Uint8Array | string, stream?: string): Promise<BackupFileRecord>;
-  publish(manifest: Omit<BackupManifest, "format" | "createdAt" | "files">, files: BackupFileRecord[]): BackupManifest;
+  publish(manifest: Omit<BackupManifest, "format" | "createdAt" | "files" | "displayLabels"> & Required<Pick<BackupManifest, "displayLabels">>, files: BackupFileRecord[]): BackupManifest;
   cleanup(): void;
 }
 
@@ -236,6 +242,7 @@ export function createArtifactWriter(destination: string): ArtifactWriter {
         ...input,
         files: [...files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
       };
+      assertDisplayLabelMembers(manifest);
       // The manifest is the completion marker, so it must appear ATOMICALLY: durable bytes first
       // at a temp name, then one rename. A crash can never leave a truncated manifest.json.
       const path = join(directory, "manifest.json");
@@ -287,29 +294,55 @@ function parseManifest(bytes: Buffer): BackupManifest {
  *  the records store's lifecycle heads name credential ledger rows in the auth store, which a backup
  *  does not carry, so a restored head would name a row that is gone. */
 export function artifactStreams(
-  manifest: Pick<BackupManifest, "format" | "space" | "selection" | "mode">,
-  inventory = spaceBackupInventory(manifest.space),
+  manifest: Pick<BackupManifest, "format" | "space" | "selection" | "mode" | "displayLabels">,
+  inventory = spaceBackupInventory(manifest.space, false, manifest.displayLabels === "snapshot"),
 ): readonly string[] {
   if (manifest.selection !== "full") return inventory.registry;
   return inventory.backedUp.filter((stream) =>
-    (manifest.format === BACKUP_MANIFEST_FORMAT || stream.name !== eventPayloadStream(manifest.space)) &&
+    (hasPayloadStream(manifest.format) || stream.name !== eventPayloadStream(manifest.space)) &&
+    (stream.class !== "display-labels" || manifest.format === BACKUP_MANIFEST_FORMAT && manifest.displayLabels === "snapshot") &&
     (!(manifest.format === BACKUP_MANIFEST_FORMAT_V1 || manifest.mode === "user") || stream.class !== "workflow"),
   ).map((stream) => stream.name);
+}
+
+function hasPayloadStream(format: BackupManifest["format"]): boolean {
+  return format === BACKUP_MANIFEST_FORMAT || format === BACKUP_MANIFEST_FORMAT_V3;
 }
 
 /** A full artifact declares either the old inventory or the complete plugin inventory. The restore
  *  coordinator checks this against the destination's independent space state. */
 export function declaredArtifactStreams(manifest: BackupManifest): readonly string[] {
   const actual = new Set(manifest.streams.map((entry) => entry.stream));
-  const pluginChannels = manifest.format === BACKUP_MANIFEST_FORMAT && manifest.mode !== "open" &&
+  const pluginChannels = hasPayloadStream(manifest.format) && manifest.mode !== "open" &&
     spacePluginStreams(manifest.space).some((stream) => actual.has(stream));
-  return artifactStreams(manifest, spaceBackupInventory(manifest.space, pluginChannels));
+  return artifactStreams(manifest, spaceBackupInventory(manifest.space, pluginChannels, manifest.displayLabels === "snapshot"));
+}
+
+/** Treat a label snapshot as one exact declaration, from its stream to its native file. */
+function assertDisplayLabelMembers(manifest: BackupManifest): void {
+  const name = displayLabelStream(manifest.space);
+  const snapshot = snapshotFileName(name);
+  const isLabelStream = (stream: unknown) => typeof stream === "string" && stream.startsWith("KV_cotal_display_labels_");
+  const streams = manifest.streams.filter((entry) => isLabelStream(entry.stream) || entry.snapshot === snapshot);
+  const files = manifest.files.filter((entry) => isLabelStream(entry?.stream) || entry?.path === snapshot);
+  const problem = (detail: string) => invalidManifest(`${name} (${snapshot}): ${detail}`);
+  if (manifest.format === BACKUP_MANIFEST_FORMAT) {
+    if (manifest.selection === "registry" ? manifest.displayLabels !== "omitted" : manifest.displayLabels !== "absent" && manifest.displayLabels !== "snapshot")
+      throw problem("invalid or missing displayLabels for this selection");
+    if (manifest.displayLabels === "snapshot") {
+      if (streams.length !== 1 || streams[0].stream !== name || streams[0].snapshot !== snapshot ||
+          files.length !== 1 || files[0].kind !== "snapshot" || files[0].stream !== name || files[0].path !== snapshot)
+        throw problem("requires one matching stream and snapshot file declaration");
+      return;
+    }
+  }
+  if (streams.length || files.length) throw problem("is not declared for this format and selection");
 }
 
 /** The manifest's shape, format, inventory and source identity. Messages name no manifest value. */
 function validManifest(value: BackupManifest): BackupManifest {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("backup manifest is not a JSON object");
-  if (value.format !== BACKUP_MANIFEST_FORMAT && value.format !== BACKUP_MANIFEST_FORMAT_V2 && value.format !== BACKUP_MANIFEST_FORMAT_V1) throw new Error("backup manifest names an unsupported format");
+  if (!hasPayloadStream(value.format) && value.format !== BACKUP_MANIFEST_FORMAT_V2 && value.format !== BACKUP_MANIFEST_FORMAT_V1) throw new Error("backup manifest names an unsupported format");
   if (!value.space || !["full", "registry"].includes(value.selection) || !["auth", "open", "user"].includes(value.mode))
     throw new Error("backup manifest has invalid space, selection, or mode");
   if (typeof value.space !== "string" || value.space.length > 200) throw new Error("backup manifest names an invalid space");
@@ -321,10 +354,23 @@ function validManifest(value: BackupManifest): BackupManifest {
       throw new Error("backup manifest has an invalid stream record");
     safeFileName(stream.snapshot);
   }
+  assertDisplayLabelMembers(value);
   const keys = Object.keys(value).sort().join(",");
   const expectedKeys = ["authority", "checkpoints", "createdAt", "files", "format", "mode", "selection", "source", "space", "streams"]
-    .filter((key) => key !== "authority" || value.authority !== undefined).sort().join(",");
-  if (keys !== expectedKeys || !Number.isFinite(Date.parse(value.createdAt)))
+    .filter((key) => key !== "authority" || value.authority !== undefined);
+  if (value.format === BACKUP_MANIFEST_FORMAT) {
+    expectedKeys.push("displayLabels");
+    for (const key of ["sourceCutAt", "displayLabelCutAt"] as const) {
+      const timestamp = value[key];
+      if (timestamp === undefined) continue;
+      const labelCut = key === "displayLabelCutAt";
+      const valid = typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp));
+      if (labelCut ? value.displayLabels !== "snapshot" || (!valid && timestamp !== null) : !valid)
+        throw new Error(`backup manifest has an invalid ${key}`);
+      expectedKeys.push(key);
+    }
+  }
+  if (keys !== expectedKeys.sort().join(",") || !Number.isFinite(Date.parse(value.createdAt)))
     throw new Error("backup manifest has unknown fields or an invalid timestamp");
   if (!value.source || typeof value.source.path !== "string" || !isAbsolute(value.source.path) ||
       !/^\d+$/.test(value.source.dev) || !/^\d+$/.test(value.source.ino) ||
@@ -456,6 +502,7 @@ export function inspectBackupArtifact(artifact: string, verify: boolean) {
   return {
     kind: verify ? "backup-integrity" as const : "backup-inspection" as const,
     directory: artifact, format: manifest.format, createdAt: manifest.createdAt,
+    ...(manifest.displayLabels ? { displayLabels: manifest.displayLabels, sourceCutAt: manifest.sourceCutAt } : {}),
     space: manifest.space, selection: manifest.selection, mode: manifest.mode,
     sourcePath: manifest.source.path, sourceGeneration: manifest.source.generation,
     authorityRecorded: manifest.authority !== undefined, authorityValidated: false,
@@ -609,4 +656,11 @@ export function readStagedCheckpoints(staged: StagedArtifact): PersistentConsume
 
 export function snapshotFileName(stream: string): string {
   return `stream-${createHash("sha256").update(stream).digest("hex").slice(0, 24)}.snap`;
+}
+
+/** A rebackup can capture a newer registry cut while its sealed label values are still older. */
+export function artifactDisplayLabelCut(manifest: BackupManifest, onlyRegistry: boolean): string | null {
+  if (onlyRegistry || manifest.displayLabels !== "snapshot") return null;
+  const cut = manifest.displayLabelCutAt === undefined ? manifest.sourceCutAt : manifest.displayLabelCutAt;
+  return cut == null ? null : new Date(cut).toISOString();
 }

@@ -1,0 +1,629 @@
+/** Stopped display label backups and restores on a REAL broker with the REAL Manager. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
+import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
+import { connect, headers } from "@nats-io/transport-node";
+import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
+import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
+
+const worktree = resolve(import.meta.dirname, "../..");
+const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-label-backup-root-")));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "cotal-label-backup-home-")));
+const configDir = join(home, "xdg");
+const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
+Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
+const space = "label_backup";
+const name = `KV_cotal_display_labels_${space}`;
+const subject = `$KV.cotal_display_labels_${space}.channel.team.ops`;
+const absentKey = `$KV.cotal_display_labels_${space}.channel.team.other`;
+const server = `nats://127.0.0.1:${await freePort()}`;
+const bodies = [
+  '{"version":1,"labels":["before"],"audit":{"owner":"original","actor":"person","uid":"old-uid"}}',
+  '{ "version": 2, "labels": ["edited"], "generation": 0 }',
+  '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
+];
+const staleCas = headers();
+staleCas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
+let cells = 0;
+const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
+
+function invoke(args: string[], fault?: string, cwd = root, anchor = sandbox) {
+  const options = { cwd, env: fault ? { ...env, COTAL_SMOKE_FAIL_RESTORE_STREAM: fault } : env, encoding: "utf8" as const, timeout: 90_000 };
+  assertSmokeSandboxDown(anchor, args, options);
+  return spawnSync(process.execPath, [join(worktree, "bin/dist/cotal.js"), ...args], options);
+}
+
+const run = (...args: string[]) => invoke(args);
+
+function must(...args: string[]): string {
+  const result = run(...args);
+  assert.equal(result.status, 0, `${args.slice(0, 2).join(" ")}\n${result.stdout}${result.stderr}`);
+  return result.stdout;
+}
+
+function retireRestore(): void {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active");
+  must("backup", "cleanup-fallback", journal.restore.attemptId, "--yes", "--discard-history");
+}
+
+const stop = () => must("down", "--preserve-state");
+const manifestAt = (path: string): BackupManifest => JSON.parse(readFileSync(join(path, "manifest.json"), "utf8"));
+function backup(label: string, registry = false): string {
+  const path = join(root, label);
+  const output = JSON.parse(must("backup", "create", path, "--json", ...(registry ? ["--only", "registry"] : [])));
+  const manifest = manifestAt(path);
+  assert.equal(output.result.displayLabels, manifest.displayLabels);
+  if (registry) {
+    assert.equal(output.result.displayLabelNote, "This registry backup contains channel settings only; it contains no display label history.");
+    assert.deepEqual(manifest.streams.map(({ stream }) => stream), [`KV_cotal_channels_${space}`]);
+    assert.deepEqual(manifest.files.filter(({ kind }) => kind === "snapshot").map(({ stream }) => stream), [`KV_cotal_channels_${space}`]);
+  }
+  return path;
+}
+
+async function broker<T>(fn: (nc: Awaited<ReturnType<typeof connect>>, manager: Awaited<ReturnType<typeof jetstreamManager>>) => Promise<T>): Promise<T> {
+  const nc = await connect({ servers: server, reconnect: false });
+  try { return await fn(nc, await jetstreamManager(nc)); }
+  finally { await nc.close(); }
+}
+
+function refusedByBroker(reason: RegExp): (error: unknown) => boolean {
+  return (error) => error instanceof JetStreamApiError && reason.test(error.message);
+}
+
+async function assertSealed(expected: readonly string[], cut: string | null, history: "snapshot" | "empty" = "snapshot"): Promise<void> {
+  await broker(async (nc, manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, true);
+    const description = history === "empty"
+      ? "Cotal restored display labels; read-only; history started empty at restore"
+      : `Cotal restored display labels; read-only; ${cut === null ? "snapshot cut not recorded" : `cut ${cut}`}`;
+    assert.equal(config.description, description);
+    console.log(`  broker description: ${config.description}`);
+    assert.equal(state.messages, expected.length);
+    const write = jetstream(nc);
+    for (const [key, revision] of [[subject, expected.length], [absentKey, 0]] as const) {
+      await assert.rejects(() => write.publish(key, new Uint8Array([0])), refusedByBroker(/sealed/i));
+      const cas = headers();
+      cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(revision));
+      await assert.rejects(() => write.publish(key, new Uint8Array([0]), { headers: cas }), refusedByBroker(/sealed/i));
+    }
+    if (expected.length) await assert.rejects(() => write.publish(subject, Buffer.from("queued before the cut"), { headers: staleCas }), refusedByBroker(/sealed/i));
+    await assert.rejects(() => manager.streams.add(displayLabelStreamConfig(space)), refusedByBroker(/stream name already in use with a different configuration|sealed/i));
+    await assert.rejects(() => manager.streams.purge(name), refusedByBroker(/sealed|purge.*not permitted/i));
+    await assert.rejects(() => manager.streams.deleteMessage(name, 1), refusedByBroker(/sealed|delete.*not permitted/i));
+    const unsealed = { ...displayLabelStreamConfig(space), sealed: false };
+    await assert.rejects(() => manager.streams.update(name, unsealed), refusedByBroker(/sealed/i));
+    const after = await manager.streams.info(name);
+    assert.deepEqual(after.config, config);
+    assert.deepEqual(after.state, state);
+    await assertLabelRows(manager, expected);
+  });
+}
+
+async function assertLabelRows(manager: Awaited<ReturnType<typeof jetstreamManager>>, expected: readonly string[]): Promise<void> {
+  for (const [index, bytes] of expected.entries()) {
+    const stored = await manager.streams.getMessage(name, { seq: index + 1 });
+    assert.ok(stored);
+    assert.equal(stored.subject, subject);
+    assert.deepEqual(Buffer.from(stored.data), Buffer.from(bytes));
+  }
+}
+
+async function purgeAfterLabelCut(cut: string | null): Promise<void> {
+  must("send", "--channel", "team.ops", "message after the label cut", "--space", space);
+  const before = await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 1);
+    return (await manager.streams.info(name)).state;
+  });
+  const { outcome, result } = JSON.parse(must("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json"));
+  assert.equal(outcome, "ok");
+  assert.deepEqual({ action: result.action, name: result.name, purged: result.purged, removed: result.removed }, {
+    action: "remove", name: "team.ops", purged: 1, removed: true,
+  });
+  assert.doesNotMatch(must("channel", "--space", space), /#team\.ops/);
+  await assertSealed(bodies, cut);
+  await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 0);
+    assert.deepEqual((await manager.streams.info(name)).state, before);
+  });
+  pass("stock channel purge reports the removed message and registry entry and preserves the sealed label rows");
+}
+function restore(path: string, empty: boolean, ...flags: string[]): string | null {
+  const command = ["backup", "restore", path, ...flags];
+  const row = JSON.parse(must(...command, "--json")).result;
+  const manifest = manifestAt(path);
+  const recorded = manifest.displayLabelCutAt === undefined ? manifest.sourceCutAt : manifest.displayLabelCutAt;
+  const cut = empty || recorded == null ? null : new Date(recorded).toISOString();
+  const notes = empty
+    ? ["Display label history starts empty.", "The display label store is read-only."]
+    : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
+  if (flags.includes("--accept-missing-source")) notes.push("No previous store was retained.");
+  console.log(`  ${path.split("/").at(-1)} JSON displayLabels: ${JSON.stringify(row.displayLabels)}`);
+  assert.equal(row.displayLabels.cut, cut, "a label cut is never the artifact creation time or an unrelated registry cut");
+  assert.deepEqual(row.displayLabels, { restored: true, readOnly: true, history: empty ? "empty" : "snapshot", cut, notes });
+  if (flags.includes("--accept-missing-source")) {
+    assert.equal(row.previousStore, null);
+    const journal = readMaintenanceJournal(root);
+    assert.ok(journal?.state === "active");
+    assert.equal(journal.restore.previousSource, undefined);
+    console.log("  missing-source JSON previousStore: null");
+  }
+  assert.equal(row.recreatedEmpty.includes(name), empty);
+  assert.equal(row.restored.includes(name), !empty);
+  if (!flags.includes("--accept-missing-source")) {
+    const journal = readMaintenanceJournal(root);
+    assert.ok(journal?.state === "active");
+    assert.equal(row.previousStore, journal.restore.previousSource?.identity.path);
+  }
+  if (/^cotal-space-backup\/v[123]$/.test(manifest.format)) {
+    assert.deepEqual([...row.restored].sort(), manifest.streams.map(({ stream }) => stream).sort());
+    if (manifest.format !== "cotal-space-backup/v3") assert.ok(row.recreatedEmpty.includes(`EVP_${space}`));
+    if (manifest.format === "cotal-space-backup/v1") assert.ok(row.recreatedEmpty.includes(`WFJ_${space}`));
+  }
+  return cut;
+}
+
+function readReceipt(path: string, cut: string | null, empty: boolean, ...flags: string[]): void {
+  const receipt = must("backup", "restore", path, ...flags, "--plain");
+  const lines = receipt.split(/\r?\n/).map((line) => line.trim());
+  const expected = empty
+    ? ["Display label history starts empty.", "The display label store is read-only."]
+    : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
+  if (flags.includes("--accept-missing-source")) expected.push("No previous store was retained.");
+  const start = lines.indexOf(expected[0]!);
+  assert.notEqual(start, -1, receipt);
+  assert.deepEqual(lines.slice(start, start + expected.length), expected, receipt);
+  for (const line of expected) console.log(`  ${path.split("/").at(-1)} receipt: ${line}`);
+}
+
+async function trustDrift(): Promise<void> {
+  const project = realpathSync(mkdtempSync(join(root, "trust-project-")));
+  const anchor = recordSmokeSandbox({ root: project, cotalHome: home, xdgConfigHome: configDir });
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const authSpace = `${space}_auth`;
+  const config = displayLabelStreamConfig(authSpace);
+  const key = `$KV.cotal_display_labels_${authSpace}.channel.team.ops`;
+  const cli = (...args: string[]) => invoke(args, undefined, project, anchor);
+  const succeeds = (...args: string[]) => {
+    const result = cli(...args);
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  try {
+    succeeds("up", "--detach", "--server", address, "--space", authSpace);
+    succeeds("channel", "set", "team.ops", "--desc", "survives trust drift", "--space", authSpace);
+    const auth = loadSoleSpaceAuth(authDir(project));
+    assert.ok(auth);
+    const fixture = await signedConnector(auth, "label_backup_fixture", {
+      pub: { allow: ["$JS.API.INFO", key, `$JS.API.STREAM.CREATE.${config.name}`, `$JS.API.STREAM.INFO.${config.name}`] },
+      sub: { allow: ["_INBOX_label_backup_fixture.>"] },
+    });
+    const writer = await fixture(address);
+    try {
+      await (await jetstreamManager(writer)).streams.add(config);
+      assert.equal((await jetstream(writer).publish(key, Buffer.from(bodies[0]))).stream, config.name);
+    } finally { await writer.close(); }
+    succeeds("down", "--preserve-state");
+    const artifact = join(project, "trust-drift");
+    succeeds("backup", "create", artifact);
+    const manifest = manifestAt(artifact);
+    assert.equal(manifest.displayLabels, "snapshot");
+    assert.equal(manifest.streams.find((entry) => entry.stream === config.name)?.state.messages, 1);
+    assert.ok(manifest.authority);
+    const before = readMaintenanceJournal(project);
+    assert.ok(before?.state === "ready");
+    const source = lstatSync(before.source.path, { bigint: true });
+    const target = join(project, "unwritten-after-drift");
+    const { auth: rotated } = await rotateSystemCreds(project, authSpace);
+    assert.equal(rotated.account.pub, auth.account.pub);
+    const refused = cli("backup", "restore", artifact, "--store-dir", target, "--json");
+    assert.equal(refused.status, 2);
+    assert.equal(JSON.parse(refused.stdout).error.code, "CONFLICT");
+    assert.match(refused.stdout + refused.stderr, /authority fingerprint does not match current trust state/);
+    assert.deepEqual(readMaintenanceJournal(project), before);
+    const after = lstatSync(before.source.path, { bigint: true });
+    assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
+    assert.equal(existsSync(target), false);
+    assert.equal(await isReachable(address), false);
+    pass("full label-bearing restore refuses valid drift of the source trust commitment");
+    const { result } = JSON.parse(succeeds("backup", "restore", artifact, "--only", "registry", "--json"));
+    assert.deepEqual(result.displayLabels, { restored: true, readOnly: true, history: "empty", cut: null, notes: [
+      "Display label history starts empty.", "The display label store is read-only.",
+    ] });
+    assert.deepEqual(result.restored, [`KV_cotal_channels_${authSpace}`]);
+    assert.ok(result.recreatedEmpty.includes(config.name));
+    const reader = await fixture(address);
+    try {
+      const { state, config: restored } = await (await jetstreamManager(reader)).streams.info(config.name);
+      assert.equal(restored.sealed, true);
+      assert.deepEqual([state.messages, state.bytes, state.last_seq], [0, 0, 0]);
+    } finally { await reader.close(); }
+    const channel = succeeds("channel", "show", "team.ops", "--space", authSpace, "--plain");
+    assert.match(channel, /survives trust drift/);
+    pass("registry narrowing after trust drift keeps channel settings and starts sealed with no label bytes");
+  } finally { cli("down", "--yes"); }
+}
+
+function refuseCreate(label: string, expected: RegExp): void {
+  for (const selection of ["full", "registry"]) {
+    const path = join(root, `${label}-${selection}`);
+    const result = run("backup", "create", path, "--only", selection, "--json");
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout + result.stderr, expected);
+    assert.equal(existsSync(path), false);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready");
+    pass(`${selection} backup refuses ${label} by name`);
+  }
+}
+
+function corruptions(full: string): void {
+  const original = manifestAt(full);
+  const member = original.files.find((file) => file.stream === name)!;
+  for (const fault of ["missing", "size", "hash", "native", "undeclared", "contradiction", "duplicate"] as const) {
+    const copy = join(root, `bad-${fault}`);
+    cpSync(full, copy, { recursive: true });
+    const edited = manifestAt(copy);
+    const declaration = edited.files.find((file) => file.stream === name)!;
+    const file = join(copy, member.path);
+    if (fault === "missing") rmSync(file);
+    if (fault === "size") declaration.size += 1;
+    if (fault === "hash") declaration.sha256 = "f".repeat(64);
+    if (fault === "native") {
+      const bytes = Buffer.from("not a native stream snapshot");
+      writeFileSync(file, bytes);
+      declaration.size = bytes.length;
+      declaration.sha256 = createHash("sha256").update(bytes).digest("hex");
+    }
+    if (fault === "undeclared") {
+      edited.streams = edited.streams.filter((entry) => entry.stream !== name);
+      edited.files = edited.files.filter((entry) => entry.stream !== name);
+      rmSync(file);
+    }
+    if (fault === "contradiction") edited.displayLabels = "absent";
+    if (fault === "duplicate") edited.streams.push(edited.streams.find((entry) => entry.stream === name)!);
+    writeFileSync(join(copy, "manifest.json"), JSON.stringify(edited));
+    for (const flags of [[], ["--only", "registry"]]) {
+      const target = join(root, `unwritten-${fault}-${flags.length}`);
+      const result = run("backup", "restore", copy, "--json", "--store-dir", target, ...flags);
+      assert.notEqual(result.status, 0);
+      assert.ok((result.stdout + result.stderr).includes(fault === "native" ? name : member.path), result.stdout + result.stderr);
+      assert.equal(existsSync(target), false);
+      assert.equal(readMaintenanceJournal(root)?.state, "ready");
+      pass(`${flags.length ? "registry selection" : "full restore"} rejects ${fault} with no target`);
+    }
+  }
+}
+
+async function nativeInventoryFaults(withLabels: string, withoutLabels: string): Promise<void> {
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const source = lstatSync(ready.source.path, { bigint: true });
+  for (const phase of ["quarantine", "target"] as const) {
+    for (const fault of ["extra", "missing"] as const) {
+      const path = fault === "missing" ? withLabels : withoutLabels;
+      // The backup-source inventory accepts owned transfer stores. A fresh target must not have one.
+      const stream = phase === "target" && fault === "extra" ? `OBJ_cotal_xfer_${space}_smokefixture` : name;
+      const target = join(root, `unwritten-native-${phase}-${fault}`);
+      const result = invoke(["backup", "restore", path, "--store-dir", target, "--json"], `inventory-${phase}-${fault}:${stream}`);
+      const report = result.stdout + result.stderr;
+      assert.notEqual(result.status, 0, report);
+      assert.match(report, new RegExp(`${phase} inventory mismatch.*${fault === "missing" ? "missing" : "unexpected"} \\[${stream}\\]`));
+      assert.equal(readMaintenanceJournal(root)?.state, "ready");
+      assert.equal(existsSync(target), false);
+      const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
+      assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
+      assert.equal(await isReachable(server), false);
+      pass(`${phase} refuses a real ${fault} native stream by name and rolls back before activation`);
+    }
+  }
+  must("up", "--detach");
+  await broker(async (_, manager) => {
+    const restored = await manager.streams.info(name);
+    assert.equal(restored.config.sealed, false);
+    assert.equal(restored.state.messages, bodies.length);
+    await assertLabelRows(manager, bodies);
+  });
+  stop();
+  pass("the original stopped store reopens with its unchanged fixture rows after all four refusals");
+}
+/** Adapt current native snapshots to the independently pinned open-mode inventory of each old format. */
+function legacyArtifact(absent: string, version: 1 | 2 | 3): string {
+  const copy = join(root, `adapted-legacy-v${version}`);
+  cpSync(absent, copy, { recursive: true });
+  const manifest = manifestAt(copy);
+  delete manifest.displayLabels;
+  delete manifest.sourceCutAt;
+  delete manifest.displayLabelCutAt;
+  manifest.format = `cotal-space-backup/v${version}`;
+  const expected = new Set([
+    `KV_cotal_channels_${space}`, `CHAT_${space}`, `DM_${space}`, `TASK_${space}`,
+    `INBOX_${space}`, `DLV_${space}`, `KV_cotal_acl_${space}`, `KV_cotal_members_${space}`,
+    ...(version < 3 ? [] : [`EVP_${space}`]),
+    ...(version === 1 ? [] : [`WFJ_${space}`, `KV_cotal_records_${space}`, `KV_cotal_admission_${space}`]),
+  ]);
+  for (const file of manifest.files) if (file.stream && !expected.has(file.stream)) rmSync(join(copy, file.path));
+  manifest.streams = manifest.streams.filter((entry) => expected.has(entry.stream));
+  manifest.files = manifest.files.filter((entry) => !entry.stream || expected.has(entry.stream));
+  assert.deepEqual(manifest.streams.map(({ stream }) => stream).sort(), [...expected].sort());
+  assert.deepEqual(manifest.files.filter(({ kind }) => kind === "snapshot").map(({ stream }) => stream).sort(), [...expected].sort());
+  assert.deepEqual(manifest.files.map(({ path }) => path).sort(), [...manifest.streams.map(({ snapshot }) => snapshot), manifest.checkpoints].sort());
+  assert.deepEqual(readdirSync(copy).sort(), ["manifest.json", ...manifest.files.map(({ path }) => path)].sort());
+  writeFileSync(join(copy, "manifest.json"), JSON.stringify(manifest));
+  return copy;
+}
+
+async function seed(variant: "empty" | "full" | "unknown" | "wrong"): Promise<void> {
+  await broker(async (nc, manager) => {
+    if (variant === "unknown") await manager.streams.add({ name: "KV_extra_backup_labels", subjects: ["$KV.extra_backup_labels.>"] });
+    else {
+      const config = displayLabelStreamConfig(space);
+      await manager.streams.add(variant === "wrong" ? { ...config, max_msg_size: 200 } : config);
+      if (variant === "full") for (const bytes of bodies)
+        assert.equal((await jetstream(nc).publish(subject, Buffer.from(bytes))).stream, name);
+    }
+  });
+}
+
+async function missingSourceJson(path: string): Promise<void> {
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  renameSync(ready.source.path, join(root, "missing-source-saved"));
+  const cut = restore(path, true, "--accept-missing-source");
+  await assertSealed([], cut, "empty");
+  pass("missing-source registry restore reports no retained store and seals empty label history");
+}
+
+try {
+  if (process.argv.includes("--trust-receipt-only")) {
+    await trustDrift();
+    must("up", "--detach", "--open", "--server", server, "--space", space);
+    stop();
+    await missingSourceJson(backup("missing-source-registry", true));
+  } else if (process.argv.includes("--receipts-only")) {
+    await receiptScenarios();
+  } else if (process.argv.includes("--seals-only")) {
+    const { full, registry, empty, absent } = await openSpaceArtifacts();
+    await populatedRestoreScenarios(full, absent);
+    await emptyRestoreScenarios(registry, full, empty, absent);
+  } else if (process.argv.includes("--consent-only")) {
+    const { full, absent } = await openSpaceArtifacts();
+    restore(full, false);
+    retireRestore();
+    stop();
+    await assertSealed([], restore(legacyArtifact(absent, 3), true), "empty");
+    assertLabelCleanupConsent();
+  } else if (process.argv.includes("--legacy-only")) {
+    await adaptedLegacyScenarios(legacySource(), [1, 2, 3]);
+  } else if (process.argv.includes("--inventory-only")) {
+    await inventoryScenarios();
+  } else {
+    await openSpaceScenarios();
+    await trustDrift();
+  }
+  console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
+} finally {
+  run("down", "--yes");
+  rmSync(root, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+}
+
+async function openSpaceArtifacts(): Promise<{ full: string; registry: string; empty: string; absent: string }> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  must("channel", "set", "team.ops", "--desc", "settings survive", "--space", space);
+  stop();
+  const absent = backup("absent");
+  assert.equal(manifestAt(absent).displayLabels, "absent");
+  assert.ok(!manifestAt(absent).streams.some(({ stream }) => stream === name));
+  pass("the never-created bucket is absent in a full artifact");
+  assert.equal(manifestAt(backup("absent-registry", true)).displayLabels, "omitted");
+  pass("an absent label bucket does not change registry backup membership");
+  must("up", "--detach");
+  await seed("empty");
+  stop();
+  const empty = backup("empty");
+  assert.equal(manifestAt(empty).displayLabels, "snapshot");
+  assert.equal(manifestAt(empty).streams.find((entry) => entry.stream === name)?.state.messages, 0);
+  pass("a present empty bucket has a native zero-row snapshot");
+  assert.equal(manifestAt(backup("empty-registry", true)).displayLabels, "omitted");
+  pass("an empty label bucket does not add files to a registry backup");
+  must("up", "--detach");
+  await seed("full");
+  pass("a never-restored bucket accepts fixture writes; this says nothing about restored writes");
+  await seed("unknown");
+  stop();
+  refuseCreate("unknown bucket", /KV_extra_backup_labels/);
+  must("up", "--detach");
+  await broker(async (_, manager) => { await manager.streams.delete("KV_extra_backup_labels"); });
+  stop();
+  const full = backup("full");
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  assert.equal(manifestAt(full).sourceCutAt, ready.cutCompletion.observedAt);
+  const registry = backup("registry", true);
+  assert.equal(manifestAt(registry).displayLabels, "omitted");
+  assert.deepEqual(manifestAt(registry).streams.map((row) => row.stream), [`KV_cotal_channels_${space}`]);
+  pass("registry create contains only channel settings and says it omits label history");
+  return { full, registry, empty, absent };
+}
+
+async function openSpaceScenarios(): Promise<void> {
+  const { full, registry, empty, absent } = await openSpaceArtifacts();
+  corruptions(full);
+  await nativeInventoryFaults(full, absent);
+  const invalidPhase = { quarantine: empty, target: absent } as const;
+  for (const [phase, path] of Object.entries(invalidPhase)) {
+    const target = join(root, `unwritten-${phase}`);
+    const stream = phase === "target" ? `KV_cotal_channels_${space}` : name;
+    const result = invoke(["backup", "restore", path, "--store-dir", target, "--json"], `${phase}:${stream}`);
+    assert.notEqual(result.status, 0);
+    assert.ok((result.stdout + result.stderr).includes(stream), result.stdout + result.stderr);
+    assert.equal(existsSync(target), false);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready");
+    pass(`${phase} failure leaves the cut ready and target absent`);
+  }
+
+  await populatedRestoreScenarios(full, absent);
+  await emptyRestoreScenarios(registry, full, empty, absent);
+  stop();
+  await adaptedLegacyScenarios(absent, [1, 2]);
+  must("up", "--detach");
+  await broker(async (_, manager) => { assert.equal(await manager.streams.delete(name), true); });
+  pass("the broker permits deleting the whole sealed stream");
+  await seed("wrong");
+  stop();
+  refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
+  await missingSourceJson(registry);
+}
+
+function assertLabelCleanupConsent(): void {
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  const previous = active.restore.previousSource?.identity.path;
+  assert.ok(previous);
+  const before = lstatSync(previous, { bigint: true });
+  assert.equal(active.launch.previousLabelsEmpty, false);
+  const cleanup = ["backup", "cleanup-fallback", active.restore.attemptId];
+  const preview = must(...cleanup, "--dry-run", "--plain");
+  assert.match(preview, /possible display label history/);
+  const refused = run(...cleanup, "--yes", "--json");
+  assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+  const { outcome, error } = JSON.parse(refused.stdout);
+  assert.equal(outcome, "refused");
+  assert.equal(error.code, "USAGE_INVALID");
+  assert.match(error.message, /--discard-history/);
+  assert.match(error.message, /possible display label history/);
+  assert.deepEqual(readMaintenanceJournal(root), active);
+  const after = lstatSync(previous, { bigint: true });
+  assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);
+  pass("legacy full restore warns about possible label history and preserves the old store unless cleanup receives --discard-history");
+}
+
+async function populatedRestoreScenarios(full: string, absent: string): Promise<void> {
+  const cut = restore(full, false);
+  await assertSealed(bodies, cut);
+  pass("full restore keeps each retained edit and purge byte-for-byte; native write, CAS, create and purge fail");
+  retireRestore();
+  await purgeAfterLabelCut(cut);
+  stop();
+  const legacyWithoutLabels = legacyArtifact(absent, 3);
+  const legacyCut = restore(legacyWithoutLabels, true);
+  await assertSealed([], legacyCut, "empty");
+  pass("adapted-legacy-v3 restore matches the v3 inventory and starts with an empty sealed label stream");
+  assertLabelCleanupConsent();
+  retireRestore();
+  stop();
+  assert.equal(restore(full, false), cut);
+  await assertSealed(bodies, cut);
+  assert.match(must("channel", "--space", space), /#team\.ops/);
+  pass("the full cut restores the registry and label bytes after a later channel purge");
+  retireRestore();
+  stop();
+  const rebackup = backup("sealed-source");
+  assert.equal(manifestAt(rebackup).streams.find((entry) => entry.stream === name)?.config.sealed, false);
+  assert.equal(manifestAt(rebackup).displayLabelCutAt, cut);
+  assert.notEqual(manifestAt(rebackup).sourceCutAt, cut);
+  must("up", "--detach");
+  await assertSealed(bodies, cut);
+  pass("sealed state and cut survive a broker restart, and sealed sources can be backed up");
+  stop();
+  readReceipt(rebackup, cut, false);
+  await assertSealed(bodies, cut);
+  pass("repeat full restore stays unwritable and preserves the same rows");
+  retireRestore();
+}
+
+function withoutLabelCut(empty: string): string {
+  const undated = join(root, "undated-label-snapshot");
+  cpSync(empty, undated, { recursive: true });
+  const manifest = manifestAt(undated);
+  delete manifest.sourceCutAt;
+  writeFileSync(join(undated, "manifest.json"), JSON.stringify(manifest));
+  return undated;
+}
+
+async function emptyRestoreScenarios(registry: string, full: string, empty: string, absent: string): Promise<void> {
+  const undated = withoutLabelCut(empty);
+  for (const [path, flags] of [[registry, []], [full, ["--only", "registry"]], [empty, []], [undated, []], [absent, []]] as const) {
+    stop();
+    const history = path === empty || path === undated ? "snapshot" : "empty";
+    const cut = restore(path, history === "empty", ...flags);
+    await assertSealed([], cut, history);
+    assert.match(must("channel", "--space", space), /#team\.ops/);
+    pass(`${path.split("/").at(-1)} ${flags.length ? "registry narrowing" : "restore"} is empty, sealed and preserves registry settings`);
+    retireRestore();
+    if (path === registry || path === empty || path === undated || path === absent) {
+      stop();
+      if (path === undated) {
+        const capturedAgain = manifestAt(backup("undated-snapshot-rebackup"));
+        assert.ok(capturedAgain.sourceCutAt);
+        assert.equal(capturedAgain.displayLabelCutAt, null);
+      }
+      must("up", "--detach");
+      await assertSealed([], cut, history);
+      stop();
+      readReceipt(path, cut, history === "empty", ...flags);
+      await assertSealed([], cut, history);
+      pass(`${path.split("/").at(-1)} holds its sealed state across restart and repeat restore`);
+      retireRestore();
+    }
+  }
+}
+
+async function inventoryScenarios(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  stop();
+  const absent = backup("absent");
+  must("up", "--detach");
+  await seed("full");
+  stop();
+  const full = backup("full");
+  await nativeInventoryFaults(full, absent);
+}
+
+async function receiptScenarios(): Promise<void> {
+  const { full, empty } = await openSpaceArtifacts();
+  const undated = withoutLabelCut(empty);
+  for (const [path, expected] of [[full, bodies], [empty, []], [undated, []]] as const) {
+    const cut = restore(path, false);
+    await assertSealed(expected, cut);
+    retireRestore();
+    stop();
+    readReceipt(path, cut, false);
+    await assertSealed(expected, cut);
+    pass(`${path.split("/").at(-1)} standalone human receipt matches JSON and native store`);
+    retireRestore();
+    stop();
+  }
+}
+
+function legacySource(): string {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  must("channel", "set", "team.ops", "--desc", "settings survive", "--space", space);
+  stop();
+  return backup("absent");
+}
+
+async function adaptedLegacyScenarios(absent: string, versions: readonly (1 | 2 | 3)[]): Promise<void> {
+  for (const version of versions) {
+    const path = legacyArtifact(absent, version);
+    await assertSealed([], restore(path, true), "empty");
+    await broker(async (_, manager) => {
+      if (version < 3) assert.equal((await manager.streams.info(`EVP_${space}`)).state.messages, 0);
+      if (version === 1) assert.equal((await manager.streams.info(`WFJ_${space}`)).state.messages, 0);
+    });
+    assert.match(must("channel", "show", "team.ops", "--space", space, "--plain"), /settings survive/);
+    pass(`adapted-legacy-v${version} restores its independently pinned inventory and seals an empty label stream`);
+    retireRestore();
+    stop();
+  }
+}

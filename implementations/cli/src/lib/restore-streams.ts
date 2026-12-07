@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   drainAndClose,
   anycastStoreDefinition,
+  assertValidChannel,
   canonicalBackupStreamConfig,
   historyLimitOf,
   historyLimitRestoreStaging,
@@ -9,9 +10,17 @@ import {
   readPluginMaintenanceState,
   consumerConfigFromCheckpoint,
   deliveryBucket,
+  displayLabelStream,
+  displayLabelBucket,
+  displayLabelStreamConfig,
+  DISPLAY_LABEL_KEY_PREFIX,
+  DISPLAY_LABEL_RESTORE_EMPTY,
+  DISPLAY_LABEL_RESTORE_PREFIX,
+  DISPLAY_LABEL_RESTORE_UNKNOWN_CUT,
   downloadStreamSnapshot,
   finalizeStreamRestore,
   initiateStreamRestore,
+  isConcreteChannel,
   LEASE_TTL_MS,
   managerBucket,
   MANAGER_LEASE_TTL_MS,
@@ -20,8 +29,8 @@ import {
   presenceBucket,
   recreateConsumerCheckpoint,
   spaceBackupInventory,
+  spacePluginStreams,
   uploadStreamRestoreChunk,
-  validateSpaceBackupInventory,
   validateBackupStreamState,
   validateCanonicalBackupStreamConfig,
   type PersistentConsumerCheckpoint,
@@ -33,11 +42,11 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "@cotal-ai/core";
-import { constants, fsyncSync, openSync, readSync, closeSync, writeSync } from "node:fs";
+import { constants, fsyncSync, openSync, readSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
+import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -66,12 +75,13 @@ type RestorePass = "quarantine" | "target";
 
 /** Smoke hook: `COTAL_SMOKE_FAIL_RESTORE_STREAM=<stream>` fires on any pass; `<pass>:<stream>`
  *  fires only on that pass (so the target pass is reachable after quarantine succeeded), and
- *  `age:<stream>` as the restore applies that stream's recorded age. */
-function smokeFailRestoreStream(pass: RestorePass | "age", stream: string): boolean {
+ *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>-<extra|missing>:<stream>`
+ *  changes one native stream immediately before that phase checks membership. */
+function smokeFailRestoreStream(pass: RestorePass | "age" | `inventory-${RestorePass}-${"extra" | "missing"}`, stream: string): boolean {
   const spec = process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM;
   if (!spec) return false;
   const separator = spec.indexOf(":");
-  if (separator < 0) return spec === stream;
+  if (separator < 0) return !pass.startsWith("inventory-") && spec === stream;
   return spec.slice(0, separator) === pass && spec.slice(separator + 1) === stream;
 }
 
@@ -200,8 +210,33 @@ async function validateRestoredStream(
     assertRestoredState(record.stream, record.state as unknown as Readonly<Record<string, unknown>>, info.state as unknown as Readonly<Record<string, unknown>>);
     if (info.state.consumer_count !== expectedConsumers)
       throw new Error(`${record.stream} has ${info.state.consumer_count} consumers after restore; expected ${expectedConsumers}`);
+    if (record.stream === displayLabelStream(space) && info.state.messages !== 0)
+      await validateRestoredLabelSubjects(nc, space, record.state.messages);
   } finally {
     await drainAndClose(nc).catch(() => {});
+  }
+}
+
+/** Native restore substitutes the requested config; separately prove the retained subjects belong to it. */
+async function validateRestoredLabelSubjects(nc: Awaited<ReturnType<typeof connectIsolatedBroker>>, space: string, messages: number): Promise<void> {
+  const name = displayLabelStream(space);
+  const prefix = `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}`;
+  const seen = new Set<string>();
+  let count = 0;
+  for (let offset = 0; count < messages; offset = seen.size) {
+    const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ subjects_filter: ">", offset }), { timeout: RESTORE_TIMEOUT_MS });
+    const page = JSON.parse(reply.string()) as { state?: { subjects?: Record<string, number> }; error?: unknown };
+    if (page.error || !page.state?.subjects) throw new Error(`${name}: broker did not return label subjects`);
+    for (const [subject, rows] of Object.entries(page.state.subjects)) {
+      const channel = subject.slice(prefix.length);
+      if (!subject.startsWith(prefix) || !isConcreteChannel(channel) || seen.has(subject) || !Number.isSafeInteger(rows) || rows < 1)
+        throw new Error(`${name}: unexpected or duplicate stored label subject`);
+      try { assertValidChannel(channel); }
+      catch { throw new Error(`${name}: stored label subject is not a valid concrete channel`); }
+      seen.add(subject);
+      count += rows;
+    }
+    if (seen.size === offset || count > messages) throw new Error(`${name}: broker did not account for all stored label rows`);
   }
 }
 
@@ -289,35 +324,95 @@ async function createOmittedInfrastructure(
     // store the artifact did not hold, through the same production seam as ordinary space setup,
     // which verifies the restored workflow stores.
     await createEndpointStreams(jsm, kvm, space);
-    // The artifact Object Store is EXCLUDED from the backup artifact, which does not mean restore
-    // ignores it: the assertion below covers `excluded` too, so a restored space must come back
-    // with an EMPTY store rather than none. Excluding a stream and forgetting to recreate it is the
-    // failure that only appears at restore - the one moment nobody is watching for a new defect.
-    // Create-or-verify (not a bare create): a restore target that already holds a drifted store must
-    // refuse rather than adopt it, which matters more here than at setup - a restore is exactly when
-    // an operator is least able to tell an inherited config from a fresh one.
+    // Excluded artifact stores still have to be recreated in their canonical shape.
     await ensureArtifactStore(nc, space);
     await ensureArtifactIndexStores(jsm, kvm, space);
     for (const stream of [...create, ...excluded]) await jsm.streams.info(stream);
-    // The normal listener is exposed only over a complete space: assert the exact stream inventory
-    // (restored + created + excluded transient) before the coordinator may write commit intent.
-    const names: string[] = [];
-    for (let offset = 0;;) {
-      const message = await nc.request("$JS.API.STREAM.NAMES", JSON.stringify({ offset }), { timeout: RESTORE_TIMEOUT_MS });
-      const page = JSON.parse(message.string()) as { streams?: string[]; total?: number; offset?: number; error?: { description?: string } };
-      if (page.error) throw new Error(`post-restore inventory listing failed: ${page.error.description ?? "JetStream error"}`);
-      if (!Number.isSafeInteger(page.total) || !Number.isSafeInteger(page.offset))
-        throw new Error("post-restore inventory listing returned an invalid page");
-      names.push(...(page.streams ?? []));
-      const next = page.offset! + (page.streams?.length ?? 0);
-      if (next >= page.total!) break;
-      if (next <= offset) throw new Error("post-restore inventory pagination made no progress");
-      offset = next;
-    }
-    validateSpaceBackupInventory(space, names, { pluginChannels });
   } finally {
     await drainAndClose(nc).catch(() => {});
   }
+}
+
+async function restoredStreamNames(nc: Awaited<ReturnType<typeof connectIsolatedBroker>>): Promise<string[]> {
+  const names: string[] = [];
+  for (let offset = 0;;) {
+    const message = await nc.request("$JS.API.STREAM.NAMES", JSON.stringify({ offset }), { timeout: RESTORE_TIMEOUT_MS });
+    const page = JSON.parse(message.string()) as { streams?: string[]; total?: number; offset?: number; error?: { description?: string } };
+    if (page.error) throw new Error(`restore inventory listing failed: ${page.error.description ?? "JetStream error"}`);
+    if (!Number.isSafeInteger(page.total) || page.offset !== offset || page.streams?.some((name) => typeof name !== "string"))
+      throw new Error("restore inventory listing returned an invalid page");
+    names.push(...(page.streams ?? []));
+    if (names.length === page.total) return names.sort();
+    if (names.length <= offset || names.length > page.total!) throw new Error("restore inventory listing is incomplete");
+    offset = names.length;
+  }
+}
+
+/** Prove membership before creating anything; a pre-existing, undeclared stream is never adopted. */
+async function assertRestoredInventory(broker: IsolatedBroker, wanted: readonly string[], pass: RestorePass): Promise<void> {
+  const login = await broker.addLogin({ profile: "restore", scope: { operation: "inventory" } });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const actual = await restoredStreamNames(nc);
+    const observed = new Set(actual);
+    const expected = new Set(wanted);
+    const missing = wanted.filter((name) => !observed.has(name));
+    const unexpected = actual.filter((name) => !expected.has(name));
+    const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
+    if (missing.length || unexpected.length || duplicate !== undefined)
+      throw new Error(`${pass} inventory mismatch: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]${duplicate === undefined ? "" : `, duplicate ${duplicate}`}`);
+  } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+/** Change one named stream on the disposable restore broker for a native inventory smoke. */
+async function injectSmokeInventoryFault(broker: IsolatedBroker, space: string, pass: RestorePass): Promise<void> {
+  const label = displayLabelStream(space);
+  const extra = pass === "quarantine" ? label : `OBJ_cotal_xfer_${space}_smokefixture`;
+  const add = smokeFailRestoreStream(`inventory-${pass}-extra`, extra);
+  if (!add && !smokeFailRestoreStream(`inventory-${pass}-missing`, label)) return;
+  const stream = add ? extra : label;
+  const login = await broker.addLogin({ profile: "smoke-inventory", action: add ? "CREATE" : "DELETE", stream });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc, { checkAPI: false });
+    if (add) {
+      const created = await manager.streams.add(stream === label ? displayLabelStreamConfig(space) : { name: stream, subjects: ["$O.smokefixture.>"] });
+      if (created.config.name !== stream) throw new Error(`smoke could not create ${stream} before ${pass} inventory`);
+    } else if (!await manager.streams.delete(stream)) throw new Error(`smoke could not remove ${stream} before ${pass} inventory`);
+  } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+export async function assertPreactivationInventory(broker: IsolatedBroker, space: string, restored: readonly string[]): Promise<void> {
+  await injectSmokeInventoryFault(broker, space, "target");
+  const pluginChannels = spacePluginStreams(space).some((stream) => restored.includes(stream));
+  const inventory = spaceBackupInventory(space, pluginChannels, true);
+  await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
+}
+
+/** Seal on the isolated broker, read the persisted config back and prove the data state unchanged. */
+async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, cut: string | null, record: BackupManifest["streams"][number] | undefined): Promise<void> {
+  const name = displayLabelStream(space);
+  const login = await broker.addLogin({ profile: "infrastructure", streams: [name], updateStreams: [name] });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc);
+    const config = displayLabelStreamConfig(space);
+    if (!record) await manager.streams.add(config);
+    const before = (await manager.streams.info(name)).state;
+    const expected = record?.state ?? { messages: 0, bytes: 0, first_seq: 0, last_seq: 0, consumer_count: 0 };
+    assertRestoredState(name, { ...expected }, { ...before });
+    // The broker supports one-way sealing; the client's update type omits the field.
+    const description = !record ? DISPLAY_LABEL_RESTORE_EMPTY : cut === null ? DISPLAY_LABEL_RESTORE_UNKNOWN_CUT : `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`;
+    const sealedConfig = { ...config, sealed: true, description };
+    await manager.streams.update(name, sealedConfig);
+    const { config: sealed, state } = await manager.streams.info(name);
+    validateCanonicalBackupStreamConfig(space, name, { ...sealed }, { allowRestoredDisplayLabels: true });
+    if (sealed.sealed !== true || sealed.description !== description || state.consumer_count !== 0)
+      throw new Error("broker did not confirm the expected seal and restore description");
+    assertRestoredState(name, { ...expected }, { ...state });
+  } catch (error) {
+    throw new Error(`${name}: could not establish read-only restore storage: ${(error as Error).message}`, { cause: error });
+  } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
 export async function restoreAndValidate(
@@ -331,14 +426,32 @@ export async function restoreAndValidate(
   completeInfrastructure: boolean,
   pluginChannels = false,
 ): Promise<void> {
-  const wanted = onlyRegistry ? spaceBackupInventory(space).registry : declaredArtifactStreams(staged.manifest);
-  for (const name of wanted) await restoreStream(broker, space, snapshotDir, pass, staged.manifest.streams.find((entry) => entry.stream === name)!);
+  const label = displayLabelStream(space);
+  const wanted = onlyRegistry ? [...spaceBackupInventory(space).registry, ...(pass === "quarantine" && staged.manifest.displayLabels === "snapshot" ? [label] : [])] : declaredArtifactStreams(staged.manifest);
+  for (const name of wanted) {
+    try { await restoreStream(broker, space, snapshotDir, pass, staged.manifest.streams.find((entry) => entry.stream === name)!); }
+    catch (error) {
+      if (name !== label) throw error;
+      throw new Error(`${label}: ${pass} snapshot validation failed: ${(error as Error).message}`, { cause: error });
+    }
+  }
   for (const name of wanted)
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, 0);
-  if (completeInfrastructure) await createOmittedInfrastructure(broker, space, wanted, pluginChannels);
+  if (pass === "quarantine") await injectSmokeInventoryFault(broker, space, pass);
+  await assertRestoredInventory(broker, wanted, pass);
+  if (pass === "quarantine" && onlyRegistry && staged.manifest.displayLabels === "snapshot") {
+    const record = staged.manifest.streams.find((entry) => entry.stream === label)!;
+    unlinkSync(join(snapshotDir, record.snapshot));
+  }
+  if (completeInfrastructure) {
+    const cut = artifactDisplayLabelCut(staged.manifest, onlyRegistry);
+    await sealRestoredDisplayLabels(broker, space, cut, wanted.includes(label) ? staged.manifest.streams.find((entry) => entry.stream === label) : undefined);
+    await createOmittedInfrastructure(broker, space, wanted, pluginChannels);
+  }
   if (!onlyRegistry) for (const checkpoint of checkpoints)
     await recreateCheckpoint(broker, space, checkpoint, staged.manifest.mode === "open");
   if (!onlyRegistry) for (const name of wanted) {
+    if (completeInfrastructure && name === label) continue; // Sealed config and state were checked together above.
     const count = checkpoints.filter((checkpoint) => checkpoint.stream === name).length;
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, count);
   }

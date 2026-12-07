@@ -214,6 +214,8 @@ only copy of what it left out. In that case, `--dry-run` warns with
 `HISTORY_ONLY_IN_PREVIOUS_STORE` and names what it left out, with those accounts in `otherAccounts`, and the cleanup refuses
 `USAGE_INVALID` (exit 1) and deletes nothing unless `--discard-history` is given.
 That refusal names the flag and does not print the command help.
+If a restore leaves display labels out and cannot prove that the retained store has no label
+history, the review names possible display label history and cleanup requires `--discard-history`.
 The age difference alone does not require consent if restore verifies that the newer cut held no
 additional backed-up state.
 Both review full paths and default to Cancel. Scripts need `--yes`; `--dry-run` reads the plan
@@ -364,8 +366,8 @@ identity and reopens the store recorded in the active restore journal. You do no
 Full backups retain tool arguments and results in the EVP payload stream. Restore preserves their
 owner and actor subjects without widening payload read permissions. Registry-only restores recreate
 EVP empty, as they do the other message streams.
-New artifacts use `cotal-space-backup/v3`. Restore also accepts `v2` artifacts without EVP and
-`v1` artifacts without EVP or workflow stores, recreating those omitted streams empty.
+New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
+release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one
@@ -375,12 +377,36 @@ filter outside its bucket, another inbox, lifetime, or other config is still ref
 
 `full` is the default and indivisible: channel registry, CHAT/EVP/DM/TASK/INBOX/DLV, ACL, MEMBERS, on
 a static-auth or open mesh the workflow run stores (the WFJ step journal, the records store and the
-run admission store), and validated durable checkpoints. `registry` is the sole partial artifact. Presence, derived membership
+run admission store), and validated durable checkpoints. If the display label store exists, a full
+backup snapshots it with the channel registry at the same stopped cut. This preserves retained
+edits, empty purge records and historical attribution, even if labels changed after the cut. A
+present empty store is snapshotted too. `registry` is the sole partial artifact. Presence, derived membership
 feed, leases, native ephemeral/history consumers, credentials, keys, tokens, owner secrets, and actor
 ledger files are excluded. The other endpoint stores are nonportable control state: endpoint
 submissions, facts, events, timer requests and fires, work pools, contract artifacts, and the
 auth, session and issued-authority stores. Restore recreates those streams empty with their
 canonical configs before exposing the normal listener, so endpoint sessions do not cross a backup.
+
+A registry backup contains channel settings only; it contains no display label history. This also
+applies when restoring only the registry from a full backup: restore checks the label snapshot in
+isolation and leaves it out of the target. Display label history starts empty after a registry
+restore or a full restore of an artifact with no label snapshot. The restored store is read-only
+until a later release. A restore receipt gives the stopped cut for a label snapshot, including a
+snapshot of an empty store. If the backup did not record the label cut, the receipt says so. For an
+archive or selection that holds no label snapshot, the receipt instead says that label history starts
+empty and that the store is read-only. In JSON, `displayLabels.history` is `snapshot` or `empty`,
+`readOnly` is `true`, and `cut` is `null` when there is no recorded label cut to show.
+Before opening the normal listener, restore seals the stream in the broker. The seal and the
+stream description survive a restart and cleanup of the restore journal. The description records
+one of these three outcomes:
+
+- `Cotal restored display labels; read-only; cut <timestamp>` for a snapshot with a recorded cut.
+- `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
+- `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
+
+A restored label is the value in the restored space, and cannot create a channel or grant access.
+A full backup from before a channel purge can still contain the labels and channel as they were at
+its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
 seat disconnects, if the inbox has the standard inactivity threshold or none. A full restore
 recreates the inbox at the checkpoint's replay position with the standard inactivity threshold.

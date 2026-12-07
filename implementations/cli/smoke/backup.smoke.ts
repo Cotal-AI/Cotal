@@ -155,9 +155,9 @@ function checkLinkedInterruptedBackup(root: string): void {
 
 for (const mode of ["open", "auth", "user"] as const) {
   const inventory = spaceBackupInventory("versioned");
-  for (const format of [BACKUP_MANIFEST_FORMAT_V1, BACKUP_MANIFEST_FORMAT_V2, BACKUP_MANIFEST_FORMAT]) {
+  for (const format of [BACKUP_MANIFEST_FORMAT_V1, BACKUP_MANIFEST_FORMAT_V2, "cotal-space-backup/v3", BACKUP_MANIFEST_FORMAT] as const) {
     const expected = ["KV_cotal_channels_versioned", "CHAT_versioned", "DM_versioned", "TASK_versioned", "INBOX_versioned", "DLV_versioned", "KV_cotal_acl_versioned", "KV_cotal_members_versioned"];
-    if (format === BACKUP_MANIFEST_FORMAT) expected.splice(2, 0, eventPayloadStream("versioned"));
+    if (format === "cotal-space-backup/v3" || format === BACKUP_MANIFEST_FORMAT) expected.splice(2, 0, eventPayloadStream("versioned"));
     if (format !== BACKUP_MANIFEST_FORMAT_V1 && mode !== "user")
       expected.push(...inventory.backedUp.filter((entry) => entry.class === "workflow").map((entry) => entry.name));
     assert.deepEqual(artifactStreams({ format, space: "versioned", selection: "full", mode }), expected);
@@ -173,6 +173,7 @@ try {
   const checkpoints = await writer.writeFile("checkpoints.json", "checkpoints", "[]\n");
   writer.publish({
     space: "demo",
+    displayLabels: "omitted",
     selection: "registry",
     mode: "open",
     source: { path: join(root, "source"), dev: "1", ino: "2", generation: "00000000-0000-4000-8000-000000000000" },
@@ -184,6 +185,7 @@ try {
     }],
     checkpoints: checkpoints.path,
   }, [snapshot, checkpoints]);
+  assert.equal(JSON.parse(readFileSync(join(destination, "manifest.json"), "utf8")).format, "cotal-space-backup/v4");
   // POSIX mode bits only: on Windows the create mode is a no-op (Node honors just the read-only
   // bit) and privacy comes from the NTFS ACL `createArtifactWriter` sets via `hardenPrivate`, which
   // fails closed — reaching here at all is the win32 proof. `icacls` output is not asserted.

@@ -12,6 +12,7 @@ import {
   consumerConfigFromCheckpoint,
   hardenPrivate,
   spaceBackupInventory,
+  displayLabelStream,
   spacePluginStreams,
   validateSpaceAuth,
   validateBackupStreamState,
@@ -75,7 +76,7 @@ import {
   type StoreIdentity,
 } from "@cotal-ai/workspace";
 import { controllerStackApplies } from "../commands/stack-up.js";
-import { ArtifactFileFault, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
+import { ArtifactFileFault, artifactDisplayLabelCut, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { authorityFingerprint } from "./maintenance-files.js";
 import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
@@ -88,7 +89,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPreactivationInventory, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -404,7 +405,8 @@ async function validateManifest(
     throw new CommandFailure("refused", "CONFLICT", `backup belongs to space ${JSON.stringify(manifest.space)}, not ${JSON.stringify(ready.space)}; the preserved cut was not changed`, { target: { space: ready.space, backupSpace: manifest.space }, remedy: `restore it on the root that preserved ${JSON.stringify(manifest.space)}, or use a backup of ${JSON.stringify(ready.space)}` });
   if (manifest.mode !== ready.mode) throw new Error(`backup auth mode ${manifest.mode} does not match preserved source mode ${ready.mode}`);
   const held = declaredArtifactStreams(manifest);
-  const selected = flags["restore-only"] === "registry" ? spaceBackupInventory(manifest.space).registry : held;
+  const selected = flags["restore-only"] === "registry"
+    ? [...spaceBackupInventory(manifest.space).registry, ...(manifest.displayLabels === "snapshot" ? [displayLabelStream(manifest.space)] : [])] : held;
   const actual = manifest.streams.map((entry) => entry.stream);
   if (new Set(actual).size !== actual.length || JSON.stringify([...actual].sort()) !== JSON.stringify([...held].sort()))
     throw new Error("backup manifest stream inventory does not match its selection");
@@ -412,7 +414,8 @@ async function validateManifest(
     const record = manifest.streams.find((entry) => entry.stream === stream);
     if (!record) throw new Error(`backup is missing selected stream ${stream}`);
     validateCanonicalBackupStreamConfig(manifest.space, stream, record.config);
-    validateBackupStreamState(record.state as unknown as Readonly<Record<string, unknown>>);
+    try { validateBackupStreamState(record.state as unknown as Readonly<Record<string, unknown>>); }
+    catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }
   }
   if (manifest.selection === "full" && flags["restore-only"] !== "registry") {
     if (!manifest.authority || JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority)) {
@@ -505,14 +508,15 @@ export function journaledRestoredStreams(launch: Readonly<Record<string, JsonVal
 
 const CLASS_WORDS: Record<string, string> = {
   registry: "channel registry", messages: "messages", authorization: "channel ACLs and members", workflow: "workflow runs",
+  "display-labels": "display labels",
   transient: "presence", derived: "membership", lease: "leases", control: "endpoint control stores", artifact: "artifact store",
 };
 
 /** What a restore brought back from the artifact and what it recreated empty, by stream, and the
  *  same in words. A full restore that brought back no workflow store carries a note that says why:
  *  a user-mode artifact holds none, and an older artifact was made before full backups held runs. */
-export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"]): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
-  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)));
+export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"], hasLabelStore = false): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
+  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)), hasLabelStore);
   const all = [...inventory.backedUp, ...inventory.excluded];
   const empty = all.filter((entry) => !restored.includes(entry.name));
   const words = (entries: readonly { class: string }[]) => [...new Set(entries.map((entry) => CLASS_WORDS[entry.class]))].join(", ") || "none";
@@ -525,6 +529,20 @@ export function restoreComposition(space: string, restored: readonly string[], m
     ...(restored.length > inventory.registry.length && !workflow.some((name) => restored.includes(name))
       ? { note: mode === "user" ? USER_MODE_NO_RUNS : OLDER_FORMAT_NO_RUNS } : {}),
   };
+}
+
+export function restoreDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
+  const journal = readMaintenanceJournal(root);
+  if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId || !("launch" in journal)) return undefined;
+  const cut = journal.launch.displayLabelCut;
+  if (cut === undefined) return undefined; // A restore already journaled by an older release.
+  if (cut !== null && (typeof cut !== "string" || !Number.isFinite(Date.parse(cut)))) throw new Error("restore journal has an invalid display label cut");
+  const names = journaledRestoredStreams(journal.launch, journal.space, journal.mode);
+  const sourceNote = journal.restore.method === "disaster" ? ["No previous store was retained."] : [];
+  if (!names.includes(displayLabelStream(journal.space)))
+    return { restored: true, readOnly: true, history: "empty", cut: null, notes: ["Display label history starts empty.", "The display label store is read-only.", ...sourceNote] };
+  const note = cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`;
+  return { restored: true, readOnly: true, history: "snapshot", cut, notes: [note, ...sourceNote] };
 }
 
 const USER_MODE_NO_RUNS = "A user-mode backup holds no workflow runs, because the records store's lifecycle heads name credential rows in the auth store, which a backup does not carry; the workflow run stores were recreated empty.";
@@ -605,14 +623,15 @@ interface RestoreOnlyCopy {
 }
 
 /** The history evidence recorded for this attempt, including what remains only in the fallback. */
-export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string } {
+export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string; previousStore?: string } {
   try {
     const journal = readMaintenanceJournal(root);
     if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) return {};
     const leftOut = restoreLeftOut(journal);
-    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), ...(journal.restore.previousSource ? { previousStore: journal.restore.previousSource.identity.path } : {}) } : undefined;
+    const previousStore = journal.restore.previousSource?.identity.path;
+    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
-    return { onlyCopy, emptyNote };
+    return { onlyCopy, emptyNote, previousStore };
   } catch { return {}; }
 }
 
@@ -975,11 +994,13 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     for (const record of artifact.manifest.streams)
       if (wanted.includes(record.stream)) await applyRecordedAge(broker, journal.space, record);
     const restoredDefault = restoredRuns ? await readRegistryDefault(broker, journal.space) : undefined;
+    await assertPreactivationInventory(broker, journal.space, wanted);
     await broker.stop();
     broker = undefined;
-    const previousStore = restoredRuns ? (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path : undefined;
+    const labelsOmitted = !wanted.includes(displayLabelStream(journal.space));
+    const previousStore = (restoredRuns || labelsOmitted) ? (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path : undefined;
     const previous = previousStore
-      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, deadline, record: recordResources })
+      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, labelsOmitted, compareNewer: Boolean(restoredRuns), deadline, record: recordResources })
       : undefined;
     const rolledBack = previous && restoredRuns ? rolledBackRuns(previous.runs, restoredRuns) : undefined;
 
@@ -1015,6 +1036,8 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       restoreSource: resolve(flags.restore),
       restoreOnly: flags["restore-only"] ?? artifact.manifest.selection,
       restoredStreams: [...wanted],
+      displayLabelCut: artifactDisplayLabelCut(artifact.manifest, onlyRegistry),
+      ...(sourceExists ? { previousLabelsEmpty: !labelsOmitted || previous?.labelsEmpty === true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),
       // On a newer cut, only a proof that no backed-up state is unique to it clears the warning.
       ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true } : {}),

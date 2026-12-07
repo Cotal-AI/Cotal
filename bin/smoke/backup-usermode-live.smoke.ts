@@ -28,6 +28,9 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
+import { jetstream, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
+import { headers } from "@nats-io/transport-node";
+import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 
 const worktree = resolve(import.meta.dirname, "..", "..");
 
@@ -55,7 +58,7 @@ const { deviceAuthorization } = await fromAuth("better-auth/plugins/device-autho
 const { bearer } = await fromAuth("better-auth/plugins/bearer");
 const { toNodeHandler } = await fromAuth("better-auth/node");
 
-const { CotalEndpoint, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
+const { CotalEndpoint, displayLabelStreamConfig, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey } = await import("@cotal-ai/core");
 const { authDir, loadSoleSpaceAuth, spaceSegment, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
 const { cotalAuthProvider, establishIdpSession, findActorUnified } = await import("@cotal-ai/auth");
 type DeviceLoginPrompt = import("@cotal-ai/auth").DeviceLoginPrompt;
@@ -75,6 +78,53 @@ const BIN = join(worktree, "bin", "cotal.ts");
 const TSX = join(worktree, "node_modules", ".bin", "tsx");
 const CHANNEL = "general";
 const SEEDED_TEXT = "seeded before the user-mode backup";
+const LABEL_BODY = '{"labels":["before-cut"],"audit":{"owner":"original","actor":"person","uid":"old-uid"}}';
+
+/** Use the same exact fixture grant on both listeners, without a display label service. */
+async function labelFixture() {
+  const auth = loadSoleSpaceAuth(authDir(root));
+  if (!auth) throw new Error("display label fixture requires the retained account");
+  const config = displayLabelStreamConfig(SPACE);
+  const subject = `$KV.cotal_display_labels_${SPACE}.channel.preserved`;
+  const absent = `$KV.cotal_display_labels_${SPACE}.channel.absent`;
+  const connect = await signedConnector(auth, "user_backup_label_fixture", {
+    pub: { allow: ["$JS.API.INFO", subject, absent, ...["INFO", "CREATE", "UPDATE", "MSG.GET", "MSG.DELETE", "PURGE"].map((verb) => `$JS.API.STREAM.${verb}.${config.name}`)] },
+    sub: { allow: ["_INBOX_user_backup_label_fixture.>"] },
+  });
+  return { connect, config, subject, absent };
+}
+
+async function checkLabelFixture(fixture: Awaited<ReturnType<typeof labelFixture>>, restored: boolean): Promise<void> {
+  const { connect, config, subject, absent } = fixture;
+  const nc = await connect(SERVER);
+  try {
+    const manager = await jetstreamManager(nc);
+    const js = jetstream(nc);
+    if (!restored) {
+      await manager.streams.add(config);
+      check("user-mode fixture writer can publish before the restore", (await js.publish(subject, Buffer.from(LABEL_BODY))).stream === config.name);
+      return;
+    }
+    const observed = await manager.streams.info(config.name);
+    const message = await manager.streams.getMessage(config.name, { seq: 1 });
+    const cas = headers();
+    cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "1");
+    const refused = await js.publish(subject, Buffer.from("delayed fixture edit"), { headers: cas }).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
+    cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "0");
+    const createKey = await js.publish(absent, Buffer.from("delayed fixture create"), { headers: cas }).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
+    const purge = await manager.streams.purge(config.name).then(() => false, (err: unknown) => /sealed|purge/i.test(String(err)));
+    const remove = await manager.streams.deleteMessage(config.name, 1).then(() => false, (err: unknown) => /sealed|delete.*not permitted/i.test(String(err)));
+    const unsealed = { ...config, sealed: false };
+    const update = await manager.streams.update(config.name, unsealed).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
+    const createBucket = await manager.streams.add(config).then(() => false, (err: unknown) => /already|sealed|match/i.test(String(err)));
+    const readback = await manager.streams.getMessage(config.name, { seq: 1 });
+    check("user-mode restore seals the fixture and refuses edits, creates, purge, delete and unseal with the held credential",
+      observed.config.sealed === true && refused && createKey && purge && remove && update && createBucket);
+    check("the restored user-mode label stream preserves the row byte-for-byte after refused writes",
+      message?.subject === subject && readback?.subject === subject && Buffer.from(readback.data).toString() === LABEL_BODY &&
+      (await manager.streams.info(config.name)).state.messages === 1);
+  } finally { await nc.close(); }
+}
 
 /** Run the REAL binary in the sandboxed workspace. ASYNC on purpose: a sync child would block this
  *  process's event loop — and the in-process IdP with it — deadlocking every user-mode step. */
@@ -212,6 +262,8 @@ try {
   await must("user-mode send seeds a CHAT message", ["send", "--channel", CHANNEL, SEEDED_TEXT, "--space", SPACE]);
   const seededTexts = textsOf(await chatHistory());
   check("the seeded message is on the wire before the cut", seededTexts.includes(SEEDED_TEXT), seededTexts);
+  const heldLabels = await labelFixture();
+  await checkLabelFixture(heldLabels, false);
 
   // ---------- C. the preserve cut ----------
   console.log("C) down --preserve-state");
@@ -224,9 +276,10 @@ try {
   console.log("D) backup create (full)");
   await must("full backup on a user mesh", ["backup", "create", artifact]);
   const manifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as {
-    mode: string; selection: string; authority?: { mode: string; scheme: string; authoritySha256: string };
+    mode: string; selection: string; displayLabels: string; authority?: { mode: string; scheme: string; authoritySha256: string };
   };
   check("artifact records auth mode user + full selection", manifest.mode === "user" && manifest.selection === "full", manifest);
+  check("user-mode full artifact snapshots display labels", manifest.displayLabels === "snapshot");
   // The artifact binds to USER authority: the provider scheme over the root chain AND the user
   // trust inputs (owner secret, IdP pin, issuer, callout/sentinel, ledger) — never the static scheme.
   check("artifact binds to the USER authority fingerprint (not static)",
@@ -240,6 +293,7 @@ try {
     ["up", "--restore", artifact, "--detach", "--server", SERVER, "--space", SPACE]);
   const active = readJournal();
   check("restore completes to an active journal", active.state === "active", active);
+  await checkLabelFixture(heldLabels, true);
 
   // THE IDENTITY PLANE, not just the broker: a user-mode connect has to go login → exchange →
   // bearer → callout on the RESTORED mesh, and land on the wire as the derived principal.
