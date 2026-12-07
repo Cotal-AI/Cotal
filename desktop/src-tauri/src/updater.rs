@@ -485,14 +485,14 @@ mod configured {
     }
 
     #[cfg(feature = "updater-e2e")]
-    fn record_drain_timeout(app: &AppHandle, activity: &Activity) {
-        if let (Ok(dir), Some(names)) = (app.path().app_config_dir(), activity.request_names()) {
-            if fs::create_dir_all(&dir).is_ok() {
-                if let Ok(json) = serde_json::to_vec(&names) {
-                    let _ = fs::write(dir.join("desktop-update-inflight.json"), json);
-                }
-            }
-        }
+    fn record_drain_timeout(app: &AppHandle, names: &[&str]) -> Result<(), String> {
+        let failure = |_| "Updater proof could not record the drain timeout.".to_string();
+        let dir = app.path().app_config_dir().map_err(|_| "Updater proof could not locate its diagnostic directory.")?;
+        fs::create_dir_all(&dir).map_err(failure)?;
+        let json = serde_json::to_vec(names).map_err(|_| "Updater proof could not encode the operation names.")?;
+        let temporary = dir.join("desktop-update-inflight.tmp");
+        fs::write(&temporary, json).map_err(failure)?;
+        fs::rename(temporary, dir.join("desktop-update-inflight.json")).map_err(failure)
     }
 
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
@@ -538,7 +538,13 @@ mod configured {
             while !activity.drained()? {
                 if tokio::time::Instant::now() >= deadline {
                     #[cfg(feature = "updater-e2e")]
-                    record_drain_timeout(&app, &activity);
+                    {
+                        // Requests can finish between the drain check and the deadline.
+                        // This one snapshot decides whether there is still a timeout.
+                        let names = activity.request_names()?;
+                        if names.is_empty() { break; }
+                        record_drain_timeout(&app, &names)?;
+                    }
                     return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
