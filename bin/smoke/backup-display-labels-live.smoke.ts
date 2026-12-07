@@ -585,7 +585,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--earlier-cleanup-only"], 2, WORDING],
   [["--seal-journal-only"], 1, WORDING],
   [["--seal-journal-only", "--revision"], 1, WORDING],
-  [["--downgrade-only"], 3, WORDING],
+  [["--downgrade-only"], 6, WORDING],
   [["--receipt-reader-only"], 1, WORDING],
   [["--receipt-reader-only", "--dropped-stream"], 1, WORDING],
   [["--receipt-reader-only", "--state-on-empty"], 1, WORDING],
@@ -729,8 +729,8 @@ try {
     assert.equal(cells, 58);
     runFocusedModes();
     assert.equal(FOCUSED_MODES.length, 63);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 103);
-    assert.equal(counted(), 58 + 103);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 106);
+    assert.equal(counted(), 58 + 106);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
