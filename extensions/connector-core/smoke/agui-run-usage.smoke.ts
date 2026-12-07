@@ -166,6 +166,7 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
     "upper case, a space and 129 characters": ["Claude-Sonnet-5-5", "claude sonnet", "m".repeat(129)],
     "nine tokens": ["gpt-1-2-3-4-5-6-7-8-9"],
     "a 9-digit version token": ["gpt-123456789"],
+    "a run of 9 digits after a dot, or stuck to a family": ["gpt-4.123456789", "qwen123456789", "qwen1.123456789", "claude-sonnet-5.5.123456789"],
     "two suffixes": ["gpt-4o:free@20250101"],
     "o alone and o with a word": ["o", "o-mini"],
     "a family that is not on the list": ["mixtral-8x7b"],

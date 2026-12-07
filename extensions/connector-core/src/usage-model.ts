@@ -42,8 +42,9 @@ const VENDORS = ["anthropic.", "amazon.", "meta.", "mistral.", "cohere.", "deeps
 
 const ALLOWED = /^[a-z0-9.\-@:]+$/;
 const DATE = /^@[0-9]{8}$/;
-const NUMBER = "[0-9]{1,8}(?:\\.[0-9]+)*";
-/** An optional letter from the letter list, 1 to 8 digits with optional `.digits` groups, up to two letters. */
+/** Every run of digits, before and after each `.`, is 1 to 8 digits. */
+const NUMBER = "[0-9]{1,8}(?:\\.[0-9]{1,8})*";
+/** An optional letter from the letter list, then a number, then up to two letters. */
 const VERSION = new RegExp(`^[${MODEL_VERSION_LETTERS}]?${NUMBER}[a-z]{0,2}$`);
 /** A family and the version that may follow it directly. */
 const FAMILY_VERSION = new RegExp(`^([a-z]+?)(${NUMBER})?$`);
