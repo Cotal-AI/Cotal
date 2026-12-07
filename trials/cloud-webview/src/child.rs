@@ -38,6 +38,7 @@ pub(crate) fn allowed(url: &str) -> bool {
 
 fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
     let download_root = std::env::var_os("TRIAL_ROOT").map(PathBuf::from);
+    let surfaces = std::env::var_os("TRIAL_SURFACES").is_some();
     let builder = WebViewBuilder::new_with_web_context(context)
         .with_document_title_changed_handler(|value| title("site", value))
         .with_navigation_handler(|url| {
@@ -54,11 +55,24 @@ fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
             wry::NewWindowResponse::Deny
         })
         .with_download_started_handler(move |url, path| {
-            let allowed = download_root.is_some();
-            if let Some(root) = &download_root { *path = root.join("fixture-download.txt"); }
+            let allowed = !surfaces && download_root.is_some();
+            if allowed {
+                if let Some(root) = &download_root { *path = root.join("fixture-download.txt"); }
+            }
             emit("download", json!({"url":url,"allowed":allowed}));
             allowed
         });
+    let builder = if surfaces {
+        builder.with_permission_handler(|kind| {
+            emit("permission", json!({"kind":format!("{kind:?}"),"decision":"deny"}));
+            wry::PermissionResponse::Deny
+        })
+    } else { builder };
+    #[cfg(windows)]
+    let builder = if surfaces {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_browser_accelerator_keys(false).with_default_context_menus(false)
+    } else { builder };
     #[cfg(target_os = "macos")]
     let builder = {
         use wry::WebViewBuilderExtDarwin;

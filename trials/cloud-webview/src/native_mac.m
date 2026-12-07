@@ -16,17 +16,24 @@ static void failed(NSString *signal, NSError *error) {
 }
 static char observerKey;
 
-@interface TrialObserver : NSObject <WKNavigationDelegate>
+@interface TrialObserver : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, weak) id<WKNavigationDelegate> original;
+@property(nonatomic, weak) id<WKUIDelegate> originalUI;
 @property(nonatomic, weak) WKWebView *view;
 @end
 
 @implementation TrialObserver
 - (BOOL)respondsToSelector:(SEL)selector {
-    return [super respondsToSelector:selector] || [self.original respondsToSelector:selector];
+    return [super respondsToSelector:selector] || [self.original respondsToSelector:selector] || [self.originalUI respondsToSelector:selector];
 }
 - (id)forwardingTargetForSelector:(SEL)selector {
-    return [self.original respondsToSelector:selector] ? self.original : [super forwardingTargetForSelector:selector];
+    if ([self.original respondsToSelector:selector]) return self.original;
+    if ([self.originalUI respondsToSelector:selector]) return self.originalUI;
+    return [super forwardingTargetForSelector:selector];
+}
+- (void)webViewDidClose:(WKWebView *)webView {
+    report("native-close", @{ @"signal": @"webViewDidClose" });
+    if ([self.originalUI respondsToSelector:_cmd]) [self.originalUI webViewDidClose:webView];
 }
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == &observerKey) {
@@ -76,7 +83,18 @@ void trial_attach(WKWebView *view) {
     TrialObserver *observer = [TrialObserver new];
     observer.view = view;
     observer.original = view.navigationDelegate;
+    observer.originalUI = view.UIDelegate;
     objc_setAssociatedObject(view, &observerKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [view addObserver:observer forKeyPath:@"URL" options:0 context:&observerKey];
     view.navigationDelegate = observer;
+    view.UIDelegate = observer;
+}
+
+void trial_fullscreen(WKWebView *view, int enabled) {
+    view.configuration.preferences.elementFullscreenEnabled = enabled != 0;
+}
+
+void trial_preview(WKWebView *view) {
+    view.allowsLinkPreview = YES;
+    report("link-preview-setting", @{ @"enabled": @(view.allowsLinkPreview) });
 }

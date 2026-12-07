@@ -60,8 +60,41 @@ pub fn attach(view: &WebView) -> TrialResult {
             Ok(())
         })), &mut token)?;
     }
+    if std::env::var_os("TRIAL_SURFACES").is_some() {
+        let screen = screen_capture(&native);
+        emit("screen-capture-hook", json!({"registered":screen.is_ok(),"error":screen.err().map(|e| e.to_string())}));
+        unsafe {
+            native.add_ContainsFullScreenElementChanged(&ContainsFullScreenElementChangedEventHandler::create(Box::new(|sender, _| {
+                if let Some(sender) = sender {
+                    let mut contains = Default::default();
+                    sender.ContainsFullScreenElement(&mut contains)?;
+                    emit("native-fullscreen", json!({"containsFullScreenElement":contains.as_bool()}));
+                }
+                Ok(())
+            })), &mut token)?;
+        }
+    }
     Ok(())
 }
+
+fn screen_capture(native: &ICoreWebView2) -> windows::core::Result<()> {
+    let native = native.cast::<ICoreWebView2_27>()?;
+    unsafe {
+        native.add_ScreenCaptureStarting(&ScreenCaptureStartingEventHandler::create(Box::new(|_, args| {
+            if let Some(args) = args {
+                args.SetCancel(true)?;
+                emit("permission", json!({"kind":"ScreenCaptureStarting","decision":"cancel"}));
+            }
+            Ok(())
+        })), &mut 0)
+    }
+}
+
+pub fn fullscreen(_: &WebView, _: bool) -> TrialResult {
+    Err("not measurable here: WebView2 exposes ContainsFullScreenElementChanged but no element fullscreen setting".into())
+}
+
+pub fn preview(_: &WebView) -> TrialResult { Err("macOS-only link preview probe".into()) }
 
 fn starting(scope: &str, args: Option<ICoreWebView2NavigationStartingEventArgs>) -> windows::core::Result<()> {
     if let Some(args) = args {

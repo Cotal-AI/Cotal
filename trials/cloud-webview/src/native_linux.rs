@@ -17,5 +17,17 @@ pub fn attach(view: &WebView) -> TrialResult {
         false
     });
     view.connect_close(|_| emit("native-close", json!({"signal":"close"})));
+    if std::env::var_os("TRIAL_SURFACES").is_some() {
+        view.connect_enter_fullscreen(|_| { emit("native-fullscreen", json!("enter-fullscreen")); false });
+        view.connect_leave_fullscreen(|_| { emit("native-fullscreen", json!("leave-fullscreen")); false });
+    }
     Ok(())
 }
+
+pub fn fullscreen(view: &WebView, enabled: bool) -> TrialResult {
+    let settings = webkit2gtk::prelude::WebViewExt::settings(&view.webview()).ok_or("WebKitGTK settings missing")?;
+    settings.set_enable_fullscreen(enabled);
+    Ok(())
+}
+
+pub fn preview(_: &WebView) -> TrialResult { Err("macOS-only link preview probe".into()) }

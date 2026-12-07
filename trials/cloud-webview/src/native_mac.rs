@@ -5,6 +5,18 @@ use wry::{WebView, WebViewExtMacOS};
 
 extern "C" {
     fn trial_attach(webview: *const c_void);
+    fn trial_fullscreen(webview: *const c_void, enabled: i32);
+    fn trial_preview(webview: *const c_void);
+}
+
+pub fn preview(view: &WebView) -> TrialResult {
+    unsafe { trial_preview(Retained::as_ptr(&view.webview()).cast()) };
+    Ok(())
+}
+
+pub fn fullscreen(view: &WebView, enabled: bool) -> TrialResult {
+    unsafe { trial_fullscreen(Retained::as_ptr(&view.webview()).cast(), i32::from(enabled)) };
+    Ok(())
 }
 
 pub fn attach(view: &WebView) -> TrialResult {

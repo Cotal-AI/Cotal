@@ -77,6 +77,8 @@ fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
         "eval" => child::with_view(|view| Ok(view.evaluate_script(arg)?))?,
         "load" => child::with_view(|view| Ok(view.load_url(arg)?))?,
         "url" => child::with_view(|view| { emit("url", json!(view.url()?)); Ok(()) })?,
+        "fullscreen" => child::with_view(|view| native::fullscreen(view, arg == "on"))?,
+        "preview" => child::with_view(|view| native::preview(view))?,
         "quit" => { child::discard(); window.app_handle().exit(0); }
         _ => return Err("unknown command".into()),
     }

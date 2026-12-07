@@ -12,6 +12,8 @@ ASSETS = {
     '/probe.js': ('assets/probe.js', 'text/javascript'),
     '/site.js': ('site.js', 'text/javascript'),
     '/worker.js': ('worker.js', 'text/javascript'),
+    '/surface': ('surface.html', 'text/html'),
+    '/surface.js': ('surface.js', 'text/javascript'),
 }
 
 
@@ -49,6 +51,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'', status=307, Location='/landing')
         elif path == '/status-500':
             self.reply(b'<title>HTTP 500</title>HTTP 500', status=500)
+        elif path == '/challenge':
+            self.reply(b'Authentication required', status=401, WWW_Authenticate='Basic realm="Fixture"')
+        elif path == '/document.pdf':
+            self.reply(fixture_pdf(), 'application/pdf')
         elif path in ('/asset', '/attachment'):
             headers = {'Content_Disposition': 'attachment; filename="fixture.txt"'} if path == '/attachment' else {}
             self.reply(b'Fixture download', 'text/plain', **headers)
@@ -60,6 +66,23 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.reply(b'<title>POST response</title>POST response')
+
+
+def fixture_pdf():
+    stream = b'BT /F1 24 Tf 30 80 Td (Fixture PDF) Tj ET'
+    objects = [b'<< /Type /Catalog /Pages 2 0 R >>', b'<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 150] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+        f'<< /Length {len(stream)} >>\nstream\n'.encode() + stream + b'\nendstream']
+    body = b'%PDF-1.4\n'
+    offsets = []
+    for index, obj in enumerate(objects, 1):
+        offsets.append(len(body))
+        body += f'{index} 0 obj\n'.encode() + obj + b'\nendobj\n'
+    xref = len(body)
+    body += b'xref\n0 6\n0000000000 65535 f \n'
+    body += b''.join(f'{offset:010d} 00000 n \n'.encode() for offset in offsets)
+    return body + f'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
 
 
 @contextmanager

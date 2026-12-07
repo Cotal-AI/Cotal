@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from server import serving
 import loads
+import surfaces
 
 
 SYSTEM = platform.system()
@@ -152,12 +153,20 @@ def click(app, pane):
     return app.state(pane)
 
 
-def click_point(app, x, y):
-    mark = app.cmd('geometry')
-    g = app.wait('geometry', after=mark)
+def click_point(app, x, y, button=1, geometry=None):
+    g = geometry
+    if g is None:
+        mark = app.cmd('geometry')
+        g = app.wait('geometry', after=mark)
     # AppKit window geometry is physical; pyautogui's macOS coordinates are points.
     unit = g['scale'] if OS == 'macos' else 1
-    input_at('click', round((g['x'] + x * g['scale']) / unit), round((g['y'] + y * g['scale']) / unit))
+    px, py = round((g['x'] + x * g['scale']) / unit), round((g['y'] + y * g['scale']) / unit)
+    if button == 1:
+        input_at('click', px, py)
+    elif OS == 'linux':
+        subprocess.run(['xdotool', 'mousemove', str(px), str(py), 'click', '3'], check=True, timeout=5)
+    else:
+        input_at('rightClick', px, py)
 
 
 def click_button(app, element):
@@ -286,6 +295,12 @@ def run(root, result):
                 loads.run(app, origin, other, requests, items, record, click_button)
                 return {'events': app.events, 'process': {'name': EXE.name, 'id': app.child.pid}}
         record(items, 'loads', 'Run navigation and ended-address fixtures', observe_loads)
+        def observe_surfaces():
+            requests = []
+            with serving(requests) as (origin, _):
+                surfaces.run(root, mode, origin, items, App, record, capture, click_point, input_at, OS)
+            return {'requests': requests}
+        record(items, 'surfaces', 'Run permissions and native UI fixtures', observe_surfaces)
 
 
 if __name__ == '__main__':
