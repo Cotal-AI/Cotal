@@ -104,10 +104,17 @@ const call = async (...args) => {
   const envelope = JSON.parse(raw);
   return { ...envelope, ok: envelope.outcome === 'ok' };
 };
+let observeRefusalRow = false;
 const ui = async (operation, targetId = '') => {
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', appExe, '-Operation', operation];
   if (targetId) args.push('-TargetId', targetId);
+  if (observeRefusalRow) args.push('-ObserveUpdateRow');
   const result = JSON.parse(await run(ps, args, { timeout: 90_000 }));
+  if (observeRefusalRow) {
+    if (result.beforeSettings) record('stray refusal Home before Settings', result.beforeSettings);
+    if (result.updateRow) record('stray refusal update row', { operation, targetId, ...result.updateRow });
+    if (operation === 'click' && targetId === 'restart-update') observeRefusalRow = false;
+  }
   if (operation === 'click' || operation === 'settings' || operation === 'close' || (operation === 'text' && result?.mainScreenWait?.waitedMs > 0)) {
     record(`ui ${[operation, targetId].filter(Boolean).join(' ')}`, result);
   }
@@ -115,13 +122,14 @@ const ui = async (operation, targetId = '') => {
 };
 async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;
-  let last;
+  let last, lastGood;
   do {
-    try { last = await observe(); if (accept(last)) { record(name, last); return last; } }
+    try { last = await observe(); lastGood = last; if (accept(last)) { record(name, last); return last; } }
     catch (error) { last = { error: error.message }; }
     await delay(500);
   } while (Date.now() < deadline);
-  throw new Error(`${name} did not complete: ${JSON.stringify(last)}`);
+  record(`${name} timeout`, { last, lastGood });
+  throw new Error(`${name} did not complete: ${JSON.stringify({ last, lastGood })}`);
 }
 const launchApp = (args = []) => {
   const child = spawn(appExe, args, { env, detached: true, stdio: 'ignore', windowsHide: false });
@@ -295,6 +303,133 @@ async function proveResumeService() {
   await proveResumeGuards();
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, rerun, native }, null, 2));
 }
+const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
+async function managerTaskProcesses() {
+  const prefix = `${installDir}\\daemon\\mr\\`.replaceAll("'", "''");
+  const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $rows -Compress`;
+  const raw = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]);
+  return raw.trim() ? JSON.parse(raw) : [];
+}
+async function proveIdleManagerUpdate(previous, processBirth) {
+  const before = await until('idle Manager and no agents before update', () => call('daemon', 'status'), reply => reply.ok && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.pid === previous.pid) && reply.result.agents?.length > 0 && reply.result.agents.every(row => row.state === 'read' && row.agents.length === 0));
+  const birth = await processBirth(previous.pid);
+  assert.ok(birth);
+  const tasks = await managerTaskProcesses();
+  assert.ok(tasks.some(row => row.CommandLine?.includes('manager-custodian')), 'Expected a real retained Manager custodian under the default installation root');
+  const taskLifetimes = await Promise.all(tasks.map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
+  for (const row of taskLifetimes) assert.ok(row.birth);
+  record('idle Manager before update', { manager: previous, birth, taskLifetimes, service: before });
+  await ui('click', 'restart-update');
+  await until('idle Manager update downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  const stray = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+  try {
+    await ui('click', 'restart-update');
+    const refusal = await until('stray installed node refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 21);
+    assert.match(refusal.message, new RegExp(`node\\.exe \\(${stray.pid}\\)`));
+    assert.equal(installed(), '0.164.8');
+    assert.equal(await processBirth(previous.pid), birth);
+  } finally {
+    if (stray.exitCode === null && stray.signalCode === null) { const ended = new Promise(resolveExit => stray.once('exit', resolveExit)); stray.kill(); await ended; }
+  }
+  observeRefusalRow = true;
+  await until('app returned after stray refusal', () => ui('describe'), value => value.visible);
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  const occupied = await seat.spawn(previous.instanceId);
+  seatStarted = true;
+  const occupiedBirth = await processBirth(occupied.pid);
+  const occupiedRefusal = await observeOccupiedSubmission();
+  assert.equal(occupiedRefusal.activeAgents, 1);
+  assert.equal(await processBirth(occupied.pid), occupiedBirth);
+  assert.equal(await processBirth(previous.pid), birth);
+  assert.equal((await call('daemon', 'status')).result.pid, before.result.pid);
+  await seat.stop(previous.instanceId); seatStarted = false;
+  await until('agent cleared', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
+  await until('app returned after occupied refusal', () => ui('describe'), value => value.visible);
+  await ui('settings');
+  await ui('click', 'check-updates');
+  await observeAfterDespawn();
+  await submitUpdate('idle retry');
+  const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0);
+  const after = await call('daemon', 'status');
+  const afterTasks = await Promise.all((await managerTaskProcesses()).map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
+  const afterManager = after.result?.managers?.find(row => row.space === fixture.space);
+  record('idle Manager setup result and lifetime', { setup, managerBirth: await processBirth(previous.pid), manager: afterManager, tasks: afterTasks, service: after });
+  assert.equal(setup.code, 0, `Update with idle Manager must succeed: ${JSON.stringify(setup)}`);
+  assert.equal(installed(), '0.164.9');
+  const ready = await until('updated service sees same idle Manager instance', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.9' && reply.result.state === 'ready' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.instanceId === previous.instanceId && item.restarts === 0), 60_000);
+  assert.ok(Date.now() - Date.parse(ready.result.startedAt) <= 60_000, 'Manager must answer within sixty seconds of service start');
+  assert.notEqual(await processBirth(previous.pid), birth);
+  for (const row of taskLifetimes) assert.notEqual(await processBirth(row.ProcessId), row.birth);
+  const newTasks = await managerTaskProcesses();
+  for (const row of newTasks) assert.ok(!taskLifetimes.some(old => old.ExecutablePath.toLowerCase() === row.ExecutablePath.toLowerCase()), 'Old retained runtime must no longer run');
+  const joined = await seat.spawn(previous.instanceId);
+  seatStarted = true;
+  const joinedStatus = await until('agent joined on updated Manager', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.some(row => row.space === fixture.space && row.state === 'read' && row.agents.some(agent => agent.name === joined.name)));
+  const agent = joinedStatus.result.agents.find(row => row.space === fixture.space).agents.find(agent => agent.name === joined.name);
+  const peer = await fixture.openPeer();
+  assert.equal(await peer.exchangeMessage(agent.id, 'hosted-update:idle-restarted'), `${joined.pid}:hosted-update:idle-restarted`);
+  writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, idleManager: previous, setup }, null, 2));
+}
+async function submitUpdate(label) {
+  const previous = await ui('describe');
+  await ui('click', 'restart-update');
+  const state = await until(`${label} download or setup started`, async () => {
+    const setup = readSetupResult();
+    const current = await ui('describe').catch(() => null);
+    if (!current || current.pid !== previous.pid || !current.visible) return { started: true, setup };
+    const text = await ui('text', 'settings-update-summary').catch(() => '');
+    return { text };
+  }, value => value.started || value.text?.includes('downloaded and verified'));
+  if (!state.started) await ui('click', 'restart-update');
+}
+async function observeOccupiedSubmission() {
+  const samples = [];
+  const receiptFile = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-apply.json');
+  const versions = new Set();
+  let done = false;
+  const monitor = (async () => {
+    while (!done) {
+      const at = new Date().toISOString();
+      let receipt;
+      try {
+        receipt = readFileSync(receiptFile, 'utf8');
+        if (!versions.has(receipt)) {
+          versions.add(receipt);
+          writeFileSync(join(out, `occupied-receipt-${versions.size}.json`), receipt);
+        }
+      } catch { /* Receipt may be between writes or retired on relaunch. */ }
+      const window = await ui('describe').catch(error => ({ error: error.message }));
+      const dump = window.visible ? await ui('dump').catch(error => ({ error: error.message })) : {};
+      const button = dump.nodes?.find(row => row.id === 'restart-update' && !row.offscreen);
+      const summary = dump.nodes?.find(row => row.id === 'settings-update-summary' && !row.offscreen);
+      samples.push({ at, observedAt: new Date().toISOString(), window, button, summary, receipt });
+      writeFileSync(join(out, 'occupied-submission-samples.json'), JSON.stringify(samples, null, 2));
+      await delay(250);
+    }
+  })();
+  try {
+    await submitUpdate('occupied');
+    return await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
+  } finally { done = true; await monitor; }
+}
+async function observeAfterDespawn() {
+  const samples = [];
+  const prefix = `${installDir}\\`.replaceAll("'", "''");
+  const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object Name,ProcessId); ConvertTo-Json -InputObject $rows -Compress`;
+  await until('candidate after occupied refusal', async () => {
+    const at = new Date().toISOString();
+    const processes = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]).then(JSON.parse).catch(error => ({ error: error.message }));
+    const status = await call('daemon', 'status').catch(error => ({ error: error.message }));
+    const sentence = await ui('text', 'settings-update-summary').catch(error => ({ error: error.message }));
+    const heldPath = join(setupHome, 'stopped-partway.txt');
+    const held = existsSync(heldPath) ? readFileSync(heldPath, 'utf8') : null;
+    samples.push({ at, observedAt: new Date().toISOString(), processes, update: status.result?.update, service: status.result?.state, sentence, held, heldSource: 'last setup held-file diagnostic, not a live handle census' });
+    writeFileSync(join(out, 'after-despawn-samples.json'), JSON.stringify(samples, null, 2));
+    return sentence;
+  }, text => text === "Cotal 0.164.9 wasn't installed because an agent was using files it replaces. Nothing changed. Cotal installs it by itself once no agent is running and this window is closed.");
+}
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
@@ -349,7 +484,7 @@ proof: try {
   const { createFixtureSpace } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-space.mjs')).href);
   const { installFixtureSeat } = await import(pathToFileURL(join(fixtureRoot, 'bin/smoke/_fixture-seat.mjs')).href);
   fixture = await createFixtureSpace({ root: join(root, 'occupied'), machineHome: workspace.homeCotalDir(), runtime, node, env });
-  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space });
+  seat = await installFixtureSeat({ root: join(root, 'occupied'), runtime, node, env, cwd: fixture.participant, space: fixture.space, echo: idleManagerProof });
   const startManagerScript = `
     import { pathToFileURL } from 'node:url';
     const { openVerified, readLine } = await import(pathToFileURL(${JSON.stringify(join(runtime, 'dist/daemon/client.js'))}).href);
@@ -379,6 +514,13 @@ proof: try {
   await until('visible candidate remains uninstalled', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.exe').length, 0, 'A visible app does not download automatically');
+  if (idleManagerProof) {
+    const status = await call('daemon', 'status');
+    const idle = status.result.managers.find(item => item.space === fixture.space);
+    assert.ok(idle?.pid && idle.instanceId);
+    await proveIdleManagerUpdate(idle, processBirth);
+    break proof;
+  }
 
   assert.equal((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'), true);
   await quitApp('N app exited');
