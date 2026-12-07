@@ -224,13 +224,11 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const streamNames: string[] = [];
   for (let offset = 0;;) {
     const page = await requestPage<{ streams?: string[] }>("$JS.API.STREAM.NAMES", offset);
-    if (page.offset !== offset || page.streams?.some((name) => typeof name !== "string"))
-      throw new Error("JetStream stream inventory returned an invalid page");
     streamNames.push(...(page.streams ?? []));
-    if (streamNames.length === page.total) break;
-    if (streamNames.length <= offset || streamNames.length > page.total)
-      throw new Error("JetStream stream inventory pagination is incomplete");
-    offset = streamNames.length;
+    const next = page.offset + (page.streams?.length ?? 0);
+    if (next >= page.total) break;
+    if (next <= offset) throw new Error("JetStream stream inventory pagination made no progress");
+    offset = next;
   }
   // The clone is a stopped store on a fresh broker, so the memory-backed presence bucket is gone.
   const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
@@ -655,6 +653,7 @@ function backupCreateView(result: BackupCreateResult & { cleanupConfirmed: boole
     { kind: "fields", rows: [["Artifact", result.directory], ["Space", result.space], ["Selection", result.selection], ...(result.trustBound ? [["Restores into", TRUST_BOUND_TEXT] as [string, string]] : []), ["Created", result.createdAt], ["Streams", String(result.streamCount)], ["Files", String(result.fileCount)], ["Original attempt", result.attemptId], ["Source generation", result.sourceGeneration], ["Maintenance cleanup", result.cleanupConfirmed ? "native cleanup completed" : { text: "not confirmed", tone: "waiting" }], ["Restore", { text: "not attempted or proved", tone: "waiting" }]] },
     ...(result.workflowRuns ? [] : [{ kind: "lines" as const, lines: ["Workflow runs are not in this artifact, so a restore from it starts them empty."] }]),
     ...(result.displayLabelNote ? [{ kind: "lines" as const, lines: [result.displayLabelNote] }] : []),
+    ...(result.selection === "full" ? [{ kind: "fields" as const, rows: [["Display labels", result.displayLabels]] as [string, string][] }] : []),
     { kind: "lines", lines: [{ text: "The artifact's completion manifest was published from the native preserved cut. Creation does not prove restoration or future authority continuity. Snapshot bytes, checkpoint contents and credentials remain private and are not printed or uploaded.", tone: "hint" }] },
   ] }] };
 }

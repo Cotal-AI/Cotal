@@ -268,7 +268,7 @@ history and workflow runs start empty. Its receipt says so with a `HISTORY_NOT_R
 If the restore set aside a store, `previousStore` names it and the receipt says that
 `backup cleanup-fallback` deletes it only with `--discard-history`. A full restore of
 an artifact made before the state it replaced was preserved, such as a backup taken before a later
-`cotal up` and `down --preserve-state`, can omit changes to channel settings, access grants, members,
+`cotal up` and `down --preserve-state`, can omit changes to channel settings, display labels, access grants, members,
 history limits, message history, or workflow runs. When the full artifact includes the workflow
 journal, restore checks the newer cut on an isolated copy. A fresh cut can qualify if its streams
 hold no additional state, its history limits match the backup, and any initial channel-default
@@ -382,7 +382,7 @@ filter outside its bucket, another inbox, lifetime, or other config is still ref
 a static-auth or open mesh the workflow run stores (the WFJ step journal, the records store and the
 run admission store), and validated durable checkpoints. If the display label store exists, a full
 backup snapshots it with the channel registry at the same stopped cut. This preserves retained
-edits, empty purge records and historical attribution, even if labels changed after the cut. A
+edits, empty purge records and historical attribution, even if the channel was purged after the cut. A
 present empty store is snapshotted too. `registry` is the sole partial artifact. Presence, derived membership
 feed, leases, native ephemeral/history consumers, credentials, keys, tokens, owner secrets, and actor
 ledger files are excluded. The other endpoint stores are nonportable control state: endpoint

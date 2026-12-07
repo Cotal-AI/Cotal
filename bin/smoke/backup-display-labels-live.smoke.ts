@@ -415,6 +415,9 @@ try {
   } else if (process.argv.includes("--unknown-previous-only")) {
     await damagedReceipt(legacySource(), true);
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--operator-output-only")) {
+    await labelOperatorOutput(legacySource());
+    assert.equal(cells, 3);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -522,6 +525,30 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   retireRestore();
   assert.equal(existsSync(ready.source.path), false);
   pass(`adapted v3 restore retains a previous store with ${failClone ? "an uncopyable label directory" : "unreadable label metadata"} until explicitly discarded`);
+}
+
+async function labelOperatorOutput(absent: string): Promise<void> {
+  const missing = must("backup", "create", join(root, "plain-absent"), "--plain");
+  must("up", "--detach");
+  await seed("full");
+  stop();
+  const full = join(root, "plain-full");
+  const populated = must("backup", "create", full, "--plain");
+  const receipt = JSON.parse(must("backup", "restore", absent, "--json"));
+  await assertSealed([], null, "empty");
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active" && journal.restore.previousSource);
+  const rows = join(journal.restore.previousSource.identity.path, "jetstream", "$G", "streams", name, "msgs");
+  const blocks = readdirSync(rows).filter((file) => file.endsWith(".blk")).map((file) => readFileSync(join(rows, file)));
+  assert.equal(bodies.filter((body) => blocks.some((block) => block.includes(body))).length, 3);
+  for (const [label, output, pattern] of [
+    ["absent bucket in full create output", missing, /Display labels\s*[: ]\s*absent/i],
+    ["label snapshot in full create output", populated, /Display labels\s*[: ]\s*snapshot/i],
+    ["labels in the newer-cut warning", JSON.stringify(receipt.warnings), /Later changes to [^.]*display labels[^.]* are not restored/i],
+  ] as const) {
+    if (!pattern.test(output)) console.error(`${label} missing:\n${output}`);
+    else pass(label);
+  }
 }
 
 async function disasterReceipts(): Promise<void> {
