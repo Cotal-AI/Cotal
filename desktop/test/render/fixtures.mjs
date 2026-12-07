@@ -394,6 +394,8 @@ const installerDetailsCases = [
   { name: "cached-agents-running", reason: "2 agents are running from this installation." },
   { name: "cached-close-programs", reason: "Setup code 21: Close programs using this installation: node.exe (5724)." },
   { name: "cached-still-closing", reason: "Setup code 24: Programs still running: node.exe (5724)." },
+  { name: "held-agents-running", reason: "2 agents are running from this installation.", receipt: true, code: 20 },
+  { name: "held-still-closing", reason: "Setup code 24: Programs still running: node.exe (5724).", receipt: true, code: 24 },
   { name: "persisted-stopped-partway", reason: "Setup code 25: Setup could not replace a file and stopped partway.", receipt: true, code: 25 },
 ];
 const presenceOffer = id => async page => {
@@ -1692,19 +1694,30 @@ export const scenarios = [
       assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
     }
     await page.click("#view-settings");
+    if (name === "unreadable") await page.locator("#settings-installer-details summary").click();
   }, expect: async page => {
     const summary = await page.locator("#settings-update-summary").textContent();
-    const expected = code === 25 ? "Cotal 0.161.0 stopped partway through installing, so its background service is off. Choose Install again to finish." : receipt ? failedInstallerSentence : "Version 0.161.0 is available. Download update, or close the window to update automatically.";
+    const expected = code === 20 ? "Cotal 0.161.0 wasn't installed because an agent was using files it replaces. Nothing changed. Cotal installs it by itself once no agent is running and this window is closed." : code === 24 ? "Cotal 0.161.0 wasn't installed because a Cotal command or program is still running from this installation. Close it, then choose Try again." : code === 25 ? "Cotal 0.161.0 stopped partway through installing, so its background service is off. Choose Install again to finish." : receipt ? failedInstallerSentence : "Version 0.161.0 is available. Download update, or close the window to update automatically.";
     assert.equal(summary, expected);
     const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
     assert.doesNotMatch(await row.innerText(), /Setup code|node\.exe|5724|invalid JSON|did not report a result|agents are running from this installation/);
-    assert.equal((await page.locator("details").filter({ hasText: reason }).count()) > 0, Boolean(receipt), "installer details belong to a held receipt only");
+    assert.equal((await page.locator("details").filter({ hasText: reason }).count()) > 0, Boolean(receipt) && code !== 20, "installer details belong to a held receipt only, except the agent wait");
+    if (code === 20 || code === 24) assert.equal(await page.locator("#restart-update").textContent(), "Try again");
     if (name === "unreadable") {
       const retry = page.locator("#restart-update");
+      const geometry = await page.evaluate(() => {
+        const summary = document.querySelector("#settings-update-summary").getBoundingClientRect();
+        const details = document.querySelector("#settings-installer-details summary").getBoundingClientRect();
+        const row = document.querySelector("#settings-update-summary").closest(".settings-row").getBoundingClientRect();
+        return { aligned: Math.abs(summary.left - details.left) <= 1, gap: details.top - row.bottom };
+      });
+      assert.ok(geometry.aligned && geometry.gap >= 0 && geometry.gap <= 12, "Details aligns with the update row");
       assert.equal(await retry.textContent(), "Try again");
       const before = await page.evaluate(() => window.__renderState.appApplies?.length ?? 0);
       await retry.click();
       await page.waitForFunction(count => (window.__renderState.appApplies?.length ?? 0) === count + 1, before);
+      await page.waitForTimeout(300);
+      assert.equal(await page.evaluate(() => window.__renderState.appApplies?.length ?? 0), before + 1);
     }
   } })),
   { name: "settings-installer-details-restart", state: {

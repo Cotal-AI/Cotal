@@ -67,4 +67,8 @@ mod tests {
         assert_eq!(cache.reason, None);
         assert_eq!(cache.phase, "ready");
     }
+    #[test]
+    fn apply_cache_write_failure_does_not_block_install() {
+        assert!(save_before_install(|| Err("cache write failed".into())).is_ok());
+    }
 }
