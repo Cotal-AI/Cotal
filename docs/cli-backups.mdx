@@ -280,9 +280,11 @@ the age difference alone. If the check finds additional state or cannot rule it 
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
 or the warning above when the restore also left out history or workflow runs. A restore that left out
-possible display label history, because the previous store held rows or could not be inspected, also
-warns with `DISPLAY_LABEL_HISTORY_NOT_RESTORED`, next to `HISTORY_NOT_RESTORED` or
-`NEWER_HISTORY_NOT_RESTORED` when one of those applies. Deleting the previous
+display label history, because the previous store held rows or could not be inspected, also
+warns with `DISPLAY_LABEL_HISTORY_NOT_RESTORED`, next to `HISTORY_NOT_RESTORED`,
+`NEWER_HISTORY_NOT_RESTORED`, `RUNS_NOT_RESTORED` or `OTHER_ACCOUNTS_NOT_RESTORED` when one of those
+applies, and alone when label history is all it left out. A restore with no label history to leave out
+prints only the warnings it always printed. Deleting the previous
 store requires `--discard-history` in either case. `previousStore` names the store the restore set
 aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and
@@ -304,7 +306,8 @@ keep every other reason the restore left history out, name the store once, and s
 only copy. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
 journal cannot be read, or does not hold the restore after it was activated, the receipt warns with
 `PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN` and leaves `previousStore` out of the JSON instead of
-reporting `null`. A registry restore still says that display label history starts empty.
+reporting `null`. A registry restore still says that display label history starts empty. If the receipt
+itself cannot be read, the warning is `DISPLAY_LABEL_RECEIPT_UNAVAILABLE`.
 
 Restore refuses `USAGE_INVALID` (exit 1) before staging if `--store-dir` names a symbolic link or a regular file, or if a regular file blocks the path. The only store path allowed inside `.cotal` is the project's default store. For an alternate store, choose an unused path in an existing writable directory outside `.cotal`. The restore creates the store directory.
 
@@ -380,6 +383,11 @@ EVP empty, as they do the other message streams.
 New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
 release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
 An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels. Cleanup after such a recovery asks for the same consent as after any restore that left nothing else out, because the attempt was begun by an earlier release and its previous store was never inspected for labels. A journal that keeps a previous store only because it may hold display label history is written as journal version 2, so an earlier release refuses it instead of cleaning that store; running an earlier release's binary on a journal this release wrote is not supported.
+When plain `cotal up` adopts the listener that an earlier release's interrupted restore left running, the
+display label store is sealed at the next start of that space, and until then the receipt says "The display
+label store is not sealed yet. It is sealed the next time this space starts." Both cleanup commands and the
+cleanup preview refuse with `LIFECYCLE_BLOCKED` until then, delete nothing, and say to start the space once
+with `cotal up`, stopping it first with `cotal down` if it runs, and then to run the cleanup again.
 When plain `cotal up` adopts the listener that an earlier release's interrupted restore left running, the
 display label store is sealed at the next start of that space, and until then the receipt says "The display
 label store is not sealed yet. It is sealed the next time this space starts." Both cleanup commands and the
