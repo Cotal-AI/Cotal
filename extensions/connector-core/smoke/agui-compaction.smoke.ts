@@ -137,6 +137,18 @@ check("the brackets refuse a compaction outside an open run",
   check("the constructor throws on a summary as the attempt id", throws(() => compactionMarker({ attemptId: SUMMARY.toLowerCase() + " x", phase: "completed" })));
 }
 
+// ---- The producer emits exactly the three members of the value and nothing beside them.
+{
+  const built = compactionMarker({ attemptId: "a1", phase: "completed", reason: "auto", timestamp: TS });
+  check("the constructor's event holds type, name, value and timestamp, and nothing else",
+    Object.keys(built).sort().join() === "name,timestamp,type,value" && Object.keys(built.value as object).sort().join() === "attemptId,phase,reason", Object.keys(built));
+  const unknownKey = ((): boolean => {
+    try { compactionMarker({ attemptId: "a1", phase: "completed", summary: SUMMARY } as unknown as Parameters<typeof compactionMarker>[0]); return false; } catch { return true; }
+  })();
+  const built2 = compactionMarker({ attemptId: "a1", phase: "completed", summary: SUMMARY } as unknown as Parameters<typeof compactionMarker>[0]);
+  check("a member beyond the three given to the constructor is not carried into the value", !JSON.stringify(built2).includes(SUMMARY) && !unknownKey, built2);
+}
+
 {
   const out = applyAguiEgressPolicy([compactionMarker({ attemptId: "a1", phase: "completed", timestamp: TS })]);
   check("the egress policy keeps the marker", out.length === 1 && (out[0] as { name?: string }).name === COMPACTION_EVENT, out);
