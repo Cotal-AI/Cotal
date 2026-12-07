@@ -20,7 +20,7 @@ import {
 } from "@cotal-ai/core";
 import { daemonArgv } from "@cotal-ai/cli/self-exec";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, preflightManagerAuthorityRoute, withIdpSessionDir } from "@cotal-ai/auth";
-import { remoteManagerClient } from "@cotal-ai/manager";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { CommandFailure, controlCaller, COTAL_CLOUD_IDP, executionIdentity, findMesh, homeCotalDir, isCommandFailure, isDiskFull, isWorkflowUpdateWait, liveUpdateClosureOwner, loginRecoveryCommand, readUpdateRecovery, resolveControlTarget, spaceFromSegment, spaceSegment, updateActivationBlocked, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { DIAL_TIMEOUT_MS, DialNotAdmitted, askManager, dialWithRetry, epRailFailure, managerFailure, notAdmittedRefusal } from "@cotal-ai/workspace/control";
 import { deferredWindowsManagerStart, hasDeferredWindowsManagerStart, hostedAppConnectorMismatch, installedGenerationVersion, reconcileHostedConnectors, repairInstalledConnectors, ReplacedDaemonGeneration } from "./generation.js";
@@ -294,7 +294,7 @@ async function preflightHostedDisconnect(input: {
   let cleanup = readManagerCleanup(home, space);
   let instanceId = view.instanceId ?? cleanup?.instanceId;
   try {
-    instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
+    instanceId = loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
   } catch {
     throw new HostedManagerRefusal("MANAGER_UNAVAILABLE", "the recorded Manager identity could not be read; its registration may be left behind", command(cleanupRemedyForSpace(home, space, instanceId)));
   }
@@ -1289,7 +1289,7 @@ export function createHostedManagers(home = homeCotalDir(), version = installedG
       if (!options?.local && held.view.registrationCleanup === "unknown") incomplete("Manager registration removal is unconfirmed; no automatic request was repeated");
       try {
         stale = !options?.local && readStaleManagerCleanup(home, space) !== undefined;
-        instanceId = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
+        instanceId = loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space) ?? instanceId;
       }
       catch { incomplete("the recorded Manager identity could not be read; its registration may be left behind"); }
       if (!l && !hadIntent && !instanceId && !existsSync(refusalFile(space)) && !existsSync(managerCleanupFile(home, space))) {

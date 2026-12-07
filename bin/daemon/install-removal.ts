@@ -2,7 +2,7 @@ import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { acquireLockAsync } from "@cotal-ai/core/advisory-lock";
-import { submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import { openVerified } from "./client.js";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
