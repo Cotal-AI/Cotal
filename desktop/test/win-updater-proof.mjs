@@ -331,8 +331,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   const occupied = await seat.spawn(previous.instanceId);
   seatStarted = true;
   const occupiedBirth = await processBirth(occupied.pid);
-  await submitUpdate('occupied');
-  const occupiedRefusal = await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
+  const occupiedRefusal = await observeOccupiedSubmission();
   assert.equal(occupiedRefusal.activeAgents, 1);
   assert.equal(await processBirth(occupied.pid), occupiedBirth);
   assert.equal(await processBirth(previous.pid), birth);
@@ -376,6 +375,36 @@ async function submitUpdate(label) {
     return { text };
   }, value => value.started || value.text?.includes('downloaded and verified'));
   if (!state.started) await ui('click', 'restart-update');
+}
+async function observeOccupiedSubmission() {
+  const samples = [];
+  const receiptFile = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-apply.json');
+  const versions = new Set();
+  let done = false;
+  const monitor = (async () => {
+    while (!done) {
+      const at = new Date().toISOString();
+      let receipt;
+      try {
+        receipt = readFileSync(receiptFile, 'utf8');
+        if (!versions.has(receipt)) {
+          versions.add(receipt);
+          writeFileSync(join(out, `occupied-receipt-${versions.size}.json`), receipt);
+        }
+      } catch { /* Receipt may be between writes or retired on relaunch. */ }
+      const window = await ui('describe').catch(error => ({ error: error.message }));
+      const dump = window.visible ? await ui('dump').catch(error => ({ error: error.message })) : {};
+      const button = dump.nodes?.find(row => row.id === 'restart-update' && !row.offscreen);
+      const summary = dump.nodes?.find(row => row.id === 'settings-update-summary' && !row.offscreen);
+      samples.push({ at, observedAt: new Date().toISOString(), window, button, summary, receipt });
+      writeFileSync(join(out, 'occupied-submission-samples.json'), JSON.stringify(samples, null, 2));
+      await delay(250);
+    }
+  })();
+  try {
+    await submitUpdate('occupied');
+    return await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
+  } finally { done = true; await monitor; }
 }
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
