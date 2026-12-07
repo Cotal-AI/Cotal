@@ -102,11 +102,29 @@ async fn daemon_request(
     request: DesktopRequest,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
-    let activity = app.state::<crate::app_activity::Activity>().request()?;
-    if request.is_watch() {
-        drop(activity);
-    }
+    let _activity = request_activity(&app.state::<crate::app_activity::Activity>(), &request)?;
     run_request(&app, &slots, request, Some(on_event)).await
+}
+
+fn request_activity(activity: &crate::app_activity::Activity, request: &DesktopRequest) -> Result<Option<crate::app_activity::Request>, String> {
+    let guard = activity.request()?;
+    Ok((!request.is_watch() && !request.is_ownership_observation()).then_some(guard))
+}
+
+#[cfg(test)]
+#[test]
+fn ownership_observation_does_not_count_as_an_app_operation() {
+    let activity = crate::app_activity::Activity::default();
+    let observation = serde_json::from_str::<DesktopRequest>(r#"{"op":"about","ownership":true}"#).unwrap();
+    let _in_flight = request_activity(&activity, &observation).unwrap();
+    let _replacement = activity.replace().unwrap();
+    assert!(activity.drained().unwrap());
+    assert_eq!(serde_json::to_value(DesktopRequest::Status {}).unwrap(), serde_json::json!({"op":"status"}));
+    let ordinary_about = serde_json::from_str::<DesktopRequest>(r#"{"op":"about"}"#).unwrap();
+    assert!(!ordinary_about.is_ownership_observation());
+    for op in ["status", "status-watch", "install"] {
+        assert!(serde_json::from_value::<DesktopRequest>(serde_json::json!({"op":op,"ownership":true})).is_err());
+    }
 }
 
 /// What a request is refused with when every slot is taken. Nothing was sent to the service.
@@ -125,7 +143,7 @@ pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, r
 
 async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool) -> Result<Value, String> {
     let is_watch = request.is_watch();
-    let _permit = if is_watch {
+    let _permit = if is_watch || request.is_ownership_observation() {
         None
     } else if wait {
         Some(tokio::time::timeout(SLOT_WAIT, slots.0.clone().acquire_owned()).await.map_err(|_| SLOTS_BUSY)?.map_err(|_| SLOTS_BUSY)?)
@@ -182,9 +200,15 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
     #[cfg(windows)]
-    let _installer_job = {
+    let _request_job = {
         let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
-        if replacing {
+        if request.is_ownership_observation() {
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                return Err("The daemon client could not be tied to the app's lifetime.".into());
+            };
+            Some(job)
+        } else if replacing {
             let Some(job) = bridge_job::installer(watch_pid) else {
                 let _ = child.kill();
                 return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{

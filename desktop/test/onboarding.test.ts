@@ -17,6 +17,7 @@ test("Desktop explains why it cannot adopt the terminal command yet", async () =
   const a = await app({ installed: true, connected: true, platform: "linux", recovery: true,
     serviceControl: request => request.op === "command-line" ? (++adoptionRequests === 1 ? commandLine : { launchers: [] }) : undefined });
   try {
+    await a.finishOwnership();
     await a.click("view-settings");
     assert.equal(a.node("settings-repair-copy").textContent, "Another Cotal installation on this computer runs the background service. Repair shows what stops before it moves the service and the cotal command to this app.");
     await a.click("settings-repair");
@@ -69,6 +70,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const listeners = new Map<string, number>();
   let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
+  let releaseOwnership: (() => void) | undefined;
   let holdManualCheck = false;
   let releaseManualCheck: (() => void) | undefined;
   let closeWatch: ((frame: Frame) => void) | undefined;
@@ -116,7 +118,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         if (urls.length === options.browserFailureAt) throw "The browser could not be opened.";
         return;
       }
-      assert.equal(cmd, "daemon_request"); const r = args.request!; calls.push(r);
+      assert.equal(cmd, "daemon_request"); const r = args.request! as Request & { ownership?: boolean }; calls.push(r);
       const ok = (result: Record<string, unknown>): Frame => ({ v: 1, event: "result", ok: true, result });
       const serviceControl = options.serviceControl?.(r);
       if (serviceControl) return ok(serviceControl);
@@ -127,6 +129,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (r.op === "update-release") return ok({ assets: [] });
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
+        if (r.ownership) {
+          if (options.recovery) await new Promise<void>(resolve => { releaseOwnership = resolve; });
+          return ok({ ownership: options.recovery ? { state: "another-installation", owner: { kind: "cli" } } : { state: "same-installation" } });
+        }
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.runningAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_RUNNING", message: "Cotal is being updated. This window updates when it finishes." } };
         if (options.loading) await new Promise(() => {});
@@ -272,9 +278,10 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   win.eval(await bundle); await settle();
   const node = <T extends HTMLElement = HTMLElement>(id: string) => doc.getElementById(id) as T;
   const click = async (id: string) => { node<HTMLButtonElement>(id).click(); await settle(); };
+  const finishOwnership = async () => { assert.ok(releaseOwnership); releaseOwnership(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
-  return { pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  return { finishOwnership, pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -945,18 +952,17 @@ test("Settings › Advanced has Repair this computer, which opens the same Repai
 });
 
 test("a watch update without an ownership observation leaves the Repair offer in place", async () => {
-  const a = await app({ installed: true, connected: true });
+  const a = await app({ installed: true, connected: true, recovery: true });
   try {
-    await a.click("login"); await a.login();
+    assert.equal(a.doc.querySelector(".app.loading"), null, "the main screen opens while ownership is pending");
     assert.equal(a.node("recovery-panel").hidden, true);
-    const reads = a.calls.filter(call => call.op === "status").length;
-    a.options.recovery = true;
-    await a.push();
-    assert.equal(a.calls.filter(call => call.op === "status").length, reads, "the watch frame alone carries it");
+    await a.click("login"); await a.login();
+    await a.finishOwnership();
     assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
     assert.equal(a.node("recover").textContent, "Repair");
-    a.options.recovery = false;
+    const calls = a.calls.length;
     await a.push();
+    assert.equal(a.calls.slice(calls).some(call => call.op === "about" || call.op === "status"), false);
     assert.equal(a.node("recovery-panel").hidden, false, "a status update does not replace the ownership observation");
   } finally { a.dom.window.close(); }
 });
@@ -1261,6 +1267,7 @@ test("another installation's service offers Repair, which names the agent that s
   const a = await app({ installed: true, recovery: true });
   try {
     await a.click("login"); await a.login();
+    await a.finishOwnership();
     assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
     assert.equal(a.node("connection-description").textContent, "Repair can move it to this app. Your spaces and sign-in stay as they are.");
     assert.equal(a.node("recover").textContent, "Repair");
@@ -1279,7 +1286,7 @@ test("another installation's service offers Repair, which names the agent that s
     assert.equal(a.node("repair-steps").children.length, 0, "nothing is left, so nothing is listed");
     await a.click("repair-apply");
     assert.equal(a.node("repair-panel").hidden, true);
-    assert.equal(a.node("recovery-panel").hidden, true, "the next status read no longer reports another installation");
+    assert.equal(a.node("recovery-panel").hidden, true, "the post-repair ownership observation clears the offer");
   } finally { a.dom.window.close(); }
 });
 
