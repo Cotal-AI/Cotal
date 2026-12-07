@@ -84,6 +84,7 @@ function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnTy
       const { id, args } = JSON.parse(dec.decode(msg.data));
       const older = req.caller.actor === "older_auth";
       seen.push(older ? `older:${req.command}` : req.command);
+      if (req.command === "label-add" && args.tag === "missing-reply") return;
       const subject = epReplySubject(space, { endpoint: "auth", instanceId, epoch: 1, caller: req.caller, nonce: req.nonce });
       const { actor } = req.caller;
       const data = req.command !== "describe" ? replyData(req.command, args)

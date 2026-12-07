@@ -42,7 +42,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 53);
+assert.equal(suite.passed() + suite.failed(), 55);
 suite.finish();
 
 function browserExecutable() {
@@ -116,7 +116,8 @@ type BrowserResult = Observation & ReviewResult & {
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
-  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; scoped?: (Observation & { names?: string[]; capability?: string })[] };
+  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; timeout?: Observation;
+    scoped?: (Observation & { names?: string[]; capability?: string })[] };
 };
 
 async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string;
@@ -352,6 +353,10 @@ async function live() {
         };
         const direct = await exchange("allowed", origin);
         const expected = people.get("allowed")!;
+        const missingActor = await fetch(`${service.publicUrl}/exchange`, { method: "POST",
+          headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken: expected.token }) });
+        suite.check("the public human exchange requires an actor", missingActor.status === 400 &&
+          /actor: string/.test(await missingActor.text()), missingActor.status);
         await checkNodeChannels(fx.servers, space, sentinelCreds, await exchange("allowed"), { ...expected, actor: "web" });
         const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
         const replies = await startLabelReplyFixture(CHANNEL);
@@ -379,8 +384,8 @@ async function live() {
 }
 
 function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"], seen: string[]) {
-  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many")];
-  suite.check("the fixture service answered all eight label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
+  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many"), "label-add"];
+  suite.check("the fixture service received all nine label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
   for (const [i, action] of ["list", "add"].entries()) {
     const error = node[i];
     suite.check(`Node refuses a wrong-channel ${action} reply`, error instanceof EpEnvelopeError && error.code === "internal" &&
@@ -407,6 +412,9 @@ function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"],
     !!partial.message?.includes("label-absent") && partial.message.includes(closureDigest), partial);
   suite.check("each browser cluster keeps its own visible commands", overlap?.capability === "tags" &&
     JSON.stringify(overlap.names) === JSON.stringify(["label-list", "retire-lifecycle"]), overlap);
+  const timeout = browser?.timeout;
+  suite.check("a browser edit with no reply throws an unknown outcome", timeout?.thrown === true &&
+    timeout.code === "deadline-exceeded" && timeout.outcome === "unknown" && timeout.unanswered === true, timeout);
 }
 
 async function gradeRetirement(result: BrowserResult, fixture: Retirement) {

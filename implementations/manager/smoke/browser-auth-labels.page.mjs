@@ -78,7 +78,8 @@ async function fixtureReplies(cfg) {
         caller: { ...options.caller, actor }, contracts: scopedContracts });
       return { names: [...handle.service.commands.keys()].sort(), capability: handle.service.commands.get("label-list")?.capability };
     })));
-    return { replies, older, scoped };
+    const timeout = await observe(() => caller.invoke("label-add", { channel: cfg.channel, tag: "missing-reply" }, { deadlineMs: 200 }));
+    return { replies, older, scoped, timeout };
   } finally { await nc.close(); }
 }
 
