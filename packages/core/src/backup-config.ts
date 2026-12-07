@@ -130,7 +130,7 @@ export function spaceBackupInventory(space: string, pluginChannels = false, disp
 export function validateSpaceBackupInventory(
   space: string,
   actualNames: readonly string[],
-  options: { atRest?: boolean; pluginChannels?: boolean; displayLabels?: boolean } = {},
+  options: { atRest?: boolean; pluginChannels?: boolean } = {},
 ): SpaceBackupInventory {
   const actual = [...actualNames].sort();
   const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
@@ -138,7 +138,7 @@ export function validateSpaceBackupInventory(
   // A resume transfer bucket exists per receiving manager instance, so it is matched by name shape.
   // Its objects are deleted once staged and are not state to restore.
   const transfers = actualNames.filter((name) => isTransferStream(space, name));
-  const inventory = spaceBackupInventory(space, options.pluginChannels, options.displayLabels ?? actual.includes(displayLabelStream(space)), transfers);
+  const inventory = spaceBackupInventory(space, options.pluginChannels, actual.includes(displayLabelStream(space)), transfers);
   const optional = new Set(
     options.atRest ? inventory.excluded.filter((s) => s.class === "transient" || s.class === "derived").map((s) => s.name) : [],
   );
