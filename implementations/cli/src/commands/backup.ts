@@ -204,6 +204,25 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
 }
 
+/** The label stream's config and state, read and checked as one source; a request that times out or
+ *  answers something unreadable fails with the stream's name. */
+async function readLabelStream(nc: NatsConnection, space: string): Promise<{ config: Record<string, unknown>; state: BackupStreamState }> {
+  const name = displayLabelStream(space);
+  try {
+    const message = await nc.request(`$JS.API.STREAM.INFO.${name}`, "{}", { timeout: 10_000 });
+    const info = JSON.parse(message.string()) as { config?: Record<string, unknown>; state?: Record<string, unknown> };
+    if (!info.config || !info.state) throw new Error(`${name}: broker did not return stream config and state`);
+    validateCanonicalBackupStreamConfig(space, name, info.config, { allowRestoredDisplayLabels: true });
+    const state = validateBackupStreamState(info.state);
+    await assertNoLostLabels(nc, space, OPERATION_TIMEOUT_MS);
+    await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
+    return { config: info.config, state };
+  } catch (error) {
+    if ((error as Error).message.startsWith(name)) throw error;
+    throw new Error(`${name}: the label stream could not be read: ${(error as Error).message}`, { cause: error });
+  }
+}
+
 async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean, labelFiles: boolean): Promise<{
   held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
@@ -240,16 +259,10 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const displayLabels = selected === "registry" ? "omitted" : present ? "snapshot" : "absent";
   let displayLabelCutAt: string | null | undefined;
   if (present) {
-    const message = await nc.request(`$JS.API.STREAM.INFO.${labelStream}`, "{}", { timeout: 10_000 });
-    const info = JSON.parse(message.string()) as { config?: Record<string, unknown>; state?: Record<string, unknown> };
-    if (!info.config || !info.state) throw new Error(`${labelStream}: broker did not return stream config and state`);
-    validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
-    const state = validateBackupStreamState(info.state);
-    await assertNoLostLabels(nc, space, OPERATION_TIMEOUT_MS);
-    await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
-    if (info.config.sealed === true && info.config.description === DISPLAY_LABEL_RESTORE_EMPTY && state.messages !== 0)
+    const { config, state } = await readLabelStream(nc, space);
+    if (config.sealed === true && config.description === DISPLAY_LABEL_RESTORE_EMPTY && state.messages !== 0)
       throw new Error(`${labelStream}: the stream says its history started empty at restore but holds ${state.messages} stored label rows`);
-    if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(info.config);
+    if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(config);
   }
   const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode, displayLabels }, inventory);
   // A label stream a registry capture omits still has to be a source the full capture accepts.

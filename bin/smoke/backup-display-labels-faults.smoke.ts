@@ -1,15 +1,18 @@
 /** Cells of the display label seal, capture and teardown that need a process or a broker of their own. Each mode is one
  *  process, and the label smoke's table of focused modes runs them. */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createServer, connect as tcpConnect, type Socket } from "node:net";
+import { join, resolve } from "node:path";
 import { DISPLAY_LABEL_RESTORE_EMPTY, DISPLAY_LABEL_RESTORE_PREFIX, displayLabelStream, displayLabelStreamConfig, isReachable, validateBackupStreamState } from "@cotal-ai/core";
-import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { findMesh, getSpaceAuth, readMaintenanceJournal, recordMesh, workspaceSecretStore } from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, awaitBrokerReady, freePort, killAndAwaitExit, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager, type JetStreamManager, type StreamConfig } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 import { hasDisplayLabelFiles } from "../../implementations/cli/src/lib/display-label-store.js";
 import { connectIsolatedBroker, startIsolatedBroker, type IsolatedBroker } from "../../implementations/cli/src/lib/isolated-broker.js";
 import { assertPersistedDisplayLabelSeal, sealOrAcceptEmptyDisplayLabels } from "../../implementations/cli/src/lib/restore-streams.js";
@@ -179,17 +182,192 @@ async function sealThatDidNotPersist(): Promise<void> {
   assert.equal(cells, 1);
 }
 
+const worktree = resolve(import.meta.dirname, "../..");
+const root = realpathSync(mkdtempSync(join(scratch, "root-")));
+const home = realpathSync(mkdtempSync(join(scratch, "home-")));
+const configDir = join(home, "xdg");
+const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
+Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
+Object.assign(process.env, { COTAL_HOME: home, XDG_CONFIG_HOME: configDir });
+const server = `nats://127.0.0.1:${await freePort()}`;
+
+const detail = (stdout: string): string => JSON.stringify((JSON.parse(stdout || "{}") as { error?: { cause?: unknown } }).error?.cause);
+
+function cli(args: string[], preload?: string) {
+  const options = { cwd: root, env, encoding: "utf8" as const, timeout: 120_000 };
+  assertSmokeSandboxDown(sandbox, args, options);
+  return spawnSync(process.execPath, [...(preload ? ["--require", preload] : []), join(worktree, "bin/dist/cotal.js"), ...args], options);
+}
+
+function must(...args: string[]): string {
+  const result = cli(args);
+  assert.equal(result.status, 0, `${args.slice(0, 2).join(" ")}\n${result.stdout}${result.stderr}`);
+  return result.stdout;
+}
+
+/** A stopped store whose label stream holds `rows` rows of `size` bytes under one channel key. */
+async function stoppedStoreWithLabels(rows: number, size: number): Promise<string> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  const nc = await connect({ servers: server, reconnect: false });
+  try {
+    await (await jetstreamManager(nc)).streams.add(displayLabelStreamConfig(space) as StreamConfig);
+    for (let row = 0; row < rows; row++) await jetstream(nc).publish(subject, Buffer.alloc(size, 120));
+  } finally { await nc.close(); }
+  must("down", "--preserve-state");
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  return ready.source.path;
+}
+
+/** Rewrites the first reply that carries the label stream's config and state, on the CLI's own broker
+ *  connection, and says so on stderr. `drop` makes the reply never arrive. */
+function replyFault(kind: "timeout" | "malformed" | "schema"): string {
+  const path = join(scratch, `reply-fault-${kind}.cjs`);
+  writeFileSync(path, `
+    const net = require('node:net');
+    const emit = net.Socket.prototype.emit;
+    let done = false;
+    net.Socket.prototype.emit = function (event, chunk, ...rest) {
+      if (!done && event === 'data' && Buffer.isBuffer(chunk) && chunk.includes(${JSON.stringify(`"name":"${name}"`)}) && chunk.includes('"state"')) {
+        const frame = /^MSG (\\S+) (\\S+) (?:(\\S+) )?(\\d+)\\r\\n/.exec(chunk.toString('latin1'));
+        if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length) {
+          done = true;
+          process.stderr.write('label reply rewritten: ${kind}\\n');
+          if (${JSON.stringify(kind)} === 'timeout') return true;
+          const payload = ${JSON.stringify(kind)} === 'malformed' ? '{"config":' : chunk.subarray(frame[0].length, frame[0].length + Number(frame[4])).toString('latin1').replace('"messages":', '"messages":-1,"x":');
+          const head = frame[0].replace(/\\d+\\r\\n$/, String(payload.length) + '\\r\\n');
+          return emit.call(this, event, Buffer.from(head + payload + '\\r\\n', 'latin1'), ...rest);
+        }
+      }
+      return emit.call(this, event, chunk, ...rest);
+    };
+  `);
+  return path;
+}
+
+async function capturesNameTheLabelStream(): Promise<void> {
+  await stoppedStoreWithLabels(3, 100);
+  const unnamed: string[] = [];
+  for (const kind of ["timeout", "malformed", "schema"] as const) for (const selection of ["full", "registry"] as const) {
+    const path = join(root, `named-${kind}-${selection}`);
+    const result = cli(["backup", "create", path, "--only", selection, "--json"], replyFault(kind));
+    const report = result.stdout + result.stderr;
+    assert.match(report, new RegExp(`label reply rewritten: ${kind}`), "the fault reached the label reply");
+    assert.notEqual(result.status, 0, report);
+    const cause = detail(result.stdout);
+    console.log(`  ${kind}/${selection}: ${cause}`);
+    if (!cause.includes(name)) unnamed.push(`${kind}/${selection}`);
+    assert.equal(existsSync(path), false);
+    assert.equal(readMaintenanceJournal(root)?.state, "ready");
+    pass(`a ${selection} backup whose label stream info ${kind === "timeout" ? "times out" : kind === "malformed" ? "is malformed" : "fails the state schema"} fails and leaves the cut ready`);
+  }
+  assert.deepEqual(unnamed, [], "every failure names the label stream");
+  assert.equal(cells, 6);
+}
+
+/** An authenticated space whose stack is down but for its broker, registered at the address of a relay
+ *  that passes everything through, except what `fault` names: a connection that sends a request for
+ *  `kill` is cut, and `beforeNames.run` completes before the `nth` stream listing is forwarded. */
+const tearSpace = "tear_label";
+const tearLabel = displayLabelStream(tearSpace);
+
+async function tearFixture(name: string, verbs: string[]): Promise<NatsConnection> {
+  const auth = (await getSpaceAuth(workspaceSecretStore(root), tearSpace))!;
+  return (await signedConnector(auth, name, {
+    pub: { allow: ["$JS.API.INFO", ...verbs.map((verb) => `$JS.API.STREAM.${verb}.${tearLabel}`)] },
+    sub: { allow: [`_INBOX_${name}.>`] },
+  }))(server);
+}
+
+async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: number; run: () => Promise<void> } }, args: string[]) {
+  const space = tearSpace;
+  const entry = findMesh(space)!;
+  const sockets = new Set<Socket>();
+  let listings = 0;
+  const relay = createServer((client) => {
+    const upstream = tcpConnect(Number(new URL(entry.server).port), "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      sockets.add(socket);
+      socket.once("close", () => { sockets.delete(socket); client.destroy(); upstream.destroy(); });
+      socket.on("error", () => { client.destroy(); upstream.destroy(); });
+    }
+    upstream.pipe(client);
+    client.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("latin1");
+      if (fault.kill && text.includes(fault.kill)) { client.destroy(); upstream.destroy(); return; }
+      if (fault.beforeNames && text.includes("$JS.API.STREAM.NAMES ") && ++listings === fault.beforeNames.nth) {
+        client.pause();
+        void fault.beforeNames.run().then(() => { upstream.write(chunk); client.resume(); });
+        return;
+      }
+      upstream.write(chunk);
+    });
+  });
+  await new Promise<void>((ready, reject) => { relay.once("error", reject); relay.listen(0, "127.0.0.1", ready); });
+  try {
+    recordMesh({ ...entry, server: `nats://127.0.0.1:${(relay.address() as { port: number }).port}` });
+    const result = await new Promise<{ status: number | null; stdout: string }>((done) => {
+      execFile(process.execPath, [join(worktree, "bin/dist/cotal.js"), "space", "delete", space, ...args, "--json"], { cwd: root, env, timeout: 60_000 }, (error, stdout) => {
+        done({ status: error ? typeof error.code === "number" ? error.code : null : 0, stdout });
+      });
+    });
+    const fixture = await tearFixture("label_teardown_probe", ["INFO"]);
+    const present = await jetstreamManager(fixture).then((probe) => probe.streams.info(tearLabel)).then(() => true, () => false).finally(() => fixture.close());
+    return { result, listings, present, error: (JSON.parse(result.stdout || "{}") as { error?: { code?: string; message?: string } }).error };
+  } finally {
+    try { recordMesh(entry); } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((done) => relay.close(() => done()));
+    }
+  }
+}
+
+async function teardownNamesTheLabelStream(): Promise<void> {
+  must("space", "create", tearSpace, "--root", root, "--json");
+  must("up", "--server", server, "--no-manager", "--json");
+  must("service", "stop", "stack-delivery", "--space", tearSpace, "--yes", "--json");
+  const admin = await tearFixture("label_teardown_admin", ["CREATE", "INFO", "DELETE"]);
+  const manager = await jetstreamManager(admin);
+  try {
+    await manager.streams.add(displayLabelStreamConfig(tearSpace) as StreamConfig);
+    const failed = await deleteThroughRelay({ kill: `$JS.API.STREAM.INFO.${tearLabel} ` }, ["--dry-run"]);
+    console.log(`  info failure: ${failed.result.status} ${JSON.stringify(failed.error)}`);
+    assert.notEqual(failed.result.status, 0);
+    assert.equal(failed.error?.code, "OPERATION_FAILED");
+    assert.ok(failed.error?.message?.includes(tearLabel), `the failure names ${tearLabel}: ${failed.error?.message}`);
+    pass("a failure reading the label stream's info during a space delete names the label stream");
+    for (const change of ["appears", "disappears"] as const) {
+      if (change === "appears") await manager.streams.delete(tearLabel);
+      const flip = async () => { if (change === "appears") await manager.streams.add(displayLabelStreamConfig(tearSpace) as StreamConfig); else await manager.streams.delete(tearLabel); };
+      const run = await deleteThroughRelay({ beforeNames: { nth: 3, run: flip } }, ["--yes"]);
+      console.log(`  label ${change}: ${run.result.status} ${JSON.stringify(run.error)}`);
+      assert.ok(run.listings >= 3, "the change landed between the listings");
+      assert.equal(run.error?.code, "CONFLICT");
+      assert.ok(run.error?.message?.includes(tearLabel), `the refusal names ${tearLabel}`);
+      assert.match(run.error?.message ?? "", /no delete request was submitted/);
+      assert.equal(run.present, change === "appears", "no delete request reached the label stream");
+      pass(`a label stream that ${change} between the two listings is refused by its name before any delete`);
+    }
+  } finally { await admin.close(); }
+  assert.equal(cells, 3);
+}
+
 try {
+  mkdirSync(configDir, { recursive: true });
   const modes: Record<string, () => Promise<void>> = {
     "--crash-only": crashBetweenCreateAndSeal,
     "--unlisted-only": streamTheBrokerDoesNotList,
     "--lost-cold-only": reportedLossIsRefusedByColdCheck,
     "--unpersisted-seal-only": sealThatDidNotPersist,
+    "--capture-named-only": capturesNameTheLabelStream,
+    "--teardown-named-only": teardownNamesTheLabelStream,
   };
   const selected = Object.keys(modes).filter((flag) => process.argv.includes(flag));
   assert.equal(selected.length, 1, `name exactly one of ${Object.keys(modes).join(" ")}`);
   await modes[selected[0]!]!();
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
+  cli(["down", "--yes"]);
   rmSync(scratch, { recursive: true, force: true });
 }
