@@ -419,6 +419,13 @@ export function validateCanonicalBackupStreamConfig(
       throw new Error(`${stream} config is not canonical: max_age=${JSON.stringify(actual.max_age)}, max_msgs_per_subject=${JSON.stringify(actual.max_msgs_per_subject)} is not a history limit it may hold`);
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
+  if (stream === displayLabelStream(space)) {
+    // The native INFO schema omits these two disabled options; other canonical fields are sent.
+    const required = Object.keys(expected).filter((key) => key !== "no_ack" && key !== "discard_new_per_subject");
+    if (actual.sealed === true) required.push("allow_msg_ttl");
+    const missing = required.filter((key) => actual[key] === undefined);
+    if (missing.length) throw new Error(`${stream} config is missing ${missing.join(", ")}`);
+  }
   if (opts.allowRestoredDisplayLabels && stream === displayLabelStream(space) && actual.sealed === true) {
     try { restoredDisplayLabelCut(actual); }
     catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }

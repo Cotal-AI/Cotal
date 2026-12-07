@@ -215,6 +215,7 @@ try {
   const restored = await validateAgainstBroker();
   check("the check is green again once the probes are undone", restored === "", restored);
   await verifyDisplayLabelInventory();
+  await verifyIncompleteLabelConfig();
   await verifyPluginStorage();
 
   console.log(`\nbackup inventory vs broker truth: ${ok} passed, ${fail} failed`);
@@ -222,6 +223,38 @@ try {
   broker.kill("SIGKILL");
   rmSync(sd, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
+}
+
+async function verifyIncompleteLabelConfig(): Promise<void> {
+  const name = `KV_cotal_display_labels_${SPACE}`;
+  const subject = `$KV.cotal_display_labels_${SPACE}.channel.team.ops`;
+  const nc = await connect({ servers });
+  try {
+    const manager = await jetstreamManager(nc);
+    const config = {
+      ...spaceStreamCreationBase(name, [`$KV.cotal_display_labels_${SPACE}.>`]),
+      discard: DiscardPolicy.New, max_msg_size: 16_384, deny_delete: true, deny_purge: true,
+    };
+    await manager.streams.add(config);
+    await jetstream(nc).publish(subject, Uint8Array.of(42));
+    const sealed = { ...config, sealed: true, description: "Cotal restored display labels; read-only; snapshot cut not recorded" };
+    await manager.streams.update(name, sealed);
+    const before = await manager.streams.info(name);
+    const fields = ["subjects", "deny_delete", "deny_purge", "max_msg_size", "allow_direct", "max_age", "consumer_limits", "allow_msg_ttl"];
+    for (const field of fields) {
+      const observed: Record<string, unknown> = { ...before.config };
+      assert.ok(Object.hasOwn(observed, field), `broker sent ${field}`);
+      delete observed[field];
+      assert.throws(() => validateCanonicalBackupStreamConfig(SPACE, name, observed, { allowRestoredDisplayLabels: true }), new RegExp(`${name}.*missing.*${field}`));
+    }
+    assert.equal(fields.length, 8);
+    const after = await manager.streams.info(name);
+    assert.deepEqual(after.config, before.config);
+    assert.deepEqual(after.state, before.state);
+    assert.deepEqual((await manager.streams.getMessage(name, { seq: 1 }))?.data, Uint8Array.of(42));
+    await manager.streams.delete(name);
+    check("a sealed label observation must carry all eight probed native fields", true);
+  } finally { await nc.close(); }
 }
 process.exit(fail === 0 ? 0 : 1);
 
