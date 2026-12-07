@@ -390,7 +390,7 @@ try {
   };
   if (backupCase) {
     const caller = grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"], undefined,
-      backupCase === "paired" ? [channel] : []);
+      backupCase === "paired" ? [channel, "purge.empty"] : []);
     const limited = backupCase === "paired" ? grant(beta, "limited", ["tags"], ["elsewhere"]) : undefined;
     await checkBackupCase(caller, limited && (async () => {
       const person = await connectAs(beta, limited);
@@ -408,8 +408,8 @@ try {
   else suite.check("fixture shutdown confirmed", false, stop);
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
-const expected = backupCase === "paired" ? 17 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 0) + 7;
+const expected = backupCase === "paired" ? 23 : backupCase ? 4
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 8;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

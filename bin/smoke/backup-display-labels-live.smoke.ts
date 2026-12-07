@@ -6,7 +6,7 @@ import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, 
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
+import { channelBucket, displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
 import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
@@ -30,7 +30,8 @@ const server = `nats://127.0.0.1:${await freePort()}`;
 const bodies = [
   '{"version":1,"labels":["before"],"audit":{"owner":"original","actor":"person","uid":"old-uid"}}',
   '{ "version": 2, "labels": ["edited"], "generation": 0 }',
-  '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
+  JSON.stringify({ kind: "channel-display-labels", v: 1, space, channel: "team.ops", version: 3, labels: ["restored"],
+    audit: { operation: "add", tag: "restored", principal: { kind: "endpoint-caller", owner: "local", actor: "fixture", uid: "fixture00000000000000000000" } } }),
 ];
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
@@ -193,25 +194,45 @@ async function assertLabelRows(manager: Awaited<ReturnType<typeof jetstreamManag
 
 async function purgeAfterLabelCut(cut: string | null): Promise<void> {
   must("send", "--channel", "team.ops", "message after the label cut", "--space", space);
+  const card = await broker(async (_, manager) => {
+    const bucket = channelBucket(space);
+    const row = await manager.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.team.ops` });
+    assert.ok(row);
+    return Buffer.from(row.data);
+  });
   const before = await broker(async (_, manager) => {
     assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 1);
     return (await manager.streams.info(name)).state;
   });
-  const receipt = must("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json");
-  assert.doesNotMatch(receipt, /display label/i);
-  const { outcome, result } = JSON.parse(receipt);
-  assert.equal(outcome, "ok");
-  assert.deepEqual({ action: result.action, name: result.name, purged: result.purged, removed: result.removed }, {
-    action: "remove", name: "team.ops", purged: 1, removed: true,
-  });
-  assert.doesNotMatch(must("channel", "--space", space), /#team\.ops/);
+  const refused = run("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json");
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  const { outcome, error } = JSON.parse(refused.stdout);
+  assert.equal(outcome, "refused");
+  assert.equal(error.message, "Display labels are read-only in this restored space. Nothing was removed.");
   await assertSealed(bodies, cut);
   await broker(async (_, manager) => {
-    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 0);
+    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 1);
     assert.deepEqual((await manager.streams.info(name)).state, before);
+    const bucket = channelBucket(space);
+    const row = await manager.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.team.ops` });
+    assert.deepEqual(row && Buffer.from(row.data), card);
   });
-  pass("channel purge leaves sealed label rows untouched and claims nothing about display labels");
+  pass("production purge refuses a restored label set and leaves the history, card and label rows intact");
 }
+async function checkOpenPurgeWithoutLabels() {
+  const channel = "team.empty";
+  const before = await broker(async (_, manager) => (await manager.streams.info(name)).state);
+  must("channel", "set", channel, "--desc", "No saved labels", "--space", space);
+  must("send", "--channel", channel, "message with no labels", "--space", space);
+  const purge = must("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  assert.match(purge, /Display labels: none \(restored store is read-only\)\./);
+  assert.match(purge, /History:\s+1 retained messages purged/);
+  assert.match(purge, /Metadata:\s+removed/);
+  await broker(async (_, manager) => assert.deepEqual((await manager.streams.info(name)).state, before));
+  assert.doesNotMatch(must("channel", "--space", space), /#team\.empty/);
+  pass("production purge removes an unlabelled channel without writing to the sealed store");
+}
+
 function restore(path: string, empty: boolean, ...flags: string[]): string | null {
   const command = ["backup", "restore", path, ...flags];
   const row = JSON.parse(must(...command, "--json")).result;
@@ -517,6 +538,7 @@ try {
     const { full } = await openSpaceArtifacts();
     const cut = restore(full, false);
     await purgeAfterLabelCut(cut);
+  await checkOpenPurgeWithoutLabels();
     assert.equal(cells, 9);
   } else if (process.argv.includes("--space-name-only")) {
     await dottedSpaceScenario();
@@ -537,7 +559,7 @@ try {
     const { full, registry, empty, absent } = await openSpaceArtifacts();
     await populatedRestoreScenarios(full, absent);
     await emptyRestoreScenarios(registry, full, empty, absent);
-    assert.equal(cells, 24);
+    assert.equal(cells, 25);
   } else if (process.argv.includes("--consent-only")) {
     const { full, absent } = await openSpaceArtifacts();
     restore(full, false);
@@ -554,9 +576,9 @@ try {
     assert.equal(cells, 5);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 54);
+    assert.equal(cells, 55);
     await trustDrift();
-    assert.equal(cells, 56);
+    assert.equal(cells, 57);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -1036,6 +1058,7 @@ async function populatedRestoreScenarios(full: string, absent: string): Promise<
   pass("full restore keeps each retained edit and purge byte-for-byte; native write, CAS, create and purge fail");
   retireRestore();
   await purgeAfterLabelCut(cut);
+  await checkOpenPurgeWithoutLabels();
   stop();
   const legacyWithoutLabels = legacyArtifact(absent, 3);
   const legacyCut = restore(legacyWithoutLabels, true);
@@ -1047,7 +1070,7 @@ async function populatedRestoreScenarios(full: string, absent: string): Promise<
   assert.equal(restore(full, false), cut);
   await assertSealed(bodies, cut);
   assert.match(must("channel", "--space", space), /#team\.ops/);
-  pass("the full cut restores the registry and label bytes after a later channel purge");
+  pass("the full cut restores the registry and label bytes after a refused purge");
   retireRestore();
   stop();
   const rebackup = backup("sealed-source");

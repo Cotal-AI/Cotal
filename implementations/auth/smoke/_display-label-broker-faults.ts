@@ -212,7 +212,7 @@ async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, 
   const retained = async () => (await historyReader.streams.info(stream, { subjects_filter: history })).state.subjects?.[history] ?? 0;
   const original = writer.request;
   let writes = 0;
-  writer.request = async (subject, payload, options) => {
+  const loseFenceAck: typeof writer.request = async (subject, payload, options) => {
     const ack = await original.call(writer, subject, payload, options);
     if (subject === key && ++writes === 1) throw new Error("fixture withheld the label fence acknowledgement");
     return ack;
@@ -221,6 +221,18 @@ async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, 
     assert.equal((await seed()).code, 0);
     await fixture.nc.request(history, new TextEncoder().encode("{}"), { timeout: 3000 });
     assert.equal(await retained(), 1);
+    const infoSubject = `$JS.API.STREAM.INFO.${labelStream}`;
+    let reads = 0;
+    writer.request = (subject, payload, options) => {
+      if (subject === infoSubject) { reads++; return Promise.reject(new Error("fixture withheld label STREAM.INFO")); }
+      return original.call(writer, subject, payload, options);
+    };
+    const missingState = await purge();
+    writer.request = loseFenceAck;
+    const stillThere = await cli("channel", "show", channel, "--space", a.space, "--json");
+    check("production purge refuses unreadable label state before touching history or metadata", missingState.code === 2 && reads === 1 &&
+      missingState.out.includes("The display label state could not be read. Nothing was removed.") && await retained() === 1 &&
+      stillThere.out.includes("Purge ordering fixture"), { missingState, reads, stillThere });
     const unknown = await purge();
     const card = await cli("channel", "show", channel, "--space", a.space, "--json");
     const fence = (await get())?.json<{ labels: string[]; version: number; generation: number }>();
@@ -238,6 +250,30 @@ async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, 
       last?.labels.length === 0 && await retained() === 0 &&
       !(await cli("channel", "show", channel, "--space", a.space, "--json")).out.includes("Purge ordering fixture"), { complete, last });
   } finally { writer.request = original; await fixture.close(); }
+}
+
+async function checkHeldEditDuringPurge(writer: NatsConnection, a: Account, editor: Caller, admin: Caller, check: Check) {
+  const original = writer.request;
+  const gap = hold();
+  const subject = `$KV.${displayLabelBucket(a.space)}.channel.${channel}`;
+  let held = 0;
+  writer.request = async (name, data, opts) => {
+    if (name === subject && ++held === 1) await gap.wait();
+    return original.call(writer, name, data, opts);
+  };
+  const stale = editor.call("pre-purge-stale");
+  try {
+    await Promise.race([gap.paused, stale.then(() => { throw new Error("edit did not reach its broker CAS"); })]);
+    const before = (await admin.call()).reply.data as { labelVersion: number };
+    const { callLabelPurge } = await import("./_display-label-purge.js");
+    const purge = await callLabelPurge(a.space, { ...admin, service: admin.resolved }, channel);
+    gap.release();
+    const old = (await stale).reply;
+    const result = (await admin.call()).reply;
+    check("an edit held at its broker CAS cannot write across the label-purge fence", purge.ok && !old.ok &&
+      old.error.code === "conflict" && held === 2 && result.ok &&
+      JSON.stringify(result.data) === JSON.stringify({ channel, labelVersion: before.labelVersion + 1, labels: [] }), { purge, old, result, held });
+  } finally { gap.release(); writer.request = original; }
 }
 
 export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check, home: string, cli: Cli) {
@@ -316,6 +352,11 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       await checkRestoredLabelReads({ server: fixture.servers, space: a.space, dataAccount, first, second: broad,
         writer, check, channel, edits: restored === "edits",
         setFirst: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); } });
+    } else {
+      grant(betaToken, ["admin", "tags"], beta.uid, [">"]);
+      const admin = await connectPerson(a, fixture.servers, service, beta, betaToken);
+      callers.push(admin);
+      await checkHeldEditDuringPurge(writer, a, first, admin, check);
     }
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));

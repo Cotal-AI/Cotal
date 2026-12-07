@@ -67,8 +67,9 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
-import { clearDisplayLabels, prepareDisplayLabelPurge } from "./display-label-kv.js";
-import { purgeDisplayLabelsOnAuth } from "./display-label-client.js";
+import { clearDisplayLabels, openDisplayLabelBucket, preflightDisplayLabelPurge } from "./display-label-kv.js";
+import { ChannelLabelPurgeError, purgeDisplayLabelsOnAuth } from "./display-label-client.js";
+import { EpEnvelopeError } from "./endpoint-error.js";
 import { decodeBearerPrincipal } from "./endpoint-dial.js";
 import { userInboxConnId } from "./subject-grammar.js";
 
@@ -1128,7 +1129,7 @@ export async function clearChannel(opts: {
   staticLabelCreds?: string;
   /** Discovery found no card or history. Avoid creating a fence if all three stores are empty. */
   absentFromDiscovery?: boolean;
-}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" }> {
+}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" | "restored-empty" }> {
   if (!isConcreteChannel(assertValidChannel(opts.channel)))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
@@ -1144,8 +1145,14 @@ export async function clearChannel(opts: {
       return { channel: opts.channel, purged, removed: false, displayLabels: "not-present" };
     }
     const servicePurge = opts.bearer !== undefined && userConnId !== undefined;
-    if (servicePurge) await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId);
-    else if (opts.staticLabelCreds) staticLabels = await connectOperation(opts.servers, { ...opts, creds: opts.staticLabelCreds });
+    if (!servicePurge && opts.staticLabelCreds) staticLabels = await connectOperation(opts.servers, { ...opts, creds: opts.staticLabelCreds });
+    const labelConn = staticLabels ?? nc;
+    const labels = opts.bearer !== undefined && userConnId !== undefined
+      ? await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer }, userConnId)
+      : await preflightDisplayLabelPurge(labelConn, opts.space, opts.channel).catch(error => {
+          if (!(error instanceof EpEnvelopeError)) throw new ChannelLabelStoreUnavailable(error);
+          throw new ChannelLabelPurgeError("not-executed", error.code, error.message, error);
+        });
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
@@ -1156,7 +1163,7 @@ export async function clearChannel(opts: {
         throw new Error(`unconfirmed history purge on ${chatStream(opts.space)}`);
       purged = reply.purged;
     } catch (error) {
-      if (!isStreamNotFound(error)) throw servicePurge ? new ChannelHistoryRemovalFailed(error) : error;
+      if (!isStreamNotFound(error)) throw labels === "cleared" ? new ChannelHistoryRemovalFailed(error) : error;
     }
     let removed = false;
     try {
@@ -1168,13 +1175,14 @@ export async function clearChannel(opts: {
     } catch (e) {
       // Only a missing registry bucket is a no-op; a refused or failed read or delete leaves the
       // channel listed, so it must not read as a removal that found nothing to remove.
-      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, servicePurge);
+      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared");
     }
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
-    if (servicePurge) return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
+    if (labels === "restored-empty") return { channel: opts.channel, purged, removed, displayLabels: labels };
+    if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
+    if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };
     const displayLabels = await (async () => {
-      const store = await prepareDisplayLabelPurge(staticLabels ?? nc, opts.space, false);
-      if (!store) return "not-present" as const;
+      const store = await openDisplayLabelBucket(labelConn, opts.space, false);
       await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
       return existingOnly ? "checked" as const : "cleared" as const;
     })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });

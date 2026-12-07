@@ -11,6 +11,7 @@ import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_
 import type { CompiledContract } from "./schema-profile.js";
 import { trackServiceReply } from "./endpoint-service-replies.js";
 import { assertDisplayLabelReply } from "./display-label-reply.js";
+import { DISPLAY_LABEL_PURGE, DISPLAY_LABEL_PURGE_RECEIPT } from "./display-label-commands.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -327,6 +328,7 @@ function noRespondersReplyTo(space: string, caller: EpCaller, n: string): string
 export interface EpAttributedReply {
   reply: EndpointReply;
   responder: { endpoint: string; instanceId: string; epoch: number };
+  labelPurge?: "cleared" | "restored-empty";
 }
 
 /** The stale-epoch refusal, worded by DIRECTION and by what the caller's reference epoch IS, and
@@ -529,6 +531,12 @@ export async function epCall(
       throw staleEpochRefusal(op, attributed.responder, cur, opts.currencyReference ?? "registry", "one");
   }
   if (attributed.reply.ok) assertDisplayLabelReply(op.endpoint, op.command, args, attributed.reply.data);
+  if (attributed.reply.ok && op.endpoint === "auth" && op.command === DISPLAY_LABEL_PURGE) {
+    const receipt = msg.headers?.get(DISPLAY_LABEL_PURGE_RECEIPT);
+    if (receipt !== "cleared" && receipt !== "restored-empty")
+      throw new EpEnvelopeError("internal", "The display label purge reply has no valid completion receipt.", undefined, "unknown");
+    return { ...attributed, labelPurge: receipt };
+  }
   return attributed;
 }
 
@@ -560,7 +568,7 @@ async function exchange(
      *  still waiting at the deadline is what the call throws. */
     readRefused?: "permission";
   },
-): Promise<{ subject: string; data: Uint8Array }> {
+): Promise<Pick<Msg, "subject" | "data" | "headers">> {
   let sub: Subscription | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
@@ -575,7 +583,7 @@ async function exchange(
   });
   try {
     denialWatch = openPublishDenialWatch(nc, x.subject, x.refusal, "call");
-    const outcome = new Promise<{ subject: string; data: Uint8Array }>((resolve, reject) => {
+    const outcome = new Promise<Pick<Msg, "subject" | "data" | "headers">>((resolve, reject) => {
       sub = nc.subscribe(x.replyFilter, {
         callback: (err, msg) => {
           if (err) {
@@ -601,7 +609,7 @@ async function exchange(
             return;
           }
           if (x.accepts && !x.accepts(msg.subject)) return;
-          resolve({ subject: msg.subject, data: msg.data });
+          resolve(msg);
         },
       });
       x.signal?.throwIfAborted();

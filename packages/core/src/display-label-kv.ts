@@ -9,6 +9,7 @@ import { token } from "./subject-grammar.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord } from "./display-label-record.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
+import { DISPLAY_LABEL_RESTORED_READ_ONLY, DISPLAY_LABEL_STATE_UNREADABLE } from "./display-label-commands.js";
 
 const STREAM_MESSAGE_TOO_LARGE = 10054;
 const encoder = new TextEncoder();
@@ -100,11 +101,22 @@ export async function writeDisplayLabels(store: Store, record: DisplayLabelRecor
   }
 }
 
-export async function prepareDisplayLabelPurge(nc: NatsConnection, space: string, required: boolean) {
-  return openDisplayLabelBucket(nc, space, false).catch(error => {
-    if (required || !isStreamNotFound(error)) throw error;
-    return undefined;
-  });
+export async function preflightDisplayLabelPurge(nc: NatsConnection, space: string, channel: string) {
+  const readFailure = () => new EpEnvelopeError("unavailable", DISPLAY_LABEL_STATE_UNREADABLE, undefined, "not-executed");
+  const state = await jetstreamManager(nc).then(jsm => inspectDisplayLabelStream(jsm, space)).catch(() => { throw readFailure(); });
+  if (!state) return "absent";
+  const row = await (async () => {
+    const kv = await new Kvm(nc).open(displayLabelBucket(space), { allow_direct: false });
+    return readDisplayLabels({ kv }, space, channel);
+  })().catch(() => { throw readFailure(); });
+  if (typeof row === "string") {
+    if (state.restore) throw readFailure();
+    throw new EpEnvelopeError("failed-precondition", `The display label record for #${channel} could not be read.`, undefined, "not-executed");
+  }
+  if (!state.restore) return "writable";
+  if (row.labels.length !== 0)
+    throw new EpEnvelopeError("failed-precondition", DISPLAY_LABEL_RESTORED_READ_ONLY, undefined, "not-executed");
+  return "restored-empty";
 }
 
 export async function inspectDisplayLabelPurge(store: Store, space: string, channel: string) {

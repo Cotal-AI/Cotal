@@ -100,8 +100,7 @@ export async function checkPairedLabelRestore(opts: PairedOptions) {
     absent.manifest.displayLabels === "absent" && !absent.manifest.streams.some(record => record.stream === stream));
   await command("up", "--detach");
   const { state } = await fixture.checkFirstWrite();
-  if (process.env.COTAL_SMOKE_RESTORED_PURGE === "1")
-    await command("send", "--channel", opts.channel, "retained before label restore", "--space", space);
+  await command("send", "--channel", opts.channel, "retained before label restore", "--space", space);
   const before = await inspect(jsm => readSavedLabels(jsm, stream, subject));
   const oldWrite = await admitOldWrite(opts, fixture, before);
   await cut();
@@ -114,15 +113,20 @@ export async function checkPairedLabelRestore(opts: PairedOptions) {
   assert.equal(full.manifest.streams.find(record => record.stream === stream)?.state.last_seq, state.last_seq);
   await restore(full.path);
   await checkFullRestore(opts, fixture, before, recorded, "full restore");
+  await checkRestoredPurge(opts, fixture, "full restore");
+  await checkRestoredPurgeEmpty(opts, fixture, "full restore");
   await oldWrite();
   await stop();
   await start();
   await checkFullRestore(opts, fixture, before, recorded, "broker and auth restart");
+  await checkRestoredPurge(opts, fixture, "broker and auth restart");
+  await checkRestoredPurgeEmpty(opts, fixture, "broker and auth restart");
   await retire();
   await cut();
   await restore(full.path);
   await checkFullRestore(opts, fixture, before, recorded, "second restore of the same archive");
-  if (process.env.COTAL_SMOKE_RESTORED_PURGE === "1") await observeRestoredPurge(opts);
+  await checkRestoredPurge(opts, fixture, "second restore");
+  await checkRestoredPurgeEmpty(opts, fixture, "second restore");
   await retire();
   for (const [label, { path }] of [["registry-only archive", registry], ["v4 archive without a bucket", absent]] as const) {
     await cut();
@@ -189,20 +193,40 @@ async function admitOldWrite(opts: PairedOptions, fixture: ReturnType<typeof lab
   };
 }
 
-async function observeRestoredPurge(opts: PairedOptions) {
-  const chat = chatStream(opts.space);
-  const bucket = channelBucket(opts.space);
-  const subject = chatSubject(opts.space, opts.caller.owner, opts.caller.actor, opts.channel);
-  const card = `$KV.${bucket}.${opts.channel}`;
+async function checkRestoredPurge(opts: PairedOptions, fixture: ReturnType<typeof labelBackupFixture>, phase: string) {
+  const { space, channel } = opts;
+  const stream = chatStream(space);
+  const bucket = channelBucket(space);
+  const subject = chatSubject(space, opts.caller.owner, opts.caller.actor, channel);
+  const card = `$KV.${bucket}.${channel}`;
   const reader = await openAuthorityClient({ ...opts, log: console.error, label: "smoke:purge-observation",
-    grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${chat}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`],
+    grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`],
       subscribe: [`_INBOX_${id}.>`] }) });
   try {
     const jsm = await jetstreamManager(reader.nc);
-    const observed = async () => ({ retained: (await jsm.streams.info(chat, { subjects_filter: subject })).state.subjects?.[subject] ?? 0,
-      card: await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: card }).then(row => row ? row.header?.get("KV-Operation") ?? "PUT" : null) });
-    const before = await observed();
-    const purge = await opts.cli("channel", "remove", opts.channel, "--purge", "--yes", "--space", opts.space, "--plain");
-    console.log("Restored purge observation:", JSON.stringify({ before, purge, after: await observed() }));
+    const observe = async () => {
+      const { state } = await jsm.streams.info(stream, { subjects_filter: subject });
+      const row = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: card });
+      const labels = await fixture.inspect(label => readSavedLabels(label, fixture.stream, fixture.subject));
+      return { retained: state.subjects?.[subject], card: row && Buffer.from(row.data).toString("base64"), labels };
+    };
+    const before = await observe();
+    const purge = await opts.cli("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+    const after = await observe();
+    opts.check(`${phase}: production purger refuses restored labels before changing history, card or labels`, purge.code === 2 &&
+      purge.out.includes("Display labels are read-only in this restored space. Nothing was removed.") && before.retained === 1 && !!before.card &&
+      isDeepStrictEqual(after, before), { purge, before, after });
   } finally { await reader.close(); }
+}
+
+async function checkRestoredPurgeEmpty(opts: PairedOptions, fixture: ReturnType<typeof labelBackupFixture>, phase: string) {
+  const name = "purge.empty";
+  const before = await fixture.inspect(jsm => jsm.streams.info(fixture.stream));
+  await fixture.command("channel", "set", name, "--desc", "No saved labels", "--space", opts.space);
+  await fixture.command("send", "--channel", name, "retained without labels", "--space", opts.space);
+  const purge = await opts.cli("channel", "remove", name, "--purge", "--yes", "--space", opts.space, "--plain");
+  const after = await fixture.inspect(jsm => jsm.streams.info(fixture.stream));
+  opts.check(`${phase}: production purger deletes history and metadata for an absent label key without writing`, purge.code === 0 &&
+    purge.out.includes("Display labels: none (restored store is read-only).") && /History:\s+1 retained messages purged/.test(purge.out) &&
+    /Metadata:\s+removed/.test(purge.out) && isDeepStrictEqual(after.state, before.state), { purge, after });
 }
