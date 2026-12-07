@@ -111,7 +111,10 @@ const ui = async (operation, targetId = '') => {
   if (observeRefusalRow) args.push('-ObserveUpdateRow');
   const result = JSON.parse(await run(ps, args, { timeout: 90_000 }));
   if (observeRefusalRow) {
-    if (result.beforeSettings) record('stray refusal Home before Settings', result.beforeSettings);
+    if (result.beforeSettings) {
+      record('stray refusal Home before Settings', result.beforeSettings);
+      assert.ok(result.beforeSettings.appliedSummary, 'The reopened app must show its refused update on Home');
+    }
     if (result.updateRow) record('stray refusal update row', { operation, targetId, ...result.updateRow });
     if (operation === 'click' && targetId === 'restart-update') observeRefusalRow = false;
   }
@@ -154,6 +157,20 @@ const readSetupResult = () => {
   return JSON.parse(readFileSync(file, 'utf8'));
 };
 
+function receiptObservationLines() {
+  const path = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-receipt-observation.log');
+  return existsSync(path) ? readFileSync(path, 'utf8').split(/\r?\n/).filter(line => /^(startup mutexFound=(true|false)|pageLoad count=\d+) recordPresent=(true|false)$/.test(line)) : [];
+}
+
+function assertReceiptStarts(label, previousCount) {
+  const starts = receiptObservationLines().filter(line => line.startsWith('startup ')).slice(previousCount);
+  record(label, starts);
+  assert.ok(starts.length > 0, 'Expected an app startup observation after setup');
+  assert.equal(starts[0], 'startup mutexFound=false recordPresent=true');
+}
+
+const receiptStartCount = () => receiptObservationLines().filter(line => line.startsWith('startup ')).length;
+
 const recoveryMode = process.env.WIN_UPDATER_INSTALL_AGAIN;
 const installAgainProof = ['automatic', 'manual'].includes(recoveryMode);
 const readHandover = () => {
@@ -168,6 +185,7 @@ const drainCount = () => {
 async function interruptCopy(previousApp) {
   const target = join(runtime, 'package.json');
   const previousDrains = drainCount();
+  const previousStarts = receiptStartCount();
   const script = `$f=[IO.File]::Open('${target.replaceAll("'", "''")}','Open','Read','None'); try { Start-Sleep -Seconds 600 } finally { $f.Close() }`;
   let holder;
   let cancelled = false;
@@ -207,6 +225,7 @@ async function interruptCopy(previousApp) {
     await until('main card offers Install again', () => ui('text', 'recover'), text => text === 'Install again');
     record('interrupted update main view', await ui('dump'));
   }
+  return previousStarts;
 }
 
 async function recoverInterruptedCopy() {
@@ -322,6 +341,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   await ui('click', 'restart-update');
   await until('idle Manager update downloaded and verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
   const stray = spawn(node, ['-e', 'setInterval(()=>{},1000)'], { env, windowsHide: true, stdio: 'ignore' });
+  const beforeStray = receiptStartCount();
   try {
     await ui('click', 'restart-update');
     const refusal = await until('stray installed node refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 21);
@@ -334,11 +354,13 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   observeRefusalRow = true;
   await until('app returned after stray refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
+  assertReceiptStarts('stray refusal receipt startup', beforeStray);
   await ui('click', 'check-updates');
   await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   const occupied = await seat.spawn(previous.instanceId);
   seatStarted = true;
   const occupiedBirth = await processBirth(occupied.pid);
+  const beforeOccupied = receiptStartCount();
   const occupiedRefusal = await observeOccupiedSubmission();
   assert.equal(occupiedRefusal.activeAgents, 1);
   assert.equal(await processBirth(occupied.pid), occupiedBirth);
@@ -348,6 +370,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   await until('agent cleared', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
   await until('app returned after occupied refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
+  assertReceiptStarts('occupied refusal receipt startup', beforeOccupied);
   await ui('click', 'check-updates');
   await observeAfterDespawn();
   await submitUpdate('idle retry');
@@ -467,10 +490,11 @@ proof: try {
     await until('N1 update candidate', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
     await ui('click', 'restart-update');
     await until('verified N1 before restart', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-    await interruptCopy(app);
+    const beforeInterrupted = await interruptCopy(app);
     await recoverInterruptedCopy();
     assert.equal(installed(), '0.164.9');
     await until('app confirms recovered update', () => ui('text', 'applied-update'), text => text === 'Updated to Cotal 0.164.9.');
+    assertReceiptStarts('interrupted copy receipt startups', beforeInterrupted);
     writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, interruptedCopy: true }, null, 2));
     break proof;
   }
@@ -634,6 +658,7 @@ proof: try {
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
   await ui('click', 'restart-update');
   await until('verified update before occupied setup', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  const beforeOccupied = receiptStartCount();
   await ui('click', 'restart-update');
 
   const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
@@ -647,6 +672,7 @@ proof: try {
   const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
   assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');
   await until('main view shows occupied update refusal', () => ui('text', 'applied-update'), text => text === expectedOccupied);
+  assertReceiptStarts('occupied refusal receipt startup', beforeOccupied);
   await ui('settings');
   await until('Settings shows occupied update refusal', () => ui('text', 'settings-update-summary'), text => text === expectedOccupied);
   const postOccupiedDump = await ui('dump');
@@ -810,6 +836,11 @@ proof: try {
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
   }
   const appConfigDir = process.env.APPDATA ? join(process.env.APPDATA, 'ai.cotal.desktop') : '';
+  try {
+    const path = appConfigDir ? join(appConfigDir, 'desktop-receipt-observation.log') : '';
+    const lines = path && existsSync(path) ? readFileSync(path, 'utf8').split(/\r?\n/).filter(line => /^(startup mutexFound=(true|false)|pageLoad count=\d+) recordPresent=(true|false)$/.test(line)) : [];
+    writeFileSync(join(out, 'desktop-receipt-observation.log'), lines.length ? `${lines.join('\n')}\n` : '');
+  } catch { /* Diagnostic collection must not replace the proof result. */ }
   for (const file of ['desktop-update.json', 'desktop-apply.json', 'presence.json']) {
     const path = appConfigDir ? join(appConfigDir, file) : '';
     if (path && existsSync(path)) writeFileSync(join(out, `config-${file}`), readFileSync(path));
