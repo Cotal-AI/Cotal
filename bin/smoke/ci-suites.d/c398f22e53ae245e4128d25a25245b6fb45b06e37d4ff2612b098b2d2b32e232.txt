@@ -1,0 +1,3 @@
+# On Windows a signed-in remote space with no Manager on this computer does not stop an update: the
+# custody check asks whether a supervisor of this installation may serve the space, as it does elsewhere.
+smoke:update-remote-custody-win32
