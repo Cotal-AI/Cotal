@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct State {
     requests: usize,
+    #[cfg(feature = "updater-e2e")]
+    request_names: std::collections::BTreeMap<&'static str, usize>,
     replacing: bool,
     show_requested: bool,
     quit_requested: bool,
@@ -12,21 +14,35 @@ struct State {
 /// Coordinates this app's own work only. It never fences daemon or Manager activity.
 #[derive(Clone, Default)]
 pub struct Activity(Arc<Mutex<State>>);
-pub struct Request(Activity);
+pub struct Request(Activity, #[cfg(feature = "updater-e2e")] &'static str);
 pub struct Replacement(Activity);
 
 #[cfg(any(test, feature = "desktop"))]
 pub(crate) fn request_activity(activity: &Activity, request: &crate::DesktopRequest) -> Result<Option<Request>, String> {
+    #[cfg(feature = "updater-e2e")]
+    let guard = activity.request(request.operation_name())?;
+    #[cfg(not(feature = "updater-e2e"))]
     let guard = activity.request()?;
     Ok((!request.is_watch() && !request.is_ownership_observation()).then_some(guard))
 }
 
 impl Activity {
-    pub fn request(&self) -> Result<Request, String> {
+    pub fn request(&self, #[cfg(feature = "updater-e2e")] operation: &'static str) -> Result<Request, String> {
         let mut state = self.0.lock().map_err(|_| "App activity is unavailable.")?;
         if state.replacing { return Err("Cotal is finishing an update. Wait for it to complete.".into()); }
         state.requests += 1;
-        Ok(Request(self.clone()))
+        #[cfg(feature = "updater-e2e")]
+        { *state.request_names.entry(operation).or_default() += 1; }
+        #[cfg(feature = "updater-e2e")]
+        let request = Request(self.clone(), operation);
+        #[cfg(not(feature = "updater-e2e"))]
+        let request = Request(self.clone());
+        Ok(request)
+    }
+
+    #[cfg(all(feature = "updater-e2e", any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux")))))]
+    pub(crate) fn request_names(&self) -> Option<Vec<&'static str>> {
+        Some(self.0.lock().ok()?.request_names.keys().copied().collect())
     }
 
     /// Stop new app work first. Existing requests are allowed to drain under a bounded caller wait.
@@ -62,7 +78,16 @@ impl Activity {
     }
 }
 impl Drop for Request {
-    fn drop(&mut self) { if let Ok(mut state) = self.0.0.lock() { state.requests -= 1; } }
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.requests -= 1;
+            #[cfg(feature = "updater-e2e")]
+            if let std::collections::btree_map::Entry::Occupied(mut name) = state.request_names.entry(self.1) {
+                *name.get_mut() -= 1;
+                if *name.get() == 0 { name.remove(); }
+            }
+        }
+    }
 }
 impl Drop for Replacement {
     fn drop(&mut self) {
@@ -90,13 +115,35 @@ mod tests {
         }
     }
 
+    fn request(activity: &Activity) -> Result<Request, String> {
+        #[cfg(feature = "updater-e2e")]
+        return activity.request("status");
+        #[cfg(not(feature = "updater-e2e"))]
+        return activity.request();
+    }
+
+    #[cfg(feature = "updater-e2e")]
+    #[test]
+    fn request_names_only_include_operations_still_in_flight() {
+        let activity = Activity::default();
+        let first = activity.request("status").unwrap();
+        let second = activity.request("spaces").unwrap();
+        assert_eq!(activity.request_names(), Some(vec!["spaces", "status"]));
+        drop(first);
+        assert_eq!(activity.request_names(), Some(vec!["spaces"]));
+        let duplicate = activity.request("spaces").unwrap();
+        drop(second);
+        assert_eq!(activity.request_names(), Some(vec!["spaces"]));
+        drop(duplicate);
+        assert_eq!(activity.request_names(), Some(vec![]));
+    }
     #[test]
     fn admission_blocks_new_work_and_drains_existing_requests() {
         let activity = Activity::default();
-        let first = activity.request().unwrap();
-        let second = activity.request().unwrap();
+        let first = request(&activity).unwrap();
+        let second = request(&activity).unwrap();
         let replacement = activity.replace().unwrap();
-        assert!(activity.request().is_err());
+        assert!(request(&activity).is_err());
         assert!(!activity.drained().unwrap());
         drop(first);
         assert!(!activity.drained().unwrap());
@@ -104,7 +151,7 @@ mod tests {
         assert!(activity.drained().unwrap());
         assert!(activity.replace().is_err());
         drop(replacement);
-        assert!(activity.request().is_ok());
+        assert!(request(&activity).is_ok());
     }
     #[test]
     fn remembered_quit_wins_but_download_has_no_admission() {
