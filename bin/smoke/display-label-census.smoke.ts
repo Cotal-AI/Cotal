@@ -23,10 +23,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CREDENTIAL_LIFETIMES, createSpaceAuth, displayLabelBucket, displayLabelStream, displayLabelStreamConfig, isReachable,
-  mintCreds, mintLifecycleUid, newIdentity, permissionsFor, serverConfig, standaloneConnectOpts, type Profile,
+  mintCreds, mintLifecycleUid, newIdentity, openServerConfig, permissionsFor, serverConfig, standaloneConnectOpts, type Profile,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { infrastructureMaintenancePermissions } from "../../implementations/cli/src/lib/isolated-broker.js";
 import { pickFreePort } from "../../packages/core/smoke/_free-port.js";
@@ -233,10 +233,34 @@ try {
   }
   cell(`the same three verdicts for provisioner and teardown minted by the shipped mintCreds (${viaMint} verdicts, ${viaMintLeaks} allowed)`, viaMint === 6 && viaMintLeaks === 0, { viaMint, viaMintLeaks });
 
-  console.log("D. an open space");
-  const skipped = ["open space: no profiles and no fence, so there is no login to count; skipped by name"];
-  console.log(`  - ${skipped[0]}`);
-  cell("the cell names the open space and skips it, and walks nothing there", skipped.length === 1 && skipped[0]!.startsWith("open space"));
+  console.log("D. an open space has no fence and is outside the census");
+  const openDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const openPort = await pickFreePort();
+  const openServers = `nats://127.0.0.1:${openPort}`;
+  writeFileSync(join(openDir, "server.conf"), openServerConfig({ port: openPort, host: "127.0.0.1", storeDir: join(openDir, "js"), transport: { kind: "plaintext" } }));
+  const openBroker = spawn("nats-server", ["-c", join(openDir, "server.conf")], { stdio: "ignore" });
+  const releaseOpen = teardownOnSignal(openBroker, openDir);
+  try {
+    await awaitBrokerReady(() => isReachable(openServers), { servers: openServers, attempts: 50, delayMs: 100 });
+    const anon = await connect({ servers: openServers });
+    try {
+      const openJsm = await jetstreamManager(anon);
+      const answers: Record<string, string> = {};
+      const attempt = async (verb: string, run: () => Promise<unknown>) => {
+        try { await run(); answers[verb] = "accepted"; } catch (e) { answers[verb] = `refused: ${e instanceof Error ? e.message : String(e)}`; }
+      };
+      await attempt("create", () => openJsm.streams.add(displayLabelStreamConfig(space)));
+      await attempt("update", () => openJsm.streams.update(L, { ...displayLabelStreamConfig(space), description: "replaced without credentials" }));
+      await attempt("publish", () => jetstream(anon).publish(KEY, "unauthenticated"));
+      const info = await openJsm.streams.info(L).catch(() => undefined);
+      cell("an open space has no fence and is outside the census: a client with no credentials created, updated and published to the label stream, and the broker holds one message there",
+        Object.values(answers).every((a) => a === "accepted") && info?.config.description === "replaced without credentials" && info.state.messages === 1,
+        { answers, description: info?.config.description, messages: info?.state.messages });
+    } finally { await anon.close(); }
+  } finally {
+    await killAndAwaitExit(openBroker);
+    releaseOpen();
+  }
 
 } finally {
   await killAndAwaitExit(broker);
