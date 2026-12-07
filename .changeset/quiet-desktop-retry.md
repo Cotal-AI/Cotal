@@ -2,4 +2,4 @@
 "cotal-ai": patch
 ---
 
-With automatic updates on and the window closed, Cotal retries an update blocked by running agents as soon as it confirms no agents remain.
+On Windows, with automatic updates on and the window closed, the desktop app retries an update that running agents blocked as soon as no agents are left. Before, it could wait ten minutes.
