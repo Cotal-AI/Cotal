@@ -5,7 +5,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { acquireLock, acquireLockAsync, inspectLock } from "../dist/index.js";
+import { inspect } from "node:util";
+import { LockTimeoutError, acquireLock, acquireLockAsync, inspectLock } from "../dist/index.js";
 
 // Count real filesystem operations at the same built entrypoints consumers use.
 // Hooks replace only this test's canonical file at the sentinel publication boundary.
@@ -154,6 +155,55 @@ test("lock inspection pins each verdict to one owner read", async (t) => {
   } finally {
     mock.restoreAll();
     syncBuiltinESMExports();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A wait that runs out throws a typed error a caller can explain from, and every caller that reads the
+// error as text, prints it or serializes it sees what the plain error it replaces gave.
+test("a wait that runs out throws LockTimeoutError with the plain error's text", async (t) => {
+  const root = fs.mkdtempSync(join(tmpdir(), "cotal-lock-timeout-"));
+  const path = join(root, "owner.lock");
+  const sentinel = `${path}.reclaim`;
+  const child = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
+  const stale = { pid: child.pid, nonce: "dead-owner", ts: Date.now() };
+  const live = { pid: process.pid, nonce: "live-owner", ts: Date.now() };
+  const caught = async (run) => { try { await run(); } catch (e) { return e; } assert.fail("the acquire did not throw"); };
+  try {
+    for (const acquire of [acquireLock, acquireLockAsync]) {
+      await t.test(`${acquire.name}: a live holder`, async () => {
+        fs.writeFileSync(path, JSON.stringify(live));
+        const e = await caught(() => acquire(path, { label: "test lock", waitMs: 0 }));
+        const text = `test lock is held by a live process (pid ${process.pid}) and did not release within 0s - retry, or if it is wedged, remove ${path}`;
+        assert.ok(e instanceof LockTimeoutError);
+        assert.equal(e.message, text);
+        assert.equal(e.name, "Error");
+        assert.equal(String(e), `Error: ${text}`);
+        assert.equal(e.stack.split("\n")[0], `Error: ${text}`);
+        assert.deepEqual(Object.keys(e), []);
+        assert.equal(JSON.stringify(e), "{}");
+        assert.ok(!inspect(e).includes("live-owner"), inspect(e));
+        assert.deepEqual({ path: e.path, owner: e.owner, reclaiming: e.reclaiming, waitMs: e.waitMs }, { path, owner: live, reclaiming: false, waitMs: 0 });
+      });
+      await t.test(`${acquire.name}: a live reclaimer over a stale record`, async () => {
+        fs.writeFileSync(path, JSON.stringify(stale));
+        fs.writeFileSync(sentinel, JSON.stringify(live));
+        try {
+          const e = await caught(() => acquire(path, { waitMs: 0 }));
+          assert.ok(e instanceof LockTimeoutError);
+          assert.equal(e.message, `a lock is held by a live process (pid ${process.pid}) and did not release within 0s - retry, or if it is wedged, remove ${path}`);
+          assert.equal(e.reclaiming, true);
+          assert.equal(e.owner.nonce, "live-owner");
+          assert.deepEqual(JSON.parse(fs.readFileSync(path, "utf8")), stale);
+        } finally { fs.rmSync(sentinel, { force: true }); }
+      });
+      await t.test(`${acquire.name}: a caller's own timeout error is unchanged`, async () => {
+        fs.writeFileSync(path, JSON.stringify(live));
+        const own = new RangeError("the caller's own refusal");
+        assert.equal(await caught(() => acquire(path, { waitMs: 0, onTimeout: () => own })), own);
+      });
+    }
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
