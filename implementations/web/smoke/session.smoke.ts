@@ -709,5 +709,15 @@ ok("call state: idle and offline give no result", state(one(), { status: "idle" 
     t?.live === false && c1.live === true && c2.live === false && toolsOf(w.items)[0]?.live === false, { turn: t?.live, c1: c1.live, c2: c2.live });
 }
 
+// ── 13. foldWork: a compaction marker ────────────────────────────────────────────────────────────
+{
+  const marker = (attemptId: string, phase: string) => ({ type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId, phase, reason: "auto" } });
+  const w = foldWork([frame("f1", [started(), marker("a", "started"), marker("a", "skipped")]), frame("f2", [marker("a", "completed"), finished()])], []);
+  const labels = work(w.items);
+  const unknown = w.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: the markers of one compaction are drawn as one step across frames, which its completed has the last word on",
+    unknown.length === 1 && unknown[0] === "Context compaction: completed", { unknown, labels });
+}
+
 console.log(`\nsession: ${cells - failed} of ${cells} cells green`);
 if (failed > 0) process.exit(1);
