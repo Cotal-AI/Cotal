@@ -1089,6 +1089,22 @@ export const scenarios = [
       assert.equal(await page.locator("#repair-panel").isVisible(), false);
     } };
   }),
+  { name: "repair-takeover-waits-for-update-handover", state: {
+    installed: true, connected: true, signedIn: true,
+    servicePortrait: { availability: "running", version: "0.185.3", kind: "app", own: false, agents: [] },
+    repairPlan: { digest: "e".repeat(64), steps: [{ step: "service-running", outcome: "unchecked", found: "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done." }] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => document.querySelector("#service-manage-action")?.textContent === "Repair");
+    await page.locator("#service-manage-action").click();
+    await page.locator("#repair-panel:not([hidden])").waitFor();
+  }, expect: async page => {
+    assert.deepEqual(await page.locator("#repair-steps li").allTextContents(), ["Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done."]);
+    assert.equal(await page.locator("#repair-apply").textContent(), "Done");
+    assert.equal(await page.locator("#repair-consent").isHidden(), true);
+    assert.equal(await page.locator("#repair-panel").getByRole("button", { name: "Use this app", exact: true }).count(), 0);
+    assert.equal(await page.locator("#repair-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0);
+  } },
   (() => {
     // The plan was read just before an update handed the service over, and Repair was pressed during it: the apply is
     // refused before any step ran. The person reads that the update is finishing and that Repair changed nothing, with
