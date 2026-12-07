@@ -119,7 +119,8 @@ async function checkLabelFixture(fixture: Awaited<ReturnType<typeof labelFixture
     await refuses("the sealed stream refuses the held credential's CAS create", () => js.publish(absent, Buffer.from("delayed fixture create"), { headers: cas }));
     await refuses("the sealed stream refuses the held credential's purge", () => manager.streams.purge(config.name));
     await refuses("the sealed stream refuses the held credential's message delete", () => manager.streams.deleteMessage(config.name, 1));
-    await refuses("the broker refuses to unseal the stream", () => manager.streams.update(config.name, { ...config, sealed: false }));
+    const unsealed = { ...config, sealed: false };
+    await refuses("the broker refuses to unseal the stream", () => manager.streams.update(config.name, unsealed));
     await refuses("the broker refuses to create a writable stream over the sealed name", () => manager.streams.add(config), /stream name already in use with a different configuration|sealed/i);
     const readback = await manager.streams.getMessage(config.name, { seq: 1 });
     check("the restored user-mode label stream preserves the row byte-for-byte after refused writes",
