@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cmdSpawnSpec, beginGlobalUpdateChild, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
@@ -335,6 +335,44 @@ function stopDetachedGroup(
   return stopping;
 }
 
+const WINDOWS_TREE_KILL_MS = 5000;
+const WINDOWS_TREE_CLOSE_MS = 3000;
+
+/** End the process tree under `child`, which on Windows is cmd.exe running npm.cmd: ending cmd.exe alone leaves the node.exe below it
+ *  running with the output pipes open, so the call would never close. taskkill /T finds the tree through the parent link, so it runs
+ *  while cmd.exe is still this call's child, by absolute path under the system folder and never through PATH, and it loads nothing into
+ *  this process. Anything that stops it ending the tree throws: a tree that could not be ended is not reported as stopped. */
+async function endWindowsTree(child: ChildProcess, closed: Promise<void>): Promise<void> {
+  const root = process.env.SystemRoot;
+  if (!root || !win32.isAbsolute(root)) throw new Error("SystemRoot is not set to an absolute path");
+  const taskkill = win32.join(root, "System32", "taskkill.exe");
+  if (!existsSync(taskkill)) throw new Error(`${taskkill} does not exist`);
+  // A process id that has already exited may belong to something else by now, so it is never handed to taskkill.
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) throw new Error("the npm process had already exited, so its tree can no longer be named");
+  const killer = spawn(taskkill, ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", windowsHide: true });
+  const status = await new Promise<number | null>((resolve, reject) => {
+    const timer = setTimeout(() => { killer.kill(); reject(new Error(`taskkill did not finish in ${WINDOWS_TREE_KILL_MS / 1000} seconds`)); }, WINDOWS_TREE_KILL_MS);
+    killer.once("error", cause => { clearTimeout(timer); reject(cause); });
+    killer.once("close", code => { clearTimeout(timer); resolve(code); });
+  });
+  if (status !== 0) throw new Error(`taskkill exited with ${status}`);
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the call did not close within ${WINDOWS_TREE_CLOSE_MS / 1000} seconds after its tree was ended`)), WINDOWS_TREE_CLOSE_MS); });
+  try { await Promise.race([closed, late]); } finally { clearTimeout(timer); }
+}
+
+/** The Windows stop of a call. When the tree cannot be ended, or the call does not close afterwards, the pipes are let go and the call is
+ *  rejected with the reason, the same shape as stopDetachedGroup: the call returns stopped with an error and is never a pass. */
+function stopWindowsTree(child: ChildProcess, close: Promise<unknown>, rejectClose: (error: unknown) => void): Promise<void> {
+  return endWindowsTree(child, close.then(() => undefined, () => undefined)).catch(cause => {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    rejectClose(new Error(`could not end the npm process tree under cmd.exe: ${message(cause)}`));
+  });
+}
+
 function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
   removeSignals?.();
   if (process.listenerCount(interrupted) === 0) {
@@ -402,6 +440,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
       const stopChild = (): void => {
         stoppedByCaller = true;
         if (launch && child.pid !== undefined && child.pid > 1) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose);
+        else if (process.platform === "win32") stopping ??= stopWindowsTree(child, close, rejectClose);
         else child.kill();
       };
       if (stop.aborted) stopChild();
