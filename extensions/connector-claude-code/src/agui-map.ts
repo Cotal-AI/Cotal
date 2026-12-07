@@ -87,8 +87,10 @@
  */
 import {
   type AguiEvent,
+  type CotalMeta,
   type Merged,
   type RecordMapper,
+  RunUsageLedger,
   runStarted,
   runFinished,
   textMessageStart,
@@ -104,6 +106,7 @@ import {
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
+import { noteResponse } from "./run-usage.js";
 import { claudeToolView } from "./tool-views.js";
 
 /** `cotal` carrying a tool call's view, or nothing when it has none. */
@@ -123,6 +126,7 @@ export interface ClaudeEntry {
   sessionId?: string;
   timestamp?: string;
   isSidechain?: boolean;
+  isApiErrorMessage?: boolean;
   origin?: { kind?: string; name?: string; asUser?: boolean };
   /**
    * Which part of the harness wrote a `user` entry. `"hook"` is a hook's output, written inside the
@@ -162,6 +166,8 @@ export interface ClaudeEntry {
   message?: {
     id?: string;
     stop_reason?: string | null;
+    model?: string;
+    usage?: unknown;
     content?: string | ClaudeBlock[];
   };
 }
@@ -410,6 +416,8 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
+  /** The `cotal` metadata for a run the emitter is about to close out of band: its usage. */
+  runMeta: (runId: string) => CotalMeta | undefined;
   /**
    * The run open now with the id of the prompt whose record opened it: what `steer` checks a named
    * run against, and the guard it hands the command mod (`steer.ts`). Undefined with no run open,
@@ -437,6 +445,8 @@ function resultContent(raw: unknown): string {
 interface RunState {
   open: string | null;
   notified: boolean;
+  /** What each run the mapper has open has spent, for the `Stop` hook to ask for. */
+  ledger: RunUsageLedger;
 }
 
 /**
@@ -480,9 +490,16 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
   ];
 }
 
+/** `unit` as mapped, after the entry's response is noted in the ledger of the run it belongs to. */
+function noted<U extends { runId: string } | null>(state: RunState, entry: ClaudeEntry, unit: U): U {
+  const runId = unit?.runId ?? state.open;
+  if (runId !== null) noteResponse(state.ledger, runId, entry);
+  return unit;
+}
+
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
-  const state: RunState = { open: opts.resumeRunId ?? null, notified: false };
+  const state: RunState = { open: opts.resumeRunId ?? null, notified: false, ledger: new RunUsageLedger(opts.resumeRunId) };
   let opener: { runId: string; promptId: string } | undefined; // the prompt whose record opened `state.open`
   const unmeasured = opts.onUnmeasured ?? (() => undefined);
 
@@ -708,11 +725,12 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       }
     });
 
-    return mapWork(opts, state, events, ts, arrivalMeta);
+    return noted(state, entry, mapWork(opts, state, events, ts, arrivalMeta));
   };
 
   const forgetOpenRun = (runId: string): void => {
     if (state.open === runId) state.open = null;
+    state.ledger.forget(runId);
   };
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
@@ -721,6 +739,5 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     opts.stream?.order.observe(record.harness);
     return map(record.harness);
   };
-
-  return { map, mapMerged, forgetOpenRun, openTurn };
+  return { map, mapMerged, forgetOpenRun, runMeta: (runId) => state.ledger.meta(runId), openTurn };
 }
