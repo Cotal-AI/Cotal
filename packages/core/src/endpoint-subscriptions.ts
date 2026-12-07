@@ -680,6 +680,7 @@ export class EndpointSubscriptions {
   private startMembershipWatchRetry(watch: MembershipFeedWatch, firstAttempt: number): void {
     const nc = this.conn.nc;
     if (!nc || watch.stopped || watch.reconnectRearm === nc) return;
+    watch.retryAbort?.abort();
     watch.reconnectRearm = nc;
     watch.retryAbort = new AbortController();
     void this.retryMembershipWatchRearm(watch, nc, firstAttempt)
@@ -718,7 +719,7 @@ export class EndpointSubscriptions {
     if (!watch.iter || !consumerStream || !consumerName || !this.conn.nc) return false;
     const { streamInfo: { created } } = await (await this.membershipFeedRegistry()).status();
     if (created !== streamCreated) return false;
-    try { await (await jetstreamManager(this.conn.nc)).consumers.info(consumerStream, consumerName); return true; }
+    try { await (await jetstreamManager(this.conn.nc, { checkAPI: false })).consumers.info(consumerStream, consumerName); return true; }
     catch (err) {
       if (isJetStreamMissing(err, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) return false;
       throw err;
@@ -736,9 +737,11 @@ export class EndpointSubscriptions {
       Object.assign(watch, previous);
       throw err;
     }
-    const gone: MembershipFeedWatch = { ...watch, ...previous };
-    try { await this.disarmMembershipWatch(gone); }
-    catch (err) { this.warn(err as Error); }
+    const gone: MembershipFeedWatch = { ...watch, ...previous, retired: undefined };
+    try {
+      await this.disarmMembershipWatch(gone);
+      await this.deleteRetainedMembershipConsumer(gone);
+    } catch (err) { this.warn(err as Error); }
     this.keepRetiredIdentity(watch, gone);
   }
 
@@ -752,7 +755,7 @@ export class EndpointSubscriptions {
   private async deleteRetiredMembershipConsumers(watch: MembershipFeedWatch): Promise<void> {
     const retired = watch.retired;
     if (!retired?.length || !this.conn.nc || this.conn.nc.isClosed() || (this.lifecycle.stopped && !this.conn.nativeBound)) return;
-    const jsm = await jetstreamManager(this.conn.nc);
+    const jsm = await jetstreamManager(this.conn.nc, { checkAPI: false });
     const kept: typeof retired = [];
     let failure: unknown;
     for (const one of retired) {

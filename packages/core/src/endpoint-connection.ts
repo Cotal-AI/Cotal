@@ -796,8 +796,10 @@ export class EndpointConnection {
     this.channelRegistry.channelRead = undefined;
     this.channelRegistry.channelReadGeneration++;
     this.channelRegistry.channelReadApplied = this.channelRegistry.channelReadGeneration;
-    for (const watch of this.conn.membershipFeedWatches)
+    for (const watch of this.conn.membershipFeedWatches) {
+      watch.retryAbort?.abort();
       watch.arm = watch.arm.catch(() => {}).then(() => this.parts.subscriptions.disarmMembershipWatch(watch)).catch((err) => { this.emit("error", err as Error); });
+    }
   }
 
   /** A transport can connect before a later JetStream/KV/subscription bind fails. The caller will
