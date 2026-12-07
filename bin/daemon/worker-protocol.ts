@@ -14,6 +14,7 @@ export interface WorkerConnection {
   readonly loginFinished: (attempt: string) => void;
   readonly restartOwner: () => string;
   readonly admitManagerStart?: () => Promise<boolean>;
+  readonly disconnect?: { readonly watch: (callback: () => void) => () => void; readonly closed: () => boolean };
 }
 
 export const DAEMON_WORKER_CALL_TIMEOUT_MS = 90_000;
