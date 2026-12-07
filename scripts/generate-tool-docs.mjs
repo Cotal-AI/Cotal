@@ -16,9 +16,8 @@ import { markdownToMdx } from "@cotal-ai/docs-content/generate";
 const here = dirname(fileURLToPath(import.meta.url));
 const out = join(here, "..", "docs", "mcp-tools.mdx");
 
-// A representative config: open-mode-ish (no creds ⇒ the capability-gated tools are
-// included and marked below), subscribed to `general` so channel-defaulted arguments render a
-// concrete example. Channels are NOT a default: an agent whose persona lists none joins none, and
+// A user-auth configuration with every documented capability, subscribed to `general` so that
+// channel-defaulted arguments render a concrete example. An agent whose persona lists none joins none, and
 // its `cotal_send` renders "no default" instead. The preamble below says so.
 const config = {
   space: "main",
@@ -27,6 +26,8 @@ const config = {
   subscribe: ["general"],
   allowSubscribe: ["general"],
   allowPublish: ["general"],
+  capabilities: ["spawn", "run", "tags"],
+  userAuth: { owner: "docs", actor: "you", sentinelCreds: "", bearerCmd: [] },
   kind: "agent",
 };
 
@@ -97,7 +98,7 @@ const ANNOTATIONS = {
   cotal_channels: { effect: "read-only", availability: "always" },
   cotal_tags: {
     effect: "lists or changes shared channel display labels",
-    availability: "user-auth sessions with an issued tags grant and read access to the channel",
+    availability: "user-auth sessions launched with tags and authorized by Auth; each call also requires read access to its channel",
     notes: "List returns the channel, label version and labels. Edits return the channel, label version and stored or unchanged status. If the outcome is unknown, list the labels before attempting another edit.",
   },
   cotal_channel_mode: {

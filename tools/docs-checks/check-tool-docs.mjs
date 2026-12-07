@@ -7,6 +7,7 @@ import { cotalToolSpecs } from '../../extensions/connector-core/src/tool-specs.t
 const specs = cotalToolSpecs({
   space: 'main', name: 'you', servers: 'nats://127.0.0.1:4222', tls: false,
   subscribe: ['general'], allowSubscribe: ['general'], allowPublish: ['general'], kind: 'agent',
+  capabilities: ['spawn', 'run', 'tags'], userAuth: { owner: 'docs', actor: 'you', sentinelCreds: '', bearerCmd: [] },
 });
 const document = await readDocument(new URL('../../docs/mcp-tools.mdx', import.meta.url).pathname);
 const tokens = lexer(document.markdown);

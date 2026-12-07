@@ -406,6 +406,7 @@ export function cotalToolSpecs(
   // The same rule for the workflow-run door (SPEC 14.3): the `run` capability mints the manager's
   // run-* rows, so cotal_run is advertised only where the wire would admit it.
   const canRun = !isAuthed(config) || (config.capabilities?.includes("run") ?? false);
+  const canTag = config.userAuth !== undefined && config.capabilities?.includes("tags") === true;
   const defaultChannel = defaultSendChannel(config, config.subscribe);
   const specs: CotalToolSpecDecl[] = [
     {
@@ -991,7 +992,7 @@ export function cotalToolSpecs(
       },
     },
     ...managerToolSpecs(config, source, env),
-    tagsToolSpec,
+    ...(canTag ? [tagsToolSpec] : []),
     {
       name: "cotal_endpoints",
       title: "Cotal: list the endpoints you can call",

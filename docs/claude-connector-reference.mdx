@@ -591,6 +591,7 @@ Pass `action` (`list`, `add`, `remove`, or `set`) and `channel`. Add `tag` for a
 replaces the values under one name, such as `status:ready`.
 
 A person's own session can use tags with an issued `tags` grant and read access to the channel on a user-auth mesh. An agent can use tags on a hosted placement when it was started through a verified chain of grants that still gives it both permissions.
+The connector offers `cotal_tags` when the launch declares `tags` and Auth confirms the session's grant.
 Locally started agents and agents started before this release cannot use tags. If a starter in the chain loses either permission, giving it back does not restore the agent's access.
 Tags help people and agents find channels; they do not affect access. An edit whose outcome is
 unknown may have reached the store. List the labels before attempting another edit.

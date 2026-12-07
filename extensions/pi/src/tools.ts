@@ -77,8 +77,8 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
   // paragraph is load-bearing here: with loop-owned delivery removed, plain chat output goes
   // nowhere — a reply EXISTS only if the model sends it through a tool.
   const guidelines = briefing(config, "pi").split("\n\n");
-  for (const spec of cotalToolSpecs(config, "pi")) {
-    if (spec.name === "cotal_tags" && !config.userAuth) continue;
+  const specs = cotalToolSpecs(config, "pi");
+  for (const spec of specs) {
     const readonlyInbox = spec.name === "cotal_inbox";
     pi.registerTool({
       name: spec.name,
@@ -104,7 +104,7 @@ export function registerCotalTools(pi: ExtensionAPI, mesh: MeshAgent, config: Ag
       },
     });
   }
-  if (!config.userAuth) return;
+  if (!specs.some(spec => spec.name === "cotal_tags")) return;
   const refreshTags = async () => {
     const allowed = await mesh.displayLabels.offersLabels();
     const active = pi.getActiveTools();

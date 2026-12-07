@@ -51,7 +51,7 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
       },
     );
   }
-  scopeDisplayLabelToolList(server, listed, () => config.userAuth ? agent.displayLabels.offersLabels() : false);
+  scopeDisplayLabelToolList(server, listed, () => agent.displayLabels.offersLabels());
 }
 
 type ListedTool = Pick<Tool, "name" | "title" | "description" | "annotations"> & { inputSchema: z.ZodObject };
@@ -62,9 +62,11 @@ export function scopeDisplayLabelToolList(server: McpServer, tools: readonly Lis
   const listed = tools.map(tool => ({ ...tool,
     inputSchema: z.toJSONSchema(tool.inputSchema, { target: "draft-7", io: "input" }) as Tool["inputSchema"],
   }));
+  const hasTags = listed.some(tool => tool.name === "cotal_tags");
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
     let allowed = false;
-    try { allowed = await offersLabels(); } catch { /* An unreadable label surface does not hide other tools. */ }
+    try { allowed = hasTags && await offersLabels(); }
+    catch { /* An unreadable label surface does not hide other tools. */ }
     return { tools: listed.filter(tool => tool.name !== "cotal_tags" || allowed) };
   });
 }

@@ -467,7 +467,7 @@ Read the workspace persona catalog the manager owns (.cotal/agents). Omit `name`
 A channel tag is a short display label (`name` or `name:value`) for grouping and finding channels. You need the `tags` permission and read access to that channel.
 
 * **Side-effect:** lists or changes shared channel display labels.
-* **Available:** user-auth sessions with an issued tags grant and read access to the channel.
+* **Available:** user-auth sessions launched with tags and authorized by Auth; each call also requires read access to its channel.
 * List returns the channel, label version and labels. Edits return the channel, label version and stored or unchanged status. If the outcome is unknown, list the labels before attempting another edit.
 
 | Argument  | Type                                 | Required | Meaning                                                                    |
