@@ -474,6 +474,7 @@
     "smoke:opencode-result-marker": "tsx extensions/connector-opencode/smoke/agui-result-marker.smoke.ts",
     "smoke:opencode-prompts": "tsx extensions/connector-opencode/smoke/prompts.smoke.ts",
     "smoke:opencode2-events": "tsx extensions/connector-opencode/smoke/events2.smoke.ts",
+    "smoke:opencode2-events-fork": "tsx extensions/connector-opencode/smoke/events2-fork.smoke.ts",
     "smoke:opencode2-saved-sessions": "tsx extensions/connector-opencode/smoke/saved-sessions2.smoke.ts",
     "smoke:opencode-events-arm": "tsx extensions/connector-opencode/smoke/events-arm.smoke.ts",
     "smoke:opencode-launch-claim": "pnpm --filter @cotal-ai/connector-opencode build && tsx extensions/connector-opencode/smoke/launch-claim.smoke.ts",
