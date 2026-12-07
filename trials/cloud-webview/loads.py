@@ -45,18 +45,28 @@ def episode(app, requests, reset, script, click_button=None, extra=None):
     return {'events': app.events[mark:], 'requests': requests[boundary:]}
 
 
-def addresses(app, requests, reset, paths):
-    results = {}
-    for label, script, target in paths:
-        observation = episode(app, requests, reset, script)
-        marks = [e['data']['pageEpochMs'] for e in observation['events'] if e['kind'] == 'site'
-                 and e['data'].get('event') == 'address-start']
-        for e in observation['events']:
-            url = e['data'].get('url') if isinstance(e['data'], dict) else None
-            if marks and e['kind'] == 'source' and url and url.endswith(target):
-                e['data']['msFromPageBeforeMutation'] = round(e['epochMs'] - marks[0], 3)
-        results[label] = observation
-    return results
+def address(app, requests, reset, script, target):
+    obs = episode(app, requests, reset, script)
+    hook = next((e['data']['signal'] for e in app.events if e['kind'] == 'source-hook'), None)
+    obs['nativeSignal'] = hook
+    call = next((e['data'] for e in obs['events'] if e['kind'] == 'site'
+                 and e['data'].get('event') == 'address-call'), None)
+    obs['pageCall'] = call
+    matches = [e for e in obs['events'] if e['kind'] == 'source' and e['data'].get('url') == target]
+    obs['notifications'] = [{**e['data'], 'epochMs': e['epochMs'],
+                            'msFromPageCall': round(e['epochMs'] - call['pageEpochMs'], 3) if call else None}
+                           for e in matches]
+    if not hook:
+        error = next((e['data'] for e in app.events if e['kind'] == 'native-hooks'), None)
+        obs['status'] = 'could not be wired'
+        obs['reason'] = error or 'native observer did not report registration'
+    elif not call or call.get('url') != target:
+        obs['status'] = 'not measurable here'
+        obs['reason'] = 'page did not report completing the requested address change'
+    elif not matches:
+        obs['status'] = 'no matching native notification observed'
+        obs['observationWindowMs'] = 800
+    return obs
 
 
 def handoff(app, requests, reset, record, steps):
@@ -91,8 +101,9 @@ def run(app, origin, other, requests, items, record, click_button):
         record(items['6']['observed'], label, script, lambda: episode(app, requests, reset, script), app)
     changes = [('pushState', 'window.trialAddress(() => history.pushState({}, "", "/push-state"))', '/push-state'),
                ('fragment', 'window.trialAddress(() => { location.hash = "changed" })', '/#changed')]
-    for change in changes:
-        record(items['7']['observed'], change[0], change[1], lambda: addresses(app, requests, reset, [change]), app)
+    for label, script, target in changes:
+        record(items['7']['observed'], label, script,
+               lambda: address(app, requests, reset, script, origin + target), app)
     with socket.socket() as unreachable:
         unreachable.bind(('127.0.0.1', 0))
         port = unreachable.getsockname()[1]

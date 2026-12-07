@@ -23,6 +23,7 @@ pub fn attach(view: &WebView) -> TrialResult {
             }
             Ok(())
         })), &mut token)?;
+        emit("source-hook", json!({"signal":"SourceChanged"}));
         native.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(|_, args| starting("main", args))), &mut token)?;
         native.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new(|_, args| starting("frame", args))), &mut token)?;
         native.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(|sender, args| completed("main", sender, args))), &mut token)?;

@@ -21,8 +21,13 @@ window.trialClose = () => {
   setTimeout(() => report('after-close'), 150);
 };
 window.trialAddress = mutate => {
-  report('address-start', { pageEpochMs: performance.timeOrigin + performance.now() });
-  mutate();
+  const pageEpochMs = performance.timeOrigin + performance.now();
+  try {
+    mutate();
+    report('address-call', { pageEpochMs, url: location.href });
+  } catch (error) {
+    report('address-call', { pageEpochMs, error: error.name });
+  }
 };
 document.getElementById('open').onclick = window.trialOpen;
 document.getElementById('blank').onclick = e => report('blank-click', { trusted: e.isTrusted });

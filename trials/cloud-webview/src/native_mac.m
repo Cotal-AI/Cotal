@@ -111,6 +111,7 @@ void trial_attach(WKWebView *view) {
     observer.originalUI = view.UIDelegate;
     objc_setAssociatedObject(view, &observerKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [view addObserver:observer forKeyPath:@"URL" options:0 context:&observerKey];
+    report("source-hook", @{ @"signal": @"URL KVO" });
     view.navigationDelegate = observer;
     view.UIDelegate = observer;
 }
