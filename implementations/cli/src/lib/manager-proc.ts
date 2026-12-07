@@ -230,8 +230,8 @@ function launcherScope(file: string, entry: string | undefined): "local" | "fore
     if (end < 0) return "unknown";
     const logical = (JSON.parse(text.slice(LAUNCHER_PREFIX.length, end)) as { logicalEntry?: unknown } | null)?.logicalEntry;
     if (typeof logical !== "string" || !isAbsolute(logical)) return "unknown";
-    const resolved = realpathSync(logical);
-    return resolved === entry ? "local" : isCliEntry(resolved) ? "foreign" : "unknown";
+    const resolved = realpathSync.native(logical);
+    return resolved === realpathSync.native(entry) ? "local" : isCliEntry(resolved) ? "foreign" : "unknown";
   } catch { return "unknown"; }
 }
 
@@ -254,8 +254,8 @@ function windowsInstallScope(pid: number, words: readonly string[], entry: strin
  *  whose launchers name it. A custodian runs before its Manager exists and its command line names no space. */
 function custodianScope(script: string, entry: string | undefined): "local" | "foreign" | "unknown" {
   let resolved: string;
-  try { resolved = realpathSync(script); } catch { return "unknown"; }
-  if (entry !== undefined && resolved === join(dirname(entry), "daemon", CUSTODIAN_START)) return "local";
+  try { resolved = realpathSync.native(script); } catch { return "unknown"; }
+  try { if (entry !== undefined && resolved === realpathSync.native(join(dirname(entry), "daemon", CUSTODIAN_START))) return "local"; } catch { /* no script beside this entry */ }
   const retained = join(dirname(resolved), "..", "..", "..");
   let launchers: string[] = [];
   try { launchers = readdirSync(retained).filter(name => /^manager-[0-9a-f]{24}\.mjs$/.test(name)).map(name => join(retained, name)); } catch { /* not a retained runtime */ }
