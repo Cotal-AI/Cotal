@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import type { RequestLogPoint } from "../src/channel-tag-log-proof.js";
-import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
-import { decide, fixture, openConnection, person, pin, policyModule, reply, revision } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, person, pin, reply, revision } from "./_channel-tag-decision-fixture.js";
 import { effectFixture } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { FixtureWitness } from "./_channel-tag-log-proof.js";
@@ -10,7 +9,8 @@ import { eventHeader } from "./_channel-tag-saved-request.js";
 
 const nextRevision = "9007199254740994";
 
-async function drainIsConsumed() {
+// STAND-IN self-check, not a behaviour cell: it drives the fixture witness alone and no shipped code.
+export function witnessStandInSelfCheck() {
   const placement = { account: "A", space: "s", incarnation: "i" };
   const point = (seq: number, id: string): RequestLogPoint => ({ ...placement, stream: "S", created: "c", config: "g", seq, id, digest: `d${seq}`, revision: null, floor: 0 });
   const witness = new FixtureWitness();
@@ -31,48 +31,6 @@ async function drainIsConsumed() {
   noted.settle(first, "landed");
   noted.noteExternal("i:external", 2, "{}");
   assert.equal(noted.check([first], 1), false, "a noted external append that is not in the prefix is a possible suffix");
-}
-
-async function recoveryMarkerStaysPossible(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const { f } = await effectFixture(broker, account, neutralSave);
-  const replacement = await openConnection(broker, account);
-  try {
-    assert(policyModule);
-    const original = await f.register(person, "7");
-    const before = await f.read(), basis = await pin(f);
-    const nc = f.writer.nc, request = nc.request;
-    nc.request = function(subject, data, options) {
-      if (subject !== f.subject || !options?.headers?.get(eventHeader)?.startsWith("save:")) return request.call(this, subject, data, options);
-      throw new Error("transport could not prove dispatch");
-    };
-    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
-    finally { nc.request = request; }
-    const prepared = before.position + 1;
-    const { witness } = f.placementAuthority, epoch = f.placementAuthority.read()!.epoch;
-    witness.certifyDrained(prepared + 1, epoch);
-    let prefix: readonly RequestLogPoint[] = [];
-    const check = witness.check.bind(witness);
-    witness.check = (points, at) => { prefix = points; return check(points, at); };
-    const reopened = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...replacement });
-    witness.check = check;
-    assert.equal(prefix.length, prepared);
-    let crashed: ReturnType<FixtureWitness["snapshot"]> | undefined;
-    const recovering = replacement.nc, send = recovering.request;
-    recovering.request = async function(subject, data, options) {
-      const ack = await send.call(this, subject, data, options);
-      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("recovery:")) {
-        crashed = witness.snapshot();
-        throw new Error("fixture withheld the actual recovery acknowledgement");
-      }
-      return ack;
-    };
-    try { assert.equal(await recoverChannelTagEntries(reopened, f.abandoned[0]!), "owed"); }
-    finally { recovering.request = send; }
-    assert(crashed);
-    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, prepared + 1, "the recovery marker landed in the reused position");
-    witness.restore(crashed);
-    assert.equal(witness.check(prefix, epoch), false, "a prefix restored to before the marker cannot be proved after its acknowledgement was lost");
-  } finally { await replacement.nc.close(); await f.close(); }
 }
 
 async function saveAuthorityToken(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -128,8 +86,6 @@ async function externalTerminalNeedsChecks(broker: HostedAuthFixture, account: H
 
 export function joinedProofCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
   return [
-    ["P2 a drain certificate is consumed by the append that uses its position", () => drainIsConsumed()],
-    ["P2 a recovery marker with a lost acknowledgement stays a possible suffix", () => recoveryMarkerStaysPossible(broker, account)],
     ["P2 a Save needs the generations it was checked against at native acceptance", () => saveAuthorityToken(broker, account)],
     ["P2 a missing clock is not substituted", () => clockIsNotSubstituted(broker, account)],
     ["P2 MARKED DEFAULT Q10 an external terminal needs the typed or legacy checks", () => externalTerminalNeedsChecks(broker, account)],

@@ -13,7 +13,7 @@ import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { runSaveProcess } from "./_channel-tag-save-process.js";
 import { eventHeader, retained, savedRequestCells } from "./_channel-tag-saved-request.js";
 import { joinedDefectCells } from "./_channel-tag-joined-defects.js";
-import { joinedProofCells } from "./_channel-tag-joined-proof.js";
+import { joinedProofCells, witnessStandInSelfCheck } from "./_channel-tag-joined-proof.js";
 import { joinedCoverageCells } from "./_channel-tag-joined-coverage.js";
 import { joinedRestoreCells } from "./_channel-tag-joined-restore.js";
 
@@ -487,6 +487,7 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
 }
 
 async function main() {
+  witnessStandInSelfCheck();
   const suite = createSuite();
   const broker = await startHostedAuthFixture("tagrequestjoin", 1);
   const account = broker.accounts[0]!;
@@ -524,7 +525,7 @@ async function main() {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 53 behavior cells plus this count check", suite.passed() + suite.failed() === 53);
+    suite.check("cell count: 52 behavior cells plus this count check", suite.passed() + suite.failed() === 52);
   } finally {
     await broker.close();
     suite.finish();

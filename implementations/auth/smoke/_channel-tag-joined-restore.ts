@@ -131,6 +131,20 @@ async function provedCopy(f: Fixture, live: string, saved: string) {
   throw new Error("the copy never held the last acknowledged message");
 }
 
+async function restoreCopy(broker: HostedAuthFixture, account: HostedAuthAccount, stream: string, live: string, saved: string) {
+  await broker.stopBroker();
+  renameSync(live, join(broker.dir, "newer"));
+  renameSync(saved, live);
+  await broker.restartBroker();
+  const fresh = await openConnection(broker, account);
+  const inspector = await jetstreamManager(fresh.nc);
+  for (let attempt = 0; ; attempt++) {
+    try { await inspector.streams.info(stream); break; }
+    catch (error) { if (attempt >= 100) throw error; await delay(100); }
+  }
+  return { fresh, inspector };
+}
+
 async function restoredSave(variant: RestoreVariant) {
   const broker = await startHostedAuthFixture("tagrestoresave", 1, { keepFiles: true });
   const account = broker.accounts[0]!;
@@ -165,13 +179,8 @@ async function restoredSave(variant: RestoreVariant) {
       placementAuthority.witness.restore(witness);
     }
     const witness = placementAuthority.witness.snapshot();
-    await broker.stopBroker();
-    renameSync(live, join(broker.dir, "newer"));
-    renameSync(saved, live);
-    await broker.restartBroker();
-    const fresh = await openConnection(broker, account);
+    const { fresh, inspector } = await restoreCopy(broker, account, stream, live, saved);
     try {
-      const inspector = await jetstreamManager(fresh.nc);
       const message = await inspector.streams.getMessage(stream, { last_by_subj: subject });
       assert.deepEqual({ position: message?.seq, head: message?.json() }, checkpoint);
       await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...openOptions, ...fresh }),
@@ -180,6 +189,57 @@ async function restoredSave(variant: RestoreVariant) {
       assert.deepEqual(placementAuthority.witness.snapshot(), witness, "refusing to open changes nothing in the witness");
     } finally { await fresh.nc.close(); }
   } finally {
+    if (f) await Promise.all([f.writer.nc.close(), f.inspector.nc.close()]);
+    await broker.close();
+    rmSync(broker.dir, { recursive: true, force: true });
+  }
+}
+
+async function lostRecoveryMarkerRestored() {
+  const broker = await startHostedAuthFixture("tagrestoremarker", 1, { keepFiles: true });
+  const account = broker.accounts[0]!;
+  let f: Fixture | undefined, replacement: Awaited<ReturnType<typeof openConnection>> | undefined;
+  try {
+    const fx = (await effectFixture(broker, account, neutralSave)).f;
+    f = fx;
+    assert(policyModule);
+    const original = await fx.register(person, "7");
+    const before = await fx.read(), basis = await pin(fx);
+    const request = fx.writer.nc.request;
+    fx.writer.nc.request = function(subject, data, options) {
+      if (subject === fx.subject && sends(options, "save")) throw new Error("transport could not prove dispatch");
+      return request.call(this, subject, data, options);
+    };
+    try { assert.deepEqual(await decide(fx, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
+    finally { fx.writer.nc.request = request; }
+    const prepared = before.position + 1, live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint");
+    assert.equal(await provedCopy(fx, live, saved), prepared, "the copy holds the landed marker and nothing after it");
+    const { witness } = fx.placementAuthority;
+    // STAND-IN: the drain certificate lets the replacement open past the unsent Save and append the recovery marker at the next position.
+    witness.certifyDrained(prepared + 1, fx.placementAuthority.read()!.epoch);
+    const opened = await openConnection(broker, account);
+    replacement = opened;
+    const reopened = await policyModule.openChannelTagPolicyStore({ ...fx.openOptions, ...opened });
+    const send = opened.nc.request;
+    opened.nc.request = async function(subject, data, options) {
+      const ack = await send.call(this, subject, data, options);
+      if (subject === fx.subject && sends(options, "recovery")) throw new Error("fixture withheld the actual recovery acknowledgement");
+      return ack;
+    };
+    try { assert.equal(await recoverChannelTagEntries(reopened, fx.abandoned[0]!), "owed"); }
+    finally { opened.nc.request = send; }
+    assert.equal((await fx.manager.streams.info(fx.stream)).state.last_seq, prepared + 1, "the recovery marker landed although its acknowledgement was lost");
+    const state = witness.snapshot();
+    const { fresh, inspector } = await restoreCopy(broker, account, fx.stream, live, saved);
+    try {
+      assert.equal((await inspector.streams.info(fx.stream)).state.last_seq, prepared, "the broker is back before the recovery marker");
+      await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...fx.openOptions, ...fresh }),
+        { name: "ChannelTagStoreUnavailable", message: /checkpoint cannot prove current history through possible suffix/ });
+      assert.equal((await inspector.streams.info(fx.stream)).state.last_seq, prepared, "the refused open appended nothing");
+      assert.deepEqual(witness.snapshot(), state, "refusing to open changes nothing in the witness");
+    } finally { await fresh.nc.close(); }
+  } finally {
+    await replacement?.nc.close();
     if (f) await Promise.all([f.writer.nc.close(), f.inspector.nc.close()]);
     await broker.close();
     rmSync(broker.dir, { recursive: true, force: true });
@@ -264,6 +324,7 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
     ["P4 a restored broker cannot open past a landed Save or a landed Save marker, even when the witness is restored to the marker", async () => {
       for (const variant of ["after-save", "at-marker", "witness-at-marker"] as const) await restoredSave(variant);
     }],
+    ["P2 a recovery marker whose acknowledgement was lost is a possible suffix after the broker is restored to before it", () => lostRecoveryMarkerRestored()],
     ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement reconciles (current behaviour)", async () => {
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");
