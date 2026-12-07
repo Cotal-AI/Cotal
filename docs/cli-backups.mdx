@@ -280,8 +280,8 @@ the age difference alone. If the check finds additional state or cannot rule it 
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
 or the warning above when the restore also left out history or workflow runs. Deleting the previous
-store requires `--discard-history` in either case. `previousStore` names the store a restore set aside whenever
-that store holds the only copy of something the restore left out, and is null otherwise. A restore
+store requires `--discard-history` in either case. `previousStore` names the store the restore set
+aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and
 the cleanup read them from the store it set aside while that store is still the one the restore
 recorded, and name only the accounts the restore's auth mode rules out: every account but `$G` after
