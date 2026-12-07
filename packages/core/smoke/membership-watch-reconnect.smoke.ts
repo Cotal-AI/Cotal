@@ -192,6 +192,28 @@ try {
     await handle.stop();
   }
 
+  // The connection is replaced (a rebuild) while the membership bucket is absent: the watch must still
+  // resume once the bucket is back.
+  {
+    const space = await newSpace("rebuild");
+    const { ep, transportUp } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    await ep.reconnect();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 30_000);
+    await wait(500);
+    const held = await consumersOf(space);
+    check("rebuild: a watch re-armed by a rebuild while the bucket was absent resumes once it is back", seen, { rows: rows.length });
+    check("rebuild: the stream then holds exactly the watch's consumer", held.length === 1, held);
+    await handle.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
