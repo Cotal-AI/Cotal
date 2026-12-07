@@ -3,6 +3,11 @@
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
 import { homedir } from "node:os";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
@@ -389,5 +394,40 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   }
 });
 
-const CELLS = 25;
+await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expired one", () => {
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(tmpdir(), "repair-handover-"));
+  const home = join(root, "home"), config = join(root, "config"), runtime = join(root, "rt"), native = join(root, "native");
+  const effects = join(root, "effects");
+  const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+  const version = JSON.parse(readFileSync(new URL("../../implementations/cli/package.json", import.meta.url), "utf8")).version;
+  try {
+    for (const dir of [home, config, runtime, native, join(home, "daemon"), join(config, "systemd/user"), join(config, "ai.cotal.desktop")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(effects, "");
+    writeFileSync(join(native, "systemctl"), `#!/bin/sh\nif [ "$*" = '--user show-environment' ]; then echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"; exit 0; fi\nprintf '%s\\n' "$*" >> '${effects}'\nexit 1\n`, { mode: 0o700 });
+    const unitPath = join(config, "systemd/user/cotal-daemon.service");
+    const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${process.execPath}" "${entry}" daemon serve\nRestart=always\n`;
+    writeFileSync(unitPath, source, { mode: 0o600 });
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: `${native}:${process.env.PATH}`, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
+    const run = (...args: string[]) => spawnSync(process.execPath, [entry, "daemon", "repair", ...args, "--json"], { env, cwd: root, encoding: "utf8", timeout: 30_000 });
+    const plan = () => { const result = run(); assert.equal(result.status, 0, result.stderr || result.stdout); return JSON.parse(result.stdout).result; };
+    const before = plan();
+    assert.ok(before.steps.some((step: RepairStep) => step.consent === "start-stopped"));
+    const receipt = join(config, "ai.cotal.desktop/desktop-apply.json");
+    writeFileSync(receipt, JSON.stringify({ schema: 1, from: "0.0.1", target: version, phase: "installed", reopen: true, relaunchPending: true, reason: null }), { mode: 0o600 });
+    const applied = run("--apply", before.digest, "--yes");
+    assert.equal(readFileSync(effects, "utf8"), "", "no native service mutation was attempted");
+    assert.notEqual(applied.status, 0);
+    const refusal = JSON.parse(applied.stdout);
+    assert.equal(refusal.error.native.code, "HANDOVER_PENDING");
+    assert.equal(refusal.error.message, `${repairModule.HANDOVER_PENDING_WORDS} Nothing was changed.`);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }]);
+    const expired = new Date(Date.now() - 120_000);
+    utimesSync(receipt, expired, expired);
+    assert.equal(plan().digest, before.digest, "expired hand-over does not prevent ordinary repair");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const CELLS = 26;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
