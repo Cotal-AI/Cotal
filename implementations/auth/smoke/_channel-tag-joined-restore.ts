@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, renameSync, rmSync } from "node:fs";
+import { cpSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -108,32 +108,62 @@ async function successorGap(broker: HostedAuthFixture, account: HostedAuthAccoun
   } finally { await f.close(); }
 }
 
-async function restoredSave(variant: "after-save" | "at-marker") {
+type RestoreVariant = "after-save" | "at-marker" | "witness-at-marker";
+
+function holds(dir: string, needles: Buffer[]) {
+  return readdirSync(dir, { recursive: true }).some(name => {
+    const path = join(dir, String(name));
+    return statSync(path).isFile() && needles.every(needle => readFileSync(path).includes(needle));
+  });
+}
+
+// The copy is proved complete when one stored file holds the id and the exact bytes of the last acknowledged message.
+async function provedCopy(f: Fixture, live: string, saved: string) {
+  const tip = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
+  assert(tip?.header);
+  const needles = [Buffer.from(tip.header.get("Nats-Msg-Id")), Buffer.from(tip.data)];
+  for (let attempt = 0; attempt < 40; attempt++) {
+    rmSync(saved, { recursive: true, force: true });
+    cpSync(live, saved, { recursive: true });
+    if (holds(saved, needles)) return tip.seq;
+    await delay(50);
+  }
+  throw new Error("the copy never held the last acknowledged message");
+}
+
+async function restoredSave(variant: RestoreVariant) {
   const broker = await startHostedAuthFixture("tagrestoresave", 1, { keepFiles: true });
   const account = broker.accounts[0]!;
   let f: Fixture | undefined;
   try {
-    f = (await effectFixture(broker, account, neutralSave)).f;
+    const fx = (await effectFixture(broker, account, neutralSave)).f;
+    f = fx;
     assert(policyModule);
-    const original = await f.register(person, "7");
-    const registered = await f.read(), basis = await pin(f);
+    const original = await fx.register(person, "7");
+    const registered = await fx.read(), basis = await pin(fx);
     const live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint");
-    const { subject, writer, openOptions, stream, placementAuthority } = f;
+    const { subject, writer, openOptions, stream, placementAuthority } = fx;
     const request = writer.nc.request;
-    if (variant === "after-save") cpSync(live, saved, { recursive: true });
+    let copied: { seq: number; witness: ReturnType<typeof placementAuthority.witness.snapshot> } | undefined;
+    const copy = async () => { copied = { seq: await provedCopy(fx, live, saved), witness: placementAuthority.witness.snapshot() }; };
+    if (variant === "after-save") await copy();
     else {
       writer.nc.request = async function(name, body, options) {
-        if (name === subject && sends(options, "save")) {
-          await delay(300);
-          cpSync(live, saved, { recursive: true });
-        }
+        if (name === subject && sends(options, "save")) await copy();
         return request.call(this, name, body, options);
       };
     }
-    try { assert.equal((await decide(f, original, basis)).kind, "stored"); }
+    try { assert.equal((await decide(fx, original, basis)).kind, "stored"); }
     finally { writer.nc.request = request; }
-    assert.equal((await f.read()).position, registered.position + 2, "the Save landed after the copy was taken");
+    assert.equal((await fx.read()).position, registered.position + 2, "the Save landed after the copy was taken");
     const checkpoint = variant === "after-save" ? registered : { ...registered, position: registered.position + 1 };
+    assert.equal(copied?.seq, checkpoint.position, "the copy holds exactly the checkpoint");
+    if (variant === "witness-at-marker") {
+      const { witness } = copied!;
+      assert.equal(witness.tip?.seq, checkpoint.position, "the witness had recorded the marker");
+      assert.deepEqual(witness.pending.map(([, point]) => point.seq), [checkpoint.position + 1], "and the Save as possibly landed");
+      placementAuthority.witness.restore(witness);
+    }
     const witness = placementAuthority.witness.snapshot();
     await broker.stopBroker();
     renameSync(live, join(broker.dir, "newer"));
@@ -144,8 +174,9 @@ async function restoredSave(variant: "after-save" | "at-marker") {
       const inspector = await jetstreamManager(fresh.nc);
       const message = await inspector.streams.getMessage(stream, { last_by_subj: subject });
       assert.deepEqual({ position: message?.seq, head: message?.json() }, checkpoint);
-      await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...openOptions, ...fresh }), /checkpoint.*possible suffix/);
-      assert.equal((await inspector.streams.info(stream)).state.last_seq, checkpoint.position);
+      await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...openOptions, ...fresh }),
+        { name: "ChannelTagStoreUnavailable", message: /checkpoint cannot prove current history through possible suffix/ });
+      assert.equal((await inspector.streams.info(stream)).state.last_seq, checkpoint.position, "the refused open appended nothing");
       assert.deepEqual(placementAuthority.witness.snapshot(), witness, "refusing to open changes nothing in the witness");
     } finally { await fresh.nc.close(); }
   } finally {
@@ -230,8 +261,8 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
   return [
     ["P4 inspecting a Save attempt reports stored, unresolved without a successor, and excluded after a recovered abort", () => inspectResults(broker, account)],
     ["P4 a gapped slot after the attempted successor refuses before establishing exclusion", () => successorGap(broker, account)],
-    ["P4 a restored broker cannot open past a landed Save or a landed Save marker", async () => {
-      for (const variant of ["after-save", "at-marker"] as const) await restoredSave(variant);
+    ["P4 a restored broker cannot open past a landed Save or a landed Save marker, even when the witness is restored to the marker", async () => {
+      for (const variant of ["after-save", "at-marker", "witness-at-marker"] as const) await restoredSave(variant);
     }],
     ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement reconciles (current behaviour)", async () => {
       await lostRecoveryAck(broker, account, "recovery");
