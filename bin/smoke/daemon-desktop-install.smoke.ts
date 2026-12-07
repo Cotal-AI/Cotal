@@ -275,7 +275,9 @@ async function checkRepairReclaimsSocket(): Promise<void> {
     assert.equal(lstatSync(pin).nlink, 2);
     assert.equal(lstatSync(socketLock).mode & 0o777, 0o644);
     chmodSync(socketLock, 0o600);
-    writeFileSync(file, JSON.stringify({ ...context, nativeEntry, startedPidFile: pidFile }));
+    const personStop = join(paths.state, "service-stopped-by-you");
+    writeFileSync(personStop, "stopped\n", { mode: 0o600 });
+    writeFileSync(file, JSON.stringify({ ...context, nativeEntry, startedPidFile: pidFile, unitFileState: "disabled" }));
     const frame = await request(target, "repair-plan");
     assert.ok(frame.ok, JSON.stringify(frame));
     const plan = frame.result as unknown as { digest: string; steps: { step: string; outcome: string }[] };
@@ -286,6 +288,8 @@ async function checkRepairReclaimsSocket(): Promise<void> {
     assert.ok(status.ok && status.result.pid === Number(readFileSync(pidFile, "utf8")));
     assert.equal(lstatSync(pin).nlink, 1);
     assert.match((await request(target, "log")).result?.text ?? "", /recovered the stale socket.*\(\d+s old\): it belonged to this user and no process was listening/);
+    assert.deepEqual({ unitFileState: JSON.parse(readFileSync(file, "utf8")).unitFileState, personStopped: existsSync(personStop) },
+      { unitFileState: "enabled", personStopped: false }, "Repair with start-stopped consent resumes automatic start and clears the stop marker");
     console.log("Repair: starts the real daemon over its unrecorded stale socket and shows why it recovered");
   } finally {
     if (existsSync(pidFile)) {

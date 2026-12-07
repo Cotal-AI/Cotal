@@ -647,7 +647,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     lstatSync(unitReceiptFile(opts.paths));
     const { status } = await readStatus(opts);
     if (!status) {
-      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line));
+      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line), step.consent === "start-stopped");
       await answeringAt(opts.paths, opts.version, 60_000);
       return "The background service was started.";
     }
