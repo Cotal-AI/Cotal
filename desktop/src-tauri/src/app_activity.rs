@@ -1,5 +1,15 @@
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(feature = "updater-e2e", any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux")))))]
+pub(crate) fn write_drain_timeout_record(dir: &std::path::Path, names: &[&str]) -> Result<(), String> {
+    let failure = |_| "Updater proof could not record the drain timeout.".to_string();
+    std::fs::create_dir_all(dir).map_err(failure)?;
+    let json = serde_json::to_vec(names).map_err(|_| "Updater proof could not encode the operation names.")?;
+    let temporary = dir.join("desktop-update-inflight.tmp");
+    std::fs::write(&temporary, json).map_err(failure)?;
+    std::fs::rename(temporary, dir.join("desktop-update-inflight.json")).map_err(failure)
+}
+
 #[derive(Default)]
 struct State {
     requests: usize,
@@ -97,6 +107,18 @@ impl Drop for Replacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "updater-e2e")]
+    #[test]
+    fn drain_timeout_record_preserves_an_empty_snapshot() {
+        let dir = std::env::temp_dir().join(format!("cotal-drain-record-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let record = write_drain_timeout_record(&dir, &[])
+            .and_then(|()| std::fs::read_to_string(dir.join("desktop-update-inflight.json")).map_err(|error| error.to_string()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(record.unwrap(), "[]");
+    }
     use crate::DesktopRequest;
 
     #[test]

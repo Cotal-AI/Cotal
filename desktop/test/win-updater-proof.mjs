@@ -129,13 +129,17 @@ const ui = async (operation, targetId = '') => {
 function readInFlightOperations() {
   try {
     const names = JSON.parse(readFileSync(inflightRecord, 'utf8'));
-    if (Array.isArray(names) && names.length > 0 && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) return names;
+    if (Array.isArray(names) && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) return names;
   } catch { /* No readable drain-timeout record. */ }
   return null;
 }
 function stopOnDrainTimeout() {
   const names = readInFlightOperations();
-  if (names) throw Object.assign(new Error('Restart to update was turned away while app requests were still in flight.'), { inFlightOperations: names });
+  if (names === null) return;
+  const message = names.length === 0
+    ? 'Restart to update was turned away, nothing in flight at the snapshot.'
+    : 'Restart to update was turned away while app requests were still in flight.';
+  throw Object.assign(new Error(message), { inFlightOperations: names });
 }
 async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;

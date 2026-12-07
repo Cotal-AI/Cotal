@@ -486,13 +486,8 @@ mod configured {
 
     #[cfg(feature = "updater-e2e")]
     fn record_drain_timeout(app: &AppHandle, names: &[&str]) -> Result<(), String> {
-        let failure = |_| "Updater proof could not record the drain timeout.".to_string();
         let dir = app.path().app_config_dir().map_err(|_| "Updater proof could not locate its diagnostic directory.")?;
-        fs::create_dir_all(&dir).map_err(failure)?;
-        let json = serde_json::to_vec(names).map_err(|_| "Updater proof could not encode the operation names.")?;
-        let temporary = dir.join("desktop-update-inflight.tmp");
-        fs::write(&temporary, json).map_err(failure)?;
-        fs::rename(temporary, dir.join("desktop-update-inflight.json")).map_err(failure)
+        crate::app_activity::write_drain_timeout_record(&dir, names)
     }
 
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
@@ -539,10 +534,9 @@ mod configured {
                 if tokio::time::Instant::now() >= deadline {
                     #[cfg(feature = "updater-e2e")]
                     {
-                        // Requests can finish between the drain check and the deadline.
-                        // This one snapshot decides whether there is still a timeout.
+                        // Requests can finish between the drain check and the snapshot.
+                        // Record that as an empty list without changing the refusal.
                         let names = activity.request_names()?;
-                        if names.is_empty() { break; }
                         record_drain_timeout(&app, &names)?;
                     }
                     return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
