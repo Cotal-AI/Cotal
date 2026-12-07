@@ -94,7 +94,11 @@ const { check, finish, passed, failed } = createSuite();
 // declares a concurrency group, so it adds one to each of the three counts.
 // mac-app-deleted-daemon.yml starts on a dispatch or a push to its own measurement branches, so
 // only the total moves.
-const EXPECTED_WORKFLOWS = 20;
+// macos-hosted-manager-update.yml starts on a dispatch only, and windows-hosted-update-proof.yml on
+// a dispatch or a push to its own proof branch, so only the total counts them.
+// windows-setup-proof.yml declares a group so that a newer pull-request head replaces the run of
+// the older one. It is not push-to-main startable, so EXPECTED_GROUPED does not count it.
+const EXPECTED_WORKFLOWS = 22;
 const EXPECTED_PUSH_TO_MAIN = 9;
 /** Of those, the ones that declare a concurrency group and therefore CAN evict. Every push-to-main
  *  workflow but `windows-identity.yml` and `remotion.yml` carries one: `docs.yml` and `mutation-reproof.yml` were groupless until 2026-09-10,
