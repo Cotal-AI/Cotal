@@ -1,6 +1,7 @@
 /** An automatic update that the Manager continuity check refuses records that refusal, and says it is waiting for agents only when agents are the reason. */
 import "./update-isolation.js";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommandFailure, homeCotalDir, recordUpdateCompletion, recordUpdateDeferral, recordUpdateReplacement } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
@@ -25,7 +26,7 @@ function releaseSeenLongAgo(): void {
 }
 
 /** One automatic update attempt through the real executeUpdate, with the continuity check answering `outcome`. */
-async function attempt(route: "self" | "reconcile", outcome: Throw | "none"): Promise<{ code: number; err: string[]; before: number; record: Attempt }> {
+async function attempt(route: "self" | "reconcile", outcome: Throw | "none"): Promise<{ code: number; err: string[]; before: number; after: number; record: Attempt }> {
   const err: string[] = [];
   const previous = process.env.COTAL_AUTO_UPDATE;
   process.env.COTAL_AUTO_UPDATE = "1";
@@ -57,14 +58,17 @@ async function attempt(route: "self" | "reconcile", outcome: Throw | "none"): Pr
   const before = Date.now();
   try {
     const code = await executeUpdate(route === "self", rt);
-    return { code, err, before, record: readAttempt() };
+    const record = readAttempt();
+    return { code, err, before, after: Date.now(), record };
   } finally {
     if (previous === undefined) delete process.env.COTAL_AUTO_UPDATE;
     else process.env.COTAL_AUTO_UPDATE = previous;
   }
 }
 
-const sixtySeconds = (a: Attempt, before: number) => typeof a.next === "number" && a.next - before >= 55_000 && a.next - before <= 65_000;
+/** The retry time is set sixty seconds after a clock read made while the attempt ran, so it lies between sixty seconds after the clock read before the
+ *  attempt and sixty seconds after the clock read after it. A slow machine moves both ends and the check still holds. */
+const sixtySeconds = (a: Attempt, window: { before: number; after: number }) => typeof a.next === "number" && a.next >= window.before + 60_000 && a.next <= window.after + 60_000;
 const refusedWith = (a: Attempt, detail: string) => a.deferred === `${PREFIX}${detail}` && a.result === `${PREFIX}${detail}`
   && JSON.stringify(a.refusal) === JSON.stringify({ step: STEP, detail });
 
@@ -76,7 +80,7 @@ for (const [route, label] of routes) {
   check(`${label}: a plain error from the check exits 1`, plain.code === 1, plain.code);
   check(`${label}: a plain error is recorded as the refused step with its reason`, refusedWith(plain.record, "status did not answer"), plain.record);
   check(`${label}: a plain error does not say agents`, !JSON.stringify(plain.record).includes("agents"), plain.record);
-  check(`${label}: a plain error counts no failure and retries in about a minute`, plain.record.failures === 0 && sixtySeconds(plain.record, plain.before), plain.record);
+  check(`${label}: a plain error counts no failure and retries in about a minute`, plain.record.failures === 0 && sixtySeconds(plain.record, plain), plain.record);
   check(`${label}: the terminal line is unchanged`, plain.err.some(line => line.includes("✗ running manager continuity check: status did not answer")), plain.err);
 
   const other = await attempt(route, new CommandFailure("refused", "PERMISSION_DENIED", "signed in, but the exchange was refused", { remedy: "name one with --on <instanceId>" }));
@@ -90,7 +94,7 @@ for (const [route, label] of routes) {
   check(`${label}: the reason is cut to 500 characters`, longReason.record.refusal?.detail.length === 500, longReason.record.refusal?.detail.length);
 
   const legacy = await attempt(route, "legacy");
-  check(`${label}: a real legacy custody verdict still waits for agents`, legacy.code === 1 && legacy.record.deferred === AGENTS && legacy.record.result === AGENTS && sixtySeconds(legacy.record, legacy.before), legacy.record);
+  check(`${label}: a real legacy custody verdict still waits for agents`, legacy.code === 1 && legacy.record.deferred === AGENTS && legacy.record.result === AGENTS && sixtySeconds(legacy.record, legacy), legacy.record);
   check(`${label}: a later attempt that waits for agents carries no refusal from the earlier one`, legacy.record.refusal === undefined, legacy.record);
 
   const again = await attempt(route, new Error("status did not answer"));
@@ -105,6 +109,71 @@ for (const [route, label] of routes) {
   const result = await attempt("self", pending);
   check("a pending generation keeps its remedy as the deferral and exits 0", result.code === 0 && result.record.deferred === "Restart the background service when its agents are idle." && result.record.result === result.record.deferred, result);
   check("a pending generation records no refusal and no failure", result.record.refusal === undefined && result.record.failures === 0, result.record);
+}
+
+// On Linux and macOS the update is staged: its Manager check runs inside the pre-install step, so the earlier check is skipped and this one
+// records "staged pre-install check refused" with the refusal field, and never says agents. A real running-agents verdict there is its own
+// typed error and keeps today's record: the older writer's text and no refusal field.
+async function stagedAttempt(manager: () => Promise<"none" | "legacy">): Promise<{ code: number; err: string[]; events: string[]; before: number; after: number; record: Attempt }> {
+  rmSync(attemptPath(), { force: true });
+  const previous = process.env.COTAL_AUTO_UPDATE;
+  process.env.COTAL_AUTO_UPDATE = "1";
+  releaseSeenLongAgo();
+  const err: string[] = [], events: string[] = [];
+  // The route reserves npm's global root before it stages anything, so it gets a root inside the suite's own folder and a stub for the reservation.
+  const globalRoot = join(process.env.XDG_CONFIG_HOME ?? tmpdir(), "staged-cell", "node_modules");
+  mkdirSync(globalRoot, { recursive: true, mode: 0o700 });
+  const staged: UpdateRuntime = {
+    ...updateRuntime,
+    env: { COTAL_AUTO_UPDATE: "1" },
+    version: () => "0.13.1",
+    checkout: () => false,
+    isCurrent: () => false,
+    canDeferConnectorBootstrap: () => false,
+    preflightReplacement: async () => {},
+    prepareExecution: async () => { events.push("prepare-execution"); return { entry: join(globalRoot, "cotal-ai/dist/cotal.js"), journal: join(globalRoot, "execution.json"), async preflight() { events.push("preflight"); }, verify() {}, restore() {}, publish() {}, discard() { events.push("discard"); } }; },
+    installPrefix: () => undefined,
+    claimGlobalUpdate: () => () => {},
+    globalVersion: () => undefined,
+    reportRunningManager: manager,
+    reconcile: async () => {}, refreshConnectors: async () => {}, refreshClients: async () => [],
+    extensions: () => [],
+    claimUpdatePass: () => () => {},
+    npm: args => ({ status: 0, stdout: args[0] === "view" ? JSON.stringify("0.13.2") : globalRoot, stderr: "" }),
+    out: () => {},
+    err: text => { err.push(text); },
+  };
+  const before = Date.now();
+  try {
+    const code = await executeUpdate(true, staged);
+    const record = readAttempt();
+    return { code, err, events, before, after: Date.now(), record };
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_AUTO_UPDATE;
+    else process.env.COTAL_AUTO_UPDATE = previous;
+  }
+}
+const reachedItsCheck = (events: string[]) => ["prepare-execution", "preflight", "discard"].every((event, index) => events[index] === event) && events.length === 3;
+
+{
+  const { code, err, events, before, after, record } = await stagedAttempt(async () => { throw new Error("status did not answer at /home/alice/.config/cotal"); });
+  const text = "staged pre-install check refused: status did not answer at <config path>";
+  check("the staged route reaches its own check: it prepares, preflights, then discards the copy it did not publish", reachedItsCheck(events), events);
+  check("the staged route exits 1 at its own check", code === 1 && err.some(line => line.startsWith("staged pre-install check refused:")), [code, err]);
+  check("the staged route records its step and the reason in the same field", record.deferred === text && record.result === text
+    && JSON.stringify(record.refusal) === JSON.stringify({ step: "staged-pre-install-check", detail: "status did not answer at <config path>" }), record);
+  check("the staged route does not say agents", !JSON.stringify(record).includes("agents"), record);
+  check("the staged route counts no failure and retries in about a minute", record.failures === 0 && sixtySeconds(record, { before, after }), record);
+  check("the staged route keeps its terminal line", err.some(line => line.startsWith("staged pre-install check refused: status did not answer at /home/alice/.config/cotal; no installed packages were replaced")), err);
+}
+
+{
+  const { code, err, events, before, after, record } = await stagedAttempt(async () => "legacy");
+  const text = "staged pre-install check refused: running Manager requires a restart that cannot preserve its agents";
+  check("the staged route reaches its own check for a running-agents verdict", reachedItsCheck(events), events);
+  check("a running-agents verdict exits 1 with its terminal line", code === 1 && err.some(line => line.startsWith("staged pre-install check refused: running Manager requires a restart that cannot preserve its agents; no installed packages were replaced")), [code, err]);
+  check("a running-agents verdict keeps today's record: the older writer's text and no refusal field", record.deferred === text && record.result === text && record.refusal === undefined, record);
+  check("a running-agents verdict counts no failure and retries in about a minute", record.failures === 0 && sixtySeconds(record, { before, after }), record);
 }
 
 // A refusal describes one attempt. Whatever the next writer records, a success, a replacement, another step's deferral or a later release, it is gone.
