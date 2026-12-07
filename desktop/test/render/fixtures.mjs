@@ -1667,7 +1667,9 @@ export const scenarios = [
       assert.equal(await page.locator("#settings-update-summary").textContent(), summary);
       assert.equal(await page.locator("#restart-update").isVisible(), true);
       assert.equal(await page.locator("#restart-update").textContent(), button);
-      if (code === 25) assert.equal(await page.locator("#check-updates").isVisible(), false);
+      const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
+      assert.doesNotMatch(await row.innerText(), /Version .* is available|Download update/);
+      if (code === 25) assert.doesNotMatch(await row.innerText(), /Could not read the automatic update preference\./);
     } })),
   { name: "update-stopped-partway",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
