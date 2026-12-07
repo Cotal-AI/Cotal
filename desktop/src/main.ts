@@ -486,8 +486,13 @@ function renderSettings(): void {
   preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
+  // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens.
+  // Check now only reads the update feed again, which is not what is wrong, so it is hidden while Repair is shown. (A failed download hides it the same way.)
+  const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
+  el("update-repair").hidden = !repairInRow || checking;
+  el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  el("check-updates").hidden = downloadFailed && Boolean(canUpdate);
+  el("check-updates").hidden = (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
   const showInstaller = !moveRequired && (!selfUpdating || preparing) && Boolean(available);
@@ -2317,6 +2322,7 @@ el("applied-update-retry").addEventListener("click", () => {
 });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
+el("update-repair").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-repair").disabled) el("settings-repair").click(); });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
