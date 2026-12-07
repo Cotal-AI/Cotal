@@ -120,7 +120,6 @@ import { extensionNames, preflightRuntime } from "../ext-loader.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import {
-  assertRestoreLabelRecovery,
   isManagerCommittedRestore,
   markPreparedRestoreDegraded,
   heldRestoreAttempt,
@@ -130,7 +129,7 @@ import {
   restoreArtifactPath,
   restoreLaunch,
   preservedSourceState,
-  rehydratePreparedRestore,
+  resumeInterruptedRestore,
   journaledMaxFileStore,
   rearmUnboundRestore,
   replacePreparedDeadRestoreListener,
@@ -693,8 +692,8 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     let handedOff = false;
     try {
       const journal = readMaintenanceJournal(root);
+      // A recorded maintenance attempt is recovered on its own terms, with no startup notice.
       if (journal) await releaseStartupNotice();
-      assertRestoreLabelRecovery(root, journal);
       if (journal?.state === "restore-ready") {
         // Ordinary up NEVER rolls back an in-progress restore: a live attempt's target may still be
         // written by its isolated broker. Refuse with the exact recovery recourse instead.
@@ -719,7 +718,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           return;
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
-        recoveredRestore = rehydratePreparedRestore(root, journal);
+        recoveredRestore = await resumeInterruptedRestore(root, journal);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -729,6 +728,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const status = localProcessOwnerStatus(journal.listenerProof.processOwner);
         if (status === "unknown")
           throw new Error(`restore attempt ${journal.restore.attemptId} active listener ownership is ambiguous; refusing ordinary startup`);
+        // The restore committed and its broker runs, so there is nothing to hand off or adopt.
         if (status === "alive") throw restoredBrokerRuns(root, journal.restore.attemptId, journal.listenerProof.processOwner.pid);
       } else if (journal?.state === "ready") {
         const source = preservedSourceState(root, journal.source);

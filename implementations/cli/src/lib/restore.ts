@@ -40,6 +40,7 @@ import {
   rearmUnboundRestoreCommitIntent,
   localProcessOwnerStatus,
   parsePositiveIntegerFlag,
+  processesNaming,
   readMaintenanceJournal,
   restoreLeftOut,
   restoreOtherAccounts,
@@ -89,7 +90,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -139,9 +140,8 @@ export interface PreparedRestore {
 
 type RecoverableRestoreRecord = CommitIntentRecord | RestoreManagerCommittedRecord | RestoreActiveRecord | RestoreDegradedRecord;
 
-export function assertRestoreLabelRecovery(root: string, journal: ReturnType<typeof readMaintenanceJournal>): void {
-  if (!journal || !("restore" in journal) || !("launch" in journal) || journal.launch.displayLabelCut !== undefined) return;
-  if (journal.state !== "commit-intent" && journal.state !== "manager-committed") return;
+function assertRestoreLabelRecovery(root: string, journal: RecoverableRestoreRecord): void {
+  if (journal.launch.displayLabelCut !== undefined || (journal.state !== "commit-intent" && journal.state !== "manager-committed")) return;
   const attemptId = journal.restore.attemptId;
   throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
     `restore attempt ${attemptId} did not record a seal for ${displayLabelStream(journal.space)}; nothing was started`, {
@@ -182,7 +182,33 @@ function removeRecordedOwnedPaths(ownedPaths: readonly AttemptOwnedPath[] | unde
   }
 }
 
+/** Continue an interrupted restore: before any listener starts, the stopped target's label stream is
+ *  reopened cold and held to the seal the journal recorded, by the check the restore itself ran. A
+ *  listener that may still hold the store is left to the startup's own liveness refusal. */
+export async function resumeInterruptedRestore(root: string, journal: RecoverableRestoreRecord): Promise<PreparedRestore> {
+  const prepared = rehydratePreparedRestore(root, journal);
+  const { displayLabelCut, displayLabelState } = journal.launch;
+  if (displayLabelCut === undefined || journal.state === "active" || journal.state === "degraded") return prepared;
+  if (journal.listenerProof && localProcessOwnerStatus(journal.listenerProof.processOwner) !== "dead") return prepared;
+  if (!journal.listenerProof && journal.launch.listenerSpawn === "started") {
+    const naming = processesNaming(journal.restore.attemptId);
+    if (naming.kind !== "pids" || naming.pids.length) return prepared;
+  }
+  const label = displayLabelStream(journal.space);
+  if (displayLabelState === undefined)
+    throw new Error(`${label}: restore attempt ${journal.restore.attemptId} did not record the state of its sealed label stream, so its seal cannot be checked; nothing was started`);
+  const auth = journal.mode === "open" ? undefined : await getSpaceAuth(workspaceSecretStore(root), journal.space);
+  const broker = await startIsolatedBroker({ root, storeDir: journal.restore.target.path, space: journal.space, mode: journal.mode, auth, deadline: new Date(Date.now() + RESTORE_TIMEOUT_MS), label: "restore", attemptId: journal.restore.attemptId, initialScope: { profile: "restore", scope: { operation: "validate", stream: label } } });
+  try {
+    await assertPersistedDisplayLabelSeal(broker, journal.space, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
+  } catch (error) {
+    throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}; nothing was started`, { cause: error });
+  } finally { await broker.stop(); }
+  return prepared;
+}
+
 export function rehydratePreparedRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
+  assertRestoreLabelRecovery(root, journal);
   const resume = readMaintenanceResumeDocument(root, journal.resume);
   const restoreOnly = launchString(journal.launch, "restoreOnly");
   if (restoreOnly !== "full" && restoreOnly !== "registry") throw new Error(`unsupported restored selection ${restoreOnly}`);
@@ -1025,9 +1051,11 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     await broker.stop();
     broker = undefined;
     const label = displayLabelStream(journal.space);
+    const labelCut = artifactDisplayLabelCut(artifact.manifest, onlyRegistry);
+    const labelState = onlyRegistry ? undefined : artifact.manifest.streams.find((entry) => entry.stream === label)?.state;
     try {
       broker = await startTarget("validate", label);
-      await assertPersistedDisplayLabelSeal(broker, journal.space, artifact, onlyRegistry);
+      await assertPersistedDisplayLabelSeal(broker, journal.space, labelCut, labelState);
     } catch (error) {
       throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}`, { cause: error });
     }
@@ -1071,7 +1099,8 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       restoreSource: resolve(flags.restore),
       restoreOnly: flags["restore-only"] ?? artifact.manifest.selection,
       restoredStreams: [...wanted],
-      displayLabelCut: artifactDisplayLabelCut(artifact.manifest, onlyRegistry),
+      displayLabelCut: labelCut,
+      displayLabelState: (restoredLabelState(labelState) ?? null) as JsonValue,
       ...(sourceExists ? { previousLabelsEmpty: previous?.labelsEmpty === true } : {}),
       ...(previousStore && previous?.labelsEmpty === undefined ? { previousLabelsUnreadable: true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),

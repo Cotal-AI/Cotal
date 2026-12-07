@@ -38,7 +38,7 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "@cotal-ai/core";
-import { chmodSync, constants, fsyncSync, mkdirSync, openSync, readSync, closeSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
+import { constants, fsyncSync, openSync, readFileSync, readSync, closeSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
@@ -214,6 +214,15 @@ async function validateRestoredStream(
   }
 }
 
+async function smokeLabelSealNote(broker: IsolatedBroker, space: string): Promise<string> {
+  const name = displayLabelStream(space);
+  const nc = await connectIsolatedBroker(broker, await broker.addLogin({ profile: "restore", scope: { operation: "validate", stream: name } }));
+  try {
+    const { config } = await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
+    return config.sealed === true ? " (label stream sealed)" : " (label stream not sealed)";
+  } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
 /** Give a restored CHAT, INBOX, DLV or DM stream the age the backup recorded, after the target's last
  *  check, and read it back; a failure fails the restore. No full-state comparison runs after it,
  *  since the broker may expire entries as soon as it lands. A process that dies before this write
@@ -222,7 +231,8 @@ async function validateRestoredStream(
 export async function applyRecordedAge(broker: IsolatedBroker, space: string, record: BackupManifest["streams"][number]): Promise<void> {
   const recorded = recordedHistoryLimit(space, record);
   if (!recorded || recorded.limit.maxAgeMs === 0) return;
-  if (smokeFailRestoreStream("age", record.stream)) throw new Error(`smoke-injected failure applying the recorded age of ${record.stream}`);
+  if (smokeFailRestoreStream("age", record.stream))
+    throw new Error(`smoke-injected failure applying the recorded age of ${record.stream}${await smokeLabelSealNote(broker, space)}`);
   const login = await broker.addLogin({ profile: "infrastructure", streams: [record.stream], updateStreams: [record.stream] });
   const nc = await connectIsolatedBroker(broker, login);
   try {
@@ -349,16 +359,27 @@ export async function assertPreactivationInventory(broker: Pick<IsolatedBroker, 
   await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
 }
 
-function displayLabelSeal(space: string, cut: string | null, record: BackupManifest["streams"][number] | undefined) {
-  const description = !record ? DISPLAY_LABEL_RESTORE_EMPTY : cut === null ? DISPLAY_LABEL_RESTORE_UNKNOWN_CUT : `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`;
-  const expected = record?.state ?? { messages: 0, bytes: 0, first_seq: 0, last_seq: 0, consumer_count: 0 };
+type LabelState = BackupManifest["streams"][number]["state"];
+
+function displayLabelSeal(space: string, cut: string | null, restored: LabelState | undefined) {
+  const description = !restored ? DISPLAY_LABEL_RESTORE_EMPTY : cut === null ? DISPLAY_LABEL_RESTORE_UNKNOWN_CUT : `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`;
+  const expected = restored ?? { messages: 0, bytes: 0, first_seq: 0, last_seq: 0, consumer_count: 0 };
   return { config: { ...displayLabelStreamConfig(space), sealed: true, description }, expected };
 }
 
-export async function assertPersistedDisplayLabelSeal(broker: IsolatedBroker, space: string, staged: StagedArtifact, onlyRegistry: boolean): Promise<void> {
+/** The state of the label stream a restore sealed, as the journal records it for a resume: the
+ *  fields the restore compares, or undefined when the stream was created empty. */
+export function restoredLabelState(state: LabelState | undefined): Readonly<Record<string, unknown>> | undefined {
+  if (!state) return undefined;
+  const { messages, bytes, first_seq, last_seq, consumer_count, deleted, num_deleted } = state;
+  return { messages, bytes, first_seq, last_seq, consumer_count, ...(deleted ? { deleted } : {}), ...(num_deleted !== undefined ? { num_deleted } : {}) };
+}
+
+/** Reopen check shared by a new restore and the resume of an interrupted one: the stopped target's
+ *  label stream must come back sealed, with its description, config and state. */
+export async function assertPersistedDisplayLabelSeal(broker: IsolatedBroker, space: string, cut: string | null, restored: LabelState | undefined): Promise<void> {
   const name = displayLabelStream(space);
-  const record = onlyRegistry ? undefined : staged.manifest.streams.find((entry) => entry.stream === name);
-  const { config: wanted, expected } = displayLabelSeal(space, artifactDisplayLabelCut(staged.manifest, onlyRegistry), record);
+  const { config: wanted, expected } = displayLabelSeal(space, cut, restored);
   const nc = await connectIsolatedBroker(broker, broker.initialLogin);
   try {
     const manager = await jetstreamManager(nc, { checkAPI: false });
@@ -380,23 +401,15 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
     const config = displayLabelStreamConfig(space);
     if (!record) await manager.streams.add(config);
     const before = (await manager.streams.info(name)).state;
-    const { config: sealedConfig, expected } = displayLabelSeal(space, cut, record);
+    const { config: sealedConfig, expected } = displayLabelSeal(space, cut, record?.state);
     assertRestoredState(name, { ...expected }, { ...before });
-    // The broker supports one-way sealing; the client's update type omits the field.
+    // The broker supports one-way sealing; the client's update type omits the field. The smoke hook
+    // puts the unsealed metadata files back after the update succeeded, which only a cold reopen sees.
     const blocked = targetPath && smokeFailRestoreStream("seal-metadata", name)
-      ? join(targetPath, "jetstream", "$G", "streams", name, "meta.inf") : undefined;
-    // Both direct and atomic metadata writers must leave the original bytes intact.
-    if (blocked) {
-      mkdirSync(`${blocked}.tmp`);
-      chmodSync(blocked, 0o400);
-    }
-    try { await manager.streams.update(name, sealedConfig); }
-    finally {
-      if (blocked) {
-        chmodSync(blocked, 0o600);
-        rmdirSync(`${blocked}.tmp`);
-      }
-    }
+      ? ["meta.inf", "meta.sum"].map((file) => join(targetPath, "jetstream", "$G", "streams", name, file)) : [];
+    const original = blocked.map((file) => [file, readFileSync(file)] as const);
+    await manager.streams.update(name, sealedConfig);
+    for (const [file, bytes] of original) writeFileSync(file, bytes);
     const { config: sealed, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...sealed }, { allowRestoredDisplayLabels: true });
     if (sealed.sealed !== true || sealed.description !== sealedConfig.description || state.consumer_count !== 0)

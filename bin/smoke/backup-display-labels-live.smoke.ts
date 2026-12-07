@@ -530,6 +530,7 @@ async function missingSourceJson(path: string): Promise<void> {
 const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--old-intent-only"], 1],
   [["--old-active-only"], 1],
+  [["--resume-seal-only"], 1],
   [["--unreadable-label-only"], 1],
   [["--unreadable-label-only", "--capture"], 2],
   [["--older-label-cut-only"], 1],
@@ -567,6 +568,9 @@ try {
     await seed("full");
     stop();
     await sealMetadataFailure(backup("full"));
+    assert.equal(cells, 1);
+  } else if (process.argv.includes("--resume-seal-only")) {
+    await resumeSealCheck(legacySource());
     assert.equal(cells, 1);
   } else if (process.argv.includes("--old-active-only")) {
     await recoverOldActiveRestore(legacySource());
@@ -1038,6 +1042,39 @@ async function recoverOldActiveRestore(absent: string): Promise<void> {
   pass("bare up starts a stopped active restore that an earlier release journaled, as it does on main");
 }
 
+async function resumeSealCheck(absent: string): Promise<void> {
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const preload = join(root, "stop-at-commit.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') process.kill(process.pid, 'SIGTERM');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const interrupted = invoke(["up", "--restore", legacyArtifact(absent, 3), "--detach"], undefined, root, sandbox, preload);
+  assert.equal(interrupted.status, 143, interrupted.stdout + interrupted.stderr);
+  const intent = readMaintenanceJournal(root);
+  assert.ok(intent?.state === "commit-intent" && intent.launch.displayLabelCut === null);
+  const labelDir = join(intent.restore.target.path, "jetstream", "$G", "streams", name);
+  const saved = join(root, "label-stream.saved");
+  cpSync(labelDir, saved, { recursive: true });
+  rmSync(labelDir, { recursive: true });
+  const refused = run("up");
+  assert.notEqual(refused.status, 0, refused.stdout + refused.stderr);
+  assert.match(refused.stdout + refused.stderr, new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
+  assert.equal(await isReachable(server), false);
+  assert.deepEqual(readMaintenanceJournal(root), intent);
+  assert.equal(intent.launch.displayLabelState, null, "the journal records the sealed label stream's state");
+  cpSync(saved, labelDir, { recursive: true });
+  must("up");
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  await assertSealed([], null, "empty");
+  pass("resuming an interrupted restore re-checks the sealed label stream cold, refuses a vanished one and starts nothing");
+}
+
 async function unreadableLabelStore(absent: string, captureOnly: boolean): Promise<void> {
   must("up", "--detach");
   await seed("full");
@@ -1088,7 +1125,7 @@ async function sealMetadataFailure(full: string): Promise<void> {
     assert.fail(`${name}: restore activated with the saved rows but without the seal after a metadata write failure`);
   }
   const report = result.stdout + result.stderr;
-  assert.match(report, new RegExp(`${name}: could not establish read-only restore storage:.*(?:cold reopen|meta\\.inf|is a directory|permission denied)`));
+  assert.match(report, new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
   assert.equal(await isReachable(server), false);
   assert.equal(existsSync(target), false);
   const after = readMaintenanceJournal(root);
@@ -1114,7 +1151,7 @@ async function postSealFailure(): Promise<void> {
   assert.equal(manifestAt(full).streams.find((entry) => entry.stream === stream)?.config.max_age, 3_600_000_000_000);
   const result = invoke(["backup", "restore", full, "--store-dir", target, "--json"], `age:${stream}`);
   assert.notEqual(result.status, 0);
-  assert.match(result.stdout + result.stderr, new RegExp(`smoke-injected failure applying the recorded age of ${stream}`));
+  assert.match(result.stdout + result.stderr, new RegExp(`smoke-injected failure applying the recorded age of ${stream} \\(label stream sealed\\)`));
   const after = readMaintenanceJournal(root);
   assert.ok(after?.state === "ready");
   assert.deepEqual(after.source, ready.source);
