@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CREDENTIAL_LIFETIMES, createSpaceAuth, displayLabelBucket, displayLabelStream, displayLabelStreamConfig, isReachable,
-  mintCreds, mintLifecycleUid, newIdentity, openServerConfig, permissionsFor, serverConfig, standaloneConnectOpts, type Profile,
+  mintCreds, mintLifecycleUid, newIdentity, openServerConfig, permissionsFor, serverConfig, standaloneConnectOpts, type MintOpts, type Profile,
 } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, emitSentinel, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
@@ -155,7 +155,9 @@ try {
   const infraRefused = await refusedBy(infra, [...SUBJECTS.create, ...SUBJECTS.update]);
   const jsm = await jetstreamManager(infra);
   await jsm.streams.add(displayLabelStreamConfig(space));
-  await jsm.streams.update(L, { ...displayLabelStreamConfig(space), sealed: true });
+  // The broker supports one-way sealing; the client's update type omits the field, as in the shipped restore.
+  const sealedConfig = { ...displayLabelStreamConfig(space), sealed: true };
+  await jsm.streams.update(L, sealedConfig);
   const sealed = (await jsm.streams.info(L)).config.sealed === true;
   await infra.close();
 
@@ -222,7 +224,8 @@ try {
 
   // The same check through the shipped mint, for two logins with a live ledger-free mint.
   let viaMint = 0, viaMintLeaks = 0;
-  for (const [profile, opts] of [["provisioner", {}], ["teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: [L] }]] as const) {
+  const viaMintLogins: readonly (readonly [Profile, MintOpts])[] = [["provisioner", {}], ["teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: [L] }]];
+  for (const [profile, opts] of viaMintLogins) {
     const creds = await mintCreds(auth, newIdentity(), profile, opts);
     const nc = await connect({ servers, ...standaloneConnectOpts({ creds, tls: false }) });
     try {
