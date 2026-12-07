@@ -1,6 +1,6 @@
 # Cotal Cloud in the desktop app
 
-**Status:** Proposed, third draft after three reviews. Nothing here is built. The Cloud side of the sign-in handoff is merged on Cloud and not yet live. The window trial has not chosen a shape.
+**Status:** Proposed, third draft after four reviews. Nothing here is built. The Cloud side of the sign-in handoff is merged on Cloud and not yet live. The window trial has not chosen a shape.
 
 The desktop app shows the live Cotal Cloud site inside its main window. It keeps Tauri 2 and the system web view. The installer contains no copy of the site, so a Cloud deployment needs no app release. When the view holds a saved copy, how soon a new deployment shows is the site's own update behaviour. Cloud in the app needs macOS 14 or later, Windows or Linux. Web push, passkeys, downloads inside the view and a bundled browser engine are outside this release.
 
@@ -15,7 +15,8 @@ The desktop app shows the live Cotal Cloud site inside its main window. It keeps
 
 Decided in the third draft:
 
-- The address rule has two gates: before a load starts, and when a page load commits. The frame exception for the Cloudflare check stays, with its limits stated per system.
+- The address rule has two gates: before a load starts, and when a page load commits. It has no exception. The Cloudflare check is framed only by Cloud's sign-in page, which the app never shows.
+- On Windows and Linux the app adds listeners of its own beside Wry's: frame loads and external schemes on Windows, failed loads on both. It replaces nothing Wry set, and it adds nothing on macOS.
 - The system browser opens only for pages on Cloud. A link from Cloud to another site does nothing in the first version.
 - The background service gives each sign-in a lasting identifier. A Cloud store belongs to one identifier, and the app deletes every other Cloud store.
 - The view signs in with one handoff at the start of every app run. Native code counts handoffs per sign-in, not per page load.
@@ -29,13 +30,14 @@ Decided in the third draft:
 
 [`desktop/src/main.ts`](../../desktop/src/main.ts) calls the native `daemon_request` command. Progress arrives on a Tauri channel; the final result is the command's own return value. [`desktop/src-tauri/src/app.rs`](../../desktop/src-tauri/src/app.rs) validates the request, starts the packaged `daemon desktop` client and writes a JSON line to its input. The client in [`bin/daemon/desktop.ts`](../../bin/daemon/desktop.ts) routes operations to the background service over a peer-checked Unix socket on macOS and Linux and a named pipe on Windows ([`bin/daemon/client.ts`](../../bin/daemon/client.ts)). The signed-in service session stays with the background service, as [`desktop/README.md`](../../desktop/README.md) describes.
 
-Five facts about the pinned versions shape everything below. They were read in the Tauri 2.12.5, Wry 0.57.1, opener 2.7.2 and shell 2.6.0 sources.
+Six facts about the pinned versions shape everything below. They were read in the Tauri 2.12.5, Wry 0.57.1, opener 2.7.2 and shell 2.6.0 sources.
 
 1. Tauri puts `window.isTauri` and `__TAURI_INTERNALS__.invoke` into every main-frame document of a web view it manages, whatever the capability file grants. The capability file grants to the window, which covers every view in it.
 2. The shell and opener plugins each add a click handler to every managed view. It swallows a click on a `target="_blank"` link and then calls a command a remote page may not call, so the click does nothing. Opener has a switch for this (`open_js_links_on_click(false)`); shell 2.6.0 has none.
 3. Wry's navigation callback receives the address and nothing else, on all three systems. It gets no gesture, method, response or status code. Wry owns the WebKit delegates. On macOS and Linux the callback fires for the page and for every frame, and cannot tell them apart. On Windows Wry registers the page's event only, so a frame load never reaches the callback.
 4. Wry's page-load callback fires twice per page load, for the page only, with the address: once when the engine commits the load (WebKit's commit, WebView2's content-loading event) and once when it finishes. It carries no status.
 5. Wry's new-window callback fires for any window the page asks for, a clicked link and a script's `window.open` alike, and carries no gesture and no requesting frame. Its download handler allows every download unless the app sets one. On Windows the engine's own context menus and browser shortcut keys are on unless the app turns them off.
+6. Wry hands out the native view on each system. On Windows and Linux the engine's events and signals are additive, so the app can listen beside Wry without replacing anything Wry set. Wry 0.57.1 listens to none of these: WebView2's frame-navigation-starting event, its external-scheme event and the success flag of its navigation-completed event; WebKitGTK's load-failed signal. On macOS a web view has one navigation delegate, and Wry owns it.
 
 ## Who is trusted
 
@@ -47,18 +49,19 @@ One origin loads as the page of the Cloud view: `https://cotal.cloud`. Parse the
 
 The rule is by address only, because that is all the pinned callbacks deliver. It has two gates.
 
-**Before a load starts** (the navigation callback):
+**Before a load starts**:
 
 - A load to `https://cotal.cloud` continues.
-- A load to `https://challenges.cloudflare.com` continues. That is the one outside origin the dashboard frames today (the Cloudflare check). The exception is meant for frames, but the callback cannot say so (fact 3): on macOS and Linux it also lets a page-level move to that origin start. The second gate stops that one.
-- Every other load is cancelled. The app shows one line in its own strip, with no button: "Cotal didn't open that page because it is outside Cotal Cloud."
-- On Windows this gate sees the page only. What a frame may load there is bounded by Cloud's own content policy, not by the app. The design claims no frame rule on Windows.
+- Every other load is cancelled, for the page and for a frame alike. The app shows one line in its own strip, with no button: "Cotal didn't open that page because it is outside Cotal Cloud."
+- There is no exception. The second draft let frames load `https://challenges.cloudflare.com`. The dashboard frames that origin only on its sign-in page, and the app never shows that page (see the table below), so nothing in the app needs it. Cloud keeps the pages the app loads, and the code request, free of any interactive check at its edge.
+- On macOS and Linux, Wry's navigation callback carries this gate for the page and for frames (fact 3), and a link to another scheme such as `mailto:` or `cotal:` is cancelled by the same rule.
+- On Windows, Wry's callback sees the page only. The app adds two listeners of its own to the Cloud view (fact 6): one for frame loads, with the same rule, and one for the engine's external-scheme event, which cancels every launch. Without the second, a `mailto:` or `cotal:` link could leave the view through the engine's own prompt, and `cotal:` would reach the app's deep-link handler.
 
 **When a page load commits, and again when it finishes** (the page-load callback, fact 4): the app reads the page's address. If it is not on `https://cotal.cloud`, the app stops the load, hides the view and shows the "outside Cotal Cloud" line. This is the check that the page itself is on Cloud, and it is how the app sees the signal addresses below. A change inside one document (a fragment or history-state change) raises no page load. It cannot change the origin, so the origin rule loses nothing; it does mean the app cannot see a path the dashboard reaches that way (see the paragraph below the table).
 
 Other rules:
 
-- A new-window request opens the system browser only when its address passes the origin rule, so only for a page on `https://cotal.cloud`. The app shows "Opening your browser…" in its own line above the pages. The request to the browser is a fresh GET with none of the view's cookies, headers or referrer. At most one such request is honoured per second; the rest are dropped. Any other new-window request opens nothing and shows the "outside Cotal Cloud" line. The app never creates a second window. The callback cannot tell a click from a script (fact 5), which is why other sites are not opened at all: a script in the page or in a tenant-built frame could otherwise send the person's browser anywhere. Known limit of the first version: a link from Cloud to another site does nothing in the app.
+- A new-window request opens the system browser only when its address passes the origin rule, so only for a page on `https://cotal.cloud`. The app shows "Opening your browser…" in its own line above the pages. The request to the browser is a fresh GET with none of the view's cookies, headers or referrer. At most one such request is honoured per second; the rest are dropped. Any other new-window request opens nothing and shows the "outside Cotal Cloud" line. The app never creates a second window. The callback cannot tell a click from a script (fact 5), which is why other sites are not opened at all: a script in the page or in a tenant-built frame could otherwise send the person's browser anywhere. For the same reason Cloud keeps tenant-built frames in a sandbox that allows no new windows, and the hosted check shows that a `window.open` from such a frame reaches no callback. Known limit of the first version: a link from Cloud to another site does nothing in the app.
 - The app sets a download handler that refuses every download, including attachments, generated blobs and downloads from frames, and shows one line: "Downloads aren't available in the app." Cloud offers a browser link where a download matters.
 - On Windows the app turns off the engine's own context menus and browser shortcut keys for the Cloud view. By Microsoft's description of that switch, editing keys such as copy and paste stay; the trial checks it.
 
@@ -73,6 +76,8 @@ The app catches three exact paths on `https://cotal.cloud` and never leaves any 
 | `/signin` | Cloud's own sign-in page. The dashboard goes to `ended` only while its marker from the last exchange is still in the store's page storage, and the engine may have evicted that marker. | The same as `ended`. The person never types a password or picks a provider in the app. |
 
 The app sees an address only when a page load commits or finishes. The dashboard also reaches its sign-in page by changing the address inside one document, which the app cannot see. That route matters only in a store that has lost the marker while the app is running, because the handoff at the start of every run writes the marker again. The hosted check includes it: with the marker removed by the test, an ended session must still not leave the sign-in page on screen. If it does, Cloud and the app agree on a signal the engine cannot evict by itself before the view ships.
+
+**Open: what the callbacks deliver.** Facts 3 to 6 were read in the source, not measured. The trial records, per system, what the navigation, page-load, new-window and download callbacks and the app's own listeners receive, including for a frame load, for a link to another scheme, for a failed load and for each route listed above, and whether hiding at commit happens before that page's scripts have any effect the person can see. If a route cannot be held by address, the view is unavailable on that system.
 
 ## Where Cloud data lives
 
@@ -132,6 +137,8 @@ After a handoff that began at `ended` with a valid `next`, the app waits for `/`
 
 **Reachable or not** is decided by native code at the start, since the engine reports no status. The code request says "no network", "answered" or "wait". On "no network" the app loads `/` anyway: if a page load finishes within 10 seconds, the engine had a saved copy and the app shows it with the offline line; if none does, there is nothing to show. After a handoff, the committed and finished addresses say where it ended. While a page is showing, the app does not watch the network; Cloud's own pages say when they lose it.
 
+A finished load is not proof of a good page: Wry reports "finished" without a status (fact 4). The app learns of a failed load in a different way on each system. On Windows its own listener reads the success flag of the engine's navigation-completed event. On Linux its own listener takes the engine's load-failed signal. On macOS Wry forwards the engine's commit and finish and no failure, so a failed load raises no finished event and the 30 seconds or the 10 seconds above catch it. An error page that Cloud itself serves is a Cloud page and stays.
+
 **Not measured.** Whether WKWebView and WebView2 send `Sec-Fetch-Site: none` on a native load and deliver a header given to Wry's `load_url_with_headers`. Both are measured on WebKitGTK 2.52.6 only. A sign-in recorded under the old address has not been run end to end.
 
 ## What an app session may do
@@ -161,7 +168,7 @@ A fourth item, **Cotal Cloud**, goes at the top of the app's icon strip. Home, A
 
 Every click reacts in the same frame: the item is selected, or the button shows progress.
 
-The table says what the Cloud section shows while it is selected. Exactly one row applies. Rows 1 to 5 are checked in that order before any view exists; the first that holds wins and no view is made. Rows 6 to 14 describe a view and exclude each other by what the app has observed, not by their position. "Painted" means a page load on `https://cotal.cloud` has finished in this view since it was made.
+The table says what the Cloud section shows while it is selected. Exactly one row applies. Rows 1 to 5 are checked in that order before any view exists; the first that holds wins and no view is made. Rows 6 to 14 describe a view and exclude each other by what the app has observed, not by their position. "Painted" means a page load on `https://cotal.cloud` has finished in this view since it was made and no failure was reported for it.
 
 | Row | What the app knows | Text and behaviour |
 | --- | --- | --- |
@@ -172,7 +179,7 @@ The table says what the Cloud section shows while it is selected. Exactly one ro
 | 5 | The view cannot start | Cotal Cloud can't be shown inside the app on this computer. {reason} **Try again** only when a retry can help. No browser button. Home keeps **Open dashboard**. |
 | 6 | Nothing is painted yet in this view and the code request, the handoff or the first load is running. This is the row at the start of a run and after **Try again** | Opening Cotal Cloud… |
 | 7 | A handoff is running after a page was painted: Cloud left for `ended`, or the person chose **Show live pages** | Signing you in to Cotal Cloud… |
-| 8 | Painted after a handoff that reached `/` | The pages. No app sentence and no button. |
+| 8 | Painted after a handoff that reached `/` | The pages. No sentence from this table and no button. |
 | 9 | Painted from the saved copy, after the code request said "no network" | The pages. One quiet line above them: You're offline. This shows what was loaded last. |
 | 10 | Nothing painted 10 seconds after the code request said "no network" | Can't reach Cotal Cloud. Check your internet connection. This doesn't affect agents on this computer. **Try again** |
 | 11 | Nothing painted, and Cloud gave no usable answer: the code request failed on Cloud's side, or the 30 seconds ran out | Cotal Cloud isn't answering right now. This doesn't affect agents on this computer. **Try again** |
@@ -189,6 +196,8 @@ The table says what the Cloud section shows while it is selected. Exactly one ro
 - The app's sign-out confirmation gains one sentence: "This also signs you out of Cotal Cloud in this app."
 - No row offers a command, an address or a copy-paste step. The code and manual link in today's browser sign-in are on main and are not changed here.
 - A visible view in row 10 or 11 retries by itself every 30 seconds, as "How often" says, and goes live without a click when Cloud answers. In row 9 the same check runs, but the app does not replace pages the person may be reading: the line becomes "Cotal Cloud is reachable again." with **Show live pages**, and the handoff runs on that click. If the person has switched to a local screen, the selection stays where they put it.
+- The existing ready-to-update prompt is not a row of this table. It appears in the app's own strip over whichever row applies.
+- The engine's own error page is never left on screen. A failed load hides the view and shows row 10 or 11.
 - Stale pages are never shown after a sign-out or a host change.
 
 ## The local screens take priority
@@ -240,7 +249,7 @@ For the third shape, Wry 0.57.1 has `build_as_child`, and Tauri's window gives t
 
 One Windows finding from the source decides how the view may be discarded. Wry attaches a hook to the parent window for resize and focus when it builds an ordinary view, which is how Tauri builds the local one. It attaches none for a child view, yet dropping any view, a child included, removes that hook from the parent (`webview2/mod.rs`, the `Drop` implementation and `dettach_parent_subclass`). So discarding the Cloud view at sign-out may leave the local screen without resize and focus handling until the app restarts. The trial measures exactly that. If it is so, the candidate answer on Windows is to park a discarded view, hidden and on a blank page, until the app exits, and to delete its store at the next launch under the orphan rule; a new sign-in in the same run gets a new view with a new store. The trial checks that answer as well. If neither works, the view is unavailable on Windows.
 
-**Open: the trial.** Per system, for the third shape: no `__TAURI_INTERNALS__` and no `isTauri` in the Cloud page; a `_blank` click reaches the new-window callback; the updater defers while the window is open; the header arrives and `Sec-Fetch-Site` is absent or `none`, recorded which; layout beside the local view, including Wayland; keyboard focus moves between the two views and back; a screen reader reads both; a change of display scale; closing to the tray and reopening; the first-close explanation still shows; cold, warm and offline first paint. On Windows also: after the Cloud view is discarded and made again three times, the local screen still resizes with the window and takes keyboard focus, and copy and paste work with the engine's menus and shortcut keys off. If the shape fails on a system, the view is unavailable there and the row "The view cannot start" applies. There is no second shape to fall back to and no runtime switch.
+**Open: the trial.** Per system, for the third shape: no `__TAURI_INTERNALS__` and no `isTauri` in the Cloud page; a `_blank` click reaches the new-window callback; the updater defers while the window is open; the header arrives and `Sec-Fetch-Site` is absent or `none`, recorded which; layout beside the local view, including Wayland; keyboard focus moves between the two views and back; a screen reader reads both; a change of display scale; closing to the tray and reopening; the first-close explanation still shows; cold, warm and offline first paint; a failed load on Linux reaches the app's listener and on macOS raises no finished event. On Windows also: a frame load and a `mailto:` and `cotal:` link reach the app's two listeners and are cancelled, with no prompt from the engine; a failed load is reported with its success flag; after the Cloud view is discarded and made again three times, the local screen still resizes with the window and takes keyboard focus, and copy and paste work with the engine's menus and shortcut keys off. If the shape fails on a system, the view is unavailable there and the row "The view cannot start" applies. There is no second shape to fall back to and no runtime switch.
 
 ## The two icon strips
 
@@ -252,11 +261,11 @@ The app's own strip stays, with one-click access to the local screens. Cloud's s
 
 **Render cells** in [`desktop/test/render/fixtures.mjs`](../../desktop/test/render/fixtures.mjs), one per row of the state table and one per pair where the order matters: text, buttons present and absent, same-frame feedback, selected item and keyboard focus. Also the sign-out confirmation, the two one-line notices, and each local takeover.
 
-**Hosted check** on macOS, Windows and Linux with the system engine, against a controlled page that reports to the test server. The shipped app accepts one origin and takes it from nowhere at run time, so this check uses a test build: the origin is replaced at compile time behind a test-only feature, the way the updater proof builds are made today, and a guard fails the release build if that feature is on. The check covers both tests under "Cloud has no app API", both gates on every route listed, the new-window, download and Windows menu rules, the header on the handoff load, the three caught paths, the handoff counter, a stale handoff after sign-out, store separation from the local pages and the browser, the orphan rule after a sign-out interrupted at each step and after signing in again, and, on macOS and Windows, update replacement with a stalled or crashed Cloud view and with an open file chooser. Linux has no in-app replacement, so that part does not run there.
+**Hosted check** on macOS, Windows and Linux with the system engine, against a controlled page that reports to the test server. The shipped app accepts one origin and takes it from nowhere at run time, so this check uses a test build: the origin, scheme included, is replaced at compile time by the test server's loopback address behind a test-only feature, the way the updater proof builds are made today, and a guard fails the release build if that feature is on. No runner needs the real name or a certificate for it. The check covers both tests under "Cloud has no app API", both gates on every route listed, the new-window, download and Windows menu rules, the header on the handoff load (after the trial has first measured it on each engine), the three caught paths, the handoff counter, a stale handoff after sign-out, store separation from the local pages and the browser, the orphan rule after a sign-out interrupted at each step and after signing in again, and, on macOS and Windows, update replacement with a stalled or crashed Cloud view, with an open file chooser and with a code request in flight. Linux has no in-app replacement, so that part does not run there.
 
 For each Cloud operation the check compares, before and after: the process identity of the service, a Manager and an agent, and the service's own record of that Manager's connection (same instance, no restart, no reconnect). Process identity alone would miss a disconnect that leaves the process running.
 
-**On a test machine, not on hosted runners.** The handoff against the real site behind its Cloudflare check, with a disposable sign-in. A sign-in recorded under the old address. The saved copy after seven idle days on macOS.
+**On a test machine, not on hosted runners.** The handoff against the real site with a disposable sign-in, which also shows that no check at Cloud's edge stands in front of the pages the app loads or the code request. A sign-in recorded under the old address. The saved copy after seven idle days on macOS.
 
 **Not proven by any of these.** macOS 13 itself: no hosted runner has it, so only the version gate is tested. A real person's account with real spaces.
 
