@@ -264,6 +264,8 @@ the accepted generation through that connection. The class queue may deliver a c
 responder. The request names the instance and epoch that answered describe, and a different
 incarnation refuses before running the command.
 
+The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission; in this release only a person’s own signed-in session can use them.
+
 Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
 50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
 order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
@@ -302,7 +304,7 @@ on its own; `reopen` acquires again and re-checks every pin.
 ### Channel display labels
 
 Only a person’s own signed-in web or terminal session can use these commands in this release.
-Started agents and connected chats follow in a later release.
+Started agents and connected chats cannot use these commands in this release.
 
 Use the signed-in person's own user-auth exchange bearer, the space's sentinel credential, and
 the registered broker and TLS settings. With that connection, use `resolveDisplayLabelCall` from
