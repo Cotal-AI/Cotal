@@ -1889,7 +1889,7 @@ export const scenarios = [
   ...[["top-level", { code: "MANAGER_START_NOT_ADMITTED" }], ["native", { code: "LIFECYCLE_BLOCKED", native: "MANAGER_START_NOT_ADMITTED" }]].map(([form, refusal]) => ({ name: `manager-start-not-admitted-${form}`, state: {
     installed: true, signedIn: true, connected: true,
     account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "refused", lastRefusal: "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status." }] },
-    managerStartRefusal: { ...refusal, message: "Cotal was still starting up, so the Manager was not started. Try again in a minute." },
+    managerStartRefusal: { ...refusal, message: "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting." },
   }, act: async page => {
     await page.locator('[data-space="acme-team"] button', { hasText: "Check again" }).click();
     await page.waitForFunction(() => (window.__renderState.managerStarts ?? []).length === 1);
