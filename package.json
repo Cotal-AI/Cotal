@@ -1193,6 +1193,7 @@
     "smoke:daemon-service-manage": "pnpm --dir bin build && tsx bin/smoke/daemon-service-manage.smoke.ts",
     "smoke:daemon-name": "tsx bin/smoke/daemon-name.smoke.ts",
     "smoke:daemon-setup-wait": "tsx bin/smoke/daemon-setup-wait.smoke.ts",
+    "smoke:daemon-manager-start-admission": "tsx bin/smoke/daemon-manager-start-admission.smoke.ts",
     "smoke:daemon-other-providers": "tsx bin/smoke/daemon-other-providers.smoke.ts",
     "smoke:daemon-one-owner": "tsx bin/smoke/daemon-one-owner.smoke.ts",
     "smoke:daemon-fold-authority-route": "tsx bin/smoke/daemon-fold-authority-route.smoke.ts",
