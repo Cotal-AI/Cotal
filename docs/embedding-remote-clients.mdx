@@ -277,7 +277,8 @@ refusal of channel read before execution returns `error-reply` with `reply.error
 after an edit commits, the same error code can carry `executed`. Use `reply.error.outcome` to decide
 whether to make another edit. For `unknown`, check the state before deciding. The top-level
 `refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
-throws `unsupported-version` before any command is sent.
+throws `unsupported-version` before any command is sent. An older Auth service without display
+labels throws `unimplemented`; update the Auth service.
 
 ### Selected Manager caller
 

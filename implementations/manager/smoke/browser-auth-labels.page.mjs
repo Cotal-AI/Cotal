@@ -57,7 +57,7 @@ async function calls(caller, channel) {
 }
 
 async function fixtureReplies(cfg) {
-  const { wsServers, ...options } = cfg.replies;
+  const { wsServers, instanceId, ...options } = cfg.replies;
   const nc = await wsconnect({ servers: wsServers, maxReconnectAttempts: 0 });
   try {
     const caller = await openBrowserEndpointCaller({ ...options, nc, endpoint: "auth", route: "class", contracts });
@@ -66,7 +66,12 @@ async function fixtureReplies(cfg) {
       ...["unrequested-case", "repeated-case", "reordered-case", "omitted-case"].map(name => ["label-list-many", { channels: [name, cfg.channel] }])]) {
       replies.push(await observe(() => caller.invoke(command, args)));
     }
-    return replies;
+    const older = await Promise.all([contracts, oldContracts].map(hostContracts => observe(async () => {
+      const old = await openBrowserEndpointCaller({ nc, space: options.space, endpoint: "auth", instanceId,
+        caller: { ...options.caller, actor: "older_auth" }, contracts: hostContracts });
+      return old.invoke("label-list", { channel: cfg.channel });
+    })));
+    return { replies, older };
   } finally { await nc.close(); }
 }
 

@@ -1,5 +1,6 @@
 import type { NatsConnection } from "@nats-io/transport-node";
 import { bearerExpiryMs } from "./endpoint-dial.js";
+import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
 import { DISPLAY_LABEL_CONTRACTS } from "./display-label-contract.js";
 import { EpEnvelopeError } from "./endpoint-error.js";
 import { DISPLAY_LABEL_COMMANDS, TAGS_CAPABILITY } from "./endpoint-grants.js";
@@ -17,7 +18,7 @@ export async function resolveDisplayLabelCall(nc: NatsConnection, space: string,
   const service = await resolveService(nc, space, AUTH_ENDPOINT, credential.caller, { commands: [command], optionalCommands: [command], deadlineMs });
   const declared = service.commands.get(command);
   if (!declared)
-    throw new EpEnvelopeError("unimplemented", `The auth service does not offer display labels. ${DISPLAY_LABEL_UPGRADE}`, undefined, "not-executed");
+    throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
   const expected = DISPLAY_LABEL_CONTRACTS[command];
   if (declared.targeted || declared.class !== "ephemeral" || declared.capability !== TAGS_CAPABILITY ||
     declared.contract.input.closureDigest !== expected.input.closureDigest || declared.contract.output.closureDigest !== expected.output.closureDigest)

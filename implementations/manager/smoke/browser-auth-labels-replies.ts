@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acceptedBucket, acceptedKey, contractArtifactCanonicalBytes, contractStoreContext, ensureContractStore, epReplySubject,
+import { acceptedBucket, acceptedKey, buildClusterArtifacts, contractArtifactCanonicalBytes, contractStoreContext, ensureContractStore, epInstanceServeFilter, epReplySubject,
   isReachable, listingAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject, publishContractArtifact,
   resolveDisplayLabelCall, spacePrefix } from "@cotal-ai/core";
 import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -41,20 +41,21 @@ export async function startLabelReplyFixture(channel: string) {
       const ref = { ...caller, space, generation: mintGeneration(exp) };
       await nc.request(`$KV.${acceptedBucket(space)}.${acceptedKey(listingAcceptedToken(connId, exp))}`, enc.encode(JSON.stringify({ version: 1, ref })));
       const seen: string[] = [];
-      serveReplies(nc, current, channel, seen);
+      const old = buildClusterArtifacts({ ...current.document, revision: 1, commands: current.document.commands.filter(row => row.name === "retire-lifecycle") });
+      const instanceId = serveReplies(nc, current, old, channel, seen);
       await nc.flush();
       return { nc, seen, close: async () => { try { await nc.close(); } finally { await close(); } },
-        browser: { wsServers: `ws://127.0.0.1:${wsPort}`, space, caller, listing: { connId, exp } } };
+        browser: { wsServers: `ws://127.0.0.1:${wsPort}`, space, caller, instanceId, listing: { connId, exp } } };
     } catch (error) { await nc.close(); throw error; }
   } catch (error) { await close(); throw error; }
 }
 
-function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnType<typeof authClusterArtifacts>, channel: string, seen: string[]) {
+function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnType<typeof authClusterArtifacts>, old: typeof current, channel: string, seen: string[]) {
   const instanceId = mintLifecycleUid();
-  const descriptor = { endpoint: "auth", owner: "local", clusters: [{ digest: current.closureDigest, commands: current.document.commands.map(row => row.name) }] };
+  const describe = ({ document, closureDigest }: typeof current) => ({ public: true, descriptor: { endpoint: "auth", owner: "local",
+    clusters: [{ digest: closureDigest, commands: document.commands.map(row => row.name), document }] } });
   const row = (name: string) => ({ channel: name, labelVersion: 1, labels: [] });
   const replyData = (command: string, args: { channels?: string[] }) => {
-    if (command === "describe") return { public: true, descriptor };
     if (command === "label-add") return { channel: "unrequested", labelVersion: 1, status: "stored" };
     if (command === "label-list") return row("unrequested");
     const [first, second] = args.channels!;
@@ -62,18 +63,22 @@ function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnTy
       first === "reordered-case" ? [second!, first] : [channel];
     return { channels: rows.map(row) };
   };
-  for (const prefix of ["ep.one.auth.describe", "ep.v1.one.auth"]) nc.subscribe(`${spacePrefix(space)}.${prefix}.>`, {
+  const prefix = spacePrefix(space);
+  for (const subject of [`${prefix}.ep.one.auth.describe.>`, `${prefix}.ep.v1.one.auth.>`, epInstanceServeFilter(space, "auth", instanceId)]) nc.subscribe(subject, {
     callback: (error, msg) => {
       if (error) throw error;
       const req = parseEpSubject(msg.subject);
       assert.equal(req?.plane, "request");
       if (!req || req.plane !== "request") return;
       const { id, args } = JSON.parse(dec.decode(msg.data));
-      seen.push(req.command);
+      const older = req.caller.actor === "older_auth";
+      seen.push(older ? `older:${req.command}` : req.command);
       const subject = epReplySubject(space, { endpoint: "auth", instanceId, epoch: 1, caller: req.caller, nonce: req.nonce });
-      nc.publish(subject, enc.encode(JSON.stringify({ v: 1, id, ok: true, data: replyData(req.command, args) })));
+      const data = req.command === "describe" ? describe(older ? old : current) : replyData(req.command, args);
+      nc.publish(subject, enc.encode(JSON.stringify({ v: 1, id, ok: true, data })));
     },
   });
+  return instanceId;
 }
 
 export async function nodeLabelReplies(fixture: Awaited<ReturnType<typeof startLabelReplyFixture>>, channel: string) {

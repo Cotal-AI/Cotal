@@ -42,7 +42,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 48);
+assert.equal(suite.passed() + suite.failed(), 50);
 suite.finish();
 
 function browserExecutable() {
@@ -112,7 +112,7 @@ type BrowserResult = Observation & ReviewResult & {
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
-  fixtureReplies?: Observation[] | Observation;
+  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[] };
 };
 
 async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string;
@@ -371,13 +371,13 @@ async function live() {
 
 function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"], seen: string[]) {
   const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many")];
-  suite.check("the fixture service answered all eight label calls", JSON.stringify(seen.filter(name => name !== "describe")) === JSON.stringify(wanted), seen);
+  suite.check("the fixture service answered all eight label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
   for (const [i, action] of ["list", "add"].entries()) {
     const error = node[i];
     suite.check(`Node refuses a wrong-channel ${action} reply`, error instanceof EpEnvelopeError && error.code === "internal" &&
       error.outcome === (action === "add" ? "unknown" : undefined) && error.message.includes("does not match the request"), error);
   }
-  const observations = Array.isArray(browser) ? browser : [];
+  const observations = browser?.replies ?? [];
   for (const [i, scenario] of ["wrong-channel list", "wrong-channel add", "unrequested batch", "repeated batch", "reordered batch"].entries()) {
     const error = observations[i];
     suite.check(`browser refuses a ${scenario} reply`, error?.thrown === true && error.code === "internal" &&
@@ -386,6 +386,12 @@ function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"],
   const valid = observations[5];
   suite.check("browser accepts a batch that omits an earlier requested channel", valid?.outcome === "replied" && valid.reply?.ok === true &&
     JSON.stringify(valid.reply.data) === JSON.stringify({ channels: [{ channel: CHANNEL, labelVersion: 1, labels: [] }] }), valid ?? browser);
+  for (const [i, host] of ["current", "also has revision 1"].entries()) {
+    const older = browser?.older?.[i];
+    suite.check(`revision 1 Auth tells the browser host (${host}) to update the service`, older?.code === "unimplemented" &&
+      older.outcome === "not-executed" && /update the auth service/i.test(older.message ?? "") &&
+      seen.filter(name => name === "older:describe").length >= 2 && !seen.some(name => name.startsWith("older:label-")), older);
+  }
 }
 
 async function gradeRetirement(result: BrowserResult, fixture: Retirement) {

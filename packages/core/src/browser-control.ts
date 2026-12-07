@@ -17,10 +17,11 @@
  * read back, so an accepted goal is followed and reconciled and never submitted again.
  */
 import { credsAuthenticator, tokenAuthenticator, wsconnect, type NatsConnection } from "@nats-io/nats-core";
+import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
 import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
-import type { EpCaller } from "./endpoint-subjects.js";
+import { AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { GoalRef, GoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith } from "./endpoint-goal-follow.js";
@@ -154,6 +155,9 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
   });
   if (instanceId !== undefined && responder.instanceId !== instanceId)
     throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${instanceId}; refused`);
+  if (endpoint === AUTH_ENDPOINT && answer.public && answer.descriptor.clusters.some(({ document }) =>
+    document?.urn === "ai.cotal.auth" && document.revision === 1))
+    throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
   const service: ResolvedService = {
     endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller, responder,
     commands: browserServiceSurface(answer.descriptor, opts.contracts), ...(instanceId !== undefined ? { pinnedInstanceId: instanceId } : {}),
