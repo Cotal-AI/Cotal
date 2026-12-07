@@ -353,6 +353,7 @@ async function observeUpdate(before) {
   let releaseDue;
   let updateError;
   try {
+    if (startupClosure) { await observeStartupClosure(before); return; }
     write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
     await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
     if (nativeContinuity) {
@@ -368,7 +369,6 @@ async function observeUpdate(before) {
     } else {
       const now = Date.now();
       write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
-      if (startupClosure) { await observeStartupClosure(before, attempt); return; }
       write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
       const scheduled = await until(() => read(attempt), row => row.result !== 'fixture due');
       console.log(cell, 'SCHEDULER', JSON.stringify({result:scheduled.result,at:Date.now()}));
@@ -466,19 +466,31 @@ process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
   return marker;
 }
 
-async function observeStartupClosure(before, attempt) {
+async function observeStartupClosure(before) {
   const recovery = join(cotalHome, 'update-recovery.json');
   assert.equal((await seats()).length, 0, 'startup-closure may signal only an empty Manager');
-  const trace = startupTrace(recovery, attempt);
+  const trace = startupTrace(recovery, join(cotalHome, 'update-attempt.json'));
   trace();
-  write(attempt, {version: B, next: 0, result: 'fixture due', failures: 0});
+  // The bounded automatic updater leaves activation to the daemon after it releases the lock.
+  // The operator's updater waits for the installed daemon generation while it holds the closure.
+  let updateFinished = false;
+  let updateFailure;
+  const update = cli('update', '--self').catch(error => { updateFailure = error; }).finally(() => { updateFinished = true; });
+  try { await witnessStartupClosure(before, trace, () => updateFinished); }
+  finally { await update; }
+  assert(!updateFailure, `operator update exited without completing: ${updateFailure?.message.split('\n')[0]}`);
+}
+
+async function witnessStartupClosure(before, trace, updateFinished) {
   let updater;
   await until(() => {
     const row = trace();
+    if (updateFinished()) return true;
     if (row?.phase !== 'verified-ready' || row.installed !== B || !liveUpdateClosureOwner(row)) return false;
     updater = row;
     return true;
   }, Boolean, 420_000, 25);
+  assert(updater, 'operator update ended without a witnessed live verified-ready closure');
   assert(liveUpdateClosureOwner(updater), 'the updater released the closure before this cell could force a fresh start');
   const marker = exposeClaudeStub();
   assert.equal(processBirth(before.manager.pid), before.manager.start);
@@ -496,7 +508,6 @@ async function observeStartupClosure(before, attempt) {
   assert(outcome.wake && outcome.closure, 'fresh hosted Manager did not perform stock Claude wake setup under the verified update closure');
   const readyState = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.pid === replacement.pid && mgr.state === 'answering' && mgr.connectors?.some(connector => connector.agent === 'claude' && connector.state === 'available')), 90_000);
   assert.equal(readyState.version, B);
-  await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000);
   console.log(cell, 'CLOSURE STARTUP READY', JSON.stringify({updaterPid: updater.owner.pid, managerPid: replacement.pid, wake: read(marker)}));
 }
 
@@ -617,7 +628,7 @@ try {
   ({space} = report.participant);
   writeConnector();
   await cli('ext', 'add', connector);
-  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: false, notify: !nativeContinuity});
+  write(join(cotalHome, 'update-settings.json'), {v: 1, auto: false, notify: !nativeContinuity && !startupClosure});
   const plan = await json('daemon', 'install', '--dry-run');
   assert.equal(plan.unit, unit);
   assert.equal(plan.state, 'would-install');
