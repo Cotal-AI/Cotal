@@ -223,7 +223,6 @@ export type IsolatedMaintenanceScope =
   | { profile: "backup"; scope: BackupPermissionScope }
   | { profile: "restore"; scope: RestorePermissionScope }
   | { profile: "registry-read" }
-  | { profile: "smoke-inventory"; action: "CREATE" | "DELETE"; stream: string }
   | { profile: "infrastructure"; streams: readonly string[]; updateStreams?: readonly string[] };
 
 export interface IsolatedMaintenanceLogin {
@@ -283,8 +282,6 @@ function loginPermissions(space: string, connId: string, operation: IsolatedMain
     const bucket = exactStreamName(channelBucket(space));
     return { pub: { allow: [`$JS.API.DIRECT.GET.KV_${bucket}.$KV.${bucket}.${CHANNEL_DEFAULTS_KEY}`] }, sub: { allow: [`_INBOX_${connId}.>`] } };
   }
-  if (operation.profile === "smoke-inventory")
-    return { pub: { allow: [`$JS.API.STREAM.${operation.action}.${exactStreamName(operation.stream)}`] }, sub: { allow: [`_INBOX_${connId}.>`] } };
   return infrastructureMaintenancePermissions(connId, operation.streams, operation.updateStreams);
 }
 

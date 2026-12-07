@@ -72,9 +72,9 @@ type RestorePass = "quarantine" | "target";
 
 /** Smoke hook: `COTAL_SMOKE_FAIL_RESTORE_STREAM=<stream>` fires on any pass; `<pass>:<stream>`
  *  fires only on that pass (so the target pass is reachable after quarantine succeeded), and
- *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>-<extra|missing>:<stream>`
- *  changes one native stream immediately before that phase checks membership. */
-function smokeFailRestoreStream(pass: RestorePass | "age" | "seal-metadata" | `inventory-${RestorePass}-${"extra" | "missing"}`, stream: string): boolean {
+ *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>:<stream>` makes that
+ *  phase's membership check throw before it reads the broker. */
+function smokeFailRestoreStream(pass: RestorePass | "age" | "seal-metadata" | `inventory-${RestorePass}`, stream: string): boolean {
   const spec = process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM;
   if (!spec) return false;
   const separator = spec.indexOf(":");
@@ -323,7 +323,7 @@ async function restoredStreamNames(nc: Awaited<ReturnType<typeof connectIsolated
 }
 
 /** Prove membership before creating anything; a pre-existing, undeclared stream is never adopted. */
-async function assertRestoredInventory(broker: IsolatedBroker, wanted: readonly string[], pass: RestorePass): Promise<void> {
+export async function assertRestoredInventory(broker: Pick<IsolatedBroker, "server" | "addLogin">, wanted: readonly string[], pass: RestorePass): Promise<void> {
   const login = await broker.addLogin({ profile: "restore", scope: { operation: "inventory" } });
   const nc = await connectIsolatedBroker(broker, login);
   try {
@@ -338,26 +338,12 @@ async function assertRestoredInventory(broker: IsolatedBroker, wanted: readonly 
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
-/** Change one named stream on the disposable restore broker for a native inventory smoke. */
-async function injectSmokeInventoryFault(broker: IsolatedBroker, space: string, pass: RestorePass): Promise<void> {
-  const label = displayLabelStream(space);
-  const extra = pass === "quarantine" ? label : `OBJ_cotal_xfer_${space}_smokefixture`;
-  const add = smokeFailRestoreStream(`inventory-${pass}-extra`, extra);
-  if (!add && !smokeFailRestoreStream(`inventory-${pass}-missing`, label)) return;
-  const stream = add ? extra : label;
-  const login = await broker.addLogin({ profile: "smoke-inventory", action: add ? "CREATE" : "DELETE", stream });
-  const nc = await connectIsolatedBroker(broker, login);
-  try {
-    const manager = await jetstreamManager(nc, { checkAPI: false });
-    if (add) {
-      const created = await manager.streams.add(stream === label ? displayLabelStreamConfig(space) : { name: stream, subjects: ["$O.smokefixture.>"] });
-      if (created.config.name !== stream) throw new Error(`smoke could not create ${stream} before ${pass} inventory`);
-    } else if (!await manager.streams.delete(stream)) throw new Error(`smoke could not remove ${stream} before ${pass} inventory`);
-  } finally { await drainAndClose(nc).catch(() => {}); }
+function smokeInventoryRefusal(space: string, pass: RestorePass): void {
+  if (smokeFailRestoreStream(`inventory-${pass}`, displayLabelStream(space))) throw new Error(`smoke-injected ${pass} inventory refusal`);
 }
 
-export async function assertPreactivationInventory(broker: IsolatedBroker, space: string, restored: readonly string[]): Promise<void> {
-  await injectSmokeInventoryFault(broker, space, "target");
+export async function assertPreactivationInventory(broker: Pick<IsolatedBroker, "server" | "addLogin">, space: string, restored: readonly string[]): Promise<void> {
+  smokeInventoryRefusal(space, "target");
   const pluginChannels = spacePluginStreams(space).some((stream) => restored.includes(stream));
   const inventory = spaceBackupInventory(space, pluginChannels, true);
   await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
@@ -444,7 +430,7 @@ export async function restoreAndValidate(
   }
   for (const name of wanted)
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, 0);
-  if (pass === "quarantine") await injectSmokeInventoryFault(broker, space, pass);
+  if (pass === "quarantine") smokeInventoryRefusal(space, pass);
   await assertRestoredInventory(broker, wanted, pass);
   if (pass === "quarantine" && onlyRegistry && staged.manifest.displayLabels === "snapshot") {
     const record = staged.manifest.streams.find((entry) => entry.stream === label)!;

@@ -1,17 +1,19 @@
 /** Stopped display label backups and restores on a REAL broker with the REAL Manager. */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
+import { displayLabelStreamConfig, isReachable, spaceBackupInventory } from "@cotal-ai/core";
 import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
-import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, awaitBrokerReady, freePort, killAndAwaitExit, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
 import { connect, headers } from "@nats-io/transport-node";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
+import type { IsolatedMaintenanceScope } from "../../implementations/cli/src/lib/isolated-broker.js";
+import { assertPreactivationInventory, assertRestoredInventory } from "../../implementations/cli/src/lib/restore-streams.js";
 import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 
 const worktree = resolve(import.meta.dirname, "../..");
@@ -384,28 +386,23 @@ function corruptions(full: string): void {
   assert.equal(cells - before, 14);
 }
 
-async function nativeInventoryFaults(withLabels: string, withoutLabels: string): Promise<void> {
+async function nativeInventoryFaults(withLabels: string): Promise<void> {
   const before = cells;
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
   const source = lstatSync(ready.source.path, { bigint: true });
   for (const phase of ["quarantine", "target"] as const) {
-    for (const fault of ["extra", "missing"] as const) {
-      const path = fault === "missing" ? withLabels : withoutLabels;
-      // The backup-source inventory accepts owned transfer stores. A fresh target must not have one.
-      const stream = phase === "target" && fault === "extra" ? `OBJ_cotal_xfer_${space}_smokefixture` : name;
-      const target = join(root, `unwritten-native-${phase}-${fault}`);
-      const result = invoke(["backup", "restore", path, "--store-dir", target, "--json"], `inventory-${phase}-${fault}:${stream}`);
-      const report = result.stdout + result.stderr;
-      assert.notEqual(result.status, 0, report);
-      assert.match(report, new RegExp(`${phase} inventory mismatch.*${fault === "missing" ? "missing" : "unexpected"} \\[${stream}\\]`));
-      assert.equal(readMaintenanceJournal(root)?.state, "ready");
-      assert.equal(existsSync(target), false);
-      const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
-      assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
-      assert.equal(await isReachable(server), false);
-      pass(`${phase} refuses a real ${fault} native stream by name and rolls back before activation`);
-    }
+    const target = join(root, `unwritten-native-${phase}`);
+    const result = invoke(["backup", "restore", withLabels, "--store-dir", target, "--json"], `inventory-${phase}:${name}`);
+    const report = result.stdout + result.stderr;
+    assert.notEqual(result.status, 0, report);
+    assert.match(report, new RegExp(`smoke-injected ${phase} inventory refusal`));
+    assert.equal(readMaintenanceJournal(root)?.state, "ready");
+    assert.equal(existsSync(target), false);
+    const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
+    assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
+    assert.equal(await isReachable(server), false);
+    pass(`a refusal at the ${phase} inventory check stops the restore before activation and rolls back`);
   }
   must("up", "--detach");
   await broker(async (_, manager) => {
@@ -415,7 +412,70 @@ async function nativeInventoryFaults(withLabels: string, withoutLabels: string):
     await assertLabelRows(manager, bodies);
   });
   stop();
-  pass("the original stopped store reopens with its unchanged fixture rows after all four refusals");
+  pass("the original stopped store reopens with its unchanged fixture rows after both refusals");
+  await inventoryChecksOnOwnBroker();
+  assert.equal(cells - before, 8);
+}
+
+/** The shipped inventory checks against a nats-server this smoke owns, whose streams this smoke
+ *  creates and removes over its own connection. */
+async function inventoryChecksOnOwnBroker(): Promise<void> {
+  const before = cells;
+  assert.equal(process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM, undefined);
+  const url = `nats://127.0.0.1:${await freePort()}`;
+  const store = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  const child = spawn("nats-server", ["-js", "-sd", store, "-p", new URL(url).port, "-a", "127.0.0.1"], { stdio: "ignore" });
+  const release = teardownOnSignal(child, store);
+  const logins: IsolatedMaintenanceScope[] = [];
+  const restoreBroker = {
+    server: url,
+    async addLogin(scope: IsolatedMaintenanceScope | ((connId: string) => IsolatedMaintenanceScope)) {
+      const connId = `U${randomBytes(28).toString("hex").toUpperCase()}`;
+      const resolved = typeof scope === "function" ? scope(connId) : scope;
+      logins.push(resolved);
+      return { user: "smoke", pass: "smoke", connId, scope: resolved };
+    },
+  };
+  const inventory = spaceBackupInventory(space, false, true);
+  const artifact = [...inventory.full];
+  const complete = [...inventory.full, ...inventory.excluded.map(({ name: stream }) => stream)];
+  const extra = `OBJ_cotal_xfer_${space}_smokefixture`;
+  const mismatch = (phase: string, missing: string, unexpected: string) => ({ message: `${phase} inventory mismatch: missing [${missing}], unexpected [${unexpected}]` });
+  let nc: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    await awaitBrokerReady(() => isReachable(url), { servers: url, attempts: 50, delayMs: 100 });
+    nc = await connect({ servers: url, reconnect: false });
+    const manager = await jetstreamManager(nc);
+    const add = (stream: string) => manager.streams.add(stream === name ? displayLabelStreamConfig(space) : { name: stream, subjects: [`smoke.${stream}.>`] });
+    const quarantine = () => assertRestoredInventory(restoreBroker, artifact, "quarantine");
+    const target = () => assertPreactivationInventory(restoreBroker, space, []);
+    for (const stream of artifact) await add(stream);
+    await quarantine();
+    await add(extra);
+    await assert.rejects(quarantine, mismatch("quarantine", "", extra));
+    assert.equal(await manager.streams.delete(extra), true);
+    pass("quarantine inventory check refuses a real extra stream by name and accepts the exact set");
+    assert.equal(await manager.streams.delete(name), true);
+    await assert.rejects(quarantine, mismatch("quarantine", name, ""));
+    pass("quarantine inventory check refuses a removed label stream by name");
+    await add(name);
+    for (const stream of complete) if (!artifact.includes(stream)) await add(stream);
+    await target();
+    pass("final inventory check accepts the declared streams with the label stream");
+    await add(extra);
+    await assert.rejects(target, mismatch("target", "", extra));
+    assert.equal(await manager.streams.delete(extra), true);
+    pass("final inventory check refuses a real extra stream by name");
+    assert.equal(await manager.streams.delete(name), true);
+    await assert.rejects(target, mismatch("target", name, ""));
+    pass("final inventory check refuses a removed label stream by name");
+    assert.deepEqual(logins, Array(6).fill({ profile: "restore", scope: { operation: "inventory" } }));
+  } finally {
+    await nc?.close();
+    await killAndAwaitExit(child);
+    release();
+    rmSync(store, { recursive: true, force: true });
+  }
   assert.equal(cells - before, 5);
 }
 /** Adapt current native snapshots to the independently pinned open-mode inventory of each old format. */
@@ -551,12 +611,12 @@ try {
     assert.equal(cells, 3);
   } else if (process.argv.includes("--inventory-only")) {
     await inventoryScenarios();
-    assert.equal(cells, 5);
+    assert.equal(cells, 8);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 54);
+    assert.equal(cells, 57);
     await trustDrift();
-    assert.equal(cells, 56);
+    assert.equal(cells, 59);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -830,7 +890,7 @@ async function openSpaceScenarios(): Promise<void> {
   await postSealFailure();
   await sealMetadataFailure(full);
   corruptions(full);
-  await nativeInventoryFaults(full, absent);
+  await nativeInventoryFaults(full);
   const invalidPhase = { quarantine: empty, target: absent } as const;
   for (const [phase, path] of Object.entries(invalidPhase)) {
     const target = join(root, `unwritten-${phase}`);
@@ -1109,7 +1169,7 @@ async function inventoryScenarios(): Promise<void> {
   await seed("full");
   stop();
   const full = backup("full");
-  await nativeInventoryFaults(full, absent);
+  await nativeInventoryFaults(full);
 }
 
 async function receiptScenarios(): Promise<void> {
