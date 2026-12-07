@@ -4,6 +4,7 @@ import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
+import { validTagSave } from "./channel-tag-save-records.js";
 
 export const transitionHeader = "Cotal-Tag-Transition";
 export const promisedSlots = 4;
@@ -13,14 +14,14 @@ export const logDigest = (bytes: Uint8Array | string) => createHash("sha256").up
 export const rawTagPolicy = (head: RegistrationHead): unknown => (head as RegistrationHead & { policy?: unknown }).policy;
 export const sameLogBytes = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
 
-type Marker = { kind: "prepare" | "recovery"; ref: string; epoch: number; terminalId: string; digest: string };
-export type RequestLogEvent = Marker | { kind: "registration" | "terminal" | "cleanup"; epoch: number; ref: string }
+type Marker = { kind: "prepare" | "prepare-save" | "recovery"; ref: string; epoch: number; terminalId: string; digest: string };
+export type RequestLogEvent = Marker | { kind: "registration" | "terminal" | "save" | "cleanup"; epoch: number; ref: string }
   | { kind: "genesis" | "control"; epoch: number } | { kind: "external"; epoch: number };
 
 export function encodeLogEvent(event: RequestLogEvent): string {
   const { kind, epoch } = event;
   const start = `${kind}:${epoch}`;
-  if (kind === "prepare" || kind === "recovery") return `${start}:${event.ref}:${event.terminalId}:${event.digest}`;
+  if ("terminalId" in event) return `${start}:${event.ref}:${event.terminalId}:${event.digest}`;
   return "ref" in event ? `${start}:${event.ref}` : start;
 }
 
@@ -30,8 +31,8 @@ export function decodeLogEvent(text: string): RequestLogEvent | undefined {
   if (!Number.isSafeInteger(epoch) || epoch < 1 || String(epoch) !== epochText || extra !== undefined) return undefined;
   if (kind === "genesis" || kind === "control" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
   if (!isTagAttemptId(ref)) return undefined;
-  if (kind === "registration" || kind === "terminal" || kind === "cleanup") return terminalId === undefined ? { kind, epoch, ref } : undefined;
-  if ((kind === "prepare" || kind === "recovery") && isTagAttemptId(terminalId) && digest && /^[a-f0-9]{64}$/.test(digest)) {
+  if (kind === "registration" || kind === "terminal" || kind === "save" || kind === "cleanup") return terminalId === undefined ? { kind, epoch, ref } : undefined;
+  if ((kind === "prepare" || kind === "prepare-save" || kind === "recovery") && isTagAttemptId(terminalId) && digest && /^[a-f0-9]{64}$/.test(digest)) {
     return { kind, epoch, ref, terminalId, digest };
   }
   return undefined;
@@ -90,6 +91,7 @@ export function validateLogTerminal(previous: RegistrationHead, next: Registrati
   const floor = liveFloor(previous), stamp = operationStamp(row.operationId);
   if (floor === undefined || stamp === undefined || stamp < floor || stamp > terminal.at) return false;
   if (recovery && (terminal.kind !== "stop" || terminal.phase !== "before-target" || terminal.reason !== "A")) return false;
+  if (terminal.kind === "stored") return !!original.writer && exactStanding(previous, original) && validTagSave(previous, next, key, terminal);
   const requiredFence = !recovery && (terminal.phase === "continuity" || terminal.kind === "stop" && terminal.reason === "A");
   const delta = next.fence - previous.fence;
   return Number.isSafeInteger(next.fence) && (requiredFence ? delta === 1 : delta === 0 || !recovery && delta === 1)
@@ -135,13 +137,15 @@ function applyRowEvent(rows: Map<string, RequestAllocation>, previous: Registrat
   }
   if (!existing || existing.slots < 1) return false;
   const { key } = existing;
-  if (event.kind === "prepare" || event.kind === "recovery") {
+  if ("terminalId" in event) {
     return validateMarker(rows, previous, next, event, existing, position, id);
   }
   const marker = existing.recovery ?? existing.marker;
-  if (event.kind === "terminal") {
+  if (event.kind === "terminal" || event.kind === "save") {
     if (!marker || marker.epoch !== event.epoch || marker.position !== position - 1 || marker.id !== previousId
       || marker.terminalId !== id.split(":").at(-1) || marker.digest !== digest
+      || (event.kind === "save") !== (marker.kind === "prepare-save")
+      || (event.kind === "save") !== (next.registrations[key]?.terminal?.kind === "stored")
       || !validateLogTerminal(previous, next, key, position, !!existing.recovery)) return false;
     rows.set(event.ref, { ...existing, slots: existing.recovery ? 1 : 0 });
     return true;
@@ -157,7 +161,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   event: RequestLogEvent, position: number, id: string, previousId: string | undefined, digest: string) {
   if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
     && (next as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(next) !== undefined
-    && next.fence === 0 && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
+    && next.fence === 0 && next.auditSeq === undefined && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
   if (!previous || !previousId) return false;
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {
@@ -171,7 +175,7 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
       const { terminal, stop, decision, ...binding } = row;
       const ref = rows.get(row.attempt);
       const original = previous.registrations[key];
-      if (!ref || !original || original.terminal || original.stop || !sameLogBytes(binding, original) || !(terminal || stop && decision)
+      if (!ref || !original || original.terminal || original.stop || !sameLogBytes(binding, original) || !(terminal || stop && decision) || terminal?.kind === "stored"
         || terminal && verifiedTagTerminal(row, { head: next, revision: position, indexProved: true }) === "unknown") return false;
       rows.set(row.attempt, { ...ref, slots: 0 });
     }

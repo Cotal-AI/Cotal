@@ -37,6 +37,7 @@ export function assignment(object: typeof build | typeof worker, tag: string, ad
 }
 
 type Scenario = {
+  privateSave?: true;
   tag?: string;
   rules: ReturnType<typeof rule>[];
   assignments?: ReturnType<typeof assignment>[];
@@ -108,7 +109,7 @@ export async function effectFixture(broker: HostedAuthFixture, account: HostedAu
     checked.push(row.id);
     return { recordedSideAuthority: row.id !== scenario.refuseRule, entireReachAuthority: true, eligibleFutureReachAuthority: true };
   }, ...scenario.extraEvidence };
-  const f = await fixture(broker, account, { evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments,
+  const f = await fixture(broker, account, { privateSave: scenario.privateSave, evidence, policy: { revision: "7", rules, directGrants: [...visibleGrants, ...grants], assignments,
     ...(scenario.schedules ? { schedules: scenario.schedules } : {}) },
     base: scenario.replacementOnly ? { prohibited: "replacement" } : {} });
   return { f, withVisibility, checked, domainReads: () => domainReads };

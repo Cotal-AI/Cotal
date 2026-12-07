@@ -505,8 +505,9 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
   } finally { await f.close(); }
 }
 
-async function saveRefusal(broker: HostedAuthFixture, account: HostedAuthAccount) {
+async function atomicSave(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { f } = await effectFixture(broker, account, {
+    privateSave: true,
     rules: [rule("01", { tags: ["team:eng", "missing"] })],
     guarantee: cut => ({ position: cut.snapshot.revision, native: [], service: null, window: null }),
     // STAND-IN: unchanged external authority generations and a neutral cut with no owned controls.
@@ -518,18 +519,41 @@ async function saveRefusal(broker: HostedAuthFixture, account: HostedAuthAccount
     } },
   });
   try {
-    const original = await f.register(person, "7");
+    await f.editPolicy({ revision });
+    const original = await f.register(person, revision);
     const before = await f.read();
     const basis = await pin(f);
-    await assert.rejects(() => decide(f, original, basis), (error: unknown) => {
-      assert(error instanceof Error);
-      assert.equal(error.message, "ChannelTagSaveUnavailable: installed and revalidated registration requires Save");
-      assert.equal((error.cause as { kind?: string }).kind, "may-save");
-      return true;
-    });
-    assert.deepEqual(await f.read(), before);
-    assert.deepEqual(await f.call(person, "observe", "seam", operationId, "7"), reply("seam", "U"));
-    assert.deepEqual(await f.read(), before);
+    const row = { v: 1, object: { kind: "channel", id: "build" }, tag: "team:eng", writerOwner: person.id, addedBy: person, addedAt: 1000 };
+    const saved = { object: row.object, owner: person.id, tag: row.tag, record: JSON.stringify(row) };
+    const terminal = { kind: "stored", phase: "projected", at: 1000, predecessor: before.position + 1, revision, ceiling: "cap-2",
+      savedRevision: nextRevision, assignment: saved,
+      audit: { v: 1, seq: 1, op: "write", writer: person, at: 1000, before: null, after: saved },
+      work: { gains: [], losses: [], controls: [], native: [], charges: { member: null, outside: null } },
+    };
+    const application = (id: string) => ({ kind: "reply", reply: { v: 1, id, ok: true,
+      data: { mutation: "stored", enforcement: "not-required", replacement: "not-required" } } });
+    let poised = false;
+    const nc = f.writer.nc, request = nc.request;
+    nc.request = async function(subject, data, options) {
+      if (subject === f.subject && options?.headers?.get(eventHeader)?.startsWith("save:")) {
+        assert.deepEqual(await f.read(), { ...before, position: before.position + 1 }, "landed marker still has zero mutation");
+        poised = true;
+      }
+      return request.call(this, subject, data, options);
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "stored", terminal, application: application(original.transportId) }); }
+    finally { nc.request = request; }
+    assert.equal(poised, true, "checked independently before native Save publish");
+    const after = { position: before.position + 2, head: { ...before.head, auditSeq: 1,
+      policy: { ...before.head.policy as object, revision: nextRevision, assignments: [saved] },
+      registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } },
+    } };
+    assert.deepEqual(await f.read(), after);
+    const [marker, selected] = await retained(f, before.position + 1);
+    assert(marker && selected);
+    assert.equal(marker.header?.get(eventHeader)?.split(":").at(-1), createHash("sha256").update(selected.data).digest("hex"));
+    assert.deepEqual(await f.call(person, "observe", "stored", operationId, revision), application("stored"));
+    assert.deepEqual(await f.read(), after);
   } finally { await f.close(); }
 }
 
@@ -561,7 +585,7 @@ try {
       await releaseAtEpochChange(broker, account);
     }],
     ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
-    ["joined preparation still refuses at the named Save seam", () => saveRefusal(broker, account)],
+    ["J05 atomic Save lands assignment, exact decimal revision, audit and zero-charge receipt together", () => atomicSave(broker, account)],
   ] as const) {
     try { await run(); suite.check(name, true); }
     catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }

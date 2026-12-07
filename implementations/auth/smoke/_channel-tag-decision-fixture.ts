@@ -119,7 +119,7 @@ const defaultEvidence: ChannelTagDecisionEvidence = {
   baseSupport: () => defaultBase,
 };
 type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; maxRetainedMessages?: number; maxRetainedBytes?: number;
-  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base> };
+  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base>; privateSave?: true };
 function limitsFor(seed?: Seed) {
   return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
     maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024 };
@@ -152,7 +152,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
   const openOptions = { ...placement, created, historyProved,
     withExclusiveSelection: <T>(run: (currentOwner: () => string | null) => Promise<T>) => ordered(() => run(() => selectionOwner)),
-    decisionEvidence: evidence,
+    decisionEvidence: evidence, privateSave: seed?.privateSave,
   };
   const pinnedStore = await policyModule?.openChannelTagPolicyStore({ ...openOptions, ...writer });
   const authority: EntryAuthority = {

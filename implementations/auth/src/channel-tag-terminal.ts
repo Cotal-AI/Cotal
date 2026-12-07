@@ -1,9 +1,11 @@
 import { isTagPolicyRevision } from "./channel-tag-input.js";
 import type { Registration, RegistrationSnapshot } from "./channel-tag-store.js";
+import type { TagSave } from "./channel-tag-save-records.js";
 
 export type RuleIdentity = { id: string; incarnation: string };
 type Position = { at: number; predecessor: number; revision: string | null };
 type Projected = Position & { phase: "projected"; ceiling: string };
+export type StoredTagTerminal = Projected & { kind: "stored"; revision: string } & TagSave;
 export type ChannelTagTerminal =
   | (Position & { kind: "stop"; phase: "continuity"; reason: "A" | "K" })
   | (Position & { kind: "stop"; phase: "before-target"; reason: "A" | "K" | "P" })
@@ -11,7 +13,7 @@ export type ChannelTagTerminal =
   | (Projected & { kind: "stop"; reason: "A" | "K" | "P" | "S" | "Q" | "Zs" | "Zt" })
   | (Projected & { kind: "stop"; reason: "W"; windowEnd: number })
   | (Projected & { kind: "stop"; reason: "B"; blocker: RuleIdentity })
-  | (Projected & { kind: "unchanged" });
+  | (Projected & { kind: "unchanged" }) | StoredTagTerminal;
 
 export const boundedTagReference = (value: unknown): value is string => typeof value === "string"
   && /^[A-Za-z0-9_.:-]{1,256}(?![\s\S])/.test(value);
@@ -42,6 +44,8 @@ export function verifiedTagTerminal(row: Registration, snapshot: RegistrationSna
     case "projected":
       if (!boundedTagReference(terminal.ceiling)) return "unknown";
       if (terminal.kind === "unchanged") return exact("ceiling") && terminal.revision !== null ? terminal : "unknown";
+      if (terminal.kind === "stored") return exact("ceiling", "savedRevision", "assignment", "audit", "work")
+        && isTagPolicyRevision(terminal.revision) && isTagPolicyRevision(terminal.savedRevision) ? terminal : "unknown";
       if (terminal.kind !== "stop") return "unknown";
       if (terminal.reason === "W") return exact("ceiling", "reason", "windowEnd") && terminal.revision !== null
         && Number.isSafeInteger(terminal.windowEnd) && terminal.windowEnd > Math.floor(terminal.at / 1000) ? terminal : "unknown";

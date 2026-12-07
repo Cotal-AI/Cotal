@@ -3,16 +3,19 @@ import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, t
 import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
-import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
+import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, rowObject, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
+import { buildTagSaveWork } from "./channel-tag-save-work.js";
+import { proposeTagSave } from "./channel-tag-save-records.js";
 import { acquireTagControls, inspectTagControls, revalidateTagPaths, tagControls } from "./channel-tag-staging.js";
 import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, terminalRefusal,
   type AbandonedAppend, type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
-import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal, type StoredTagTerminal } from "./channel-tag-terminal.js";
 
 type Cut = { kind: "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" } | { kind: "unresolved" }
   | { kind: "prior"; terminal: ChannelTagTerminal }
   | { kind: "stopped"; reason: Extract<ChannelTagTerminal, { kind: "stop" }>["reason"]; terminal: ChannelTagTerminal }
-  | { kind: "unchanged"; terminal: Extract<ChannelTagTerminal, { kind: "unchanged" }> };
+  | { kind: "unchanged"; terminal: Extract<ChannelTagTerminal, { kind: "unchanged" }> }
+  | { kind: "stored"; terminal: StoredTagTerminal };
 type Selection = { kind: "legacy-prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" }
   | { kind: "unresolved"; basis: number } | { kind: "terminal"; basis: number; chosen: ChannelTagTerminal; result: "landed" | "unknown" | "prior" };
 
@@ -78,6 +81,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       }
     }
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
+    if (terminal.kind === "stored") return { kind: "stored", terminal, application };
     return terminal.kind === "unchanged" ? { kind: "unchanged", terminal, application }
       : { kind: "stopped", reason: terminal.reason, terminal, application };
   });
@@ -137,11 +141,12 @@ async function selectCut(original: Registered, pinned: PinnedChannelTagSpace, pr
   const chosen = selectTagGates(first.policy, cut, evidence, expected, pinned);
   if (chosen === "unresolved") return { kind: "unresolved", basis: first.basis };
   if (chosen.kind !== "prepared") return appendTerminal(store, first, original.key, chosen);
-  return stageDecision(original, cut, proof, first, evidence, chosen, expected, currentOwner);
+  return stageDecision(original, cut, proof, first, evidence, chosen, expected, currentOwner, pinnedChannelTagAuthority(pinned)?.commitRegisteredTagMutation);
 }
 
 async function stageDecision(original: Registered, cut: GateCut, proof: CreatorProof, initial: LiveCut, evidence: ChannelTagDecisionEvidence,
   preparation: Extract<ReturnType<typeof selectTagGates>, { kind: "prepared" }>, expected: string, currentOwner: () => string | null,
+  commit: NonNullable<ReturnType<typeof pinnedChannelTagAuthority>>["commitRegisteredTagMutation"],
 ): Promise<Selection> {
   const authority = evidence.gate6!;
   const { ready, generations, ownerAfter, policyReadGeneration, formGeneration } = preparation;
@@ -187,10 +192,31 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
   if (paths.changed || installedProof.changed || checks.some(({ before, after }) => boundedTagReference(after) && after !== before)) {
     return appendTerminal(store, final, original.key, { ...projected, kind: "stop", reason: "A" }, retireOwned);
   }
-  const assurance = !installed || paths.missing || installedProof.missing || checks.some(({ after }) => !boundedTagReference(after))
+  const missing = !installed || paths.missing || installedProof.missing || checks.some(({ after }) => !boundedTagReference(after));
+  const guarantee = missing ? null : evidence.tagGuarantee!(finalCut);
+  const assurance = missing
     ? { kind: "stop", reason: "K" } as const
-    : checkTagGuarantees(ready.analysis, final.policy.schedules, finalCut, evidence.tagGuarantee!(finalCut), ownerAfter);
+    : checkTagGuarantees(ready.analysis, final.policy.schedules, finalCut, guarantee, ownerAfter);
   if (assurance.kind === "stop") return appendTerminal(store, final, original.key, { ...projected, ...assurance }, retireOwned);
+  if (commit) {
+    const before = ready.analysis.overlay.before;
+    const addedBy = before && rowObject(before.record)?.addedBy as { kind?: string; id?: unknown } | null;
+    const retired = addedBy?.kind === "agent" && isAgentId(addedBy.id) && addedBy.id !== final.row.writer?.id
+      && evidence.retirement(addedBy.id, finalCut) === true ? addedBy.id : undefined;
+    const proposal = proposeTagSave(final.snapshot.head, final.row, final.at, retired);
+    const work = buildTagSaveWork(ready.analysis, controls, assurance, guarantee);
+    if (proposal && work && isDeepStrictEqual(proposal.audit.before, before)) {
+      const chosen: StoredTagTerminal = { ...projected, kind: "stored", ...proposal, work };
+      const result = await commit(final.snapshot, original.key, chosen).catch((cause: unknown) => {
+        if (cause instanceof ChannelTagStoreUnavailable) return "unknown" as const;
+        throw cause;
+      });
+      if (result === "landed" || result === "unknown" || result === "moved") return { kind: "terminal", basis: final.basis,
+        chosen: { ...chosen, predecessor: final.basis + 1 }, result: result === "landed" ? "landed" : "unknown" };
+      if (result === "unavailable") return { kind: "unresolved", basis: final.basis };
+    }
+    return appendTerminal(store, final, original.key, { ...projected, kind: "stop", reason: "K" }, retireOwned);
+  }
   const maySave = { ...ready, kind: "may-save", at: final.at, predecessor: final.basis, fence: operation.fence, assurance, controls } as const;
   atSaveSeam.add(original);
   throw new Error("ChannelTagSaveUnavailable: installed and revalidated registration requires Save", { cause: maySave });
@@ -266,7 +292,8 @@ export async function recoverStagedChannelTagWrite(pinned: PinnedChannelTagSpace
       || !Number.isSafeInteger(operation.fence) || operation.fence < row.fence || operation.fence > head.fence || intents.length > 2050) return "owed";
     const terminal = verifiedTagTerminal(row, snapshot);
     const floor = liveFloor(head);
-    if (terminal === "unknown" || terminal?.kind === "unchanged" || !terminal && (floor === undefined || operationStamp(row.operationId)! >= floor)) return "owed";
+    if (terminal === "unknown" || terminal?.kind === "unchanged" || terminal?.kind === "stored"
+      || !terminal && (floor === undefined || operationStamp(row.operationId)! >= floor)) return "owed";
     const fence = head.fence + Number(head.fence === operation.fence);
     if (!Number.isSafeInteger(fence)) return "owed";
     if ((fence !== head.fence || !terminal && floor !== head.floor) && await appendCut(store, snapshot, {

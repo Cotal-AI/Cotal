@@ -2,11 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { isChannelTagName, isChannelTagValue } from "./channel-tag-input.js";
 import { isAgentId, isPersonId, nonempty, type ChannelTagEntryStore, type PersonId, type RegistrationHead, type RegistrationSnapshot } from "./channel-tag-store.js";
-import { isRuleId, tagPolicyRevision } from "./channel-tag-terminal.js";
+import { isRuleId, tagPolicyRevision, type StoredTagTerminal } from "./channel-tag-terminal.js";
 import { appendRequestLog, ChannelTagStoreUnavailable, inspectRequestLog, logTime, openRequestLog, provisionRequestLog, readRequestLog,
   type RequestLogConnection, type RequestLogHistory } from "./channel-tag-log-broker.js";
 import { logChanges, rawTagPolicy } from "./channel-tag-log-records.js";
 import { publishPreparedTerminal, recoverRequestLog } from "./channel-tag-log-write.js";
+import { tagSaveHead } from "./channel-tag-save-records.js";
 import type { RequestLogLimits } from "./channel-tag-log-proof.js";
 
 export { ChannelTagStoreUnavailable } from "./channel-tag-log-broker.js";
@@ -23,9 +24,14 @@ type PolicyStoreOptions = SpaceStoreIdentity & RequestLogConnection & {
   historyProved(snapshot: RegistrationSnapshot): boolean;
   withExclusiveSelection: ExclusiveSelection;
   decisionEvidence: ChannelTagDecisionEvidence;
+  privateSave?: true;
 };
 
-const stores = new WeakMap<ChannelTagEntryStore, Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & { identity: Readonly<SpaceStoreIdentity> }>();
+type PrivateBinding = Pick<PolicyStoreOptions, "withExclusiveSelection" | "decisionEvidence"> & {
+  identity: Readonly<SpaceStoreIdentity>;
+  commitRegisteredTagMutation?(snapshot: RegistrationSnapshot, key: string, terminal: StoredTagTerminal): ReturnType<typeof publishPreparedTerminal>;
+};
+const stores = new WeakMap<ChannelTagEntryStore, PrivateBinding>();
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 export function provisionChannelTagPolicyStore(options: RequestLogConnection, seed: RegistrationHead, limits: RequestLogLimits): Promise<string> {
@@ -80,14 +86,28 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
         if (!Object.hasOwn(snapshot.head.registrations, key)) {
           return appendRequestLog(bound, history, head, { kind: "registration", epoch: bound.epoch, ref: row.attempt }, undefined, row);
         }
-        if (row.terminal) return publishPreparedTerminal(bound, history, head, key, row, false);
+        if (row.terminal && row.terminal.kind !== "stored") {
+          const result = await publishPreparedTerminal(bound, history, head, key, row, false);
+          return result === "oversize" ? "unavailable" : result;
+        }
       }
       throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
     },
     recover: abandoned => recoverRequestLog(bound, abandoned),
   };
   await store.read();
-  stores.set(store, { identity, withExclusiveSelection, decisionEvidence });
+  const binding: PrivateBinding = { identity, withExclusiveSelection, decisionEvidence };
+  if (options.privateSave === true) {
+    binding.commitRegisteredTagMutation = async (snapshot, key, terminal) => {
+      const history = snapshots.get(snapshot);
+      if (!history || !store.historyProved(snapshot)) return "unavailable";
+      await inspectRequestLog(bound);
+      const head = tagSaveHead(snapshot.head, key, terminal);
+      if (!head) throw new Error("ChannelTagTransitionUnproved: cannot save this registration");
+      return publishPreparedTerminal(bound, history, head, key, head.registrations[key]!, false);
+    };
+  }
+  stores.set(store, binding);
   return store;
 }
 

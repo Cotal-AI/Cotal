@@ -7,7 +7,7 @@ import { tagPolicyRevision, type ChannelTagTerminal } from "./channel-tag-termin
 
 export async function publishPreparedTerminal(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   key: string, row: Registration, recovery: boolean,
-): Promise<ChannelTagAppendResult> {
+): Promise<ChannelTagAppendResult | "oversize"> {
   const original = history.snapshot!;
   if (!recovery && (history.rows.get(row.attempt)?.marker || history.rows.get(row.attempt)?.recovery)) return "unknown";
   const markerId = randomUUID(), terminalId = randomUUID();
@@ -19,15 +19,17 @@ export async function publishPreparedTerminal(bound: LogBinding, history: Reques
     throw new Error("ChannelTagTransitionUnproved: cannot prepare a terminal on this registration");
   }
   const ref = row.attempt, epoch = bound.epoch;
-  if (!terminalFits(bound, terminalHead, original.revision + 1, ref, markerId, terminalId)) return "unavailable";
-  const event = { kind: recovery ? "recovery" as const : "prepare" as const, epoch, ref,
+  const saving = row.terminal.kind === "stored";
+  const terminalKind = saving ? "save" : "terminal";
+  if (!terminalFits(bound, terminalHead, original.revision + 1, ref, markerId, terminalId, terminalKind)) return "oversize";
+  const event = { kind: recovery ? "recovery" as const : saving ? "prepare-save" as const : "prepare" as const, epoch, ref,
     terminalId, digest: logDigest(JSON.stringify(terminalHead)) };
   const binding = original.head.registrations[key];
   const prepared = await appendRequestLog(bound, history, markerHead, event, markerId, binding);
   if (prepared !== "landed") return prepared === "moved" ? "unknown" : prepared;
   const current = await readRequestLog(bound);
   if (current.snapshot?.revision !== original.revision + 1 || current.points.at(-1)?.id !== `${bound.placement.incarnation}:${markerId}`) return "unknown";
-  return appendRequestLog(bound, current, terminalHead, { kind: "terminal", epoch, ref }, terminalId, binding);
+  return appendRequestLog(bound, current, terminalHead, { kind: terminalKind, epoch, ref }, terminalId, binding);
 }
 
 export async function recoverRequestLog(bound: LogBinding, abandoned: Recovery): Promise<"reconciled" | "owed"> {

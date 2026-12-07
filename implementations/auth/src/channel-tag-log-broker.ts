@@ -136,11 +136,12 @@ function headerFor(bound: LogBinding, id: string, event: RequestLogEvent, previo
   return header;
 }
 
-export function terminalFits(bound: LogBinding, head: RegistrationHead, position: number, ref: string, marker: string, terminal: string) {
+export function terminalFits(bound: LogBinding, head: RegistrationHead, position: number, ref: string, marker: string, terminal: string, kind: "save" | "terminal") {
   const prefix = `${bound.placement.incarnation}:`;
   const header = tagAppendHeaders(bound.stream, prefix + terminal, position, prefix + marker);
-  header.set(transitionHeader, encodeLogEvent({ kind: "terminal", ref, epoch: bound.epoch }));
-  return tagRecordFits(bound.envelope, Buffer.byteLength(JSON.stringify(head)), Buffer.byteLength(header.toString()));
+  header.set(transitionHeader, encodeLogEvent({ kind, ref, epoch: bound.epoch }));
+  return tagRecordFits(bound.envelope, Buffer.byteLength(JSON.stringify(head)), Buffer.byteLength(header.toString()))
+    && (kind !== "save" || requestRegFits(bound, head));
 }
 
 function pointFor(bound: LogBinding, head: RegistrationHead, id: string, body: Uint8Array, header: string, previous?: RequestLogPoint): RequestLogPoint {

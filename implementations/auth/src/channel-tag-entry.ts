@@ -164,10 +164,12 @@ function reportTerminal(authority: EntryAuthority, snapshot: RegistrationSnapsho
   if (decision !== "visible") return invocation === "original" ? silent : decision === "absent" ? "F" : "U";
   const current = authority.project(channel, row.ceiling, "handoff", request.requester, snapshot);
   if (current !== "visible") return invocation === "original" ? silent : current === "absent" ? "F" : "U";
-  if (terminal.kind === "unchanged") {
+  if (terminal.kind === "unchanged" || terminal.kind === "stored") {
     const scope = evidence.reportScope(cut, terminal.ceiling);
-    const data = { mutation: "unchanged", ...(scope.registration === true && scope.decision === true && scope.current === true
-      ? { enforcement: "not-required", replacement: "not-required" } : {}) };
+    const work = terminal.kind === "stored" ? terminal.work : undefined;
+    const data = { mutation: terminal.kind, ...(scope.registration === true && scope.decision === true && scope.current === true
+      ? { enforcement: work?.losses.length || work?.controls.some(control => control.kind === "hold") ? "pending" : "not-required",
+        replacement: work?.native.some(path => path.replacement !== null) ? "pending" : "not-required" } : {}) };
     return { kind: "reply", reply: { v: 1, id: request.transportId, ok: true, data } };
   }
   if (terminal.reason === "W") return { kind: "reply", reply: { v: 1, id: request.transportId, ok: false,

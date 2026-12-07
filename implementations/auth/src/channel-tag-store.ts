@@ -36,6 +36,7 @@ export interface RegistrationHead {
   agents: Record<string, { id: string | null; link: string | null; member: PersonId } | null>;
   registrations: Record<string, Registration>;
   fence: number;
+  auditSeq?: number;
 }
 
 export interface RegistrationSnapshot { head: RegistrationHead; revision: number; indexProved: boolean }
