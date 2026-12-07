@@ -52,7 +52,7 @@ fn geometry(window: &Window) -> TrialResult {
 
 fn inventory(window: &Window) -> TrialResult {
     let mut windows: Vec<_> = window.webview_windows().into_keys().collect();
-    let mut views: Vec<_> = window.webviews().into_keys().collect();
+    let mut views: Vec<_> = window.webviews().into_iter().map(|view| view.label().to_owned()).collect();
     windows.sort();
     views.sort();
     emit("inventory", json!({"webviewWindows":windows,"webviews":views,"mainVisible":window.is_visible()?}));

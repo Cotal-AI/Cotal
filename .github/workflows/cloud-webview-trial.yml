@@ -18,7 +18,7 @@ jobs:
       matrix:
         runner: [macos-15, windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       DO_NOT_TRACK: '1'
       COTAL_TELEMETRY: 'off'
@@ -58,6 +58,7 @@ jobs:
           cp target/release/cloud-webview-trial "$app/MacOS/"
           cp Info.plist "$app/"
       - name: Drive webviews and capture results
+        timeout-minutes: 20
         run: |
           python -I -c 'import ast, sys, tokenize; [(ast.parse(tokenize.open(path).read(), filename=path)) for path in sys.argv[1:]]' *.py
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -85,6 +86,8 @@ jobs:
         if: always()
         with:
           name: webview-trial-${{ matrix.runner }}
-          path: trials/cloud-webview/results/
+          path: |
+            trials/cloud-webview/results/results-*.json
+            trials/cloud-webview/results/*.png
           if-no-files-found: error
           retention-days: 7

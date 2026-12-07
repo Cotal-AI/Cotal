@@ -10,9 +10,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from server import serving
-import loads
-import storage
-import surfaces
 
 
 SYSTEM = platform.system()
@@ -277,7 +274,8 @@ def paint(root, mode, result):
 
 
 def run(root, result):
-    for mode in (('direct', 'gtk') if OS == 'linux' else ('direct',)):
+    modes = ('direct', 'gtk') if OS == 'linux' else ('direct',)
+    for mode in modes:
         items = result['modes'][mode] = {}
         def observe_shape():
             with serving() as (origin, _), App(root, root / mode) as app:
@@ -291,21 +289,40 @@ def run(root, result):
         record(items, 'shape', 'Run child shape probes', observe_shape)
         items['E'] = {'done': 'Report paint timing from cold, warm and offline trials'}
         record(items, 'timing', 'Run isolated paint probes', lambda: paint(root, mode, items['E']))
+        write_results(result)
+    for mode in modes:
+        items = result['modes'][mode]
         def observe_loads():
+            import loads
+
             requests = items['serverRequests'] = []
             with serving(requests) as (origin, _), serving(requests) as (other, _), App(root, root / f'loads-{mode}') as app:
                 app.start(mode, origin + '/')
                 loads.run(app, origin, other, requests, items, record, click_button)
                 return {'events': app.events, 'process': {'name': EXE.name, 'id': app.child.pid}}
         record(items, 'loads', 'Run navigation and ended-address fixtures', observe_loads)
+        write_results(result)
         def observe_surfaces():
+            import surfaces
+
             requests = []
             with serving(requests) as (origin, _):
                 surfaces.run(root, mode, origin, items, App, record, capture, click_point, input_at, OS)
             return {'requests': requests}
         record(items, 'surfaces', 'Run permissions and native UI fixtures', observe_surfaces)
-        record(items, 'storage', 'Run persistence, secure-cookie and user-agent fixtures',
-               lambda: storage.run(root, mode, items, App, record, OS))
+        write_results(result)
+        def observe_storage():
+            import storage
+
+            storage.run(root, mode, items, App, record, OS)
+        record(items, 'storage', 'Run persistence, secure-cookie and user-agent fixtures', observe_storage)
+        write_results(result)
+
+
+def write_results(result):
+    pending = RESULTS / 'results.pending'
+    pending.write_text(json.dumps(result, indent=2), encoding='utf-8')
+    pending.replace(RESULTS / f'results-{OS}.json')
 
 
 if __name__ == '__main__':
@@ -316,5 +333,6 @@ if __name__ == '__main__':
         'wayland': unavailable('Linux jobs use Xvfb/X11, no Wayland on real hardware'),
     }}
     with tempfile.TemporaryDirectory(prefix='view-trial-', dir=os.environ['RUNNER_TEMP'], ignore_cleanup_errors=True) as directory:
-        record(result, 'driver', 'Run hosted fixture', lambda: run(Path(directory), result))
-    (RESULTS / f'results-{OS}.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        root = Path(directory)
+        record(result, 'driver', 'Run hosted fixture', lambda: run(root, result))
+        write_results(result)

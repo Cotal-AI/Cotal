@@ -5,12 +5,12 @@ use wry::{WebView, WebViewExtUnix};
 
 pub fn attach(view: &WebView) -> TrialResult {
     let view = view.webview();
-    view.connect_uri_notify(|view| crate::source(json!({"signal":"notify::uri","url":view.uri().as_deref()})));
+    view.connect_uri_notify(|view| crate::source(json!({"signal":"notify::uri","url":view.uri().map(|uri| uri.to_string())})));
     emit("source-hook", json!({"signal":"notify::uri"}));
     view.connect_load_changed(|view, phase| {
         let status = view.main_resource().and_then(|resource| resource.response()).map(|r| r.status_code());
         emit("native-load", json!({"signal":"load-changed","phase":format!("{phase:?}"),
-            "url":view.uri().as_deref(),"status":status}));
+            "url":view.uri().map(|uri| uri.to_string()),"status":status}));
     });
     view.connect_load_failed(|_, phase, url, error| {
         emit("native-load", json!({"signal":"load-failed","phase":format!("{phase:?}"),

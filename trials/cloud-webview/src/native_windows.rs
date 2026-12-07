@@ -28,7 +28,7 @@ pub fn attach(view: &WebView) -> TrialResult {
         native.add_FrameNavigationStarting(&NavigationStartingEventHandler::create(Box::new(|_, args| starting("frame", args))), &mut token)?;
         native.add_NavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(|sender, args| completed("main", sender, args))), &mut token)?;
         native.add_FrameNavigationCompleted(&NavigationCompletedEventHandler::create(Box::new(|sender, args| completed("frame", sender, args))), &mut token)?;
-        native.add_DOMContentLoaded(&DOMContentLoadedEventHandler::create(Box::new(|_, args| {
+        native.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(&DOMContentLoadedEventHandler::create(Box::new(|_, args| {
             if let Some(args) = args {
                 let mut id = 0;
                 args.NavigationId(&mut id)?;
