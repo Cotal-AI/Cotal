@@ -49,6 +49,10 @@ const VERSION = new RegExp(`^[${MODEL_VERSION_LETTERS}]?${NUMBER}[a-z]{0,2}$`);
 /** A family and the version that may follow it directly. */
 const FAMILY_VERSION = new RegExp(`^([a-z]+?)(${NUMBER})?$`);
 
+/** A number that no model version has the shape of: more than two dotted groups (an address, `10.24.88.199`), or two
+ *  adjacent groups of 6 or more digits, whether joined by `.` or by `-` (`123456.789012`, `123456-789012`). */
+const ADDRESS_SHAPED = /(?:[0-9]+\.){3,}[0-9]|[0-9]{6,}[.-][0-9]{6,}/;
+
 const isTail = (token: string): boolean => MODEL_WORDS.has(token) || VERSION.test(token);
 
 /** Split off the one suffix a name may carry: a date `@YYYYMMDD`, or `:` and one tail token. */
@@ -87,6 +91,7 @@ export function usageModel(value: unknown): string | undefined {
   if (body === undefined) return undefined;
   const tokens = withoutPrefix(body).split("-");
   if (tokens.length > MAX_TOKENS || tokens.some((t) => t === "")) return undefined;
+  if (ADDRESS_SHAPED.test(name)) return undefined;
   const [first, ...rest] = tokens;
   return first !== undefined && isFamilyToken(first) && rest.every(isTail) ? name : undefined;
 }
