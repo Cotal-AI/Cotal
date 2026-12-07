@@ -178,6 +178,18 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   check("cursor:a malformed cursor is refused, never guessed at", refused === 9, refused);
 }
 
-const EXPECTED = 28;
+{
+  const s = server(200);
+  const src = new OpenCode2SessionSource({ page: s.page });
+  const notice: OpenCode2Message = { id: "msg_fork_notice_ses_1", type: "synthetic", time: { created: 5 } };
+  s.set([user("msg_1"), step("msg_2", [text("a")], { streamed: 3, completed: 4 }), notice]);
+  const first = await src.read("");
+  check("fork:the notice a fork's own hook writes under a fixed id is no position, so the cursor stays on the last real record",
+    keys(first.records) === "msg_1:-1 msg_2:-2 msg_2:0" && first.cursor === "msg_2:0" && (await src.end()) === "msg_2:0", { keys: keys(first.records), cursor: first.cursor });
+  s.set([user("msg_1"), step("msg_2", [text("a")], { streamed: 3, completed: 4 }), notice, user("msg_6"), step("msg_7", [text("b")], { streamed: 9, completed: 10 })]);
+  check("fork:records written after the notice are read although their ids sort below it", keys((await src.read(first.cursor)).records) === "msg_6:-1 msg_7:-2 msg_7:0");
+}
+
+const EXPECTED = 30;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();

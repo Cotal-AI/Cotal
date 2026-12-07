@@ -161,9 +161,11 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     }
   }
 
-  /** The records in session order, each with whether a later `idle` has ended its turn. */
+  /** The records in session order, each with whether a later `idle` has ended its turn. A `synthetic`
+   *  message maps to nothing and is not a position: the server's fork hook writes one under a fixed id
+   *  that sorts above every id written after it, which would leave every later record behind the cursor. */
   private async ordered(from: string | undefined): Promise<Array<{ record: OpenCode2Record; turnEnded: boolean }>> {
-    const messages = (await this.messages(from)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const messages = (await this.messages(from)).filter((m) => m.type !== "synthetic").sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
     const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
     for (const message of messages) {
@@ -184,7 +186,7 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
   }
 
   async end(): Promise<string> {
-    const newest = (await this.page(undefined)).data[0];
+    const newest = (await this.page(undefined)).data.find((m) => m.type !== "synthetic");
     if (newest === undefined) return "";
     const count = newest.type === "assistant" ? (newest.content?.length ?? 0) : 0;
     return `${newest.id}:${count - 1}`;
