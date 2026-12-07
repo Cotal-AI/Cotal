@@ -92,16 +92,16 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
           const found = await exists(channel).catch(() => undefined);
           if (found !== true) return release(refused(found === false ? "channel-not-found" : "channel-discovery-failed"));
         }
+        if (restore) return release(refused("restored-read-only"));
         if (typeof row === "string") return release(refused(row));
         generation ??= row.generation;
         const labels = nextLabels(row.labels, { kind, tag });
         if (labels.length === row.labels.length && labels.every((label, i) => label === row.labels[i]))
-          return release(restore ? refused("restored-read-only") : { kind: "unchanged", version: row.version, labels });
+          return release({ kind: "unchanged", version: row.version, labels });
         if (labels.length > DISPLAY_LABEL_LIMIT) return release(refused("label-count-limit"));
         if (row.version === Number.MAX_SAFE_INTEGER) return release(refused("label-version-limit"));
         const version = row.version + 1;
         const outcome = await authorizeBoundary(authority, request, "commit", async (principalKind) => {
-          if (restore) return "restored-read-only";
           const store = await openDisplayLabelBucket(nc, space, true).catch(() => undefined);
           if (!store) return "label-read-failed";
           return writeDisplayLabels(store, { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels,

@@ -4,7 +4,7 @@ import { channelBucket, channelInAllow, chatStream, chatSubject, decodeChannelEn
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
-import { withManagedGrantTransaction } from "./ledger.js";
+import { findActorUnified } from "./ledger.js";
 import { captureGrantOccurrence } from "./managed-parent-admission.js";
 import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
 
@@ -23,7 +23,7 @@ export async function channelExists(jsm: JetStreamManager, space: string, channe
       } catch { /* Corrupt cards do not make a channel discoverable. */ }
     }
   } catch (error) {
-    if (!isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error;
+    if (!isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound) && !isStreamNotFound(error)) throw error;
   }
   try {
     const filter = chatSubject(space, "*", "*", channel);
@@ -65,12 +65,10 @@ async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, cal
 function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[]) {
   try {
     deps.refuse();
-    withManagedGrantTransaction(deps.dir, ({ read }) => {
-      const current = read(caller.owner, caller.actor);
-      if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
-        !isIndependentDelegationRoot(current) || !captureGrantOccurrence(deps.dir, caller) ||
-        !channels.every(name => channelInAllow(current.allowSubscribe, name))) throw denied();
-    });
+    const current = findActorUnified(deps.dir, caller.owner, caller.actor);
+    if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
+      !isIndependentDelegationRoot(current) || !captureGrantOccurrence(deps.dir, caller) ||
+      !channels.every(name => channelInAllow(current.allowSubscribe, name))) throw denied();
   } catch (error) {
     if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
@@ -95,27 +93,31 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
       throw new EpEnvelopeError("bad-request", "Display labels require unique concrete channel names.", undefined, "not-executed");
     const caller = labelRequestCaller(ctx);
     const rows: LabelRow[] = [];
+    const readable: string[] = [];
     let failed: { channel: string; error: unknown } | undefined;
+    let storeFailure: EpEnvelopeError | undefined;
+    let restore;
     let inspection: ReturnType<Store["inspect"]> | undefined;
     const inspect = () => inspection ??= store.inspect();
     // The first authority lookup also proves the global caller and tags before any discovery.
     for (const name of names) {
-      if (!await mayRead(deps, ctx, caller, name)) {
-        if (!many) throw denied();
-        continue;
-      }
+      if (await mayRead(deps, ctx, caller, name)) readable.push(name);
+      else if (!many) throw denied();
+    }
+    const { beforeReply, replyFits } = ctx;
+    if (!beforeReply || !replyFits) throw new EpEnvelopeError("unavailable", "Display label reply checks are unavailable.", undefined, "not-executed");
+    // A batch needs the store's state whatever the names are, so a broken store is one refusal that names no channel.
+    if (many) {
+      try { restore = (await inspect())?.restore; }
+      catch { storeFailure = labelReadFailure(); }
+    }
+    for (const name of storeFailure ? [] : readable) {
       try {
         const row = await listRow(deps, store, name, inspect);
         if (row) rows.push(row);
       } catch (error) { failed = { channel: name, error }; break; }
     }
-    const { beforeReply, replyFits } = ctx;
-    if (!beforeReply || !replyFits) throw new EpEnvelopeError("unavailable", "Display label reply checks are unavailable.", undefined, "not-executed");
-    let restore;
-    if (!failed && (many || rows.length)) {
-      try { restore = (await inspect())?.restore; }
-      catch { failed = { channel: rows[0]?.channel ?? names[0]!, error: labelReadFailure() }; }
-    }
+    if (!many && rows.length) restore = (await inspect())?.restore;
     const data = many ? { channels: rows, ...(restore && { restore }) } : rows[0] && { ...rows[0], ...(restore && { restore }) };
     // Size and dependency refusals use the same release check as successful reads.
     beforeReply(async () => {
@@ -127,6 +129,7 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
         // An earlier native check can finish while a later check is still pending. Prove the
         // whole live ledger again in the publish turn, including for a size or read refusal.
         assertReadAtRelease(deps, caller, releaseNames);
+        if (storeFailure) throw storeFailure;
         if (failed) throw failed.error;
         if (!data) throw labelChannelNotFound();
         if (!replyFits(data, many ? Number.MAX_SAFE_INTEGER : 16_384))

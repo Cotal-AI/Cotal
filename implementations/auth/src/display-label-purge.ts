@@ -3,7 +3,7 @@ import { clearDisplayLabels, displayLabelCaller, DISPLAY_LABEL_PURGE_SCOPE, EpEn
 import type { NatsConnection } from "@nats-io/transport-node";
 import { labelRequestCaller, resolveDisplayLabelCaller, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import { labelReadFailure } from "./display-label-list.js";
-import { withManagedGrantTransaction } from "./ledger.js";
+import { findActorUnified } from "./ledger.js";
 
 const message = "You are not authorized to purge that channel.";
 type Outcome = "not-executed" | "executed" | "unknown";
@@ -11,11 +11,8 @@ type Outcome = "not-executed" | "executed" | "unknown";
 function assertPurgeGrant(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, outcome: Outcome) {
   try {
     deps.refuse();
-    const allowed = withManagedGrantTransaction(deps.dir, ({ read }) => {
-      const row = read(caller.owner, caller.actor);
-      return row?.kind === "interactive" && row.lifecycleUid === caller.uid && row.scope.includes(DISPLAY_LABEL_PURGE_SCOPE);
-    });
-    if (allowed) return;
+    const row = findActorUnified(deps.dir, caller.owner, caller.actor);
+    if (row?.kind === "interactive" && row.lifecycleUid === caller.uid && row.scope.includes(DISPLAY_LABEL_PURGE_SCOPE)) return;
   } catch {
     throw new EpEnvelopeError("unavailable", "Channel purge authority could not be checked.", undefined, outcome);
   }

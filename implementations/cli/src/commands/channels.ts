@@ -242,6 +242,9 @@ function labelListCommand(target: { space: string; channel: string }, server?: s
 
 function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: string; channel: string }, server?: string): CommandFailure {
   const native = { code: error.code, outcome: error.outcome };
+  if (error.outcome === "executed")
+    return new CommandFailure("partial", "OPERATION_PARTIAL", "Display labels: cleared. History and channel metadata were not removed.", { target, native,
+      changed: [{ kind: "display-labels", channel: target.channel, status: "cleared" }] });
   if (error.outcome === "unknown")
     return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native, remedy: labelListCommand(target, server), remedyIsCommand: true });
   const unreadable = error.message.startsWith("The display label record for #");

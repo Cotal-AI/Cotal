@@ -14,6 +14,7 @@ import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
+import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Caller = Awaited<ReturnType<typeof connectPerson>>;
@@ -350,6 +351,10 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, noTags, hold,
       setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
       setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
+    const review = { space: a.space, writer, check, channel };
+    await checkBrokenStoreBatch(review, first, broad);
+    await checkGrantLockHeld(review, stateDir, first);
+    await checkCorruptPersonGrant(review, stateDir, alpha, first, () => { grant(alphaToken, ["tags"], alpha.uid); });
     const managedActor = { owner: alpha.owner, actor: newIdentity().id, uid: mintLifecycleUid() };
     const managedGrant = await cotalAuthProvider.grantAgent({ store: a.store, dir: stateDir, space: a.space, broker: { server: fixture.servers },
       owner: managedActor.owner, actor: managedActor.actor, lifecycleUid: managedActor.uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
@@ -377,26 +382,34 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
         edit: async (name, tag) => (await invokeCommand(broad.nc, a.space, broad.resolved, "label-add", { channel: name, tag },
           { caller: broad.issued, noInstanceRepair: true, deadlineMs: 8000 })).reply as { ok: boolean; data?: unknown },
         setAdmin: enabled => { grant(alphaToken, enabled ? ["admin", "tags"] : ["tags"], alpha.uid, [">"]); } });
+      const purge = { ...review, server: fixture.servers, dataAccount, caller: alpha, cliWith, edit: broad, other: first,
+        setAdmin: (enabled: boolean) => { grant(alphaToken, enabled ? ["admin", "tags"] : ["tags"], alpha.uid, [">"]); } };
+      await checkEditHeldAcrossPurge(purge);
+      await checkAdminLostAfterClear(purge);
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);
       if (priorHome === undefined) delete process.env.COTAL_HOME;
       else process.env.COTAL_HOME = priorHome;
     }
-    const restored = process.env.COTAL_SMOKE_RESTORED_LABELS;
-    if (restored) {
-      const { checkRestoredLabelReads } = await import("./_display-label-restored.js");
-      grant(betaToken, ["tags"], beta.uid, [">"]);
-      grant(alphaToken, ["tags"], alpha.uid);
-      await checkRestoredLabelReads({ server: fixture.servers, space: a.space, dataAccount, first, second: broad,
-        writer, check, channel, edits: restored === "edits",
-        setFirst: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); } });
-    } else {
-      grant(betaToken, ["admin", "tags"], beta.uid, [">"]);
-      const admin = await connectPerson(a, fixture.servers, service, beta, betaToken);
-      callers.push(admin);
-      await checkHeldEditDuringPurge(writer, a, first, admin, check);
-    }
+    grant(betaToken, ["admin", "tags"], beta.uid, [">"]);
+    const admin = await connectPerson(a, fixture.servers, service, beta, betaToken);
+    callers.push(admin);
+    await checkHeldEditDuringPurge(writer, a, first, admin, check);
+    grant(betaToken, ["tags"], beta.uid, [">"]);
+    grant(alphaToken, ["tags"], alpha.uid, [">"]);
+    const rebuild = async () => {
+      await setupSpaceStreams({ space: a.space, servers: fixture.servers, creds: await mintCreds(a.auth, newIdentity(), "provisioner") });
+      const registry = await openAuthorityClient({ server: fixture.servers, space: a.space, dataAccount, log: console.error,
+        label: "smoke:label-channel-again", grants: id => ({ publish: [channelKey], subscribe: [`_INBOX_${id}.>`] }) });
+      try { await registry.nc.request(channelKey, new TextEncoder().encode("{}"), { timeout: 3000 }); } finally { await registry.close(); }
+    };
+    await checkNoRegistryBucket(review, fixture.servers, dataAccount, alpha, broad, rebuild);
+    grant(alphaToken, ["tags"], alpha.uid);
+    assert.equal((await first.call("restore:seed")).reply.ok, true);
+    const { checkRestoredLabelReads } = await import("./_display-label-restored.js");
+    await checkRestoredLabelReads({ server: fixture.servers, space: a.space, dataAccount, first, second: broad, writer, check, channel, edits: true,
+      setFirst: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); } });
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));
     try {

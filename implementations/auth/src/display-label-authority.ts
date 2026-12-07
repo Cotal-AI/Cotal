@@ -6,7 +6,7 @@ import {
 } from "@cotal-ai/core";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
-import { ledgerActorSourceIsLive, withManagedGrantTransaction } from "./ledger.js";
+import { findActorUnified, ledgerActorSourceIsLive } from "./ledger.js";
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { captureGrantOccurrence } from "./managed-parent-admission.js";
 import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
@@ -44,8 +44,7 @@ export async function resolveDisplayLabelCaller(deps: DisplayLabelAuthorityDeps,
   const { evidence } = await deps.issuer.run((session) => session.store.resolve({ space, ...caller }, async (source) => {
     if (sameSource(source, actorSource)) {
       sawActor = true;
-      try { return ledgerActorSourceIsLive(dir)(source); }
-      catch { return false; }
+      return ledgerActorSourceIsLive(dir)(source);
     }
     if (source.bucket !== epAuthBucket(space) || source.space !== space || !source.key.startsWith(`cred.${uid}.`)) return false;
     const credid = assertCredentialIdTail(source.key.split(".")[2], "display label root credential");
@@ -79,17 +78,12 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
   return { authenticated: true, tags: true, read, principalKind: "person" };
 }
 
+/** A grant that is read and lacks the right is absent. A record that cannot be read throws. */
 function currentDisplayLabelGrant(dir: string, caller: IssuedCaller, enabled: boolean,
   canRead: (channel: string) => boolean, channel?: string) {
-  try {
-    return withManagedGrantTransaction(dir, ({ read }) => {
-      const row = read(caller.owner, caller.actor);
-      if (row?.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY)) return undefined;
-      const occurrence = captureGrantOccurrence(dir, caller);
-      if (!occurrence) return undefined;
-      if (channel === undefined && !row.allowSubscribe.some(name => patternInAllow(row.allowSubscribe, name, enabled) && canRead(name))) return undefined;
-      if (isIndependentDelegationRoot(row)) return row;
-      return undefined;
-    });
-  } catch { return undefined; }
+  const row = findActorUnified(dir, caller.owner, caller.actor);
+  if (row?.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY)) return undefined;
+  if (!captureGrantOccurrence(dir, caller)) return undefined;
+  if (channel === undefined && !row.allowSubscribe.some(name => patternInAllow(row.allowSubscribe, name, enabled) && canRead(name))) return undefined;
+  return isIndependentDelegationRoot(row) ? row : undefined;
 }

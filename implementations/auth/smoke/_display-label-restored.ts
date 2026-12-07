@@ -53,6 +53,16 @@ export async function checkRestoredLabelReads(opts: Options) {
       const next = { ...config, sealed, description };
       if (sealed || description) await jsm.streams.update(stream, next);
     };
+    const configureFull = async (labels: string[]) => {
+      assert.equal(await jsm.streams.delete(stream), true);
+      const config = displayLabelStreamConfig(space);
+      await jsm.streams.add(config);
+      const { owner, actor, uid } = first.issued;
+      await jetstream(admin.nc).publish(subject, JSON.stringify({ kind: "channel-display-labels", v: 1, space, channel, version: 70, labels,
+        audit: { operation: "add", tag: labels.at(-1), principal: { kind: "person", owner, actor, uid } } }));
+      const next = { ...config, sealed: true, description: `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}` };
+      await jsm.streams.update(stream, next);
+    };
     const ordinary = await call(first);
     check("a never-restored label reply omits restore", ordinary.ok && isDeepStrictEqual(ordinary.data, expected), ordinary);
     const ordinaryBatch = await call(first, [channel]);
@@ -115,6 +125,7 @@ export async function checkRestoredLabelReads(opts: Options) {
         }
       } finally { writer.request = request; }
     }
+    if (opts.edits) await checkRestoredFullSet(opts, { jsm, stream, subject, configure: configureFull });
     await configure(true, `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`);
     const complete = await labelState(jsm, stream, subject);
     await checkIncompleteLabelInfo(opts, info, jsm, subject, () => call(second), complete);
@@ -193,4 +204,25 @@ async function checkRestoredEdits({ check, space, first, channel, writer, setFir
   check("the broker cannot replace the existing sealed stream through the service's create grant",
     create instanceof JetStreamApiError && /sealed|already|match/i.test(create.message) &&
     isDeepStrictEqual(await labelState(jsm, stream, subject), before), create);
+}
+
+/** A restored set already at the 64-label limit answers the read-only refusal, never the limit. */
+async function checkRestoredFullSet({ check, space, first, channel, writer, setFirst }: Options, f: { jsm: JetStreamManager; stream: string; subject: string;
+  configure(labels: string[]): Promise<void> }) {
+  const labels = Array.from({ length: 64 }, (_, index) => `${String(index).padStart(2, "0")}a:b`);
+  await f.configure(labels);
+  setFirst(true, true);
+  const before = await labelState(f.jsm, f.stream, f.subject);
+  const original = writer.request;
+  let writes = 0;
+  writer.request = async (name, data, options) => {
+    if (name.startsWith(`$KV.${displayLabelBucket(space)}.`)) writes++;
+    return original.call(writer, name, data, options);
+  };
+  try {
+    const reply = (await invokeCommand(first.nc, space, first.resolved, "label-add", { channel, tag: "99z:new" },
+      { caller: first.issued, noInstanceRepair: true, deadlineMs: 8000 })).reply;
+    check("a restored channel already holding 64 labels answers read-only for a new label, not the limit", !reply.ok && reply.data === undefined &&
+      isDeepStrictEqual(reply.error, readOnly) && writes === 0 && isDeepStrictEqual(await labelState(f.jsm, f.stream, f.subject), before), reply);
+  } finally { writer.request = original; }
 }

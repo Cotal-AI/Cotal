@@ -24,7 +24,7 @@ import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/st
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
-import { callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
+import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -43,6 +43,7 @@ const channel = "labels.shared";
 const deadlineMs = 4000;
 const commands = ["label-add", "label-remove", "label-set", "label-list", "label-list-many"];
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
+const unreadableGrant = { code: "unavailable", outcome: "not-executed", message: "Display label authority could not be checked." };
 const backupCase = process.env.COTAL_SMOKE_DISPLAY_LABEL_BACKUP;
 
 const cli = (...args: string[]) => cliWith({}, ...args);
@@ -225,27 +226,29 @@ async function checkManaged(parent: EpCaller, person: Awaited<ReturnType<typeof 
       const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
       const path = join(managedActorLedgerDir(dir), ledgerRowFilename(owner, actor));
       const original = readFileSync(path);
-      if (index === 4) writeFileSync(path, "{");
-      const result = await managed.call("label-add", { channel, tag: "managed" }).finally(() => {
-        if (index === 4) writeFileSync(path, original);
-      });
-      replies.push(result.reply.error);
+      const corrupt = index === 4;
+      if (corrupt) writeFileSync(path, "{");
+      try {
+      const result = await managed.call("label-add", { channel, tag: "managed" });
+      const refusal = corrupt ? unreadableGrant : denial;
+      if (!corrupt) replies.push(result.reply.error);
       if (index === 0) suite.check("managed describe lists label commands but execution refuses",
         commands.every(command => managed.advertised.includes(command)) && !result.reply.ok &&
         result.reply.error?.code === denial.code && result.reply.error.outcome === denial.outcome &&
         result.reply.error.message === denial.message, { advertised: managed.advertised, reply: result.reply });
       const stored = await person.call("label-list", { channel });
-      suite.check(name, !result.reply.ok && result.reply.error?.code === denial.code && result.reply.error.outcome === denial.outcome && result.reply.error.message === denial.message &&
+      suite.check(name, !result.reply.ok && result.reply.error?.code === refusal.code && result.reply.error.outcome === refusal.outcome && result.reply.error.message === refusal.message &&
         JSON.stringify(stored.reply.data) === JSON.stringify(expected), { reply: result.reply, stored: stored.reply });
       for (const command of ["label-list", "label-list-many"]) {
         const reply = await managed.call(command, command === "label-list" ? { channel } : { channels: [channel] });
         suite.check(`${name}: direct ${command} refused`, !reply.reply.ok &&
-          reply.reply.error?.code === denial.code && reply.reply.error.outcome === denial.outcome && reply.reply.error.message === denial.message, reply.reply);
+          reply.reply.error?.code === refusal.code && reply.reply.error.outcome === refusal.outcome && reply.reply.error.message === refusal.message, reply.reply);
       }
+      } finally { if (corrupt) writeFileSync(path, original); }
       await managed.nc.close();
     } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
   }
-  suite.check("all managed, conversation and unparseable provenance refusals are identical", replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0])), replies);
+  suite.check("all managed and conversation provenance refusals are identical", replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0])), replies);
 }
 
 async function checkHistory(expected: readonly EpCaller[]) {
@@ -414,9 +417,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
-const expected = backupCase === "paired" ? 26 : backupCase ? 4
-  : (process.argv[2] ? 115 : 112) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 12;
+const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 167;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -454,6 +455,9 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkPrivateNamespace(first.nc);
   const purger = grant(beta, "purge_admin", ["admin"], ["elsewhere"]);
   await checkPurgerNamespace(beta, purger, () => { grant(beta, "purge_admin", [], ["elsewhere"], purger.uid); });
+  const tagsOnlyPurge = await callLabelPurge(space, second, channel);
+  suite.check("a person's tags-only credential holds no publish permission on the label-purge request subject",
+    !tagsOnlyPurge.ok && brokerDenied(tagsOnlyPurge.error), tagsOnlyPurge);
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
   await checkManaged(a, first);
@@ -494,9 +498,16 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
     await connectAs(beta, grant(beta, "purge_no_read", ["admin"], ["elsewhere"])));
   await checkManagedPurge(first);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli, cliWith);
-  if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
+  await checkOlderDisplayLabelService({ releasedBin: await installRelease(), root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
-  else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
+}
+
+/** The published package that predates display labels, installed as scripts/aged-upgrade-fixture.mjs installs one. */
+async function installRelease() {
+  const prefix = join(temp, "release-package");
+  await run("npm", ["install", "--prefix", prefix, "cotal-ai@0.198.0", "--no-audit", "--no-fund"],
+    { cwd: temp, env: { ...env, npm_config_cache: join(temp, "npm-cache") }, timeout: 300_000 });
+  return join(prefix, "node_modules", ".bin", "cotal");
 }
 
 async function checkManagedPurge(first: Awaited<ReturnType<typeof connectAs>>) {
@@ -528,8 +539,8 @@ async function checkManagedPurge(first: Awaited<ReturnType<typeof connectAs>>) {
       const refused = await callLabelPurge(space, managed, name);
       const refusal = refused.ok ? undefined : refused.error as { code?: string; outcome?: string; message?: string };
       const after = await observe();
-      suite.check("a managed agent holding admin and tags is refused label-purge and nothing changes", refusal !== undefined &&
-        refusal.code === "permission-denied" && refusal.outcome === "not-executed" && refusal.message === "You are not authorized to purge that channel." &&
+      suite.check("a managed agent holding admin and tags is refused label-purge by the broker and nothing changes", refusal !== undefined &&
+        brokerDenied(refusal) &&
         before.version === 1 && before.posts === 1 && !!before.card && JSON.stringify(after) === JSON.stringify(before), { refused, before, after });
       const info = loadAuthServiceInfo(dir)!;
       const view = await fetch(`${info.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
