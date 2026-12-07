@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { userInfo } from "node:os";
@@ -9,6 +10,7 @@ import { openVerified, recoverServiceLifetime } from "./client.js";
 import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
 import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, sourceDigest, type ServiceRepairIntent } from "./service-repair.js";
@@ -309,12 +311,9 @@ function systemdUnavailableReason(error: unknown): string {
 }
 
 function resolveUserUnitDirectory(env: NodeJS.ProcessEnv): { readonly dir: string } | { readonly reason: string } {
-  let probe: ReturnType<NativeRun>;
-  try {
-    probe = nativeRun("systemctl", ["--user", "show-environment"], env, 2000);
-  } catch (error) {
-    return { reason: systemdUnavailableReason(error) };
-  }
+  // Only the exit status matters, so the output is discarded and a large user environment cannot fail the probe.
+  const probe = spawnSync("systemctl", ["--user", "show-environment"], { env, stdio: "ignore", timeout: 2000, windowsHide: true });
+  if (probe.error) return { reason: systemdUnavailableReason(probe.error) };
   if (probe.status !== 0) return { reason: "the systemd user manager did not answer" };
   try { return { dir: systemdUserUnitDirectory(env) }; }
   catch (error) { return { reason: systemdUnavailableReason(error) }; }
@@ -456,7 +455,7 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
     let argv: string[];
     try {
       argv = daemonServeArgv(daemonHome);
-      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv).same;
+      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv, executable => matchingLinuxServiceNode(paths.state, executable)).same;
     } catch { return skip(receipt.unit, "the recorded installation could not be verified"); }
     if (!sameInstall) return needsUpgrade ? skip(receipt.unit, "the service belongs to another Cotal installation") : false;
     let env: NodeJS.ProcessEnv;

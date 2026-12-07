@@ -87,6 +87,7 @@ function modelFlags(opts: LaunchOpts, passthrough: readonly (readonly [string, s
   const args: string[] = [];
   const env: Record<string, string> = {};
   const native = passthrough.find(([k]) => k === "model")?.[1];
+  if (native) assertServableModel(native);
   if (opts.model && !native) args.push("--model", opts.model);
   const model = native || opts.model;
   if (model) env.COTAL_MODEL = model;
@@ -139,6 +140,8 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   supportsModes: true, // fast and ultracode, rendered as claude's `--settings`
   supportsResume: true, // renders `--resume <id> --fork-session` (fork-from, never hijack) — see buildLaunch
   sessions: { list: (opts) => readClaudeSavedSessionProfile(opts, SAVED_SESSION_READER) },
+  // A live seat can be forked into a new one through the Manager (fork-source.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   resumeTranscript: claudeResumeTranscript,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // a leading positional is auto-submitted as the first turn — see buildLaunch
@@ -353,10 +356,9 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
       if (opts.carried) Object.assign(env, placeCarried(opts.carried.home, opts.carried.transcript, opts.resume, opts.carried.cwd, mcpServers[MCP_SERVER_NAME]!));
 
       // Opaque connector options → native `claude` flags, RAW passthrough: `key=value` renders
-      // `--key value`, and an empty value (`--opt foo=`) renders a bare boolean `--foo`. No allow-list,
-      // no deny-list — the spawn capability is the trust boundary (see connectorLaunchOptions), not the
-      // flag set. An operator can already run `claude` with any flag directly, and a peer's cotal_spawn
-      // is gated by the spawn capability itself; every `claude` flag is forwarded verbatim.
+      // `--key value`, and an empty value (`--opt foo=`) renders a bare boolean `--foo`. The model
+      // value is checked above because it also labels the seat. The spawn capability is the trust
+      // boundary for the flag set (see connectorLaunchOptions).
       args.push(...fieldArgs);
       for (const [k, val] of passthrough) {
         if (val === "") args.push(`--${k}`);

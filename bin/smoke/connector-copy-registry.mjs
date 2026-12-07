@@ -18,10 +18,20 @@ export async function fixtureNpm(args, options) {
 }
 
 /** Use the fixture's real npm archives and publish only to this loopback server. */
-export async function connectorCopyRegistry(fixture, scratch, env) {
+export async function connectorCopyRegistry(fixture, scratch, env, publishedRecovery = false) {
   const packs = join(scratch, "packs");
   mkdirSync(packs);
   const releases = new Map(), tarballs = new Map();
+  const upstreamMetadata = new Map();
+  const publicMetadata = name => {
+    let pending = upstreamMetadata.get(name);
+    if (!pending) {
+      pending = fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(10_000) })
+        .then(response => response.ok ? response.json() : undefined);
+      upstreamMetadata.set(name, pending);
+    }
+    return pending;
+  };
   let firstPackageNames;
   const versions = readdirSync(fixture).filter(name => /^cotal-ai-\d+\.\d+\.\d+\.tgz$/.test(name))
     .map(name => name.slice("cotal-ai-".length, -4)).sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
@@ -57,9 +67,13 @@ export async function connectorCopyRegistry(fixture, scratch, env) {
       await add(meta, join(packs, stdout.trim()));
     }
   }
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
     const name = decodeURIComponent(url.pathname.slice(1));
+    if (publishedRecovery && /^(?:cotal-ai|@cotal-ai\/[a-z0-9-]+)\/-\/[a-z0-9.-]+\.tgz$/.test(name)) {
+      response.writeHead(302, { location: `https://registry.npmjs.org${url.pathname}${url.search}` }).end();
+      return;
+    }
     const archive = tarballs.get(name.replace(/^archive\//, ""));
     if (name.startsWith("archive/") && archive) {
       response.writeHead(200, { "content-length": statSync(archive).size });
@@ -73,11 +87,16 @@ export async function connectorCopyRegistry(fixture, scratch, env) {
       if (name === "cotal-ai" || name.startsWith("@cotal-ai/") || name.startsWith("archive/")) return response.writeHead(404).end();
       return response.writeHead(302, { location: `https://registry.npmjs.org${url.pathname}${url.search}` }).end();
     }
-    const versions = Object.fromEntries(Object.entries(releasesForName).map(([v, { meta, integrity, key }]) => [v, {
+    let published;
+    if (publishedRecovery) {
+      try { published = await publicMetadata(name); }
+      catch { response.writeHead(502).end(); return; }
+    }
+    const versions = { ...published?.versions, ...Object.fromEntries(Object.entries(releasesForName).map(([v, { meta, integrity, key }]) => [v, {
       ...meta, dist: { integrity, tarball: `${registry}archive/${key}` },
-    }]));
+    }])) };
     response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ name, versions, "dist-tags": { latest: after }, time: Object.fromEntries(Object.keys(versions).map(v => [v, "2020-01-01T00:00:00Z"])) }));
+    response.end(JSON.stringify({ name, versions, "dist-tags": { latest: after }, time: { ...published?.time, ...Object.fromEntries(Object.keys(releasesForName).map(v => [v, "2020-01-01T00:00:00Z"])) } }));
   });
   await new Promise((ok, no) => { server.once("error", no); server.listen(0, "127.0.0.1", ok); });
   const registry = `http://127.0.0.1:${server.address().port}/`;

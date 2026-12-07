@@ -212,7 +212,7 @@ console.log("\nthe mod's relay");
     process: { run: async (argv: string[], init: { stdin: string }) => { relayed.push({ argv, frame: JSON.parse(init.stdin) }); return { exitCode: 0 }; } },
   };
   const flush = (e: Record<string, unknown>) => handler!($, e, async () => ({}));
-  streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" });
+  streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" }, "/bundled runtime/cotal-node");
   await flush({ prompt_id: P, message_id: "m-a", index: 0, final: false, delta: "one\n" });
   await flush({ prompt_id: P, message_id: "s-a", agent_id: "agent-1", index: 0, final: true, delta: "subagent\n" });
   await flush({ prompt_id: P, message_id: "m-a", index: 1, final: true, delta: "two" });
@@ -227,7 +227,7 @@ console.log("\nthe mod's relay");
   check("...skips a subagent's flush", ![...joined.values()].some((t) => t.includes("subagent")), Object.fromEntries(joined));
   check("...numbers the next prompt from one", joined.get(claudeStreamKey(Q, 1)) === "four", Object.fromEntries(joined));
   check("...answers under the seat's stream id through the reader helper, at most one relay per 250 ms",
-    relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
+    relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["/bundled runtime/cotal-node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
     relayed.map((r) => r.argv));
 }
 

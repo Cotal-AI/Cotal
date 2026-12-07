@@ -7,6 +7,9 @@
 // Deployment is offline. --workspace-source copies the installed workspace dependency closure.
 // On Windows use --workspace-source and Node's bundled npm (no shell shim).
 // Native dependencies remain specific to the build host.
+// COTAL_TEST_UPGRADE_FIXTURE_BREAK=daemon|owner|manager makes the second version's service (daemon: owner and
+// worker, owner: only the owner process), or its Manager entry, throw at start while its --version and
+// pre-install check still pass.
 // No cleanup is performed on failure: retain the output for inspection, then use a new path.
 import {
   copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync,
@@ -19,7 +22,10 @@ import { buildRetainedWorker } from '../../packages/lang/scripts/build-retained-
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const windows = process.platform === 'win32';
-const versions = ['0.151.2', '0.151.3'];
+const versions = process.env.COTAL_TEST_UPGRADE_FIXTURE_VERSIONS?.split(',') ?? ['0.151.2', '0.151.3'];
+if (versions.length !== 2 || new Set(versions).size !== 2 || versions.some(version => !/^\d+\.\d+\.\d+$/.test(version))) {
+  throw new Error('The upgrade fixture needs two distinct numeric versions');
+}
 const args = process.argv.slice(2);
 if (args.length < 1 || args.length > 2 || args[0].startsWith('-') || (args[1] !== undefined && args[1] !== '--workspace-source')) {
   throw new Error('Usage: node bin/smoke/build-daemon-upgrade-fixture.mjs <new-output-directory> [--workspace-source] (build cotal-ai and its dependencies first)');
@@ -193,11 +199,45 @@ for (const version of versions) {
     await materialize(src, dst, closure);
   }
   run(process.execPath, [join(repo, 'node_modules/typescript/bin/tsc'), '-p', join(repo, 'bin/tsconfig.json'), '--outDir', join(build, 'dist')]);
+  if (version === '0.151.3' && process.env.COTAL_SMOKE_INCOMPATIBLE_WORKER === '1') {
+    const protocol = join(build, 'dist/daemon/worker-protocol.js');
+    const source = readFileSync(protocol, 'utf8');
+    const changed = source.replace(/DAEMON_WORKER_PROTOCOLS = \[[\d, ]+\]/, 'DAEMON_WORKER_PROTOCOLS = [99]');
+    if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 99');
+    writeFileSync(protocol, changed);
+  }
+  const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;
+  if (broken && version === versions[1]) {
+    const serve = ['dist/daemon/command.js', 'async function serve(args) {'];
+    const target = { daemon: [...serve, ''], owner: [...serve, 'if (!process.env.COTAL_DAEMON_WORKER_UNIT) '], manager: ['dist/daemon/manager-entry.js', 'async run(args) {', ''] }[broken];
+    if (!target) throw new Error('COTAL_TEST_UPGRADE_FIXTURE_BREAK must be daemon, owner or manager');
+    const file = join(build, target[0]);
+    const source = readFileSync(file, 'utf8');
+    if (source.split(target[1]).length !== 2) throw new Error(`The ${broken} break needs exactly one anchor in ${target[0]}`);
+    writeFileSync(file, source.replace(target[1], `${target[1]} ${target[2]}throw new Error(${JSON.stringify(`fixture: this release cannot start its ${broken}`)});`));
+  }
   const pack = ['pack', '--ignore-scripts', '--offline', '--pack-destination', out];
   if (windows) run(process.execPath, [join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...pack], build);
   else run('npm', pack, build);
   const tgz = join(out, `cotal-ai-${version}.tgz`);
   if (!stat(tgz)?.isFile()) throw new Error(`npm pack did not produce ${tgz}`);
   artifacts.push({ version, build, tgz });
+  if (process.env.COTAL_TEST_UPGRADE_FIXTURE_SCOPE === 'true') {
+    const scoped = join(out, `scoped-${version}`);
+    mkdirSync(scoped);
+    const sources = new Map(closure);
+    for (const dir of readdirSync(join(build, 'seeded-connectors'))) {
+      const source = join(build, 'seeded-connectors', dir);
+      if (!stat(join(source, 'package.json'))) continue;
+      const name = json(join(source, 'package.json')).name;
+      if (workspace.has(name)) sources.set(name, workspace.get(name));
+    }
+    for (const [name, source] of sources) {
+      if (!name.startsWith('@cotal-ai/')) continue;
+      const target = join(scoped, name.slice('@cotal-ai/'.length));
+      await copyPackage(source, target, version);
+      run('npm', ['pack', '--ignore-scripts', '--offline', '--pack-destination', out], target);
+    }
+  }
 }
 console.log(JSON.stringify({ sameSource: true, privateFixtures: true, artifacts }, null, 2));

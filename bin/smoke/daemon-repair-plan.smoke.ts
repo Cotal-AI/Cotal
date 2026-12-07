@@ -3,14 +3,28 @@
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
 import { homedir } from "node:os";
+import { parseDesktopRequest } from "../daemon/desktop.js";
+import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
 import { parseDarwinMounts, readMounts, temporaryCopy } from "../daemon/temporary-copy.js";
 import type { DaemonStatus, HostedManager } from "../daemon/protocol.js";
+import * as repairModule from "../daemon/repair.js";
 
 const VERSION = "2.4.0";
 const base = { state: "ready", protocol: 1, version: VERSION, pid: 1, startedAt: "", uptimeMs: 0 } as const;
 const status = (extra: Partial<DaemonStatus> = {}): DaemonStatus => ({ ...base, ...extra }) as DaemonStatus;
 const other = (version?: string): RepairProbe["service"] => ({ kind: "other", installed: "/opt/cotal", entry: "/opt/cotal/dist/cotal.js", ...(version ? { version } : {}) });
+
+await cell("takeover leaves saved registration recovery for a fresh plan", () => {
+  const observation = status({ serviceIdentityRepair: [{ space: "team" }] });
+  const moving = planFrom({ status: observation, statusUnknown: false, service: other(VERSION) }, VERSION);
+  assert.ok(moving.steps.some(step => step.consent === "takeover"));
+  assert.ok(!moving.steps.some(step => step.step === "service-registration"));
+  const owned = planFrom({ status: observation, statusUnknown: false, service: { kind: "this" } }, VERSION);
+  const repair = owned.steps.find(step => step.step === "service-registration");
+  assert.equal(repair?.consent, "replace-service-registration");
+  assert.match(repair?.change ?? "", /The space owner will be asked to approve this computer again\./);
+});
 const step = (probe: RepairProbe, name: string) => planFrom(probe, VERSION).steps.find(item => item.step === name)!;
 const refused = (space: string, reason = "the manager did not start", hosted = true): HostedManager => ({ space, state: "refused", restarts: 3, reason, lastRefusal: reason, hostingIntent: hosted });
 const STALE = "Manager cleanup identity differs from its recorded instance";
@@ -129,7 +143,65 @@ await cell("W2: an old registration in a disconnected space says the space stays
   assert.equal(step(true).change, "Remove the old registration and start the agent host again.");
   assert.equal(step(false).change, "Remove the old registration. This space stays disconnected from this computer.");
   assert.equal(step(false).disconnected, true, "the window's consent reads the same fact");
+  const desktop = planFrom({ status: status({ managers: [stale(true), { ...stale(false), space: "demo" }] }), statusUnknown: false, service: { kind: "this" } }, VERSION, true);
+  assert.deepEqual(desktop.steps.filter(item => item.step === "stale-registration").map(item => item.space), ["team"]);
   assert.notEqual(planFrom({ status: status({ managers: [stale(true)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest, planFrom({ status: status({ managers: [stale(false)] }), statusUnknown: false, service: { kind: "this" } }, VERSION).digest);
+});
+
+await cell("desktop Repair offers guarded cleanup for a requested removal and leaves a dormant registration alone", async () => {
+  const request = parseDesktopRequest({ op: "repair-plan" });
+  assert.equal(request.op, "repair-plan");
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({
+    managers: [refused("left", STALE, false), refused("dormant", STALE, false)],
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "left", desired: false, observed: "not-requested", lastRefusal: "disconnect refused; inspect daemon status before retrying" },
+      { space: "dormant", desired: false, observed: "not-requested" },
+    ] },
+  }) };
+  const steps = planFrom(probe, VERSION, true).steps.filter(item => item.outcome === "fix");
+  assert.deepEqual(steps.map(item => [item.step, item.space, item.consent, item.disconnected]), [["stale-registration", "left", "remove-old-registration", true]]);
+  const trace: string[] = [];
+  const done = await runSteps(steps, async ({ space }) => {
+    const outcome = await repairStaleCleanup({
+      intended: () => false,
+      read: () => ({ space: space!, recorded: "older", current: "current" }),
+      verifyAuthority: () => { trace.push("authority"); },
+      deregister: async row => { trace.push(`${row.space}:${row.instanceId}`); return { ...row, state: "removed", removedSpecRevision: 4, removedStatusRevision: null }; },
+      rebind: instance => { assert.ok(instance); trace.push(instance); },
+      start: async () => { assert.fail("a removed space must not start"); },
+      finishDisconnect: async () => { trace.push("disconnect"); },
+    });
+    return outcome.message;
+  });
+  assert.deepEqual(trace, ["authority", "left:older", "current", "disconnect"]);
+  assert.equal(done[0]?.changed, "The old registration in left was removed and the space stays disconnected from this computer.");
+});
+
+await cell("Repair does not offer disconnected cleanup for a space the account still wants here", () => {
+  const account: NonNullable<DaemonStatus["account"]> = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "wanted", desired: true, observed: "not-requested" },
+    { space: "removed-here", desired: true, observed: "removed on this computer" },
+    { space: "withdrawn", desired: false, observed: "not-requested", lastRefusal: "disconnect refused; inspect daemon status before retrying" },
+    { space: "hosted", desired: true, observed: "not-requested" },
+  ] };
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({ account, managers: [
+    refused("wanted", STALE, false), refused("removed-here", STALE, false), refused("withdrawn", STALE, false), refused("hosted", STALE),
+  ] }) };
+  for (const onlyHosted of [false, true]) {
+    const steps = planFrom(probe, VERSION, onlyHosted).steps.filter(item => item.step === "stale-registration");
+    assert.deepEqual(steps.map(item => [item.space, item.disconnected]), [["removed-here", true], ["withdrawn", true], ["hosted", undefined]]);
+  }
+});
+
+await cell("Desktop Repair waits for automatic removal and offers its failed space only", () => {
+  const probe: RepairProbe = { statusUnknown: false, service: { kind: "this" }, status: status({
+    managers: [refused("running", STALE, false), refused("failed", "disconnect did not finish", false), refused("dormant", STALE, false)],
+    account: { mode: "account", hostSupport: "supported", spaces: [
+      { space: "running", desired: false, observed: "not-requested", removal: { state: "running" } },
+      { space: "failed", desired: false, observed: "not-requested", removal: { state: "failed", reason: "disconnect did not finish" } },
+    ] },
+  }) };
+  assert.deepEqual(planFrom(probe, VERSION, true).steps.filter(item => item.step === "stale-registration").map(item => [item.space, item.disconnected]), [["failed", true]]);
 });
 
 await cell("W3: a service record Repair cannot verify is a cannot step, never Repair again", () => {
@@ -255,5 +327,67 @@ await cell("one table for a temporary copy: translocation and a read-only volume
   assert.deepEqual(readMounts("linux"), [], "no Mac, no disk images");
 });
 
-const CELLS = 17;
+// While an installed update hands the background service over, the app tells the plan so with a deadline (its native code
+// owns the number) and the version. Until that deadline, or until the service answers on that version, Repair leaves it alone.
+const PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+const guard = repairModule as unknown as { handoverPending(handover: { until: number; target: string } | undefined, version: string, status: DaemonStatus | undefined, now: number): boolean; handoverRefusal(probe: RepairProbe): string | undefined };
+const NOW = 1_800_000_000_000;
+const waiting = (extra: Partial<RepairProbe> = {}) => ({ statusUnknown: false, service: { kind: "this" }, handoverPending: true, ...extra }) as RepairProbe;
+await cell("while an update hands over, the service still answering the old version is not offered a restart", () => {
+  const running = step(waiting({ status: status({ version: "2.3.0" }) }), "service-running");
+  assert.notEqual(running.outcome, "fix", "no restart is offered");
+  assert.equal(running.change, undefined);
+  assert.equal(running.found, PENDING_WORDS);
+});
+await cell("while an update hands over, a service that is not answering is not offered a start", () => {
+  const running = step(waiting({ status: undefined }), "service-running");
+  assert.notEqual(running.outcome, "fix", "no start is offered");
+  assert.equal(running.consent, undefined);
+  assert.equal(running.found, PENDING_WORDS);
+});
+await cell("the plan digest changes when the hand-over starts, so an approved restart cannot apply into it", () => {
+  const old = status({ version: "2.3.0" });
+  const before = planFrom({ status: old, statusUnknown: false, service: { kind: "this" } }, VERSION).digest;
+  assert.notEqual(planFrom(waiting({ status: old }), VERSION).digest, before);
+});
+await cell("a hand-over is pending until the app's deadline, and not at or after it", () => {
+  const old = status({ version: "2.3.0" });
+  assert.equal(guard.handoverPending({ until: NOW + 50_000, target: VERSION }, VERSION, old, NOW), true);
+  assert.equal(guard.handoverPending({ until: NOW + 50_000, target: VERSION }, VERSION, undefined, NOW), true);
+  assert.equal(guard.handoverPending({ until: NOW + 1, target: VERSION }, VERSION, undefined, NOW), true);
+  assert.equal(guard.handoverPending({ until: NOW, target: VERSION }, VERSION, undefined, NOW), false, "at the deadline Repair offers what it offers today");
+  assert.equal(guard.handoverPending({ until: NOW - 1_000, target: VERSION }, VERSION, undefined, NOW), false);
+  assert.equal(guard.handoverPending({ until: NOW - 3 * 86_400_000, target: VERSION }, VERSION, undefined, NOW), false, "a days-old deadline never holds Repair back");
+});
+await cell("a hand-over ends when the service answers on the target version, and is not held for another target or an unusable deadline", () => {
+  const handover = { until: NOW + 50_000, target: VERSION };
+  assert.equal(guard.handoverPending(handover, VERSION, status({ version: VERSION }), NOW), false);
+  assert.equal(guard.handoverPending({ until: NOW + 50_000, target: "2.5.0" }, VERSION, undefined, NOW), false);
+  assert.equal(guard.handoverPending(undefined, VERSION, undefined, NOW), false);
+  assert.equal(guard.handoverPending({ until: Number.NaN, target: VERSION }, VERSION, undefined, NOW), false);
+  assert.equal(guard.handoverPending({ until: -5, target: VERSION }, VERSION, undefined, NOW), false);
+});
+await cell("with no hand-over fact the plan is as it was: the start is offered with its consent, the restart without", () => {
+  const stopped = step({ status: undefined, statusUnknown: false, service: { kind: "this" } }, "service-running");
+  assert.equal(stopped.outcome, "fix");
+  assert.equal(stopped.consent, "start-stopped");
+  const old = step({ status: status({ version: "2.3.0" }), statusUnknown: false, service: { kind: "this" } }, "service-running");
+  assert.equal(old.outcome, "fix");
+  assert.match(old.change ?? "", /Restart the background service/);
+});
+await cell("apply refuses with its own code while the hand-over is pending, and not otherwise", () => {
+  assert.equal(guard.handoverRefusal(waiting({ status: undefined })), "HANDOVER_PENDING");
+  assert.equal(guard.handoverRefusal({ status: undefined, statusUnknown: false, service: { kind: "this" } }), undefined);
+});
+await cell("the app's request may carry the hand-over fact on the plan and the apply, and nothing else with it", () => {
+  const fact = { target: "2.4.0", until: NOW };
+  assert.deepEqual((parseDesktopRequest({ op: "repair-plan", handover: fact }) as { handover?: unknown }).handover, fact);
+  assert.deepEqual((parseDesktopRequest({ op: "repair-apply", digest: "a".repeat(64), consent: [], handover: fact }) as { handover?: unknown }).handover, fact);
+  assert.equal((parseDesktopRequest({ op: "repair-plan" }) as { handover?: unknown }).handover, undefined);
+  for (const bad of [{ target: "2.4.0" }, { until: NOW }, { ...fact, path: "/x" }, { target: "../x", until: NOW }, { target: "2.4.0", until: -1 }, { target: "2.4.0", until: 1.5 }, "x"]) {
+    assert.throws(() => parseDesktopRequest({ op: "repair-plan", handover: bad }), /invalid/);
+  }
+});
+
+const CELLS = 25;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }

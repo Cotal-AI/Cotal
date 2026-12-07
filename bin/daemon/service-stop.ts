@@ -192,7 +192,7 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
       try { submitSystemdUnitControl("stop", plan.unit); }
       catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
     }
-    if (process.platform === "linux") {
+    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
       const { excludeLifetime } = await import("./lifetime.js");
       const { stopIndependentManagers } = await import("./manager-unit-offline.js");
       const held = excludeLifetime(paths.lock);

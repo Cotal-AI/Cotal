@@ -140,7 +140,7 @@ try {
   await until('initial publication gap', () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Restart to update'));
+  await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   assert.equal(installed(), '0.164.8');
   assert.equal(requests.filter(item => item.path === '/update.tar.gz').length, 0, 'A visible app does not repeatedly download');
   // Exercise shared preference through the actual public CLI, not a private settings fixture.
@@ -159,7 +159,7 @@ try {
   await ax('settings');
   mode = 'slow';
   await ax('click', 'check-updates');
-  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   let count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -176,7 +176,7 @@ try {
   await until('N visible before Quit download control', () => ax('describe'), value => value.visible);
   await ax('settings');
   mode = 'slow'; await ax('click', 'check-updates');
-  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('second slow candidate', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   count = requests.filter(item => item.path === '/update.tar.gz').length;
   await ax('close');
   await until('second hidden slow download started', async () => requests.filter(item => item.path === '/update.tar.gz').length, value => value > count);
@@ -187,7 +187,7 @@ try {
   mode = 'publication'; await run('/usr/bin/open', ['-n', app]);
   await until('N reopened after cancelled download', () => ax('describe'), value => value.visible);
   await ax('settings'); mode = 'valid'; await ax('click', 'check-updates');
-  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('candidate for permission control', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   async function bridgeStarts(seconds) {
     const owned = await ax('describe');
     const seen = new Set();
@@ -227,20 +227,34 @@ try {
     await until(`${control} manifest requested`, async () => requests.filter(item => item.path === '/latest.json').length, count => count > priorRequests);
     if (control !== 'missing-signature') {
       await ax('settings');
-      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+      await until(`${control} candidate`, () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
       const priorDownloads = requests.filter(item => item.path === '/update.tar.gz').length;
       await ax('click', 'restart-update');
       await until(`${control} native download requested`, async () => requests.filter(item => item.path === '/update.tar.gz').length, count => count > priorDownloads);
     }
-    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes('failed:'));
+    if (control === 'install-error') {
+      await until('signed invalid installer is ready', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+      await ax('click', 'restart-update');
+    }
+    const refusal = control === 'interrupted' ? 'The download was interrupted.' : control === 'bad-signature' ? 'The downloaded update could not be verified.' : 'failed:';
+    await until(`${control} native refusal`, () => ax('text', 'settings-update-summary'), text => text.includes(refusal));
     assert.equal(installed(), '0.164.8');
     const healthy = await call('daemon', 'status');
     assert.equal(healthy.ok, true); assert.equal(healthy.result.version, '0.164.8');
     record(`${control} preserves running N`, { version: installed(), daemon: healthy.result.pid });
+    if (control === 'bad-signature' || control === 'interrupted') {
+      // The failed download offers Retry download. Restart the test app to check a different manifest.
+      await quitApp(`N exited after ${control}`);
+      mode = 'publication';
+      await run('/usr/bin/open', ['-n', app]);
+      await until(`N visible after ${control}`, () => ax('describe'), value => value.visible);
+      await ax('settings');
+      await until(`manifest reset after ${control}`, () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+    }
   }
   mode = 'valid';
   await ax('click', 'check-updates');
-  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('valid manifest after controls', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   const started = await seat.spawn(manager.instanceId); // A refusal here is a prerequisite failure, never a substituted seat.
   const seatBirth = lifetime.processBirth(started.pid);
   assert.ok(seatBirth, 'Actual PTY child birth must be readable');
@@ -248,12 +262,14 @@ try {
   const occupiedDaemon = (await call('daemon', 'status')).result;
   const preApplyApp = await ax('describe');
   await ax('settings');
-  await until('Restart action', () => ax('text', 'settings-update-summary'), text => text.includes('Restart to update'));
+  await until('Download action', () => ax('text', 'settings-update-summary'), text => text.includes('Download update'));
   if (hiddenApply) await ax('close');
   else {
     assert.ok((await run(node, [cli, 'update', '--auto', 'off'])).includes('Automatic updates: off'));
     await ax('click', 'check-updates');
-    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Restart to update.'));
+    await until('manual update available with automatic updates off', () => ax('text', 'settings-update-summary'), text => text.includes('Automatic updates are off. Choose Download update.'));
+    await ax('click', 'restart-update');
+    await until('verified manual update', () => ax('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
     await ax('click', 'restart-update');
   }
   await until('target app bundle replaced', async () => installed(), version => version === '0.164.9');

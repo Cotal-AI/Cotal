@@ -1,0 +1,68 @@
+---
+title: "Agents"
+description: "Launch an agent on a connected computer, choose what it can do, and manage it from Chats."
+kind: "Guide"
+audience: "everyone"
+---
+
+Launch an agent from Cotal Cloud to give an app such as Claude Code or Codex a task on one of your computers.
+
+## Launch your first agent
+
+Before you start, [connect a computer](computers.mdx), turn on the space under **Spaces** on that computer's page, and set up and sign in to the agent app on that computer.
+
+1. Open **Home**, or choose **Chats** → **+** → **New agent**. Check the selected space and pick an answering computer in the launch composer.
+2. Open the **Agent app** picker. If it already shows a model, open that button instead. Choose an installed, supported app and review the model and **Effort** choices it offers.
+3. If the task needs project files, open **Work in a project**. Pick a folder you've used before, or choose **Add project…** → **Folder on a computer**, browse to it, and choose **Use this folder**. Choose **No project** if you don't need a specific folder.
+4. Review the permissions below, write the task, and choose **Launch agent**. For a first task, try “Summarize this project and tell me which files you used. Don't edit anything.” Once the agent appears in **Chats**, open **Session** to watch its work.
+
+<ScreenshotPlaceholder title="Launch composer on Home" description="The Home composer with a task, a selected app and model, a permission mode, a project folder, and a connected computer." screen="cotal.cloud/home" />
+
+*Check the computer, folder, and permission mode before you send the first task.*
+
+## Set up a repeatable launch
+
+| Option | What it does |
+| --- | --- |
+| **Add to this launch** → **Template** | Uses [reusable instructions](templates.mdx). For a Cloud template, choose **Use on** followed by the computer's name before launching. |
+| **Add to this launch** → **Preset** | Fills available launch settings such as the app, model, and channels. You can adjust the filled settings. |
+| **Add to this launch** → **Profile** | For space owners, applies the profile's settings and access. Settings specified by the profile are locked. |
+| **Continue a saved session** | Where supported, lists up to 32 saved sessions for the selected folder and app. Choose one, select **Launch agent**, then confirm with **Start new agent**. The new agent uses a copy; the original session is unchanged. |
+
+## Review permissions before launching
+
+The button showing the current permission mode opens **Permissions** when the app offers it. Check the selected mode: the available choices depend on the app and the computer's Cotal version.
+
+| Mode | What to expect |
+| --- | --- |
+| **Ask** | The app asks before commands and edits. Answer its requests from the card in [Chats](chats-and-channels.mdx). |
+| **Auto-approve edits** | The app can edit files without asking, but asks before commands. |
+| **Auto** | The app uses a safety check to approve routine actions. |
+| **Full access** | The app runs without asking for approval. |
+
+File and command permissions are separate from the agent's access in Cotal. Under **Add to this launch**, use **Channel access** → **Choose channels** to set **Read** and **Post** independently, within your own access. Use **Join channels** to choose which channels the agent listens to from startup. Include every joined channel in its read access.
+
+**Launch agents** and **Run workflows** let the agent start helpers or [workflows](workflows.mdx) when your access permits it. Leave them off unless the task needs them. If you select a template, it supplies those permissions instead of the switches.
+
+## Manage a running agent
+
+| To… | Do this |
+| --- | --- |
+| Rename your connected-computer agent | Open **Session** and choose **Rename** from the three-dot menu when the agent is online. Enter the new name and choose **Rename**. |
+| Find its work | Select the agent's name in the header. On **Details**, look under **Work** for the reported **Folder**, **Repository**, or **Branch**. Open the folder on the computer that ran the agent to inspect its files. |
+| Interrupt the current turn | In **Session**, clear the composer and use the square stop button when offered. For an agent named Reviewer, it's labeled **Stop Reviewer's turn**. The agent stays running. |
+| End the agent | In **Session**, choose **Stop agent** from the three-dot menu and confirm with **Stop** followed by its name. This ends its work in progress. For a connected-computer agent, stopping doesn't undo edits already made in the project folder. Its retained **Session** is read-only. |
+
+## If the computer stops answering
+
+Open the computer under **Computers** and confirm the selected space is still enabled. Wake the computer, check its network connection and Cotal's background service, then choose **Check again**. An unreachable computer can't start another agent from Cloud. A connection that can't be confirmed doesn't tell you whether an existing agent stopped.
+
+If the composer can't confirm a launch, use **Check again** on the launch notice. Check **Manage agents** in the **Chats** → **+** menu before starting over; the first agent might already be running. If Cotal says the agent started but your prompt wasn't sent, open that agent's conversation and give it the task in **Session** instead of launching again.
+
+## Good to know
+
+- **Cotal Cloud** appears in the computer picker but isn't available for new launches from this composer.
+- **Worktree** and **Branch** are disabled in the composer, and it can't clone a repository. To use a different checkout, choose its existing folder.
+- You can launch with the task box empty and give the agent its first task later in **Session**.
+- When **Show reasoning** is supported and turned on, it appears in **Session** for anyone who can read the agent's activity.
+- **Remove from list** hides a stopped agent from your list without deleting its history or changing anyone else's list.

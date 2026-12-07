@@ -18,6 +18,7 @@
  */
 import { execFile, spawnSync } from "node:child_process";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { execWords } from "../src/lib/exec-words.js";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -163,11 +164,13 @@ try {
     const foreground = await measured(["up", "--foreground", "--server", server]);
     check("a blocked foreground start keeps its service stop and retries the original invocation",
       foreground.status === 2 && foreground.stderr.replace(/\s+/g, " ").includes(`${stop}, then repeat your original foreground startup command from the same folder with the same options`));
+    await intake.waitForCommand();
     const events = intake.received.filter(body => body.event === "command");
     check("the startup refusal reports its code without its service diagnostic", events.length === 1 && events[0]?.errorCode === "LIFECYCLE_BLOCKED" && events[0].errorMessage === null && events[0].errorStack === null && !JSON.stringify(events).includes(id));
     const managers = cotal("ps", "--space", space, "--json").env?.result?.managers as { instanceId: string; state: string }[] | undefined;
     const answered = managers?.find(m => m.state === "answered")?.instanceId;
     const absent = "missing-fixture-worker", miss = await measured(["stop", absent, "--space", space, "--plain"]);
+    await intake.waitForCommand(0, body => body.command === "stop");
     const sent = intake.received.filter(body => body.command === "stop");
     check("stopping an absent agent names the answering Manager only locally", !!answered && miss.status === 2 && miss.stderr.includes(answered) && miss.stderr.includes(absent)
       && sent.length === 1 && sent[0]?.errorCode === "TARGET_NOT_FOUND" && sent[0].errorMessage === null && sent[0].errorStack === null && ![answered, absent].some(value => JSON.stringify(sent).includes(value)));
@@ -182,6 +185,7 @@ try {
         pinned.status === 2 && error?.code === code && error.message.includes(name)
         && error.cause?.code === native && error.cause?.detail?.actionSubmitted === false
         && error.remedy?.includes(`ps --on ${answered}`) === true);
+      await intake.waitForCommand(before);
       const diagnostics = intake.received.slice(before).filter(body => body.event === "command" && body.command === "stop");
       const diagnostic = diagnostics[0];
       const privateTextSeen = [absent, marker, answered].some(value => JSON.stringify(diagnostic ?? {}).includes(value));
@@ -205,10 +209,13 @@ try {
       check("the second project needs the original space to read this Manager",
         unscoped.status === 2 && unscoped.env?.error?.code === "TARGET_UNAVAILABLE" && scoped.status === 0,
         { unscoped: unscoped.status, unscopedCode: unscoped.env?.error?.code, scoped: scoped.status });
-      const censusRetry = /`cotal ps ([^`]+)`/.exec(unpinned.env?.error?.remedy ?? "")?.[1];
-      check("an unpinned absence keeps the original space and does not invent a Manager pin",
-        unpinned.status === 2 && unpinned.env?.error?.code === "TARGET_NOT_FOUND" && censusRetry === `--json --space ${space}`
-        && from(other, "ps", ...censusRetry.split(" ")).status === 0, shown(unpinned));
+      const censusRetry = /run `([^`]+)` to see the agents/.exec(unpinned.env?.error?.remedy ?? "")?.[1];
+      const [file, ...args] = censusRetry ? execWords(censusRetry) : [];
+      const followed = file ? spawnSync(file, args, { cwd: other, env, encoding: "utf8", timeout: 60_000 }) : undefined;
+      const result = followed?.status === 0 ? JSON.parse(followed.stdout) : undefined;
+      check("the full unpinned roster command reads the original space from another project",
+        unpinned.status === 2 && unpinned.env?.error?.code === "TARGET_NOT_FOUND" && !args.includes("--on") &&
+        result?.target?.space === space && result.result.managers.some((row: { instanceId: string; state: string }) => row.instanceId === answered && row.state === "answered"), shown(unpinned));
       for (const [command, lookup] of Object.entries(lookups)) {
         const error = lookup.env?.error;
         const recovery = /`cotal ps ([^`]+)`/.exec(error?.remedy ?? "")?.[1];

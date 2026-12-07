@@ -1,5 +1,102 @@
 # @cotal-ai/workspace
 
+## 0.198.0
+
+### Minor Changes
+
+- b8f0fef: Artifact bytes now sit behind a registered store. Core adds the `artifact-store` extension kind
+  and its contract (`ArtifactStore`, `ArtifactStoreSpace`): verified put, stat, ranged read, a
+  two-step removal and a names-only inventory. The delivery daemon's handlers and sweep reach the
+  bytes only through it, and today's object code is its first store, `jetstream`, moved as it is.
+  Workspace adds the per-space binding (`ARTIFACT_STORE_BINDING_KIND`, `readArtifactStoreBinding`):
+  one key beside the artifacts endpoint material, read once when the daemon starts. No binding
+  means `jetstream`. A binding that is not a store name, or names an unregistered store, stops the
+  delivery daemon before it connects, with no fallback. Nothing on the wire changes.
+- 8d7f825: Cotal now goes back to the version it replaced when a new release cannot start its background service. On Linux and macOS, a release the update selected is unconfirmed until its service has answered once. Three starts in a row that end with an error run the previous version again, record the update as failed with the version and the reason in `cotal daemon status`, and keep the failed version from being installed again by the automatic update. A start that the service manager or a person stopped is never counted, and a release that has answered is never left. The record, the status line and the update writers keep the fallback until a newer release installs, and the store keeps only the selected release and the one it replaced. The guard runs in a release that contains it, so it protects the update after the release that ships it.
+
+### Patch Changes
+
+- 1ec212a: Recover Linux global npm downgrades by verifying connectors for the installed release in a separate set before switching the selection. Keep the newer connector copy while its processes hold it.
+- edb6664: New agents now start on a running Manager while an installed update is waiting to activate. Before, that start could be refused with a message about a missing connector set.
+- b05210b: Every `cotal update` now records how long each of its steps took, so a slow update can be traced to the step that was slow. The numbers are saved under `lastAttemptTiming` in `update-attempt.json` after the update has written its own result, for manual and automatic updates, whether they succeed or fail.
+- d0a69e4: A refused and rolled-back Windows update with no background service installed no longer leaves a temporary package folder in the npm prefix. The update's npm worker mapped the installed `creation.node` while npm replaced the package, so Windows refused to delete npm's retired copy. The worker now maps a private copy instead, made in the update's own scratch folder after the installed file matches the build receipt beside it, and the update stops with a plain message if that check or the private folder fails. An update from an earlier release still runs its old worker for its first npm step.
+- Updated dependencies [b8f0fef]
+- Updated dependencies [012a127]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/owner-session@0.198.0
+
+## 0.197.1
+
+### Patch Changes
+
+- 31d0d96: Linux automatic updates report a timeout after 30 minutes without interrupting the running service. The next scheduled attempt can recover once systemd confirms that the updater and its descendants have stopped.
+- @cotal-ai/core@0.197.1
+  - @cotal-ai/owner-session@0.197.1
+
+## 0.197.0
+
+### Patch Changes
+
+- 7f8807b: Cotal labels connector inventory that still needs reconciliation after an update. On macOS and Linux, commands that load retained extensions require the current connector set and report why it cannot be selected or kept.
+- fd2b793: Cotal reconciles a missing connector selection before starting a hosted Manager on Linux or macOS. The installed CLI checks its connector selection even when the shared seed stamp names the installed release. When npm cannot reach the registry during connector reconciliation, Cotal reports the registry problem and tells you how to retry the update.
+- 40c86bb: Linux pnpm global installations can keep hosted Managers running across updates by retaining a verified copy of their installed dependencies.
+- 9240325: On Windows, you can now choose **Update Codex** in Agent apps when an older standalone Codex blocks installation. The row names the folder, shows progress while the installer runs, and tells you when Codex is installed or what to do next.
+  
+  The installer checks your current Windows Path for an npm- or Bun-managed copy, and progress tells you when it keeps one. Cotal uses the verified executable for agent apps and plugin refreshes even when terminals find a different copy first. If an update fails, Agent apps keeps the folder visible and shows the next action. When it offers Check again, it reads the current status without retrying the update. If the installer already replaced Codex and verification is pending, Try again verifies and records the new copy from the original standalone installation without running the installer again.
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/core@0.197.0
+  - @cotal-ai/owner-session@0.197.0
+
+## 0.196.0
+
+### Patch Changes
+
+- d094b0c: Read all accessible channel history when a fixed credential grants named channel reads but not a combined read. The CLI reports a partial result when it leaves out channels.
+- 5b11c07: Linux background service updates keep local status watches and machine endpoint connections open. The service keeps those connections while systemd replaces its worker. An update from 0.192.0 or 0.193.1 keeps the machine registration and re-establishes the connections once.
+- 241fb0c: Hosted Managers keep using their desktop app installation's connector set after an update. A retained app runtime uses the original installation identity to find connectors for the version it is running. When the app cannot confirm its connector generation, the Manager stays stopped and the background service offers Repair.
+- b93a11e: Managers keep answering requests while a spawn waits for an installation update to finish. Seat launches still hold the installation lock when recording the connector copy they will use.
+- 025ae27: Extension commands work on the first invocation after automatic connector reconciliation. Cotal parses the arguments against the command that reconciliation loaded and identifies its installed package correctly.
+- 16079b6: Loading the Manager service contract no longer loads the full workspace package. Seat-limit validation still uses the shared maximum.
+- b16c75e: Windows npm updates can restore the previous version when connector reconciliation refuses. The updater avoids loading the installed seat DLL when no background service needs it. Connector retention still requires a private config folder, and the shared Windows path check rejects Network Service-owned drive roots for both retention and CLI extension staging.
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/owner-session@0.196.0
+
+## 0.195.0
+
+### Minor Changes
+
+- 2d95004: Windows background service updates can keep hosted Managers and their agents running. Managers started by the new service run in separate scheduled tasks and keep their mesh leases across service replacement or recovery. A first update from an older Windows service still waits for its agents to finish.
+
+### Patch Changes
+
+- @cotal-ai/core@0.195.0
+  - @cotal-ai/owner-session@0.195.0
+
+## 0.194.0
+
+### Patch Changes
+
+- bd423aa: A daemon installed or repaired with `DO_NOT_TRACK=1`, `COTAL_TELEMETRY_DISABLED=1` or `COTAL_TELEMETRY=off` now stays off. The background service starts with its unit's environment and never saw those variables, so it reported at the level in `~/.cotal/telemetry.json`, `regular` by default. The install or repair now records `off` in that file before the service starts. An install without those variables never switches a recorded `off` back on. The unit files are unchanged, so an update does not rewrite or restart the service. `docs/telemetry.mdx` now says which processes the variables reach.
+- 40dbfb0: Keep running agents and their hosted Managers connected when the Linux background service activates an installed update or recovers from a crash. Status shows the version of each retained Manager. The desktop app can use compatible controls while an older background service waits for its agents to finish.
+  
+  Signing out on this computer stops its hosted Managers without revoking remote registrations. Explicitly enable the space again to resume hosting after a local sign-out.
+  
+  A slow Linux Manager launch has the same identity wait as the Manager startup budget. If identity arrives after that wait, the daemon can adopt the original unit without another setup command.
+- 5ef9fd0: On macOS, the background service can update while hosted agents keep running. Managers started by the updated service run in separate LaunchAgents, so they keep their agents and mesh connections when the daemon changes version or recovers from a crash. An update from an occupied legacy service waits for its agents to finish before activating.
+- 2a5e1d9: Connector repair and update on Windows keep the connectors that running agents use. Writes build a separate copy, and cleanup keeps earlier copies whenever their holders cannot be verified.
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/owner-session@0.194.0
+
 ## 0.193.1
 
 ### Patch Changes

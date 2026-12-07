@@ -30,6 +30,8 @@ interface AppHostOptions {
   env: NodeJS.ProcessEnv;
   /** Tell the bound native session what the person decided. True when a reader heard it. */
   notify?: (session: string, notice: ApprovalNotice) => boolean;
+  /** Told when this host starts or stops following a bound session's pending request. */
+  following?: (session: string, on: boolean) => void;
   /** Obtain a finite authority-issued lease for this exact personal identity. */
   participate?: (connection: GatewayConnection) => Promise<NativeTurnParticipationLease>;
   /** Deliver one pending workflow turn through the bound native session wake feed. */
@@ -43,6 +45,8 @@ interface AppHost extends GatewayHost {
   closeAll(): Promise<void>;
   nativeEvent(event: Record<string, unknown>): Promise<void>;
   sessionFor(id: string): string | undefined;
+  /** The bound session whose pending request this host follows under `approvalId`. */
+  awaiting(approvalId: string): string | undefined;
 }
 
 interface NativeBinding { session: string; path: string; event: HookEvent }
@@ -200,6 +204,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     w.stopped = true;
     if (w.timer) clearTimeout(w.timer);
     watches.delete(session);
+    o.following?.(session, false);
     return w;
   };
   const tell = (session: string, w: Watch, status: ApprovalNotice["status"]): void => {
@@ -247,6 +252,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     stopWatch(session);
     const w: Watch = { ...request, stopped: false };
     watches.set(session, w);
+    o.following?.(session, true);
     w.timer = setTimeout(() => replay(session, w), watch.pollMs);
     w.timer.unref();
   };
@@ -324,7 +330,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
       let hooks: ClaudeHooks | undefined;
       agent = new MeshAgent(config, env, {
         withholdProcessCwd: true,
-        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined }) } : {}),
+        ...(o.commands ? { commands: claudeCommands({ feed: () => o.commands, interrupting: () => hooks?.interrupting(agent!), warn, onStop: (stop) => agent!.once("stopping", stop), publishes: () => plane?.events !== undefined, steer: { armed: () => plane?.events !== undefined, openTurn: () => plane?.openTurn() } }) } : {}),
       });
       const turns = o.commands ? commandTurns(agent) : undefined;
       agent.on("error", () => process.stderr.write("[cotal-connector] personal connection error; inspect cotal_connection_status\n"));
@@ -383,6 +389,7 @@ export function createAppHost(o: AppHostOptions): AppHost {
     close: (_account, id) => serial(() => close(id)),
     ...(o.participate ? { participate: (_account: string, connection: GatewayConnection) => o.participate!(connection) } : {}),
     sessionFor: (id) => held.get(id)?.session,
+    awaiting: (approvalId) => [...watches].find(([, w]) => w.approval.id === approvalId)?.[0],
     async nativeEvent(event) {
       const session = event.session_id;
       if (typeof session !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(session) || typeof event.hook_event_name !== "string")

@@ -1,5 +1,6 @@
 /** A replacement updater observes activation. The daemon remains the sole automatic restart owner. */
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
+import { join } from "node:path";
 import { CommandFailure, findMesh, homeCotalDir } from "@cotal-ai/workspace";
 import { BROKER_PROBE_MS, brokerUnavailable } from "./broker-reachability.js";
 import { openVerified, queryDaemon } from "./client.js";
@@ -7,7 +8,13 @@ import { daemonPaths, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { installedDaemonIdentity, linuxMissingProgram, reconcileMissingShellRuntime, requestInstalledDaemon, unitReceiptFile } from "./install.js";
 import { daemonManagerIntentFile } from "./manager.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
-import type { HostedManager } from "./protocol.js";
+import type { DaemonStatus, HostedManager } from "./protocol.js";
+
+export const legacyMachineConnectionNotice = "machine daemon: registration was kept; connections were re-established once";
+
+export function legacyMachineConnectionVersion(version: string): boolean {
+  return process.platform === "linux" && (version === "0.192.0" || version === "0.193.1");
+}
 
 /** Test hooks: the installed-service check, the daemon query and the wait bound. */
 interface GenerationWaitProbe {
@@ -22,7 +29,7 @@ interface GenerationWaitProbe {
   readonly parentConfirmsBroker?: boolean;
   /** A verified manual reconcile child has authority to release the already fenced Linux daemon. */
   readonly restartPrepared?: boolean;
-  readonly lifecycle?: (paths: DaemonPaths, deadline: number) => Promise<{
+  readonly lifecycle?: (paths: DaemonPaths, remaining: () => number, onStartupProgress: () => void) => Promise<{
     poll(remainingMs: number): Promise<boolean | void>;
     close(): void;
   }>;
@@ -58,15 +65,43 @@ function reportDisconnectedManagers(managers: readonly HostedManager[]): void {
   }
 }
 
-export async function hostedContinuitySettled(managers: readonly HostedManager[] | undefined, spaces: readonly string[], report: boolean, deadline: number, parentConfirmsBroker = false): Promise<boolean> {
-  const hosted = spaces.map(space => managers?.find(manager => manager.space === space));
-  const settled = await Promise.all(hosted.map(manager => manager && managerContinuitySettled(manager, deadline, parentConfirmsBroker)));
-  if (!settled.every(Boolean)) return false;
-  if (report) reportDisconnectedManagers(hosted.filter(manager => manager !== undefined));
-  return true;
+export function waitForHostedGeneration(paths: DaemonPaths, version: string, spaces: readonly string[], reportConnection: boolean, parentConfirmsBroker: boolean): Promise<DaemonStatus | undefined> {
+  return observeConvergence(paths, version, { quiet: true, reportConnection, parentConfirmsBroker }, spaces);
+}
+
+function convergenceProgress(version: string, bound: number) {
+  let deadline = performance.now() + bound;
+  const advance = () => { deadline = performance.now() + bound; };
+  const stages = ["preparing activation", "preparing the worker runtime", "worker runtime retained",
+    "systemd started the worker process", "worker authenticated", "worker initialized", "Daemon worker verified retained Managers"];
+  let daemonHighWater = 0;
+  const highWater = new Map<string, number>();
+  return {
+    remaining: () => Math.max(0, deadline - performance.now()),
+    advance,
+    daemon(status: DaemonStatus) {
+      const generation = status.generation;
+      const stage = status.version === version ? stages.length + 1
+        : generation?.installed === version ? stages.indexOf(generation.waiting.replace(`Daemon worker ${version}: `, "")) + 1 : 0;
+      if (stage <= daemonHighWater) return;
+      daemonHighWater = stage;
+      advance();
+    },
+    manager(space: string, manager: HostedManager | undefined, settled: boolean) {
+      const count = manager?.state === "starting" ? manager.startup?.progress : undefined;
+      const reached = settled ? Infinity : typeof count === "number" && Number.isSafeInteger(count) ? count : 0;
+      if (reached <= (highWater.get(space) ?? 0)) return;
+      highWater.set(space, reached);
+      advance();
+    },
+  };
 }
 
 export async function waitForInstalledDaemonGeneration(version: string, probe: GenerationWaitProbe = {}): Promise<void> {
+  // Resolving the Windows daemon pipe loads a native DLL. With no service receipt, there
+  // is nothing to wait for, and the updater may still need to replace that DLL on rollback.
+  if (process.platform === "win32" && !probe.installed &&
+      !lstatSync(unitReceiptFile({ state: join(homeCotalDir(), "daemon") }), { throwIfNoEntry: false })) return;
   let paths;
   try { paths = daemonPaths(); }
   catch (error) {
@@ -86,55 +121,94 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
       return;
     }
   }
+  await observeConvergence(paths, version, probe);
+}
+
+/** How the wait line starts. Smoke checks that look for the line match on this, so a rewording breaks them in one place. */
+export const daemonWaitLineStart = "machine daemon: waiting for Cotal ";
+
+/** The line printed while an update waits for the installed daemon and its hosted Managers. */
+export function daemonWaitLine(version: string, seconds: number, continuityCheck: boolean): string {
+  return `${daemonWaitLineStart}${version} and its hosted Managers${continuityCheck ? " before the continuity check" : ""} (${seconds}s without progress)`;
+}
+
+async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
   const bound = probe.timeoutMs ?? 120_000;
-  const waitLine = `machine daemon: waiting up to ${Math.round(bound / 1000)}s for Cotal ${version} and its hosted Managers before the continuity check`;
+  const seconds = Math.round(bound / 1000);
+  const waitLine = daemonWaitLine(version, seconds, !expectedSpaces);
   if (!probe.quiet) console.log(waitLine);
-  const deadline = Date.now() + bound;
+  const progress = convergenceProgress(version, bound);
+  const remaining = progress.remaining;
   let waiting = "the recorded daemon has not answered";
   let nextBrokerProbe = 0;
   let restartRequested = false;
-  const lifecycle = await probe.lifecycle?.(paths, deadline);
+  const required = new Set(expectedSpaces);
+  const lifecycle = await probe.lifecycle?.(paths, remaining, progress.advance);
   try {
   for (;;) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `installed Cotal ${version} did not become ready within ${Math.round(bound / 1000)}s: ${waiting}; connector reconciliation was not started by this update. Read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again`, {
+    const left = remaining();
+    if (left <= 0) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for ${seconds}s while waiting for Cotal ${version} and its hosted Managers: ${waiting}${expectedSpaces === undefined ? "; connector reconciliation was not started by this update" : ""}. Read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again`, {
       remedy: "read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again",
     });
-    if (await lifecycle?.poll(remaining) === false) return;
-    if (Date.now() >= deadline) continue;
+    if (await lifecycle?.poll(left) === false) return;
+    if (remaining() <= 0) continue;
     try {
-      const reply = await query({ paths, timeoutMs: Math.min(20_000, Math.max(1, deadline - Date.now())) });
+      const reply = await query({ paths, timeoutMs: Math.min(20_000, Math.max(1, remaining())) });
+      if (reply.ok) progress.daemon(reply.result);
       // A daemon that cannot complete status while it stops or starts its hosted Managers is still
       // restarting. Its reason is kept for the deadline, and the wait goes on.
-      if (!reply.ok) waiting = `the daemon could not answer status: ${reply.error.code} ${reply.error.message}`;
-      else if (reply.result.version !== version) {
+      if (!reply.ok) {
+        waiting = `the daemon could not answer status: ${reply.error.code} ${reply.error.message}`;
+        if (!["MANAGER_UNAVAILABLE", "DEPENDENCY_UNAVAILABLE", "GENERATION_PENDING", "OPERATION_UNKNOWN"].includes(reply.error.code))
+          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", waiting, { remedy: reply.error.remedy });
+      } else if (reply.result.version !== version) {
+        const generation = reply.result.generation;
+        if (generation?.installed === version && generation.waiting.startsWith("activation failed: ")) {
+          throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `daemon worker ${version} ${generation.waiting}; Cotal ${reply.result.version} is still serving`);
+        }
         waiting = `daemon PID ${reply.result.pid} still runs Cotal ${reply.result.version}${reply.result.generation ? ` (${reply.result.generation.waiting})` : ""}`;
         const evidence = reply.result.update?.restartEvidence;
         if (probe.restartPrepared && !restartRequested && evidence?.prepared && evidence.managers.every(row => row.fenced && row.seats === 0)) {
           // The updater already verified this installed entry. Do not wait for the old daemon
           // to repeat that check with its shorter watchdog. Its authenticated shutdown lets
           // the existing native unit restart it without a competing stop/start request.
-          const budget = () => Math.max(1, deadline - Date.now());
+          const budget = () => Math.max(1, remaining());
           const socket = await openVerified({ paths, timeoutMs: Math.min(5000, budget()) });
           try {
             const ready = await requestInstalledDaemon(socket, "daemon-stop", false, Math.min(20_000, budget()));
-            if (ready.pid === reply.result.pid && ready.startedAt === reply.result.startedAt && ready.version === reply.result.version && Date.now() < deadline) {
+            if (ready.pid === reply.result.pid && ready.startedAt === reply.result.startedAt && ready.version === reply.result.version && remaining() > 0) {
               restartRequested = true;
               await requestInstalledDaemon(socket, "daemon-stop", true, Math.min(5000, budget()));
             }
           } finally { socket.destroy(); }
         }
       } else {
-        const hosted = (reply.result.managers ?? []).filter(manager =>
-          manager.pid !== undefined || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir())));
+        const managers = reply.result.managers ?? [];
+        if (!expectedSpaces) for (const manager of managers) {
+          if (manager.pid !== undefined || manager.hostingIntent === true || existsSync(daemonManagerIntentFile(manager.space, homeCotalDir()))) required.add(manager.space);
+        }
+        const spaces = [...required];
+        const hosted = spaces.map(space => managers.find(manager => manager.space === space));
+        for (const manager of hosted) {
+          if (manager?.state === "refused") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
+            `hosted Manager ${manager.space}: ${manager.lastRefusal ?? manager.reason ?? "startup refused"}`, { remedy: manager.next });
+        }
+        for (const [index, space] of spaces.entries()) progress.manager(space, hosted[index], false);
         const parentConfirmsBroker = probe.parentConfirmsBroker === true;
         const canProbe = parentConfirmsBroker || Date.now() >= nextBrokerProbe;
-        const settled = await Promise.all(hosted.map(manager => managerContinuitySettled(manager, canProbe ? deadline : 0, parentConfirmsBroker)));
-        const pending = hosted.filter((_, index) => !settled[index]);
-        if (!pending.length) { if (probe.reportConnection !== false) reportDisconnectedManagers(hosted); return; }
-        if (canProbe && pending.some(needsBrokerConfirmation)) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
-        waiting = pending.map(manager => `hosted Manager ${manager.space}: ${manager.state}${manager.reason ? ` (${manager.reason})` : ""}`).join("; ");
+        const settled = await Promise.all(hosted.map(manager => manager ? managerContinuitySettled(manager, canProbe ? Date.now() + remaining() : 0, parentConfirmsBroker) : false));
+        for (const [index, space] of spaces.entries()) progress.manager(space, hosted[index], settled[index]!);
+        if (settled.every(Boolean)) {
+          if (probe.reportConnection !== false) reportDisconnectedManagers(hosted.filter(manager => manager !== undefined));
+          return reply.result;
+        }
+        if (canProbe && hosted.some((manager, index) => manager && !settled[index] && needsBrokerConfirmation(manager))) nextBrokerProbe = Date.now() + BROKER_PROBE_MS;
+        waiting = spaces.flatMap((space, index) => {
+          if (settled[index]) return [];
+          const manager = hosted[index], detail = manager?.startup?.lastLine ?? manager?.reason;
+          return [`hosted Manager ${space}: ${manager?.state ?? "not observed"}${detail ? ` (${detail})` : ""}`];
+        }).join("; ");
       }
     } catch (error) {
       // Authentication and ownership failures are refusals, not evidence of a restarting service.
@@ -143,7 +217,7 @@ export async function waitForInstalledDaemonGeneration(version: string, probe: G
       } else if (!isDaemonStatusInterrupted(error)) throw error;
       // Retain the last generation/Manager observation so an endpoint gap does not erase it.
     }
-    await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining())));
   }
   } catch (error) {
     if (probe.quiet) console.log(waitLine);

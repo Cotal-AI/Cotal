@@ -37,7 +37,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
 import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -316,6 +316,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
+  if (res.status >= 500) {
+    await res.body?.cancel().catch(() => {});
+    throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
+  }
   if (!res.ok) {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
@@ -700,6 +704,27 @@ function writeCatalogsFile(dir: string, file: CatalogsFile): void {
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
 }
 
+class CatalogCacheBusy extends CommandFailure {
+  constructor() {
+    super("failed", "OPERATION_FAILED", "the local space catalog cache was busy and could not be replaced", {
+      native: { code: "EBUSY" }, remedy: "retry the command once the local catalog cache is no longer busy",
+    });
+  }
+}
+
+/** Retry only the local save while the preparation lock is held, never the fetch or registry apply. */
+async function savePreparedCatalog(dir: string, file: CatalogsFile): Promise<void> {
+  for (let retried = false; ; retried = true) {
+    try { writeCatalogsFile(dir, file); return; }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException & { dest?: string };
+      if (e?.code !== "EBUSY" || e.syscall !== "rename" || e.dest !== join(dir, CATALOG_FILE)) throw error;
+      if (retried) throw new CatalogCacheBusy();
+      await new Promise<void>((done) => setTimeout(done, 50));
+    }
+  }
+}
+
 function catalogUrlFromLink(idpUrl: string, link: string | null): string | undefined {
   if (!link) return undefined;
   const base = normalizeIdpUrl(idpUrl);
@@ -901,7 +926,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     if (requested) throw signedOut();
     return [];
   }
-  const lock = acquireLock(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
+  const lock = await acquireLockAsync(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
   try {
     const current = readCatalogPreparationState(opts.dir);
     const sessions = current.sessions;
@@ -996,7 +1021,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         // Commit the candidate as NOT applied before the first registry write. A death anywhere in
         // the application leaves a cache that names the snapshot and says it is incomplete.
         file.accounts[key] = state;
-        writeCatalogsFile(opts.dir, file);
+        await savePreparedCatalog(opts.dir, file);
         changed = false;
         const result: AuthSpaceCatalogResult = { account: accountView(state), state: "updated", snapshot, fetchedAt: state.fetchedAt };
         opts.apply(result);
@@ -1005,6 +1030,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         changed = true;
         results.push(result);
       } catch (e) {
+        if (e instanceof CatalogCacheBusy) throw e; // A local save failure is not an account outage.
         const ongoing = state.failing === true;
         if (!ongoing) {
           state = { ...state, failing: true };
@@ -1024,7 +1050,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         results.push(result);
       }
     }
-    if (changed) writeCatalogsFile(opts.dir, file);
+    if (changed) await savePreparedCatalog(opts.dir, file);
     return results;
   } finally {
     lock.release();
@@ -1053,11 +1079,14 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
     method: "POST",
+    redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
   });
-  if (!res.ok && res.status !== 401)
+  if (!res.ok && res.status !== 401) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
+  }
 }
 
 // ---- the machine-local session cache ----

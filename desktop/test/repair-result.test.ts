@@ -50,6 +50,25 @@ test("a run that couldn't check again says so", () => {
   assert.equal(resultScreen({ repaired: false, steps: [{ step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." }] }).line, "The agent app connectors were set up again. Repair couldn't check this computer again.");
 });
 
+test("a failed removal uses only fixed copy for an unknown reason and still shows other work", () => {
+  const removal = { ...stale("team"), disconnected: true as const };
+  const screen = resultScreen({ repaired: false, remaining: [removal, stale("other")], steps: [
+    { ...removal, failed: "raw failure text", failureReason: "unrecognized", detail: "/private/store.id" },
+  ] });
+  assert.equal(screen.line, "Repair stopped at a step it couldn't finish.");
+  assert.deepEqual(screen.rows.map(row => [row.text, row.action]), [
+    ["An old copy of this computer's agent host is still registered in team. Repair could not remove the old registration.", undefined],
+    ["An old copy of this computer's agent host is still registered in other.", "repair"],
+  ]);
+});
+
+test("an unfinished disconnect offers the action to finish removal", () => {
+  const step = { ...stale("team"), disconnected: true as const };
+  const screen = resultScreen({ repaired: false, steps: [{ ...step, failed: "untrusted", failureReason: "unfinished" }] });
+  assert.equal(screen.rows[0]?.action, "finish-removal");
+  assert.equal(screen.rows[0]?.text, "Cotal removed the old registration in team, but couldn't finish disconnecting the space.");
+});
+
 test("with no new check, a step the run left alone is never in the fixed line and stays a row", () => {
   const screen = resultScreen({ repaired: false, steps: [
     { step: "connectors", outcome: "fix", found: "x", changed: "The agent app connectors were set up again." },

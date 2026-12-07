@@ -162,18 +162,19 @@ const mapAll = (entries: ClaudeEntry[]) => {
   c("a native Cotal plugin prompt opens a channel-attributed run",
     events.some((e) => e.type === "RUN_STARTED" && (e.cotal as Record<string, unknown> | undefined)?.turnSource === "channel"));
   c("a native Cotal plugin prompt withholds its entire body", !JSON.stringify(events).includes(PEER_SECRET));
-  for (const origin of [
-    { kind: "plugin", name: "another" },
-    { kind: "plugin", name: "another", asUser: true },
-    { kind: "unrecognised" },
-  ]) {
-    let refused = false;
-    try {
-      mapAll([{ type: "user", uuid: "unknown-origin", origin, message: { content: MINE } }]);
-    } catch (e) {
-      refused = e instanceof Error && e.message.includes("unrecognised origin.kind");
-    }
-    c(`unknown provenance is still refused: ${JSON.stringify(origin)}`, refused);
+  // A prompt whose author this mapper cannot name opens its run, so the session's work stays
+  // published, and its text stays off the wire. Another plugin's prompt is a program's unless the
+  // plugin says the words are the person's.
+  for (const [origin, turnSource, carried] of [
+    [{ kind: "plugin", name: "another" }, "sdk", false],
+    [{ kind: "plugin", name: "another", asUser: true }, "human", true],
+    [{ kind: "unrecognised" }, "unknown", false],
+  ] as const) {
+    const { events } = mapAll([{ type: "user", uuid: "other-origin", origin, message: { content: MINE } }]);
+    c(`a prompt of another provenance opens a ${turnSource} run: ${JSON.stringify(origin)}`,
+      events.filter((e) => e.type === "RUN_STARTED").length === 1 &&
+      events.some((e) => e.type === "RUN_STARTED" && (e.cotal as Record<string, unknown> | undefined)?.turnSource === turnSource));
+    c(`its text is ${carried ? "carried" : "withheld"}: ${JSON.stringify(origin)}`, JSON.stringify(events).includes(MINE) === carried);
   }
 }
 
@@ -190,7 +191,7 @@ const mapAll = (entries: ClaudeEntry[]) => {
 }
 
 // Keep the cell count explicit so a deleted case cannot silently reduce coverage.
-const EXPECTED = 19;
+const EXPECTED = 22;
 c(`every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 
 console.log(`agui-authorship smoke: ${pass} passed, ${fail} failed`);

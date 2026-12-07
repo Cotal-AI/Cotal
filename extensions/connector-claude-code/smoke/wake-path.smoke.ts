@@ -556,39 +556,47 @@ try {
   await fireHook({ hook_event_name: "Stop" });
 
   // ---- 5. the ack ITSELF fails — the branch that runs when the commit does not ------------------
-  // A JetStream ack publishes, so a closed connection throws. `drainInboxDeliveries` removes the batch from
-  // the in-memory buffer BEFORE acking, so a throw part-way through leaves the remainder neither
-  // acked nor marked handled. That is the safe direction — JetStream still owns it — but it is the
-  // branch nobody exercises, and it is safe ONLY because `commitPending` acks before it marks
-  // handled. Swap those two lines in connector-core and a failed ack becomes permanent loss: marked
-  // handled, so `ingest` silently acks the redelivery. That is this branch's original bug, one layer
-  // down, in code this fix depends on and does not own. This is the check that would catch it.
-  await dmOtto("dm-five-a: acks cleanly");
+  // Fail the first ack before it publishes. The next ack in the batch must still succeed,
+  // and the unacknowledged delivery must return from JetStream rather than the local buffer.
   await dmOtto("dm-five-b: ack throws");
+  await dmOtto("dm-five-a: acks cleanly");
   await waitFor("both DMs buffered", () => stillPending("dm-five-a") && stillPending("dm-five-b"));
   const pendings = ((agent as unknown as { inboxState: unknown }).inboxState as unknown as { inbox: { item: InboxItem; ack: () => void }[] }).inbox;
   const doomed = pendings.find((p) => p.item.text.includes("dm-five-b"));
   check("the fault target is buffered and reachable, so the fault is really wired", !!doomed, {
     buffered: pendings.map((p) => p.item.text),
   });
+  const clean = pendings.find((p) => p.item.text.includes("dm-five-a"))!;
+  const cleanAck = clean.ack;
   let ackAttempted = false;
+  let cleanAcked = false;
+  clean.ack = () => {
+    cleanAck();
+    cleanAcked = ackAttempted;
+  };
   doomed!.ack = () => {
     ackAttempted = true;
     throw new Error("simulated: connection closed before the ack could publish");
   };
+  const originalDeliveryCount = doomed!.item.deliveryCount;
+  check("the ack fault targets the broker's first delivery", originalDeliveryCount === 1, originalDeliveryCount);
+  const overlap = { hook_event_name: "UserPromptSubmit" };
+  const overlappingReply = await claude.handle(agent, overlap);
+  check("an overlapping hook carries the same DM", JSON.stringify(overlappingReply).includes("dm-five-b"));
   const bothSurfaced = await fireHook({ hook_event_name: "UserPromptSubmit" });
   check(
     "both DMs reach the model in one batch",
     injected(bothSurfaced).includes("dm-five-a") && injected(bothSurfaced).includes("dm-five-b"),
     injected(bothSurfaced),
   );
-  await sleep(300); // the verdict lands just after the reply is written
+  await waitFor("the hook verdict to attempt the failing ack", () => ackAttempted);
   check("the failing ack was attempted, so the batch really did try to commit", ackAttempted);
-  check("a throwing ack does not take the session down: the clean sibling still commits", !stillPending("dm-five-a"));
+  check("a throwing ack does not take the session down: the clean sibling still commits", cleanAcked && !stillPending("dm-five-a"));
   check("the un-acked message left the local buffer, because the drain removes before it acks", !stillPending("dm-five-b"));
-  // ...and comes BACK. Un-acked AND un-handled is the only state from which JetStream can recover it.
+  claude.onReply(overlap, true); // late confirmation must not mark the absent failed key handled
   await waitFor("the un-acked DM to be redelivered", () => stillPending("dm-five-b"), ACK_WAIT_MS + 8_000);
-  check("a message whose ack threw is redelivered, not lost", stillPending("dm-five-b"));
+  const replay = agent.peekInbox("all").find((i) => i.text.includes("dm-five-b"));
+  check("the un-acked DM came back on its second broker delivery", replay?.deliveryCount === 2, replay?.deliveryCount);
   check("and its cleanly-acked sibling is NOT redelivered with it", !stillPending("dm-five-a"));
   const afterAckFailure = await fireHook({ hook_event_name: "UserPromptSubmit" });
   check(

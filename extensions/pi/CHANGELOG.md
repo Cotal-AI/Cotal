@@ -1,5 +1,36 @@
 # @cotal-ai/pi
 
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+
+## 0.197.1
+
+### Patch Changes
+
+- 385e036: Declare Pi’s model library as an optional peer so live model choices use the library provided by the Pi installation.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Minor Changes
+
+- c755277: Pi live forks. On Linux, a running managed Pi agent on an installed Pi 0.84.3 or 1.7.0 package can be forked into a new agent through the Manager's live fork source. While Pi is idle, the seat gives its current session file, 2 MiB at most and only for the directory it was launched in. The new agent forks a private copy of those exact bytes with `pi --fork`. The source session is left unchanged and keeps running.
+- e66341d: Pi saved sessions in the launch picker. On a local owner Manager with an installed Pi 0.84.3 or 1.7.0, `harness-sessions` lists the sessions Pi saved for the exact launch directory, read with Pi's own session manager from the folder a seat would use. Listing starts no model, creates no session folder and returns no titles or transcript text. A selected handle forks a private copy of the session as it was listed and refuses one that changed; the seat's record keeps an opaque reference instead of the source path.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
 ## 0.193.1
 
 No changes in this release.

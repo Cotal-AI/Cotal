@@ -1,5 +1,113 @@
 # @cotal-ai/manager
 
+## 0.198.0
+
+### Patch Changes
+
+- e088aa7: Repair can restore a space's connection to this computer when an old registration blocks it. Cotal checks that the old registration is gone before replacing the local identity, and leaves registrations it cannot verify in place.
+- 012a127: A failed wake can return a seat to sleep when the Manager proves no process started or proves that the process it started has exited. If the record is `waking`, no process started, and writing it back to `asleep` fails, the Manager keeps custody and replies `OPERATION_UNKNOWN`. For a proved launch refusal that leaves the seat `asleep` without starting a process during the wake, the reply says “`<name>`'s wake did not start; `<name>` is still asleep: `<cause>`” (`DEPENDENCY_UNAVAILABLE`, `not-executed`). The did-not-start reply can also report a failed custody reservation clear. When the broker refuses the clear, an unused reservation can stay on the seat's slot until a later wake replaces it; no shipped runtime reserves custody on a wake. If a wake leaves the seat `waking` with no tracked process or recorded process identity, later wake and stop refuse with `OPERATION_UNKNOWN` and say that custody was kept. Recovery from that state is tracked in [#12194](https://github.com/Cotal-AI/Cotal/issues/12194).
+- Updated dependencies [b8f0fef]
+- Updated dependencies [1ec212a]
+- Updated dependencies [8d7f825]
+- Updated dependencies [edb6664]
+- Updated dependencies [b05210b]
+- Updated dependencies [012a127]
+- Updated dependencies [d0a69e4]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/workspace@0.198.0
+  - @cotal-ai/seat@0.198.0
+
+## 0.197.1
+
+### Patch Changes
+
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+  - @cotal-ai/seat@0.197.1
+
+## 0.197.0
+
+### Minor Changes
+
+- 1b4c40a: OpenCode saved sessions. On Linux, the saved-session launch picker lists up to 16 of the operator's OpenCode 2.4.3 sessions recorded for the exact launch directory, read through their running OpenCode background service. The connector never opens the store itself and starts no service; with none running it lists nothing. Each row is titled "OpenCode session" with its date. A selection is exported again, refused if it changed since it was listed, and forked into the new agent's own store through the same approved path as a live fork. A raw session id is still refused.
+  
+  Connectors gain an optional `sessions.capture`. A Manager calls it when it redeems a saved-session handle and passes the bytes to the launch as `resumeSource.snapshot`. Codex now uses it too, so a saved Codex fork follows the live-fork path and the new seat's record no longer keeps the source thread id.
+
+### Patch Changes
+
+- 9240325: On Windows, you can now choose **Update Codex** in Agent apps when an older standalone Codex blocks installation. The row names the folder, shows progress while the installer runs, and tells you when Codex is installed or what to do next.
+  
+  The installer checks your current Windows Path for an npm- or Bun-managed copy, and progress tells you when it keeps one. Cotal uses the verified executable for agent apps and plugin refreshes even when terminals find a different copy first. If an update fails, Agent apps keeps the folder visible and shows the next action. When it offers Check again, it reads the current status without retrying the update. If the installer already replaced Codex and verification is pending, Try again verifies and records the new copy from the original standalone installation without running the installer again.
+- Updated dependencies [7f8807b]
+- Updated dependencies [fd2b793]
+- Updated dependencies [40c86bb]
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/workspace@0.197.0
+  - @cotal-ai/core@0.197.0
+  - @cotal-ai/seat@0.197.0
+
+## 0.196.0
+
+### Minor Changes
+
+- 2f42199: Codex saved sessions. On Linux, the saved-session launch picker lists up to 16 recent interactive Codex conversations from the operator's own Codex home that were recorded for the exact launch directory. Each row is titled "Codex session" with its date. A selection forks the conversation through the same approved path as a live fork, after reading it again and checking that its store and revision are unchanged. A raw thread id is still refused. The Manager now lists saved sessions for a connector that takes only approved sources (`supportsSnapshotFork`) as well as one that sets `supportsResume`.
+
+### Patch Changes
+
+- 41959e2: Manager startup reports completed contract verification, verified eviction, and predecessor-goal examination while recovery is running.
+- b93a11e: Managers keep answering requests while a spawn waits for an installation update to finish. Seat launches still hold the installation lock when recording the connector copy they will use.
+- 16079b6: Loading the Manager service contract no longer loads the full workspace package. Seat-limit validation still uses the shared maximum.
+- e455922: Managers can become ready while recovering workflow runs from a previous Manager. Workflow starts and resumes remain unavailable until the first recovery pass finishes.
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+- Updated dependencies [d094b0c]
+- Updated dependencies [5b11c07]
+- Updated dependencies [241fb0c]
+- Updated dependencies [b93a11e]
+- Updated dependencies [025ae27]
+- Updated dependencies [16079b6]
+- Updated dependencies [b16c75e]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/workspace@0.196.0
+  - @cotal-ai/seat@0.196.0
+
+## 0.195.0
+
+### Patch Changes
+
+- Updated dependencies [2d95004]
+  - @cotal-ai/workspace@0.195.0
+  - @cotal-ai/core@0.195.0
+  - @cotal-ai/seat@0.195.0
+
+## 0.194.0
+
+### Patch Changes
+
+- ae44f74: Managers continue renewing their own credentials and those of their managed static seats when the delivery daemon's renewal claim is refused. The manager logs the refusal and skips delivery-owned credentials for that pass.
+- 40dbfb0: Keep running agents and their hosted Managers connected when the Linux background service activates an installed update or recovers from a crash. Status shows the version of each retained Manager. The desktop app can use compatible controls while an older background service waits for its agents to finish.
+  
+  Signing out on this computer stops its hosted Managers without revoking remote registrations. Explicitly enable the space again to resume hosting after a local sign-out.
+  
+  A slow Linux Manager launch has the same identity wait as the Manager startup budget. If identity arrives after that wait, the daemon can adopt the original unit without another setup command.
+- c6a5438: Manager embeddings can put idle Pi seats to sleep and wake them under the same lifecycle. Sleeping seats keep their name and queued messages across Manager restarts without occupying a live seat slot. User-auth sleep checks the retained root expiry before it touches the seat.
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+  - @cotal-ai/seat@0.194.0
+
 ## 0.193.1
 
 ### Patch Changes

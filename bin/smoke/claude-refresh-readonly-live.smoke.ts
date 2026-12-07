@@ -25,6 +25,7 @@ async function checkFailedRefresh(marketplace: string, cwd: string, env: NodeJS.
       assert.ok(stderr.includes(`Could not list the plugin at ${marketplace}`), stderr);
       return true;
     });
+    await intake.waitForCommand();
     const event = intake.received.find((row) => row.event === "command" && row.command === "update");
     assert.equal(event?.exitCode, 1);
     assert.equal(event?.outcome, "error");

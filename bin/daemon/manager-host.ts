@@ -8,6 +8,12 @@ export type ManagerLocation = { file: string; identity: string; socket: string; 
 export type ManagerLaunch = { node: string; args: string[]; root: string; env: NodeJS.ProcessEnv };
 export type ManagerPeer = { pid: number; birth?: string };
 
+export interface DaemonWorkerHost {
+  launch(unit: string, ownerUnit: string, launch: ManagerLaunch, folder: string): Promise<void>;
+  verify(unit: string, identity: { pid: number; birth: string; invocation: string }): Promise<void>;
+  stop(unit: string, folder: string): Promise<void>;
+}
+
 /** Native ownership and local transport for one independently hosted Manager. */
 export interface ManagerHost {
   location(home: string, space: string, paths: DaemonPaths, ticket?: ManagerTicket): ManagerLocation;
@@ -23,5 +29,5 @@ export interface ManagerHost {
   stop(where: ManagerLocation, id: ManagerIdentity, invocation: string, ticket: ManagerTicket): Promise<void>;
   connect(where: ManagerLocation, id: ManagerIdentity): Promise<Socket>;
   listen(where: ManagerLocation, receive: (socket: Socket, peer: () => ManagerPeer | undefined) => void): Promise<() => void>;
-  ownIdentity(where: ManagerLocation, ticket: ManagerTicket): Pick<ManagerIdentity, "invocation" | "native">;
+  ownIdentity(where: ManagerLocation, ticket: ManagerTicket): Pick<ManagerIdentity, "invocation" | "native"> | Promise<Pick<ManagerIdentity, "invocation" | "native">>;
 }

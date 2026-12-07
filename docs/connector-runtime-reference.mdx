@@ -336,7 +336,7 @@ The connector owes the projection of native data into rows: no path, secret, acc
 No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
 An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
 Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
-Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves read-only native controls on OpenCode 2.0.20, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
 
 ## Commands before launch [#commands-before-launch]
 

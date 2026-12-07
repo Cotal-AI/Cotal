@@ -1,8 +1,9 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
-import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
 import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -32,11 +33,11 @@ import { cliVersion, SeedWriterRefusal } from "./seed/paths.js";
  * at `regular` one install event per UTC day. docs/telemetry.mdx lists every field. Error text
  * at `regular` goes through {@link telemetryErrorText} to omit local diagnostics and mask private
  * values before sending. Nothing here can change a command's outcome: every failure
- * is swallowed, and the send is bounded by {@link SEND_TIMEOUT_MS}.
+ * is swallowed, and a short-lived sender makes the request after handoff.
  */
 
 export const TELEMETRY_URL = "https://cotal.ai/v1/telemetry";
-export const SEND_TIMEOUT_MS = 1500;
+const MAX_HANDOFF_BYTES = 12 * 1024;
 export const TELEMETRY_NOTICE =
   'Cotal collects anonymous usage data at the "regular" level (command names, outcomes, error text with values and paths masked, version, OS, installed connectors; never arguments, paths, names or content). Change it with `cotal telemetry minimal` or `cotal telemetry off`. Details: https://docs.cotal.ai/telemetry';
 
@@ -48,7 +49,8 @@ const QUOTED = /(["'`])(?:(?!\1)[^\n]){0,400}\1/g;
 const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`)]+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
-const PATH = /(?:~|[A-Za-z]:)?(?:[\\/][^\s\\/'"`:)]+){2,}/g;
+// After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
+const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
 const FRAME_PATH = /(?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^\s()]+/g;
 
@@ -104,6 +106,9 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
       typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
   // The connection error includes the stopped project's local restart instructions in its text.
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
+  // An ambiguous target lists every candidate space by name and root, bare or inside a connection error.
+  const targetError = isWorkspaceTargetError(error) ? error : isConnectRefusal(error) && isWorkspaceTargetError(error.cause) ? error.cause : undefined;
+  if (targetError?.code === "ambiguous-target") return { message: "several recorded spaces matched and none was selected", stack: null };
   // Help shows the requested topic and can suggest commands from local extensions.
   if (command === "help" && isCommandFailure(error) && error.code === "USAGE_INVALID") return { message: null, stack: null };
   // A negative daemon lookup shows the whole local endpoint path to the operator.
@@ -407,27 +412,20 @@ function installEvent(registry: Registry, p: Pending, now: Date) {
   };
 }
 
-// The sender runs on a worker thread, which has its own event loop, while this thread waits on a
-// shared flag: that is what lets the send finish inside an `exit` listener, where the main loop
-// never turns again. Each body is posted in order with no retry under one shared deadline, so the
-// worker is done at the timeout at the latest; the wait ends when the last settles or at that same
-// timeout, and the process then exits as it was going to.
-const SENDER = `
-const { workerData } = require("node:worker_threads");
-const flag = new Int32Array(workerData.flag);
-const signal = AbortSignal.timeout(${SEND_TIMEOUT_MS});
-(async () => {
-  for (const body of workerData.bodies) {
-    try {
-      await fetch(workerData.url, { method: "POST", headers: { "content-type": "application/json" }, body, signal });
-    } catch {}
+/** Hand off entirely at spawn: the exit listener cannot wait for an IPC or pipe write. */
+function sendTelemetry(url: string, bodies: readonly string[]): void {
+  const accepted: string[] = [];
+  for (const body of [...bodies].reverse()) {
+    // Keep room for the command event before considering the optional install inventory.
+    if (Buffer.byteLength(JSON.stringify({ url, bodies: [body, ...accepted] })) <= MAX_HANDOFF_BYTES)
+      accepted.unshift(body);
   }
-})().finally(() => { Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); });
-`;
-
-/** Post each body to `url`, blocking the calling thread for at most {@link SEND_TIMEOUT_MS}. */
-export function sendTelemetry(url: string, bodies: readonly string[]): void {
-  const flag = new SharedArrayBuffer(4);
-  new Worker(SENDER, { eval: true, workerData: { url, bodies, flag }, stdout: true, stderr: true });
-  Atomics.wait(new Int32Array(flag), 0, 0, SEND_TIMEOUT_MS);
+  if (!accepted.length) return;
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !["NODE_OPTIONS", "NODE_PATH", "COTAL_TELEMETRY_HANDOFF"].includes(key.toUpperCase())));
+  env.COTAL_TELEMETRY_HANDOFF = JSON.stringify({ url, bodies: accepted });
+  const entry = fileURLToPath(import.meta.resolve("#telemetry-sender"));
+  const child = spawn(process.execPath, [entry], { detached: true, stdio: "ignore", env, windowsHide: true });
+  child.on("error", () => {});
+  child.unref();
 }

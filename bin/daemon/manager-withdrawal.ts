@@ -22,7 +22,7 @@ export function managerLogin(idp: string, sub: string, token: string) {
 function readPrivate(file: string): string {
   checkDir(dirname(file));
   const stat = lstatSync(file);
-  if (!stat.isFile() || stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 8192) throw new Error("Unsafe Manager withdrawal file");
+  if (!stat.isFile() || (process.platform !== "win32" && (stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0)) || stat.size > 8192) throw new Error("Unsafe Manager withdrawal file");
   return readFileSync(file, "utf8");
 }
 
@@ -46,7 +46,7 @@ export function readManagerWithdrawal(home: string, space: string): Withdrawal |
         !timingSafeEqual(Buffer.from(mac, "hex"), createHmac("sha256", withdrawalKey(home, false)).update(body).digest())) throw new Error();
     const row = JSON.parse(body) as Withdrawal;
     if (row.v !== 2 || row.space !== space || typeof row.local !== "boolean" || typeof row.completed !== "boolean" ||
-        !/^cotal-manager-[a-f0-9-]+\.service$/.test(row.unit) || !/^[a-f0-9]{32}$/.test(row.invocation) ||
+        !/^(?:cotal-manager-[a-f0-9-]+(?:\.service)?|ai\.cotal\.manager\.[a-f0-9]{64})$/.test(row.unit) || !/^[a-f0-9]{32}$/.test(row.invocation) ||
         !/^[a-f0-9]{64}$/.test(row.launch) || !/^[a-f0-9]{64}$/.test(row.binding?.owner) ||
         !/^[a-f0-9]{64}$/.test(row.binding?.session) || typeof row.binding.id !== "string" ||
         !Number.isSafeInteger(row.binding.revision) || row.binding.revision < 0) throw new Error();

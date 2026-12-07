@@ -48,7 +48,7 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,6 +59,9 @@ import { assertScheduledEntry, reconcileInstalledSystemdOomPolicy, repairMissing
 import { serviceApplicationPath } from "../daemon/desktop-path.js";
 import { upgradedSystemdOomPolicy } from "../daemon/install-linux-repair.js";
 import { nativeRun } from "../daemon/install-native-run.js";
+import { finishNativeInstall, installNativeSource } from "../daemon/install-native-intent.js";
+import { finishSourceEdit, publishSourceEdit, sourceEditFile } from "../daemon/install-source-edit.js";
+import { readReceipt, unitReceiptFile, writeReceipt } from "../daemon/install-receipt.js";
 import { nativeDaemonLogBytes } from "../daemon/native-log.js";
 import { launchAgentLabel, launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "../daemon/install-darwin.js";
 import { parseDarwinMounts, refuseTemporaryRegistration } from "../daemon/temporary-copy.js";
@@ -67,9 +70,10 @@ import { renderScheduledTask, scheduledTaskName, scheduledTaskService, windowsAr
 
 import { recoverPausedTask } from "../daemon/restart-recovery.js";
 import { daemonCommandCopy, parseWindowsHome, readWindowsAccount, serviceHomeMismatch, type WindowsAccountValues } from "../daemon/guidance.js";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
+Object.assign(process.env, smokeTelemetryOff);
 
 const { check, finish, passed, failed } = createSuite();
 for (const scenario of ["old", "absent", "ambiguous", "changed", "pending"] as const) {
@@ -303,6 +307,24 @@ try {
     check("register runs enable then bootstrap", r.calls.map((c) => c.args.join(" ")).join(" | ") === `enable ${target} | bootstrap gui/${uid} ${plist}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "launchd-agent", unit: label, unitPath: plist, unitSha256: plan.sha256, installedAt: "t" };
+    const interrupted = new Error("interrupted after publishing");
+    rmSync(plist);
+    const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw interrupted; } };
+    check("LaunchAgent interruption leaves a source with no receipt", code(() => installNativeSource(paths, partial, plan, receipt)) === `throw:${interrupted.message}` && existsSync(plist) && !readReceipt(paths));
+    finishNativeInstall(paths, undefined, service, candidate => service.check(candidate));
+    check("LaunchAgent install resumes from its exact published source", readReceipt(paths)?.unitSha256 === plan.sha256);
+    const oldSource = readFileSync(plist, "utf8");
+    const interruptedSource = refreshedDaemonPath("launchd-agent", oldSource, "/opt/cotal-proof/bin:/usr/bin:/bin")!;
+    publishSourceEdit(paths, receipt, oldSource, interruptedSource, undefined, "darwin");
+    // Recreate the durable state after source publication but before the receipt rename.
+    writeReceipt(paths, receipt);
+    writeFileSync(sourceEditFile(state), JSON.stringify({ v: 1, receipt, previousSource: oldSource, nextSource: interruptedSource }), { mode: 0o600 });
+    const nativeBefore = r.calls.length;
+    finishSourceEdit(paths, undefined, undefined, candidate => service.check(candidate), () => {}, "darwin");
+    check("LaunchAgent PATH recovery restores the matching receipt without changing the native job", readReceipt(paths)?.unitSha256 === sourceDigest(interruptedSource)
+      && r.calls.slice(nativeBefore).every(call => call.args[0] === "print") && !existsSync(sourceEditFile(state)));
+    writeFileSync(plist, oldSource);
+    rmSync(unitReceiptFile(paths));
     r.calls.length = 0;
     service.check(receipt);
     check("check passes the unchanged plist after one domain read", r.calls.length === 1 && r.calls[0]!.args[0] === "print");
@@ -472,7 +494,7 @@ try {
     check("missing task entry refuses before registration", code(() => assertScheduledEntry(join(nativeHome, "missing.js"))) === "DEPENDENCY_UNAVAILABLE");
     check("directory task entry refuses before registration", code(() => assertScheduledEntry(nativeHome)) === "DEPENDENCY_UNAVAILABLE");
     check("built task entry passes preflight", code(() => assertScheduledEntry(nativeEntry)) === "none");
-    const nativeEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), XDG_RUNTIME_DIR: root, COTAL_HOME: join(root, "cotal-home"), COTAL_IDP_TIMEOUT_MS: "0", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+    const nativeEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), XDG_RUNTIME_DIR: root, COTAL_HOME: join(root, "cotal-home"), COTAL_IDP_TIMEOUT_MS: "0", COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff };
     const launchNative = () => spawnSync(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", nativeHome, "--json"], {
       cwd: root, encoding: "utf8", timeout: 20_000, env: nativeEnv,
     });
@@ -714,6 +736,7 @@ try {
     };
     const imported = new Set(["Microsoft.PowerShell.Core"]);
     const seen = new Set<string>();
+    let manifestModule: string | undefined;
     for (const line of script.split("\n")) {
       // This fixed query uses unabbreviated Verb-Noun cmdlets. Unknown additions need a manifest entry.
       for (const match of line.matchAll(/\b[A-Z][a-zA-Z]*-[A-Z][a-zA-Z]*\b/gi)) {
@@ -722,8 +745,9 @@ try {
         seen.add(command);
         check(`task lookup ${command}: ${module ?? "unknown module"} imported before use`, module !== undefined && imported.has(module));
       }
-      const moduleImport = /^Import-Module ([\w.]+)$/.exec(line);
-      if (moduleImport) imported.add(moduleImport[1]!);
+      // The script names each module's manifest under $PSHOME, then imports that manifest.
+      manifestModule = /^\$manifest=\[IO\.Path\]::Combine\(\$PSHOME,'Modules','([\w.]+)','\1\.psd1'\)$/.exec(line)?.[1] ?? manifestModule;
+      if (line === "Import-Module $manifest" && manifestModule) imported.add(manifestModule);
     }
     for (const command of Object.keys(commandModules)) check(`task lookup covers ${command}`, seen.has(command));
     check("the SID comes from whoami", r.calls[0]!.file.endsWith("whoami.exe") && r.calls[0]!.args.join(" ") === "/user /fo csv /nh");
@@ -744,6 +768,13 @@ try {
     check("register runs /Create /XML then /Run", schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`, r.calls);
 
     const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: name, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: "t" };
+    rmSync(plan.unitPath);
+    const partial = { ...service, publish(next: typeof plan) { service.publish(next); throw new Error("interrupted after task publication"); } };
+    check("task install interruption leaves a source with no receipt", code(() => installNativeSource(paths, partial, plan, receipt)) === "throw:interrupted after task publication" && !readReceipt(paths));
+    r.calls.length = 0;
+    finishNativeInstall(paths, undefined, service, candidate => service.check(candidate));
+    check("task install recovers its receipt and registers the existing source", readReceipt(paths)?.unitSha256 === plan.sha256 && schtasks(r.calls) === `/Create /TN ${name} /XML ${plan.unitPath} | /Run /TN ${name}`);
+    rmSync(unitReceiptFile(paths));
     const text = readFileSync(plan.unitPath).subarray(2).toString("utf16le");
     const recorded = { execute: /<Command>([^<]*)</.exec(text)![1], arguments: /<Arguments>([^<]*)</.exec(text)![1] };
     task = { present: true, ...security, state: "Running", actions: 1, ...recorded };
@@ -978,7 +1009,7 @@ try {
       writeFileSync(configFile, JSON.stringify(context), { mode: 0o600 });
       for (const name of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
-      Object.assign(env, { HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), PATH: `${join(dir, "native")}:${join(dir, "nodebin")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: configFile, DO_NOT_TRACK: "1", NO_COLOR: "1" });
+      Object.assign(env, { HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"), PATH: `${join(dir, "native")}:${join(dir, "nodebin")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: configFile, ...smokeTelemetryOff, NO_COLOR: "1" });
       const call = (verb: string, flags: string[] = []) => {
         const args = [cli, "daemon", verb, "--daemon-home", home, "--json", ...flags];
         const result = spelling === "path"
@@ -991,8 +1022,9 @@ try {
       check(`Node ${spelling} installs through the shipped entry`, call("install").status === 0);
       const unitPath = join(context.config, "systemd", "user", unit), receiptFile = join(home, "service-unit.json");
       const source = readFileSync(unitPath, "utf8"), receipt = readFileSync(receiptFile, "utf8");
-      const expectedNode = transient || spelling === "custom" || spelling === "different-runtime" ? node22 : stable;
-      check(`Node ${spelling} keeps only a verified invoked runtime`, source.includes(`ExecStart="${expectedNode}" `));
+      const retainedNode = join(home, "service-node", `${sha(readFileSync(node22))}-node`);
+      check(`Node ${spelling} keeps an exact private copy of the invoked runtime`, source.includes(`ExecStart="${retainedNode}" `)
+        && sha(readFileSync(retainedNode)) === sha(readFileSync(node22)) && (statSync(retainedNode).mode & 0o777) === 0o700);
       check(`Node ${spelling} positive control verifies its unchanged installation`, call("install").doc.result?.alreadyInstalled === true && call("start").status === 0);
       if (transient) {
         if (spelling === "fnm-directory") rmSync(session);
@@ -1039,7 +1071,7 @@ try {
         }
       }
       // Old releases wrote a resolved target. Keep ownership strict and offer explicit replacement.
-      const legacy = source.replace(`ExecStart="${stable}"`, `ExecStart="${node22}"`);
+      const legacy = source.replace(`ExecStart="${retainedNode}"`, `ExecStart="${node22}"`);
       writeFileSync(unitPath, legacy, { mode: 0o600 });
       writeFileSync(receiptFile, JSON.stringify({ ...JSON.parse(receipt), unitSha256: sha(legacy) }), { mode: 0o600 });
       const refusal = call("install");
@@ -1052,7 +1084,7 @@ try {
       check(`Node ${spelling} changed source refuses without native mutation`, changed.status === 2 && changed.doc.error?.code === "CONFLICT" && readFileSync(context.calls, "utf8").slice(callsBefore.length).trim().split("\n").every(line => JSON.parse(line).operation === "directory-read"), changed);
       writeFileSync(unitPath, legacy, { mode: 0o600 });
       const repaired = spawnSync("/bin/sh", ["-c", `cotal() { "${stable}" "${cli}" "$@"; }\n${repair}`], { cwd: dir, env, encoding: "utf8", timeout: 30_000 });
-      check(`Node ${spelling} copied legacy repair installs the stable runtime`, repaired.status === 0 && readFileSync(unitPath, "utf8").includes(`ExecStart="${stable}" `) && call("install").doc.result?.alreadyInstalled === true, { status: repaired.status, stdout: repaired.stdout, stderr: repaired.stderr });
+      check(`Node ${spelling} copied legacy repair installs the private runtime`, repaired.status === 0 && readFileSync(unitPath, "utf8").includes(`ExecStart="${retainedNode}" `) && call("install").doc.result?.alreadyInstalled === true, { status: repaired.status, stdout: repaired.stdout, stderr: repaired.stderr });
     }
     const quotedRoot = join(root, "quoted"); mkdirSync(quotedRoot, { mode: 0o700 });
     const quotedNative = join(quotedRoot, "native"); mkdirSync(quotedNative, { mode: 0o700 });
@@ -1079,7 +1111,7 @@ try {
     ];
     for (const cell of quotedCases) {
       writeFileSync(quotedContext, JSON.stringify({ home: quotedHome, calls: quotedCalls, environmentOutput: cell.environment }), { mode: 0o600 });
-      const env = { ...process.env, HOME: quotedHome, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(quotedRoot, "cotal"), XDG_CONFIG_HOME: "/wrong-shell-config", XDG_RUNTIME_DIR: quotedRuntime, PATH: `${quotedNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: quotedContext, DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { ...process.env, HOME: quotedHome, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(quotedRoot, "cotal"), XDG_CONFIG_HOME: "/wrong-shell-config", XDG_RUNTIME_DIR: quotedRuntime, PATH: `${quotedNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: quotedContext, ...smokeTelemetryOff, NO_COLOR: "1" };
       for (const format of ["--plain", "--json"]) {
         const child = spawnSync(process.execPath, [cli, "daemon", "install", "--daemon-home", join(quotedRoot, "daemon"), "--dry-run", format], { cwd: quotedRoot, env, encoding: "utf8", timeout: 30_000 });
         const output = `${child.stdout}${child.stderr}`;
@@ -1101,7 +1133,7 @@ try {
       for (const name of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
       const defaultInstall = kind === "default" || kind === "unrecorded-default";
-      Object.assign(env, { USER: "smoke", LOGNAME: "smoke", HOME: context.home, ...(defaultInstall ? {} : { COTAL_HOME: join(dir, "cotal") }), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: runtime, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: `${join(dir, "native")}:/usr/local/bin:/usr/bin:/bin:${(process.env.PATH ?? "").split(":").filter(path => path.startsWith("/")).join(":")}`, DAEMON_UNIT_FIXTURE: configFile, DO_NOT_TRACK: "1", NO_COLOR: "1" });
+      Object.assign(env, { USER: "smoke", LOGNAME: "smoke", HOME: context.home, ...(defaultInstall ? {} : { COTAL_HOME: join(dir, "cotal") }), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: runtime, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: `${join(dir, "native")}:/usr/local/bin:/usr/bin:/bin:${(process.env.PATH ?? "").split(":").filter(path => path.startsWith("/")).join(":")}`, DAEMON_UNIT_FIXTURE: configFile, ...smokeTelemetryOff, NO_COLOR: "1" });
       const invoke = (verb: string, home: string | undefined, flags: string[] = []) => {
         const child = spawnSync(process.execPath, [cli, "daemon", verb, ...(home ? ["--daemon-home", home] : []), ...flags], { cwd: dir, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
         if (child.error || child.signal) throw new Error(`N6 ${verb} did not exit normally`);
@@ -1261,7 +1293,7 @@ try {
       writeFileSync(configFile, JSON.stringify(context), { mode: 0o600 });
       for (const name of available ? ["systemctl", "loginctl"] : ["systemctl"]) writeFileSync(join(dir, "native", name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
       // No host PATH entries: the missing-tool cell must not find the machine's loginctl.
-      const env = { USER: "smoke", LOGNAME: "smoke", HOME: context.home, COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: join(dir, "native"), DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { USER: "smoke", LOGNAME: "smoke", HOME: context.home, COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: join(dir, "native"), DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       for (const format of ["plain", "json"]) {
         const child = spawnSync(process.execPath, [cli, "daemon", "install", "--daemon-home", daemonHome, "--dry-run", `--${format}`], { cwd: dir, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
         if (child.error || child.signal) throw new Error(`N7 ${format} did not exit normally`);
@@ -1359,7 +1391,7 @@ try {
       writeFileSync(configFile, JSON.stringify(context), { mode: 0o600 });
       for (const name of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
       // Only recording stand-ins can run, including during the private-group proof.
-      const env = { USER: "smoke", LOGNAME: "smoke", HOME: context.home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: join(dir, "native"), DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+      const env = { USER: "smoke", LOGNAME: "smoke", HOME: context.home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: join(dir, "native"), DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff, NO_COLOR: "1" };
       const call = (verb: string, flags: string[]) => {
         const child = spawnSync(process.execPath, [cli, "daemon", verb, ...flags], { cwd: dir, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
         if (child.error || child.signal) throw new Error(`N8 ${kind} ${verb} did not exit normally`);
@@ -1437,7 +1469,7 @@ try {
       writeFileSync(configFile, JSON.stringify(context), { mode: 0o600 });
       for (const name of ["systemctl", "loginctl"]) writeFileSync(join(dir, "native", name), `#!${process.execPath}\n${tool}`, { mode: 0o700 });
       const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && !["NODE_OPTIONS", "NODE_PATH"].includes(key)));
-      Object.assign(cleanEnv, { USER: "smoke", LOGNAME: "smoke", HOME: context.home, COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: `${join(dir, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" });
+      Object.assign(cleanEnv, { USER: "smoke", LOGNAME: "smoke", HOME: context.home, COTAL_HOME: join(dir, "cotal"), XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: root, XDG_CACHE_HOME: join(dir, "cache"), XDG_STATE_HOME: join(dir, "state"), XDG_DATA_HOME: join(dir, "data"), PATH: `${join(dir, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: configFile, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff, NO_COLOR: "1" });
       const savedEnv = { PATH: process.env.PATH, DAEMON_UNIT_FIXTURE: process.env.DAEMON_UNIT_FIXTURE, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME };
       const savedEntry = process.argv[1], savedExecArgv = process.execArgv;
       const installed = spawnSync(process.execPath, [cli, "daemon", "install", "--daemon-home", daemonHome, "--json"], {
@@ -1795,7 +1827,7 @@ try {
       windowsRedirectedCli(cli, base, shellHome);
       windowsPrintedRemedyCli(cli, base, shellHome);
     } else {
-    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, DO_NOT_TRACK: "1", NO_COLOR: "1" });
+    Object.assign(shared, { HOME: fixtureHome, USER: "smoke", LOGNAME: "smoke", USERPROFILE: fixtureHome, APPDATA: join(profile, "AppData", "Roaming"), XDG_CONFIG_HOME: fixtureConfig, XDG_RUNTIME_DIR: base, PATH: `${fixtureNative}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: fixtureContext, ...smokeTelemetryOff, NO_COLOR: "1" });
     const invoke = (name: string, args: string[], env: NodeJS.ProcessEnv): { status: number | null; output: string; doc?: { outcome?: string; error?: { code?: string; message?: string; remedy?: string }; result?: { state?: string } } } => {
       const before = receipts();
       const child = spawnSync(process.execPath, [cli, "daemon", "install", ...args], { cwd: base, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
@@ -2057,7 +2089,7 @@ function windowsRedirectedCli(cli: string, base: string, shellHome: string): voi
     ? readdirSync(dir, { recursive: true }).map((name) => join(dir, String(name))).filter((name) => name.endsWith("service-task.xml") || name.endsWith("service-unit.json"))
     : [];
   const before = marked(base);
-  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "NODE_OPTIONS" && key !== "NODE_PATH")), COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_") && key !== "NODE_OPTIONS" && key !== "NODE_PATH")), COTAL_HOME: shellHome, ...smokeTelemetryOff, NO_COLOR: "1" };
   const child = spawnSync(process.execPath, [cli, "daemon", "install", "--dry-run", "--json"], { cwd: base, env, encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 });
   const output = `${child.stdout ?? ""}${child.stderr ?? ""}`;
   let doc: { outcome?: string; error?: { code?: string; message?: string; remedy?: string } } | undefined;
@@ -2081,7 +2113,7 @@ function windowsPrintedRemedyCli(cli: string, base: string, shellHome: string): 
     return;
   }
   const decision = decideHome({ COTAL_HOME: shellHome, LOCALAPPDATA: process.env.LOCALAPPDATA }, account);
-  const shell: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: shellHome, DO_NOT_TRACK: "1", NO_COLOR: "1" };
+  const shell: NodeJS.ProcessEnv = { ...process.env, COTAL_HOME: shellHome, ...smokeTelemetryOff, NO_COLOR: "1" };
   const applied = decision?.remedy ? applyPrintedPowershell(shell, decision.remedy) : undefined;
   if (!applied) {
     check("N10 printed shell line is not refused", false, decision?.remedy ?? "the account was read and the check did not refuse");

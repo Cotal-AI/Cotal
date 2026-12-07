@@ -28,7 +28,7 @@ import {
   normalizeIdpUrl,
 } from "./login.js";
 import { refreshServiceSessions } from "./service-sessions.js";
-import { conversationLogoutWarnings, previousAccountConversationsNotice, signOutIdpSession } from "./logout.js";
+import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
 import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
@@ -282,6 +282,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       throw error;
     });
     const skippedServices: string[] = [];
+    await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
@@ -372,7 +373,7 @@ export function renderLogoutResult(
       ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
       ["Local login", localLoginCleared ? "cleared" : "kept"],
       ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
-      ["Discovered spaces removed", String(data.removedRegistrations.length)],
+      ["Spaces removed from this computer", String(data.removedRegistrations.length)],
     ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),

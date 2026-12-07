@@ -28,7 +28,9 @@
  * Run: pnpm smoke:scatter-pinned-probe   (needs nats-server + node on PATH; boots its own JWT broker)
  */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
+import { exec, execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { execWords } from "../src/lib/exec-words.js";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
@@ -54,7 +56,7 @@ const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 42;
+const EXPECTED_CELLS = 44;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -319,19 +321,28 @@ try {
   const ps = await cli(["ps", "--space", SPACE]);
   check("ps lists the corpse as stale and names endpoint deregister from this space's own root",
     ps.status === 4 && ps.stdout.includes(`remove the record from this space's own root: \`cotal endpoint deregister manager ${IID_CORPSE} --yes\``), { status: ps.status, out: ps.stdout.slice(-700) });
+  const retryEnv = { PATH: join(dir, "no-global-cli") };
   for (const flags of [[], ["--slots"]]) {
     const trace = join(dir, flags.length ? "slots-freeze" : "ps-freeze"), bucket = recordsBucket(SPACE);
     const timeout = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+      ...retryEnv, NODE_OPTIONS: `--import=${fault}`,
       SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`, SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`,
-    }, fault);
+    });
     let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } } } | undefined;
     try { report = JSON.parse(timeout.stdout); } catch { /* reported below */ }
-    check(`the second registry freeze timeout is unavailable for ${flags.length ? "slots" : "ps"}`,
+    const copy = /^retry (`+)(.+)\1 once the broker's registry responds$/.exec(report?.error?.remedy ?? "")?.[2];
+    const retry = copy && await new Promise<{ status: number | string; out: string }>(resolve => {
+      exec(copy, { cwd: rootLive, env: { ...cliEnv, ...retryEnv }, timeout: 45_000 }, (error, out) => resolve({ status: error?.code ?? 0, out }));
+    });
+    const view = retry && retry.status === 4 ? JSON.parse(retry.out) : undefined;
+    check(`the second registry freeze timeout is unavailable and its printed ${flags.length ? "slots" : "ps"} retry reads the same Manager`,
       timeout.status === 2 && existsSync(trace) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n" &&
       report?.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
       report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
       /registry.*unreadable.*timeout/.test(report.error.message ?? "") &&
-      report.error.remedy?.includes(`\`cotal ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}\``) === true,
+      copy?.endsWith(` ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}`) === true &&
+      view?.target?.space === SPACE && view.result?.kind === (flags.length ? "slots" : "seats") &&
+      view.result.managers.some((row: { instanceId: string; state: string }) => row.state === "answered" && row.instanceId === IID_LIVE),
       { exit: timeout.status, code: report?.error?.code, remedy: report?.error?.remedy });
   }
   const intake = await openTelemetryIntake();
@@ -347,6 +358,7 @@ try {
       timedOut.status === 2 && report.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
       report.error?.code === "TARGET_UNAVAILABLE" && report.error?.cause?.code === "failed-precondition" &&
       report.error?.message?.includes(key) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n", { status: timedOut.status, code: report.error?.code });
+    await intake.waitForCommand();
     const events = intake.received.filter(event => event.event === "command"), [event] = events;
     const privateFree = !JSON.stringify(event ?? {}).includes(IID_LIVE);
     check("a roster registry timeout sends a fixed diagnostic without the Manager instance id",
@@ -356,9 +368,9 @@ try {
   } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
   const partialIntake = await openTelemetryIntake();
   try {
-    for (const flags of [[], ["--slots"]]) {
-      const kind = flags.length ? "slots" : "seats", before = partialIntake.received.length;
-      const partial = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+    for (const [kind, verb, ...args] of [["seats", "ps"], ["slots", "ps", "--slots"], ["agent", "status", "manager"]] as const) {
+      const before = partialIntake.received.length;
+      const partial = await cli([verb, ...args, "--space", SPACE, "--server", SERVERS, "--json"], {
         DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: partialIntake.url,
       });
       const report = JSON.parse(partial.stdout);
@@ -367,23 +379,28 @@ try {
         partial.status === 4 && report.outcome === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.kind === kind &&
         managers?.some(row => row.instanceId === IID_LIVE && row.state === "answered") === true &&
         managers.some(row => row.instanceId === IID_CORPSE && row.state === "silent"), { exit: partial.status, code: report.error?.code });
+      await partialIntake.waitForCommand(before);
       const events = partialIntake.received.slice(before).filter(row => row.event === "command"), [event] = events;
       check(`a partial ${kind} roster records a fixed diagnostic without Manager details`,
-        events.length === 1 && event?.command === "ps" && event.outcome === "error" && event.exitCode === 4 &&
+        events.length === 1 && event?.command === verb && event.outcome === "error" && event.exitCode === 4 &&
         event.errorCode === "OPERATION_PARTIAL" && event.errorStack === null && event.errorMessage === "the Manager roster read was incomplete" &&
         ![IID_LIVE, IID_CORPSE, SPACE, SERVERS].some(detail => JSON.stringify(events).includes(detail)),
         { events: events.length, code: event?.errorCode, blank: event?.errorMessage === null });
     }
   } finally { await new Promise<void>(resolve => partialIntake.server.close(() => resolve())); }
-  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
+  const noLauncher = { PATH: join(dir, "empty-path") };
+  mkdirSync(noLauncher.PATH);
+  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"], noLauncher);
   const slotReport = JSON.parse(slotRead.stdout);
-  // All fixture arguments are single shell words after substituting the answering instance ID.
-  const next = /`cotal ps ([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace(/'?<instance>'?/, IID_LIVE);
-  const pinned = next && await cli(["ps", ...next.split(" ")]);
-  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string } } | undefined;
-  if (pinned && pinned.status === 0) try { view = JSON.parse(pinned.stdout); } catch { /* a text retry is the regression */ }
-  check("the partial JSON slot read's suggested command retrieves JSON slots from the answering manager at the same broker",
-    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) === true && view?.result?.kind === "slots" && view.target?.managerInstanceId === IID_LIVE, slotReport.error);
+  const next = /read one manager with `([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace("<instance>", IID_LIVE);
+  const [file, ...args] = next ? execWords(next) : [];
+  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string; space?: string } } | undefined;
+  if (file) try {
+    const pinned = await promisify(execFile)(file, args, { cwd: rootLive, env: { ...cliEnv, ...noLauncher }, timeout: 45_000 });
+    view = JSON.parse(pinned.stdout);
+  } catch { /* a missing launcher or a non-JSON answer fails the assertion below */ }
+  check("the partial JSON slot read's printed retry works off PATH and reads the answering manager at the same broker",
+    slotRead.status === 4 && args.includes(SERVERS) && view?.result?.kind === "slots" && view.target?.space === SPACE && view.target.managerInstanceId === IID_LIVE);
   const legacy = await cli(["deregister-instance", "--instance", IID_CORPSE]);
   check("deregister-instance refuses naming endpoint deregister and the static authority it needs, and prints no usage after it",
     legacy.status === 1 && legacy.stderr.includes("the legacy deregistration spelling no longer executes") && legacy.stderr.includes("cotal endpoint deregister <class> <full-instance-id>") &&

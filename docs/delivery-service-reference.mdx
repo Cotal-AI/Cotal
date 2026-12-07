@@ -88,8 +88,8 @@ member's join and leave cursors) before releasing content ([SPEC §7](../SPEC.md
 A **leave is a hard read boundary** for the backstop: once a member leaves, its backstop no
 longer surfaces that channel's content. (Leaving does not revoke the ACL; the peer can still
 re-subscribe live or read ACL-bounded history within `allowSubscribe`.) See
-[identity-and-auth.md](identity-and-auth.mdx) for how the ACLs are minted and
-[presence-and-delivery.md](presence-and-delivery.mdx) for the delivery-class model.
+[credential authority](identity-authority.mdx) for how the ACLs are minted and
+[message flow](presence-and-delivery.mdx) for the delivery-class model.
 
 ## Where it runs
 
@@ -100,12 +100,13 @@ signing key. One daemon serves a space (a single-flight lease guards against a s
 same durables).
 
 One process can also serve every space on a host: `cotal deliver --spaces <manifest> --server <url>`
-holds one lane per space the manifest names ([server daemons](cli.mdx#server-daemons)). A lane is
+holds one lane per space the manifest names ([server daemons](cli-reference.mdx#server-daemons)). A lane is
 that space's daemon. It reads the space's own credential from the root, dials on its own
 connections, which authenticate into that space's account, and holds its own lease, broker
 watchdog, timer writer and membership feed, so a second daemon for the space is refused by the lease
 as before. A lane that loses the broker, its credential or its lease closes alone and the host
-reopens it; the other lanes keep serving.
+reopens it; the other lanes keep serving. A lane serves the endpoints its manifest entry names in `serve`
+(version 2 of the manifest); a version 1 manifest serves none.
 
 ### Standby host
 
@@ -236,7 +237,7 @@ performs when the daemon is missing. A TLS-required mesh demands TLS on every de
 including membership, liveness and eviction. The presence watch in `cotal deliver pending` also
 requires TLS for that mesh. These connections refuse a plaintext listener. The daemon
 holds a standing credential and reconnects unattended, so a downgrade here would repeat with nobody
-watching. See [transport.md](transport.mdx).
+watching. See [transport vs protocol](transport.mdx).
 
 After a reachability check at start-up, the daemon watches the broker only through its resident
 connection's events. It opens no other connection to check the broker. A disconnect starts a clock,
@@ -279,7 +280,7 @@ key expired creates it again. Only a create refused because a live lease exists 
 another daemon has taken the shard. Any other refusal is quoted, with the line saying it could not
 re-acquire the lease, and the daemon exits all the same, because it serves only under its lease.
 The daemon writes its own reason to `.cotal/delivery.<key>.log`, the log
-for the space it serves ([Config](config.mdx#project-files)). That path is project-local. Detached
+for the space it serves ([Config](config-reference.mdx#project-files)). That path is project-local. Detached
 `up` redirects the daemon's stdout and stderr onto the file, so wrapping the launcher in a
 systemd unit does not put those lines in that unit's journal. A daemon stopped by SIGTERM or
 SIGINT, which is what `cotal down`, a service stop and Ctrl-C send, writes `received <signal>,

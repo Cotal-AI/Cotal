@@ -348,20 +348,23 @@ export function loadRemoteManagerInstanceId(root: string, space: string): string
 }
 
 /** Load or create one participant-owned manager lifecycle identity. Private seeds never leave it. */
-export function loadOrCreateRemoteManagerIdentity(root: string, space: string): RemoteManagerIdentityState {
-  return claimIdentityRecord(stateFile(root, space), "the remote manager authority state", remoteManagerStateOf(space), () => ({
-    v: 1,
-    space,
-    instanceId: mintLifecycleUid(),
-    lifecycleUid: mintLifecycleUid(),
-    identities: {
-      supervisor: newIdentity(),
-      executor: newIdentity(),
-      serve: newIdentity(),
-      goalWriter: newIdentity(),
-      sessionLedger: newIdentity(),
-    },
-  }));
+export function loadOrCreateRemoteManagerIdentity(root: string, space: string, beforeCreate?: () => void): RemoteManagerIdentityState {
+  return claimIdentityRecord(stateFile(root, space), "the remote manager authority state", remoteManagerStateOf(space), () => {
+    beforeCreate?.();
+    return {
+      v: 1,
+      space,
+      instanceId: mintLifecycleUid(),
+      lifecycleUid: mintLifecycleUid(),
+      identities: {
+        supervisor: newIdentity(),
+        executor: newIdentity(),
+        serve: newIdentity(),
+        goalWriter: newIdentity(),
+        sessionLedger: newIdentity(),
+      },
+    };
+  });
 }
 
 export function remoteManagerAuthorityRequest(

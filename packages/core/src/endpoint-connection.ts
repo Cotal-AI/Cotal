@@ -933,18 +933,21 @@ export class EndpointConnection {
     this.cred.cancelBearerRenewal?.();
     this.parts.credentials.cancelCredsRefresh();
     if (this.cred.authExpiryReconnectTimer) clearTimeout(this.cred.authExpiryReconnectTimer);
+    // A terminal endpoint has no future epoch to retry a watch delete. Keep each result for its
+    // stop handle, and defer the endpoint's rejection until shutdown is complete.
     for (const watch of this.conn.membershipFeedWatches) {
       watch.stopped = true;
       watch.arm = watch.arm.catch(() => {}).then(async () => {
         await this.parts.subscriptions.disarmMembershipWatch(watch);
         await this.parts.subscriptions.deleteRetainedMembershipConsumer(watch);
+      }).catch((err) => {
+        if (!this.conn.nc || this.conn.nc.isClosed()) return;
+        watch.rejectStop?.(err);
+        throw err;
       });
+      watch.stopPromise ??= watch.arm;
     }
-    // Permanent endpoint shutdown has no future epoch. Try strict cleanup on the current live epoch;
-    // if the broker is already gone, terminate local ownership rather than hanging shutdown forever.
-    await Promise.all([...this.conn.membershipFeedWatches].map((watch) => watch.arm.catch((err) => {
-      if (this.conn.nc && !this.conn.nc.isClosed()) throw err;
-    })));
+    const membershipStops = await Promise.allSettled([...this.conn.membershipFeedWatches].map((watch) => watch.arm));
     for (const watch of this.conn.membershipFeedWatches) {
       watch.resolveStop?.();
       watch.resolveStop = undefined;
@@ -990,10 +993,13 @@ export class EndpointConnection {
     // publish a late consuming connection. doRebuild closes its stopped epoch before resolving.
     await this.lifecycle.rebuildPromise;
     await this.lifecycle.startPromise;
+    await this.parts.credentials.waitForServingSwap();
     if ([...this.conn.ownedConnections].some((nc) => !nc.isClosed()))
       throw new Error("endpoint stop could not prove its connection closed; local consumer custody must be retained");
     if (dmOnlyUnsettled)
       throw new Error(`endpoint stop closed the connection but the DM-only handler did not settle within ${this.identity.dmOnly?.settleTimeoutMs ?? 30_000}ms; its copy stays unacked and handler custody must be retained`);
+    const membershipFailure = membershipStops.find((result) => result.status === "rejected");
+    if (membershipFailure) throw membershipFailure.reason;
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

@@ -9,6 +9,19 @@ test("none and unavailable are distinct", () => {
   assert.deepEqual(agentInventory({ agents: [] }), { agents: [], unreadable: [], available: true });
   assert.equal(agentInventory({}).available, false);
 });
+for (const mode of ["per-space", "account"]) {
+  test(`${mode} mode respects the meaning of undesired spaces in the agent list`, () => {
+    const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+    const prior = globalThis.document;
+    globalThis.document = dom.window.document;
+    try {
+      const root = dom.window.document.getElementById("running-agents")!;
+      renderAgents({ account: { mode, hostSupport: mode === "account" ? "supported" : "unsupported", spaces: [{ space: "team", desired: false, observed: "connected" }] }, agents: [read("team")] }, root);
+      assert.equal(root.querySelectorAll(".agent-row").length, mode === "account" ? 0 : 1);
+      assert.equal(root.querySelector(".agent-count")?.textContent, mode === "account" ? "(0)" : "(1)");
+    } finally { globalThis.document = prior; dom.window.close(); }
+  });
+}
 test("refresh keeps row nodes and unknown reads never claim a zero count", () => {
   const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
   const prior = globalThis.document;
@@ -23,8 +36,28 @@ test("refresh keeps row nodes and unknown reads never claim a zero count", () =>
     assert.ok(row.getAttribute("aria-label")?.includes("private-model-pin"));
     assert.equal(row.querySelector(".agent-meta")?.textContent, "Codex · private-model-pin");
     assert.equal(root.querySelector(".agent-folder")?.getAttribute("aria-label"), agent.cwd);
+    assert.equal(root.querySelector(".agent-folder")?.getAttribute("title"), agent.cwd);
+    assert.equal(root.querySelector(".agent-path")?.textContent, agent.cwd);
+    assert.equal(root.querySelector(".agent-space")?.textContent, "· team");
     renderAgents({ agents: [{ space: "team", state: "unreadable" }, ...status.agents] }, root);
     assert.match(root.querySelector(".agent-count")!.textContent!, /could not read/);
+  } finally { globalThis.document = prior; dom.window.close(); }
+});
+test("the folder line keeps the last segment apart from the head that is cut first", () => {
+  const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+  const prior = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const root = dom.window.document.getElementById("running-agents")!;
+    for (const [cwd, head, tail] of [["/projects/cotal", "/projects", "/cotal"], ["/cotal", "", "/cotal"], ["/projects/cotal/", "/projects", "/cotal/"], ["C:\\work\\cotal", "C:\\work", "\\cotal"], ["/", "", "/"]]) {
+      renderAgents({ agents: [read("team", [{ ...agent, cwd }])] }, root);
+      const pieces = [".agent-path-head", ".agent-path-tail"].map(selector => root.querySelector(selector)!);
+      assert.deepEqual(pieces.map(piece => piece.textContent), [head, tail], cwd);
+      assert.equal(`${pieces[0]!.textContent}${pieces[1]!.textContent}`, cwd);
+      assert.deepEqual(pieces.map(piece => piece.getAttribute("title")), [head, tail], cwd);
+      assert.equal(root.querySelector(".agent-folder")?.getAttribute("aria-label"), cwd);
+      assert.equal(root.querySelector(".agent-folder")?.getAttribute("title"), cwd);
+    }
   } finally { globalThis.document = prior; dom.window.close(); }
 });
 test("one records public application and pinned model", () => {

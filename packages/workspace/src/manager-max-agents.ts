@@ -1,10 +1,12 @@
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import { canonicalLocalProcessPath, type LocalProcessContext } from "./local-process.js";
+import { MAX_MANAGER_MAX_AGENTS } from "./manager-seat-limit.js";
 import { CommandFailure } from "./output.js";
 import { localRecordObject, readLocalRecordSource } from "./protected-records.js";
 
+export { MAX_MANAGER_MAX_AGENTS } from "./manager-seat-limit.js";
+
 export const DEFAULT_MANAGER_MAX_AGENTS = 50;
-export const MAX_MANAGER_MAX_AGENTS = 120;
 /** Count accepted by older resume readers, independent of the current admission setting. */
 export const LEGACY_MANAGER_RESUME_MAX_AGENTS = 50;
 export const MANAGER_MAX_AGENTS_RECORD = "manager.{space}.max-agents.json";

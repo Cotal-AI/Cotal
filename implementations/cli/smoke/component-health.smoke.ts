@@ -58,10 +58,9 @@ import {
   setupSpaceStreams,
   writeServiceStatus,
 } from "@cotal-ai/core";
-import { CONNECTION_EVICTOR_CREDS_KIND, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, MEMBERSHIP_CONFIG_KIND, MEMBERSHIP_OBSERVER_CREDS_KIND, MEMBERSHIP_RW_CREDS_KIND, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, defaultStartToken, deliveryCredsKey, loadSpaceAuth, membershipObserverCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, spaceSegment, writeRenewalRecord } from "@cotal-ai/workspace";
+import { CONNECTION_EVICTOR_CREDS_KIND, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, MEMBERSHIP_CONFIG_KIND, MEMBERSHIP_OBSERVER_CREDS_KIND, MEMBERSHIP_RW_CREDS_KIND, MANAGER_PIDFILE, WEB_PIDFILE, WEB_SERVICE_ADAPTER, WEB_SESSION_FILE, assertRecordIdentity, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, defaultStartToken, deliveryCredsKey, loadSpaceAuth, membershipObserverCredsKey, processStopped, renewalRecordPath, setAdoptedCurrent, spaceKey, spaceSegment, verifyIdentityPin, writeRenewalRecord } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import type { StatusResult } from "../src/commands/status.js";
-import { readStackJournal } from "../src/lib/stack-journal.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const WT = resolve(import.meta.dirname, "..", "..", "..");
@@ -738,7 +737,10 @@ try {
     const intake = await openTelemetryIntake();
     const result = await cliAsync(["status", "--components", "--space", SPACE, "--server", server], {
       ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-    }).finally(() => intake.server.close());
+    }).finally(async () => {
+      await intake.waitForCommand();
+      intake.server.close();
+    });
     return { ...result, events: intake.received.filter((body) => body.event === "command") };
   };
   const present = await captureHealth();
@@ -897,8 +899,10 @@ try {
     notStarted.status === 0 && /web\s+not-started · optional/.test(notStartedText) &&
       ["manager", "delivery", "broker"].every(name => new RegExp(`${name}\\s+serving`).test(notStartedText)), notStartedText);
   if (process.platform === "linux") {
-    const broker = readStackJournal(webRoot)?.journal.members.find(row => row.role === "broker")?.process;
-    assert.ok(broker && assertRecordIdentity(broker).kind === "match", "the fixture broker has an owned process pin");
+    // This fixture uses the legacy launcher so the later PID-reuse checks exercise legacy records.
+    const pin = verifyIdentityPin(join(webRoot, ".cotal", "nats.pid"));
+    assert.ok(pin.kind === "match", "the fixture broker has an owned process pin");
+    const broker = pin.record;
     const { pid } = broker;
     const intake = await openTelemetryIntake();
     const childEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
@@ -912,6 +916,7 @@ try {
         stopped.status === 3 && new RegExp(`broker\\s+not-serving[^\\n]*is served by process ${pid}, which is stopped`).test(health) &&
         stopped.stdout.includes(`broker process ${pid} is stopped`) && stopped.stdout.includes(`kill -CONT ${pid} `),
         `${stopped.stdout}${stopped.stderr}`);
+      await intake.waitForCommand();
       const events = intake.received.filter(row => row.event === "command" && row.command === "status"), [event] = events;
       check("suspended broker telemetry keeps the verdict and omits local process details",
         events.length === 1 && event?.exitCode === 3 && event.outcome === "refused" &&
@@ -1278,8 +1283,11 @@ try {
   for (const args of [["spawn", "-d"], ["stop", "sample"], ["attach", "sample"]]) {
     const refused = cliIn(openRoot, [...args, "--space", controllerSpace]);
     const text = `${refused.stdout}${refused.stderr}`;
+    const registrationRefusal = args[0] === "spawn"
+      ? "no live manager is registered for this space to launch an agent"
+      : "no live manager is registered for this space, so no agent request was sent";
     check(`${args[0]} from another project names the project whose manager is missing`,
-      refused.status === 2 && text.includes("no manager is running for this space") && /Code:\s+TARGET_UNAVAILABLE/.test(text)
+      refused.status === 2 && text.replace(/\s+/g, " ").includes(registrationRefusal) && /Code:\s+TARGET_UNAVAILABLE/.test(text)
         && text.includes(`bare \`cotal up\` in ${controllerRoot}`), text);
     const remote = cliIn(openRoot, [...args, "--space", controllerSpace], 30_000, clientEnv);
     const remoteText = `${remote.stdout}${remote.stderr}`;

@@ -1,5 +1,31 @@
 # @cotal-ai/connector-core
 
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
 ## 0.193.1
 
 No changes in this release.

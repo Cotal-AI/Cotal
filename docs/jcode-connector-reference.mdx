@@ -6,7 +6,7 @@ audience: "integrators"
 ---
 
 The Jcode connector drives one private session through the protocol-v1 NDJSON Harness API over a Unix socket.
-[Connect Jcode](connect-jcode.mdx) contains operator procedures.
+[Connect Jcode](connect-more-apps.mdx) contains operator procedures.
 
 ## Private instance ownership
 
@@ -93,11 +93,24 @@ SHA-256 of the snapshot and journal it read, prints them when it forks, and the 
 record into the seat's resume document, so `cotal ps --wide` shows them. The manager keeps a title
 of at most 1024 characters, so a source with a longer title is refused before the seat launches.
 
-Jcode does not offer a saved-session picker at launch. On Jcode 0.99.0 and 1.3.2, the native catalog
-limits recent rows across the whole profile, can derive a title from prompt text, and can apply
-configured retention during a list. A row can appear idle on a different connection while it is
-attached, and its metadata cannot bind the fork to the transcript the owner selected. Explicit
-`cotal spawn --resume <id>` still works as described above.
+On Linux, the saved-session launch picker lists up to 16 of your Jcode sessions recorded for the
+exact launch directory, newest first. The connector reads `sessions/` in your Jcode home itself
+with the same reader, journal applied, and never runs Jcode's own list, which can apply configured
+retention. It lists the sessions Jcode's own picker shows by default: snapshots with conversation
+history, without debug sessions or imports. A session still running in a live Jcode process is left
+out. Each row is titled "Jcode session" with its date, because Jcode titles a session with its first
+prompt. A row's revision is the digest of the export the fork carries, so a session that changed
+since it was listed is refused. The new agent forks that export as it forks a live source below,
+and its record names an opaque reference. Explicit `cotal spawn --resume <id>` still works as
+described above.
+
+On Linux, the picker can fork a running managed Jcode seat's current session into a new agent. The
+seat exports the session from its own home with its journal applied, 2 MiB at most, using the
+same reader. It refuses while it runs a turn or while an operator TUI is attached, because a turn
+started in the TUI is not visible to the seat. It reads the session twice and compares. The new
+agent checks the export and writes its fork the same way as above, before its first turn. Its
+record names an opaque reference rather than the source session id, and a relaunch under the same
+name continues that fork. The source session is not changed and keeps running.
 
 Connector diagnostics are written both to the spawning terminal and to an owner-only
 `<private-home>/logs/connector-<timestamp>-<pid>.log`, so a failed launch remains inspectable after
@@ -509,7 +522,7 @@ none.
 See the [payload rules](claude-connector-reference.mdx#event-plane) for admission, cut markers,
 limits, recovery and the connector coverage still deferred.
 The channel and grant rules are the same as the other connectors; see
-[Connect Claude Code](connect-claude.mdx#event-plane) for how to grant and read one.
+[Claude connector reference](claude-connector-reference.mdx) for how to grant and read one.
 
 The connector reads Jcode's native append-only session journal under the seat's private home. The
 journal supplies a durable byte cursor and is keyed by

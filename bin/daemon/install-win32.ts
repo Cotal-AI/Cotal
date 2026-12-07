@@ -34,6 +34,7 @@ import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local
 import { xmlText } from "./install-xml.js";
 import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
 export function system32(...segments: string[]): string {
@@ -130,9 +131,7 @@ interface RegisteredTask {
  *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
  *  rather than an empty answer. */
 const READ_TASK = [
-  "$ErrorActionPreference = 'Stop'",
-  "Import-Module ScheduledTasks",
-  "Import-Module Microsoft.PowerShell.Utility",
+  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
   "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
@@ -363,6 +362,11 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     register(plan) {
       step(["/Create", "/TN", plan.unit, "/XML", plan.unitPath]);
       step(["/Run", "/TN", plan.unit]);
+    },
+    finishInstall(receipt) {
+      const task = owned(receipt, true);
+      if (!task.present) this.register(receipt);
+      else if (task.enabled && task.instances === 0) this.start(receipt);
     },
     check(receipt) {
       owned(receipt);

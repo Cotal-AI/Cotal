@@ -17,6 +17,23 @@ on:
         description: 'Run debug Mac and Windows app updates with real native services and an occupied fixture PTY'
         type: boolean
         default: false
+      codex_windows_preserve_files:
+        description: 'Verify the real Windows Codex update preserves unrelated files without manual sorting'
+        type: boolean
+        default: false
+      updater_windows_resume_service:
+        description: 'Interrupt Windows setup before service enable and verify rerun restores service'
+        type: boolean
+        default: false
+      updater_windows_install_again:
+        description: 'Verify Windows interrupted update automatic recovery and manual retry'
+        type: choice
+        options: ['off', 'automatic', 'manual']
+        default: 'off'
+      updater_windows_idle_manager:
+        description: 'Verify Windows setup preserves an idle hosted Manager through update'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -27,10 +44,45 @@ on:
     paths:
       - 'desktop/**'
       - 'bin/cotal.ts'
+      - 'bin/package.json'
+      - 'pnpm-lock.yaml'
       - 'bin/daemon/**'
       - 'bin/smoke/daemon-install-*.smoke.*'
+      - 'bin/smoke/daemon-desktop-codex-replace.smoke.ts'
+      - 'bin/smoke/daemon-desktop-agent-apps.smoke.ts'
+      - 'bin/smoke/codex-windows-process-census.ts'
+      - 'extensions/connector-codex/**'
+      - 'implementations/manager/src/harness-resolution.ts'
+      - 'implementations/manager/src/connector-inventory.ts'
+      - 'implementations/cli/src/commands/setup.ts'
+      - 'implementations/cli/src/commands/setup-current-connectors.ts'
+      - 'implementations/cli/src/commands/setup-harness-readiness.ts'
+      - 'implementations/cli/src/commands/update.ts'
+      - 'implementations/cli/src/commands/spawn.ts'
+      - 'implementations/cli/src/lib/manifest/apply.ts'
+      - 'implementations/cli/src/lib/spawn-defaults.ts'
+      - 'implementations/cli/src/lib/status.ts'
+      - 'packages/core/src/advisory-lock.ts'
+      - 'bin/smoke/daemon-manager-exit.smoke.ts'
+      - 'bin/smoke/daemon-user-environment-size.smoke.ts'
+      - 'bin/smoke/daemon-manager-progress.smoke.ts'
+      - 'bin/smoke/daemon-worker-start-progress.smoke.ts'
+      - 'bin/smoke/daemon-pnpm-runtime.smoke.ts'
+      - 'bin/smoke/daemon-systemd-start-observer.smoke.ts'
+      - 'bin/smoke/daemon-installed-systemd.smoke.ts'
+      - 'bin/smoke/fixtures/installed-service-*.ts'
+      - 'implementations/auth/smoke/_hosted-auth-fixture.ts'
       - 'packages/seat/**'
+      - 'packages/workspace/src/execution-identity.ts'
       - 'packages/workspace/native/**'
+      - 'packages/workspace/src/codex-selection.ts'
+      - 'packages/workspace/src/cotal-home.ts'
+      - 'packages/core/src/connector-setup.ts'
+      - 'packages/workspace/src/bin-path.ts'
+      - 'packages/workspace/src/local-record-source.ts'
+      - 'packages/workspace/src/win32-process.ts'
+      - 'packages/smoke-kit/**'
+      - 'packages/workspace/smoke/codex-selection.smoke.ts'
       - '.github/workflows/desktop.yml'
 permissions:
   contents: read
@@ -41,6 +93,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -69,19 +122,26 @@ jobs:
           path: desktop/test/render/artifacts
           if-no-files-found: error
           retention-days: 7
+  control-feedback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
+      - run: pnpm --dir desktop build
+      - run: pnpm --dir desktop test:control-feedback
   native-build:
+    if: '!inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            bundles: deb,rpm
-          - os: macos-15
-            bundles: app,dmg
-          - os: macos-15-intel
-            bundles: app,dmg
-          - os: windows-2022
-            bundles: nsis,msi
+        include: ${{ fromJSON(inputs.codex_windows_preserve_files && '[{"os":"windows-2022","bundles":"nsis,msi"}]' || '[{"os":"ubuntu-24.04","bundles":"deb,rpm"},{"os":"macos-15","bundles":"app,dmg"},{"os":"macos-15-intel","bundles":"app,dmg"},{"os":"windows-2022","bundles":"nsis,msi"}]') }}
     runs-on: ${{ matrix.os }}
     # A tag's macOS build waits for Apple's notary service inside the build step, which can take well over an hour.
     timeout-minutes: ${{ startsWith(matrix.os, 'macos') && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && 180 || 60 }}
@@ -144,11 +204,32 @@ jobs:
           node packages/seat/scripts/build-native.mjs --host
           if errorlevel 1 exit /b 1
       - run: pnpm smoke:daemon-transport
+      - name: Replace an older Codex installation through the desktop bridge
+        if: runner.os == 'Windows'
+        timeout-minutes: 12
+        run: pnpm exec tsx bin/smoke/daemon-desktop-codex-replace.smoke.ts
+        env:
+          CODEX_SMOKE_PRESERVE_FILES: ${{ inputs.codex_windows_preserve_files && '1' || '0' }}
+      - name: Verify the saved Codex selection on Windows
+        if: runner.os == 'Windows'
+        run: pnpm exec tsx packages/workspace/smoke/codex-selection.smoke.ts
       - run: pnpm --dir desktop test
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
       - run: pnpm smoke:daemon-install-native
+      - run: pnpm smoke:daemon-repair-takeover
+      - name: Verify Linux Manager runtime retention
+        if: runner.os == 'Linux'
+        run: |
+          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-copy-only
+          pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --runtime-owner-only
+      - name: Verify macOS hosted Manager connector selection
+        if: runner.os == 'macOS'
+        run: pnpm exec tsx bin/smoke/daemon-generation-live.smoke.ts --retained-app-connectors-only
+      - name: Verify retention from a pnpm global installation
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
       - name: Prepare the disposable Linux user manager
-        if: inputs.real_service && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(id -u)" -ne 0
@@ -160,6 +241,30 @@ jobs:
           systemctl --user show-environment > /dev/null
           test "$(loginctl show-user "$USER" --property=Linger --value)" = yes
           printf 'XDG_RUNTIME_DIR=%s\nDBUS_SESSION_BUS_ADDRESS=%s\n' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> "$GITHUB_ENV"
+      - name: Smoke-test the globally installed Linux background service
+        if: runner.os == 'Linux'
+        timeout-minutes: 18
+        run: |
+          system_node=$(mktemp -d "$RUNNER_TEMP/cotal-system-node.XXXXXX")
+          trap 'rm -rf -- "$system_node"' EXIT
+          sudo install -o root -g root -m 0755 "$(command -v node)" "$system_node/node"
+          export PATH="$system_node:$PATH"
+          TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
+      - name: Verify native hosted Manager exit evidence
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-manager-exit.smoke.ts
+      - name: Verify hosted Managers start with an oversized systemd user environment
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-user-environment-size.smoke.ts
+      - name: Verify the hosted Manager startup silence limit
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-manager-progress.smoke.ts
+      - name: Verify the Linux daemon extends the native startup timeout on progress
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-worker-start-progress.smoke.ts
+      - name: Verify the Linux start caller follows native progress
+        if: runner.os == 'Linux'
+        run: pnpm exec tsx bin/smoke/daemon-systemd-start-observer.smoke.ts
       - name: Verify the real per-user daemon service
         if: inputs.real_service
         env:
@@ -585,7 +690,7 @@ jobs:
       mode: ${{ matrix.mode }}
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
-    if: inputs.updater_apply
+    if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -626,6 +731,10 @@ jobs:
           (Join-Path $env:RUNNER_TEMP "nats/nats-server-v$version-windows-amd64") >> $env:GITHUB_PATH
       - name: Exercise 2-hop native Windows app update, Scheduled Task service and real occupied PTY
         run: pnpm exec tsx desktop/test/win-updater-proof.mjs
+        env:
+          WIN_UPDATER_RESUME_SERVICE: ${{ inputs.updater_windows_resume_service && '1' || '0' }}
+          WIN_UPDATER_INSTALL_AGAIN: ${{ inputs.updater_windows_install_again }}
+          WIN_UPDATER_IDLE_MANAGER: ${{ inputs.updater_windows_idle_manager && '1' || '0' }}
       - name: Upload Windows native updater acceptance evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

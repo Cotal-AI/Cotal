@@ -14,6 +14,7 @@ approval mode reader.
 """
 from __future__ import annotations
 
+import json
 import os
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Optional
@@ -29,6 +30,10 @@ SESSIONS_MAX = 1000
 TEXT_MAX = 4097
 # Set by the launcher only for the profile it wrote: the one place a write may land.
 MANAGED_ENV = "COTAL_HERMES_MANAGED"
+# The live fork export's format name (resume.py reads it) and its size bound, the Manager's largest
+# fork snapshot.
+FORK_FORMAT = "cotal-hermes-live-session/1"
+FORK_BYTES_MAX = 2 * 1024 * 1024
 
 
 class NativeRefused(Exception):
@@ -264,6 +269,42 @@ def checkpoints(runner: Any, source: Any) -> dict:
     if _current(runner, source) != session or routing_key in runner._running_agents:
         raise NativeRefused("failed-precondition", "the Hermes session changed during the checkpoint read")
     return {"session": session, "rows": rows[-256:][::-1]}
+
+
+def fork_source(runner: Any, source: Any, directory: Any) -> dict:
+    """The operator chat's current session as one exact export for a live fork, read only while no
+    turn runs it. The export is the copy ``resume.py`` makes from a session: its row's title and
+    model, and the transcript ``get_messages_as_conversation`` returns, with the seat's directory.
+    The sidecar takes the digest of these bytes as the fork's revision."""
+    if not managed_inventory_available():
+        raise NativeRefused("bad-request", "the gateway does not serve a live fork source")
+    if not isinstance(directory, str) or not os.path.isabs(directory):
+        raise NativeRefused("bad-request", "a live fork source needs the seat's directory")
+    routing_key = runner._session_key_for_source(source)
+    if routing_key in runner._running_agents:
+        raise NativeRefused("failed-precondition", "wait for the Hermes turn to finish")
+    session = _current(runner, source)
+    if session is None:
+        raise NativeRefused("not-found", "the operator chat has no session to fork")
+    db = _db(runner)
+    row = _owned(db, session)
+    history = db.get_messages_as_conversation(session)
+    if not history:
+        raise NativeRefused("not-found", "the operator chat's session has no messages to fork")
+    export = {
+        "format": FORK_FORMAT,
+        "cwd": directory,
+        "session": session,
+        "title": row.get("title") or None,
+        "model": row.get("model") or None,
+        "messages": history,
+    }
+    text = json.dumps(export, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    if len(text.encode("utf-8")) > FORK_BYTES_MAX:
+        raise NativeRefused("failed-precondition", "the Hermes session is larger than a live fork carries")
+    if _current(runner, source) != session or routing_key in runner._running_agents:
+        raise NativeRefused("failed-precondition", "the Hermes session changed during the fork read")
+    return {"session": session, "snapshot": text}
 
 
 def read(runner: Any, source: Any, frame: dict) -> dict:

@@ -18,8 +18,8 @@ let timer;
 let last = -Infinity;
 
 // The seat asks once per reader it accepts; its latest ask names where the text goes.
-export function streamTo(request) {
-  target = { route: request.route, id: request.id };
+export function streamTo(request, node) {
+  target = { route: request.route, id: request.id, node };
 }
 
 export function keyOf(e) {
@@ -69,7 +69,7 @@ async function send($) {
   sending = true;
   last = Date.now();
   try {
-    await $.process.run(['node', $.plugin.root + '/dist/command-reader.cjs', 'answer', target.route], { stdin });
+    await $.process.run([target.node, $.plugin.root + '/dist/command-reader.cjs', 'answer', target.route], { stdin });
   } catch {
     // The seat journals nothing of this relay, and the saved message still carries its text.
   } finally {

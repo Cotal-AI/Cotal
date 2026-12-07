@@ -44,7 +44,7 @@ export async function listHermesSavedSessions(opts: SavedSessionListOpts): Promi
   if (!existsSync(join(resolve(PROJECT, env.UV_PROJECT_ENVIRONMENT || ".venv"), "bin", "python"))) return unsupported();
   try {
     const { stdout } = await exec(uv, ["run", "--no-sync", "--project", PROJECT, "--quiet", "python", "-P", READER, "list-bound", home, opts.cwd], {
-      cwd: opts.cwd, env: { ...env, UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never" }, timeout: 10_000, maxBuffer: 128 * 1024,
+      cwd: opts.cwd, env: { ...env, UV_OFFLINE: "1", UV_PYTHON_DOWNLOADS: "never" }, timeout: 10_000, maxBuffer: 128 * 1024, windowsHide: true,
     });
     return project(JSON.parse(stdout.trim().split("\n").at(-1) ?? ""));
   } catch (error) {

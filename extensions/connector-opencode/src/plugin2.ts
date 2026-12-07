@@ -19,7 +19,6 @@ import {
   hasIdentity,
   MeshAgent,
   formatInjection,
-  briefing,
   registerOnceExit,
   AguiEmitter,
   AguiEmitterHolder,
@@ -56,7 +55,7 @@ import { readSettledModels } from "./settled-models.js";
 import { resolveManagedSession } from "./session-continuation.js";
 import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
 import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
-import { opencode2Launch, resolveOpencode2Root } from "./opencode2-launch.js";
+import { clearOpencode2Launch, opencode2Launch, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -67,7 +66,10 @@ interface SetupState {
   complete: boolean;
   ready: Promise<() => Promise<void>>;
 }
-const guard = globalThis as { __cotalOpencodeSetup?: SetupState };
+const guard = globalThis as {
+  __cotalOpencodeSetup?: SetupState;
+  __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
+};
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
  *  nesting to walk, unlike 1.x's `verifyServerModel`). Same refusal sentence shape, different
@@ -110,12 +112,28 @@ const COMMAND_TURN_START_MS = 5_000;
  *  exported `settleWithin`, rather than a second copy of the tradeoff (see that file's note). */
 const EVENT_QUIESCE_MS = 10_000;
 
+// OpenCode 2.4.3 called setup 1 ms after cleanup in a live file reload. Allow 5 s for a
+// loaded host to register its replacement; an eviction with no replacement must end the seat.
+const PLUGIN_RELOAD_GRACE_MS = 5_000;
+
+function exitUnlessOpenCodeSetsUp(message: string): void {
+  guard.__cotalOpencodeReload = setTimeout(() => {
+    log(message);
+    clearOpencode2Launch();
+    process.exit(1);
+  }, PLUGIN_RELOAD_GRACE_MS).unref();
+}
+
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
+  const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
+  const replacing = guard.__cotalOpencodeReload !== undefined;
+  clearTimeout(guard.__cotalOpencodeReload);
+  delete guard.__cotalOpencodeReload;
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
@@ -123,8 +141,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
       const teardown = await setupSession(ctx);
       state.complete = true;
       let stopping: Promise<void> | undefined;
-      return () => stopping ??= teardown().then(() => {
-        if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+      return () => stopping ??= teardown().finally(() => {
+        if (guard.__cotalOpencodeSetup !== state) return;
+        delete guard.__cotalOpencodeSetup;
+        if (!seatServer) return;
+        exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
       });
     }),
   };
@@ -132,6 +153,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   try { return await state.ready; }
   catch (error) {
     if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+    // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
+    if (seatServer && replacing) {
+      log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
+      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+    }
     throw error;
   }
 }
@@ -175,12 +201,14 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
   const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
   const reattaching = launch.root !== undefined;
+  const version = process.env.COTAL_OPENCODE_VERSION;
   let reloadNeedsIdle = reattaching;
   const launchPrompt = launch.bootSent ? undefined : process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
   const modelReady = (async () => {
-    if (!selectedModel) return;
+    // The existing root passed preflight. OpenCode can expose a partial catalog during reload.
+    if (!selectedModel || reattaching) return;
     await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
@@ -195,9 +223,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     ensureSession: () => ensureSession(),
     session: () => sessionID,
     compactSession: () => sessionID === createdSession ? createdSession : undefined,
-    version: process.env.COTAL_OPENCODE_VERSION,
-    firstTurnSystem: () => firstTurnSystem(),
-    primed: () => { primed = true; },
+    version,
     signal: controller.signal,
     launchModel: config.model,
     owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
@@ -316,8 +342,8 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const plane = eventsArmed ? eventHolder() : undefined;
   const events = plane?.holder;
 
-  const def = process.env.COTAL_AGENT_FILE?.trim() ? loadAgentFile(process.env.COTAL_AGENT_FILE.trim()) : undefined;
-  const persona = def?.persona || undefined;
+  const personaFile = process.env.COTAL_AGENT_FILE?.trim();
+  const persona = personaFile ? loadAgentFile(personaFile).persona || undefined : undefined;
 
   // The operator's --prompt (`buildLaunch` in extension.ts), held until the boot task below opens
   // the gate. `bootPending` mirrors plugin.ts's own predicate: the text outlives a failed attempt,
@@ -335,9 +361,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   let execution: "submitted" | "running" | undefined;
   let submission = 0; // numbers our submissions, so the bound set for one command can never free a later one
   let turnStartBound: NodeJS.Timeout | undefined;
-  let primed = false; // persona goes out as `system` on the first connector-submitted turn, once
-  /** The persona and briefing as `system`, on the first turn this adapter submits, whether a message or a command. */
-  const firstTurnSystem = (): string | undefined => (!primed && persona ? `${persona}\n\n${briefing(config, "opencode")}` : undefined);
   let briefed = false; // channel briefing goes out once, same rule as 1.x
   const batch = new SurfacedBatch(agent); // the batch the current turn carries, acked on completion
   let ended: OpenCode2Event["durable"]; // log position of the event that ended the last turn
@@ -353,7 +376,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   let turnEnd: Promise<void> | undefined; // the last out-of-band close, whose position read must answer before a next turn
 
   async function ensureSession(): Promise<string | undefined> {
-    return (reattaching ? createdSession : sessionID) ?? (await sessionReady);
+    return (persona || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
   const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
@@ -429,7 +452,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     const brief = briefed ? undefined : agent.channelBriefing();
     if (brief) parts.unshift(brief);
     if (parts.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
-    const system = firstTurnSystem();
     if (!batch.surface(ids)) return; // at the in-flight ceiling: the batch stays queued for a later turn
     // The turns' permit, after the last gate and right before the send with no await between: a
     // once task another dispatch already took is left out, and a submission left with nothing to
@@ -451,13 +473,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     const unorderedAtSend = unorderedEnds;
     if (boot !== undefined) launch.bootSent = true;
     // The turn can end before this POST answers: the event stream is a separate transport. The boot
-    // text, run turns and persona it carries settle only on the answer, so until then no second
+    // text and run turns settle only on the answer, so until then no second
     // submission starts and `completeTurn` waits before it drives; either would send them again.
     submitting = (async () => {
       try {
         await opencodeApi(
           `/api/session/${encodeURIComponent(id)}/prompt`,
-          { method: "POST", body: JSON.stringify({ text, ...(system ? { system } : {}) }) },
+          { method: "POST", body: JSON.stringify({ text }) },
           10_000,
         );
         // An end recorded since the send is newer than the last turn's, because `ended` moves only
@@ -466,7 +488,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         // The task is sealed and reported rather than confirmed, so a later turn's end cannot yield it.
         if (turnIds.length && (ended !== endAtSend || unorderedEnds !== unorderedAtSend)) agent.releaseTurns(turnIds);
         if (turnIds.length) agent.commitSurfacedTurns(turnIds);
-        if (system) primed = true;
         if (boot !== undefined) bootPrompt = undefined;
         else if (override !== undefined) pendingMention = false;
       } catch (e) {
@@ -582,6 +603,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // held for its take rides the prompt only once its take is recorded, so the prompt takes the held
   // requests it will carry first; OpenCode 2.x awaits this hook before it stores the prompt (measured).
   await ctx.session.hook("prompt", async (e) => {
+    if (persona && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
     if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
     if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
     activeNativeHooks++;
@@ -624,10 +646,17 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // teardown, so an agent started before the refusal would stay joined with nothing to stop it
   // (#4042). Same non-blocking shape as plugin.ts: awaiting the model check INSIDE setup would
   // deadlock the server if setup is running while answering the very request the check's fetch
-  // targets. Refuse loud and exit rather than wait forever or join with an unverified model. A
+  // targets. Prepare and verify a persona's instruction entry before starting the mesh agent. A
   // teardown that lands before the check settles owns what is queued here: it must neither start
   // the stopped agent nor exit the host process over a refusal nobody is waiting for.
-  const meshReady = modelReady.then(() => {
+  const resolveRoot = () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`);
+  const preparedRoot = persona !== undefined ? modelReady.then(async () => {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    const root = await resolveRoot();
+    await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
+    return root;
+  }) : undefined;
+  const meshReady = (preparedRoot ?? modelReady).then(() => {
     if (controller.signal.aborted) return;
     return agent.start();
   });
@@ -640,13 +669,13 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const sessionReady: Promise<string | undefined> = resolveManagedSession({
     meshReady,
     aborted: () => stopping !== undefined || controller.signal.aborted,
-    resolve: () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`),
+    resolve: () => preparedRoot ?? resolveRoot(),
     adopt: (session) => {
       createdSession = sessionID = session.id!;
       createdDirectory = session.directory;
       agent.setContextId(sessionID);
     },
-    sessionReady: () => sessionID,
+    sessionReady: () => persona ? createdSession : sessionID,
     statePath: sessionStatePath,
     log,
     fail: () => shutdown(1),
@@ -715,7 +744,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const teardown = () => stopping ??= stopSession();
 
   function shutdown(code: number): void {
-    if (!controller.signal.aborted) void teardown().finally(() => process.exit(code));
+    if (!controller.signal.aborted) void teardown().finally(() => {
+      clearOpencode2Launch();
+      process.exit(code);
+    });
   }
 
   async function stopSession(): Promise<void> {

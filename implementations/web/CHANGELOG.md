@@ -1,5 +1,32 @@
 # @cotal-ai/web
 
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Patch Changes
+
+- d094b0c: Read all accessible channel history when a fixed credential grants named channel reads but not a combined read. The CLI reports a partial result when it leaves out channels.
+- 4f8a634: Show activity from readable channels when the dashboard's fixed credential permits named history reads but not a combined read.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
 ## 0.193.1
 
 No changes in this release.

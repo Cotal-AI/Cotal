@@ -436,6 +436,7 @@ export interface AuthProvider extends Extension {
     url: string;
     idpUrl: string;
     method: "POST" | "DELETE";
+    signal?: AbortSignal;
     body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection };
   }): Promise<{ status: number; body: unknown }>;
   /**

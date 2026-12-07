@@ -26,6 +26,7 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
+import { closeServiceRegistrationProposal } from "./service-registration-repair.js";
 import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
 import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
@@ -900,7 +901,7 @@ const conversationAccount: ConversationAccount = {
   async request(key, input) { return sendConversationIdentity(input, key); },
 };
 
-async function sendConversationIdentity({ url, idpUrl, method, body }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
+async function sendConversationIdentity({ url, idpUrl, method, body, signal }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
   const endpoint = new URL(url);
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
     throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
@@ -916,7 +917,7 @@ async function sendConversationIdentity({ url, idpUrl, method, body }: Parameter
       headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}),
         ...(method === "POST" ? { "Cotal-Conversation-Refusals": "1" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
     });
   } catch {
     throw new Error("conversation identity request outcome is unknown; retain its saved request and retry that same lifecycle");
@@ -1209,6 +1210,10 @@ function serviceClientTarget(store: SecretStore, dir: string, space: string): {
   if (!idp || !info || !pidAlive(info.pid))
     throw new Error("service authority has no live local service or pinned remote registration; configure the user-auth space before setup");
   return { base: info.url, idpUrl: idp.url, readSentinel: () => store.get(authClientSentinelKey(space)) };
+}
+
+export function closeRemoteServiceRegistration(input: Parameters<typeof closeServiceRegistrationProposal>[1] & { store: SecretStore; dir: string }) {
+  return closeServiceRegistrationProposal(serviceClientTarget(input.store, input.dir, input.request.space), input);
 }
 
 /** The exchange's rate limit as a `rate-limited` credential failure, carrying its wait and bucket. */

@@ -586,6 +586,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
       assert.equal([...owned.values()].some(live), false, "no recorded owned process survives successful teardown"); passed++;
       assert.deepEqual([brokerPath, managerPath, deliveryPath].filter((file) => existsSync(file)), [], "no recorded pidfile survives successful teardown"); passed++;
       if (intake) {
+        await intake.waitForCommand();
         const events = intake.received.filter(event => event.event === "command"), [event] = events;
         const signal = options.signal ?? "SIGINT";
         assert.ok(events.length === 1 && event?.command === "up" && event.exitCode === signalExit && event.outcome === "error" &&

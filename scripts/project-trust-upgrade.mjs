@@ -4,7 +4,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { compareVersions } from './upgrade-matrix-plan.mjs';
 
@@ -214,12 +215,23 @@ export function cellControlSocket(cellRoot) {
   return join(temp, `cotal-ctl-${'a'.repeat(CONTROL_SOCKET_ID_BYTES)}`, CONTROL_SOCKET_NAME);
 }
 
-function buildIsolatedProfile(baseEnv, profileRoot, binDir, tmp) {
+/** A Windows profile's own folder under the runner profile, or undefined off Windows.
+ *  The retention walk follows the config dir, and XDG_CONFIG_HOME would put it on the cell volume.
+ *  The cell root names the folder so a leftover from one cell cannot feed the next. */
+export function windowsProfileDir(name, cellRoot, platform = process.platform) {
+  if (platform !== 'win32') return undefined;
+  const profile = process.env.USERPROFILE || homedir();
+  const dir = join(profile, '.cotal-cells', `project-trust-${basename(cellRoot)}-${name}`);
+  assert.notEqual(dir, profile, 'a project-trust profile must not be the runner profile');
+  return dir;
+}
+
+export function buildIsolatedProfile(baseEnv, profileRoot, binDir, tmp, platform = process.platform) {
   const env = { ...baseEnv };
   for (const key of Object.keys(env)) if (key.startsWith('COTAL_') && key !== 'COTAL_ALLOW_CHECKOUT_SEED') delete env[key];
   const home = join(profileRoot, 'home');
   const cotalHome = join(profileRoot, 'state');
-  const xdgConfig = join(profileRoot, 'config');
+  const xdgConfig = platform === 'win32' ? undefined : join(profileRoot, 'config');
   const xdgData = join(profileRoot, 'data');
   const xdgCache = join(profileRoot, 'cache');
   const xdgState = join(profileRoot, 'xdg-state');
@@ -227,7 +239,7 @@ function buildIsolatedProfile(baseEnv, profileRoot, binDir, tmp) {
   const localAppData = join(home, 'AppData', 'Local');
   const appData = join(home, 'AppData', 'Roaming');
   for (const dir of [profileRoot, home, cotalHome, xdgConfig, xdgData, xdgCache, xdgState, runtimeDir, tmp, localAppData, appData]) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (dir !== undefined) mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') ?? 'PATH';
   env[pathKey] = `${binDir}${delimiter}${env[pathKey] ?? ''}`;
@@ -235,7 +247,7 @@ function buildIsolatedProfile(baseEnv, profileRoot, binDir, tmp) {
     HOME: home,
     USERPROFILE: home,
     COTAL_HOME: cotalHome,
-    XDG_CONFIG_HOME: xdgConfig,
+    ...(xdgConfig ? { XDG_CONFIG_HOME: xdgConfig } : {}),
     XDG_DATA_HOME: xdgData,
     XDG_CACHE_HOME: xdgCache,
     XDG_STATE_HOME: xdgState,
@@ -256,9 +268,9 @@ function buildIsolatedProfile(baseEnv, profileRoot, binDir, tmp) {
     env,
     home,
     cotalHome,
-    configDir: join(xdgConfig, 'cotal'),
+    configDir: join(xdgConfig ?? appData, 'cotal'),
     seedPath: join(cotalHome, 'trusted-projects-seed.json'),
-    storePath: join(xdgConfig, 'cotal', 'trusted-projects.json'),
+    storePath: join(xdgConfig ?? appData, 'cotal', 'trusted-projects.json'),
   };
 }
 
@@ -450,7 +462,7 @@ function cliHelpers({ cli, launcher, call, options }) {
   return { invokeCli, ok };
 }
 
-async function buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli }) {
+async function buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli, profileDirs = [] }) {
   const workRoot = join(root, 'project-trust');
   mkdirSync(workRoot, { recursive: true, mode: 0o700 });
   const standin = buildStandinClaude(join(workRoot, 'bin'), process.platform);
@@ -466,7 +478,11 @@ async function buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli 
   // directory under the cell root makes the control socket longer than sun_path,
   // so every profile uses that same directory.
   const cellTmp = cellTempDirectory(root);
-  const profile = (name) => buildIsolatedProfile(probeEnv, join(workRoot, 'profiles', name), standin.binDir, cellTmp);
+  const profile = (name) => {
+    const dir = windowsProfileDir(name, root) ?? join(workRoot, 'profiles', name);
+    profileDirs.push(dir);
+    return buildIsolatedProfile(probeEnv, dir, standin.binDir, cellTmp);
+  };
   const profiles = {
     primary: profile('primary'),
     spawnFirst: profile('spawn-first'),
@@ -531,7 +547,7 @@ async function buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli 
   for (const [name, profile] of Object.entries(profiles)) {
     ok(await invokeCli(`seed isolated profile ${name}`, ['ext', 'seed'], { cwd: workRoot, env: profile.env }), `seed ${name}`);
   }
-  return { workRoot, standin, profiles, projects };
+  return { workRoot, standin, profiles, projects, profileDirs };
 }
 
 async function windowsPathSpellings(projectDir) {
@@ -666,10 +682,25 @@ const runRefusalCheck = async (invokeCli, cwd, space, baseRunEnv, prefixLabel) =
   };
 };
 
+export function removeProfileDirs(dirs) {
+  for (const dir of dirs) {
+    if (basename(dirname(dir)) === '.cotal-cells' && dir !== dirname(dirname(dir))) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function prepareProjectTrustMigration(context) {
   const { env, root, pkg, call, check, report, output } = context;
   const { invokeCli, ok } = cliHelpers(context);
-  const { workRoot, standin, profiles, projects } = await buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli });
+  const profileDirs = [];
+  // The seed throws before a cleanup is adopted, so a failed build removes its own folders.
+  let built;
+  try {
+    built = await buildProjectTrustWorkspace({ env, root, pkg, call, ok, invokeCli, profileDirs });
+  } catch (error) {
+    removeProfileDirs(profileDirs);
+    throw error;
+  }
+  const { workRoot, standin, profiles, projects } = built;
   const sharedServer = `nats://127.0.0.1:${await freeLoopbackPort()}`;
   const { activeStacks, startOpenStack, stopOpenStack } = stackControls(invokeCli, ok);
   const probe = (label, cwd, space, runEnv, logPath) => runForegroundProbe(invokeCli, ok, label, cwd, space, runEnv, logPath);
@@ -693,6 +724,7 @@ export async function prepareProjectTrustMigration(context) {
       } else failures.push(`${stack.space} exit ${result.exit}`);
     }
     allStacksStopped = activeStacks.every(stack => stack.stopped);
+    removeProfileDirs(profileDirs);
     assert(allStacksStopped, `owned project-trust stacks still running: ${failures.join(', ')}`);
   };
   context.adoptCleanup?.(cleanup);

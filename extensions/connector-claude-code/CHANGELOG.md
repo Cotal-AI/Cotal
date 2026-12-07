@@ -1,5 +1,45 @@
 # @cotal-ai/connector-claude-code
 
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+- effe724: Claude Code sessions keep publishing their activity after a prompt from another plugin. Before, one prompt submitted by a Claude Code plugin or mod other than Cotal stopped the session's event feed for good, so viewers such as Cotal Cloud showed nothing more for that conversation. A prompt of an origin Cotal does not know now opens a turn marked as unknown, with the prompt's own text withheld, and the connector's log names the value. A turn that starts when a background task finishes is now published too.
+- 776c8be: Claude Code can receive native Session instructions and relay streamed replies when its app cannot find Node on PATH. The command reader and its reply helpers use the same executable as the installed plugin’s MCP server.
+
+## 0.197.1
+
+### Patch Changes
+
+- 1783120: A Claude Code conversation stays reachable under any app that stops idle sessions, not only T3 Code. The plugin asked for its keep-alive hold only when Claude Code reported an `sdk-*` or `t3-code` entrypoint, so a conversation that Orca ran lost its Cotal connection about 30 minutes after its last turn and was never told when the person approved its request. The plugin now asks for the hold in every session that Claude Code's own terminal did not start: one with the Agent SDK's version in its environment, or with any entrypoint other than `cli`. It also asks while a request waits for the person's approval, and the Stop hook insists on a hold for a pending request as it does for a connection. A hold costs one short turn about every two hours while the conversation is otherwise idle; sessions in Claude Code's own editor extensions now get one too.
+- 199e75d: A structured Claude Code seat offers Rename on its own session in Sessions. The connector sends Claude Code's `rename_session` for that session id, which Claude Code refuses once the seat has moved to another session, and reports the rename applied when the session's transcript shows the new name. Sessions still lists Claude sessions without their native titles.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Minor Changes
+
+- f734c8d: Claude Code live forks. On Linux, a running managed Claude Code seat can be forked into a new agent through the Manager's live fork source. The seat's command mod now reports whether a main turn is running, how many have started and the session id. The seat reads its transcript, 2 MiB at most, only between two such answers that agree it is idle, and reads it twice. The new agent checks the snapshot against the approved revision, session and folder, and forks it the same way as a saved session. The source session is left unchanged and keeps running.
+
+### Patch Changes
+
+- 3bd49c4: Claude Code launches reject unsupported provider-prefixed model IDs supplied through `--opt model=`. Bedrock inference-profile ARNs remain valid.
+- a30041c: Claude Code on Windows now shows a restart reminder when a Cotal update leaves the current conversation running an older plugin. The hook uses the process creation time to distinguish reused process IDs.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Patch Changes
+
+- 8eb4613: Claude Code can receive a once task on a main-agent tool call when the turn starts without a prompt hook. The task is still confirmed only when its hook handoff is acknowledged.
+
 ## 0.193.1
 
 ### Patch Changes

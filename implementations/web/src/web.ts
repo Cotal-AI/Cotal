@@ -89,6 +89,7 @@ import {
   agentEventsPage,
   eventsGrantFor,
   activityBackfill,
+  fixedReaderActivity,
 } from "./web-read.js";
 export {
   MEMBERSHIP_READ_FAILED,
@@ -552,7 +553,9 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     const { mode, senderId, channel, msg } = verdict.data;
     broadcast("message", { mode, senderId, channel, msg });
   };
-  const subscriptions = conn.creds ? credsClaims(conn.creds).nats?.sub : undefined;
+  const fixedClaims = conn.creds ? credsClaims(conn.creds) : undefined;
+  const subscriptions = fixedClaims?.nats?.sub;
+  const activitySource = !user && fixedClaims ? fixedReaderActivity(ep, space, fixedClaims) : ep;
   for (const plane of ["chat", "inst", "svc"]) {
     const subject = `${spacePrefix(space)}.${plane}.>`;
     if (subscriptions?.allow?.length && !patternInAllow(subscriptions.allow, subject)) continue;
@@ -700,7 +703,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // is a payload claim and the sequence is the broker's own record, so selecting on arrival is
       // the narrower of the two.
       const limit = historyLimit(query, 200);
-      const page = await activityBackfill(ep, limit);
+      const page = await activityBackfill(activitySource, limit);
       // A partial page is worth SAYING on the server too: the operator watching this log is the one
       // who can tell a slow link from a half of the feed that refused, and the browser's marker
       // never reaches them. What `missing` names is a source, `chat` or `direct messages`, so this

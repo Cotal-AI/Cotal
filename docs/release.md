@@ -12,10 +12,11 @@ Add a changeset with each package change. These packages are 0.x, so a breaking 
 minor bump. Write its first sentence as a headline a user can understand on its own. The GitHub
 Release and Discord announcement lead with that sentence; put the mechanism after it.
 
-Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow opens
-or updates the version PR and packs its head with all native binaries. That pack is the release.
-Runs take turns in push order. A run whose commit is no longer the head of `main` when its turn
-comes leaves the version PR alone and packs nothing, because the run for the newer commit follows it.
+Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow selects
+or builds the native binaries, opens or updates the version PR, and packs its head. That pack is the
+release. The version PR includes both verified Windows bindings in the Claude Code Git marketplace
+tree. Version PR writes are serialized. A run whose commit is no longer the head of `main` leaves
+the version PR alone and packs nothing.
 
 Unchanged native inputs can reuse a complete, unexpired artifact set from a successful `main` push
 of this repository's Changesets workflow. Source files, SDK pins, build scripts, install inputs and

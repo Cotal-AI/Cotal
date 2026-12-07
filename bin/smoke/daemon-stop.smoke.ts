@@ -19,7 +19,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { CommandFailure, exitCode } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -79,7 +79,7 @@ if (process.platform === "linux") {
   Object.assign(env, {
     HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(root, "cotal"),
     XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(root, "rt"), XDG_STATE_HOME: join(root, "state"),
-    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
   });
   const operations = (): string[] => existsSync(calls)
     ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { operation: string }).operation)
@@ -182,9 +182,28 @@ if (process.platform === "linux") {
   check("install on an already-installed service leaves the stop marker", alreadyInstalled.status === 0 && existsSync(marker) && (alreadyInstalled.doc?.error?.message ?? "") === "", { status: alreadyInstalled.status, error: alreadyInstalled.doc?.error, marker: existsSync(marker) });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeSetup = operations().length;
-  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", "import { readFileSync } from 'node:fs'; import { runSetup } from './bin/dist/daemon/setup.js'; import { daemonPathsFor } from './bin/dist/daemon/endpoint.js'; const home = process.argv[1]; const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls; const watch = setInterval(() => { const rows = readFileSync(calls, 'utf8'); if (rows.includes('\"start\"')) { clearInterval(watch); process.exit(0); } }, 100); await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });", resolvedHome], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
+  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from 'node:fs';
+    import { runSetup } from './bin/dist/daemon/setup.js';
+    import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';
+    const [home, marker] = process.argv.slice(1);
+    // The recording supervisor logs start before its reply reaches setup. Wait for setup to clear
+    // the marker after that reply, then exit without waiting for later requests to the fake daemon.
+    const deadline = performance.now() + 20_000;
+    const watch = setInterval(() => {
+      if (!existsSync(marker)) process.exit(0);
+      if (performance.now() >= deadline) {
+        console.error('setup did not clear the stop marker within 20 seconds');
+        process.exit(1);
+      }
+    }, 25);
+    try {
+      await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });
+    } finally { clearInterval(watch); }
+  `, resolvedHome, marker], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
   const setupOps = operations().slice(beforeSetup);
-  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !existsSync(marker), { status: setupStart.status, stderr: setupStart.stderr, setupOps });
+  const markerRemains = existsSync(marker);
+  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !markerRemains, { status: setupStart.status, stderr: setupStart.stderr, setupOps, markerRemains });
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeDirectInstall = operations().length;
@@ -196,7 +215,11 @@ if (process.platform === "linux") {
     "  const loaded = next(url, context);",
     "  const source = Buffer.isBuffer(loaded.source) ? loaded.source.toString('utf8') : loaded.source;",
     "  if (String(url).endsWith('/daemon/desktop-path.js') && typeof source === 'string') {",
-    "    return { format: loaded.format, shortCircuit: true, source: source.replace('[\"-l\", \"-i\", \"-c\", print]', '[\"-c\", print]') };",
+    // A login shell would rebuild PATH and drop the fixture tools, so the probe runs the shell without -l and -i.
+    // The patch must match: an unpatched probe would reach the machine's own systemctl.
+    "    const loginArgs = '[\"-l\", ...(interactive ? [\"-i\"] : []), \"-c\", print]';",
+    "    if (!source.includes(loginArgs)) { process.stderr.write('the PATH probe arguments changed; update this fixture\\n'); process.exit(3); }",
+    "    return { format: loaded.format, shortCircuit: true, source: source.replace(loginArgs, '[\"-c\", print]') };",
     "  }",
     "  return loaded;",
     "}});",
@@ -204,8 +227,10 @@ if (process.platform === "linux") {
     "const { daemonPathsFor } = await import('./bin/dist/daemon/endpoint.js');",
     "const home = process.argv[1];",
     "const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls;",
+    // Earlier cells already recorded a start, so only a start recorded by this install ends the wait.
+    "const recorded = readFileSync(calls, 'utf8').length;",
     "const watch = setInterval(() => {",
-    "  if (readFileSync(calls, 'utf8').includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
+    "  if (readFileSync(calls, 'utf8').slice(recorded).includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
     "}, 100);",
     "const input = Readable.from(['{\"op\":\"install\"}\\n']);",
     "const output = new Writable({ write(chunk, _e, done) { process.stderr.write(chunk); done(); } });",

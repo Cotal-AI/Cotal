@@ -1,6 +1,6 @@
 {
   "name": "@cotal-ai/pi",
-  "version": "0.193.1",
+  "version": "0.198.0",
   "license": "Apache-2.0",
   "keywords": [
     "cotal",
@@ -38,10 +38,14 @@
   },
   "peerDependencies": {
     "@cotal-ai/core": ">=0.1.0",
+    "@earendil-works/pi-ai": ">=0.79.10",
     "@earendil-works/pi-coding-agent": ">=0.79.10",
     "@earendil-works/pi-tui": ">=0.79.10"
   },
   "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
     "@earendil-works/pi-coding-agent": {
       "optional": true
     }

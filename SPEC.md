@@ -1174,7 +1174,7 @@ elapsed time and decoded size. The reference client uses five seconds and 64 KiB
 
 **On by default.** A space is provisioned with decentralized JWT auth. Open unauthenticated
 dev mode is available but out of scope for the security claims here. *(Informative
-operator-facing views of this section: [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx),
+operator-facing views of this section: [docs/identity-authority.mdx](docs/identity-authority.mdx),
 [docs/channels-and-permissions.mdx](docs/channels-and-permissions.mdx); the threat model is
 [docs/security.mdx](docs/security.mdx).)*
 
@@ -7982,21 +7982,31 @@ consumes the value and never passes it to the harness as an argument.
 
 **Contract note.** The names in this section are drafts: the endpoint `artifacts`, its eight
 commands, the capability token `artifacts`, the credential profiles `artifact-data` and
-`artifact-sweeper`, the three index buckets, and the audit event `artifact.unconfirmed-commit`. They
-may change before they are declared stable.
+`artifact-sweeper`, the three index buckets, the audit event `artifact.unconfirmed-commit`, and, from
+revision 3, the input `accept`, the value `link`, the reply fields `upload`, `link` and `length`, and
+the refusal messages of the direct path. They may change before they are declared stable.
+
+**Revision 3 (contract note).** Revision 3 adds a direct path for a store that takes bytes itself, so
+that no artifact byte passes through the server or the broker. `put-begin` and `fetch-chunk` gain an
+optional input `accept`, a list that may hold `link`. On a store that takes bytes directly,
+`put-begin` answers with a short-lived upload link and `fetch-chunk` with a short-lived link for one
+byte range, in place of `put-chunk` and inline `data`. On any other store, revision 3 behaves exactly
+as revision 2, whether or not `accept` is sent. No command is added and no capability row changes.
+Revision 2 callers are unchanged on a store without the direct path. On a direct store they are
+refused by name, never served through the server.
 
 The endpoint `artifacts` serves the bytes an `artifact` part (§5) references. Its contract is a core
-constant: cluster URN `ai.cotal.artifacts`, revision 2, every input schema closed. Every command is
+constant: cluster URN `ai.cotal.artifacts`, revision 3, every input schema closed. Every command is
 ephemeral and untargeted. The reference serves it from the delivery daemon, only when asked
 (`cotal up --serve artifacts`); a daemon not asked serves nothing new.
 
 | command | input | output | repeat-safe |
 |---|---|---|---|
-| `put-begin` | `{name, mediaType, size, digest}` | `{uploadId}` | no |
+| `put-begin` | `{name, mediaType, size, digest, accept?}` | `{uploadId, upload?}` | no |
 | `put-chunk` | `{uploadId, seq, data}` (`data` base64, at most one raw chunk) | `{received}` | no |
 | `put-commit` | `{uploadId}` | `{digest, size}` | no |
 | `fetch-begin` | `{digest, channel}` | `{name, mediaType, size}` | yes |
-| `fetch-chunk` | `{digest, channel, offset}` | `{data, complete}` | yes |
+| `fetch-chunk` | `{digest, channel, offset, accept?}` | `{data, complete}` or `{link, length, complete}` | yes |
 | `list` | `{channel, limit?, after?}` | `{rows, next?}` | yes |
 | `confirm-attach` | `{digest, channel, seq}` | `{}` | no |
 | `pin` | `{digest, channel}` | `{}` | no |
@@ -8063,7 +8073,74 @@ finished and was never confirmed by its committer, the server emits the audit ev
 `artifact.unconfirmed-commit {digest, principal, lifecycleUid}`. The reference emits it as a named
 line in the daemon's log; no audit stream carries it.
 
+**Direct path (revision 3).** A store MAY take bytes directly. On such a store no artifact byte
+passes through the server or the broker, and the server signs short-lived links after the same checks
+as above. `accept` is a list that may hold `link`; a caller that sends it states that it can use a
+link. A store without the direct path answers as revision 2 whether or not `accept` is sent. On a
+direct store:
+
+- `put-begin` without `accept: ["link"]` is refused (`failed-precondition`, `not-executed`): `put-begin:
+  this space's store needs a client that uploads directly; nothing was staged`. With it, the server
+  writes the upload's record before it signs, and the reply carries `upload: {url, headers,
+  expiresAt}`: one PUT, with the declared SHA-256, the length, create-only and
+  `content-type: application/octet-stream` signed in.
+- `put-chunk` is refused: `put-chunk: this space's store takes uploads directly; nothing was staged`.
+- `put-commit` asks the store for its own record of the upload and commits only when it holds a
+  full-object SHA-256 equal to the declared digest and the declared length. A missing upload while its
+  link may still be used is `put-commit: the upload has not arrived at the store; send it, then commit
+  again` (`not-executed`), and the upload stays open. An ambiguous answer is `put-commit: the store did
+  not answer; retry` (`not-executed`). A mismatch is a named refusal (`… the store holds <n> bytes, not
+  the declared <m>`, `… the store recorded no SHA-256 for the upload`, `… the store did not record a
+  full-object SHA-256 for the upload`, `… the store does not hold the declared bytes`), the upload
+  ends, and the refusal carries `outcome: unknown` because that is a write. The uploaded object is
+  removed only once its link can no longer start a request, so the link cannot store it again. A store-side `412` or a
+  lost reply to the PUT is not proof of anything: only the store's record decides. A commit retried
+  after a lost reply returns the same `{digest, size}` for at least 7 days. Possession is written only
+  after the server read back a durable copy of this caller's own upload with the declared SHA-256.
+- `fetch-chunk` without `accept: ["link"]` is refused after the read check: `fetch-chunk: this
+  space's store needs a client that downloads directly`. With it, the reply is `{link: {url, headers,
+  expiresAt}, length, complete}` for one closed range of at most 8 MiB. At `offset` equal to the size
+  the reply is `{data: "", complete: true}`. Each range repeats the read and attachment checks.
+- A link starts no request after `expiresAt`, which is at most 5 minutes after it is issued. A link
+  MUST NOT be written into a message, a history row or a log. A client MUST refuse a redirect, MUST
+  require `206` and the asked `Content-Range` on a range, and MUST verify the whole artifact against the
+  digest.
+- Possession and reservation rows record the epoch of the kept object they were written for. A
+  possession counts for `confirm-attach` and `pin`, and a reservation protects the bytes, only at the
+  current epoch. `confirm-attach` consumes the caller's reservation only when it is the one written
+  with the possession that authorized it. A lapsed reservation is deleted only if it has not changed
+  since it was read.
+
+**Store ownership.** A space's artifact index belongs to one store. The direct path's generation
+marker exists exactly when the index belongs to a direct store, and its `configId` names which one;
+with no marker the index belongs to the default store. A server MUST NOT serve a store that does not
+own the index while the index holds anything live: an attachment in state `attached`, expired or not;
+a reservation before its deadline; a direct upload that has not ended, or its pending marker; or a
+kept object whose removal has started and not finished. It then does not serve `artifacts` and names
+the command that binds the owning store again. With nothing live, it removes the left store's rows
+from the index before it serves the new store, the marker last, after recording what it will remove,
+and finishes such a removal before anything else at its next start. It never removes bytes. It does
+this only when no store is serving, never while a set serves. An index with rows of two stores is
+reported and served as before.
+
+The server checks, at every bind of a direct store, that the stored material is the one its last
+bind proof record names, by a digest over the exact stored bytes; a mismatch refuses the bind.
+
+**Operator reads (delivery-admin).** Both are read-only, on the delivery-admin rail, for `{endpoint:
+"artifacts"}`:
+- `serveState` answers `{bound: true, state}` or `{bound: false, cause}`. On a direct store, `state`
+  carries `proofFailed: boolean`, true while the bound store's last daily proof failed.
+- `artifactHolders` answers, from a scan made for the request by the server that holds the space's
+  lease, `{marker: {configId, generation} | null, live, capped, consistent, serving}`, with `refused`
+  set to the reason only while nothing serves because the last bind was refused. `live` counts live rows as above, at most a bound, with `capped`
+  set past it; it is never zero for a scan that did not finish, which is an error instead.
+  `consistent` is false when the index holds rows of two stores. Fields are closed.
+
 **Residuals (named).**
+- On a direct store, a link already issued stays usable until it expires after the reader loses
+  access, and the store sees each uploader's and reader's network address.
+- On a direct store, the possession proof rests on the store's own SHA-256 check, which the reference
+  tests against the bound store before it serves and daily.
 - The attachment records the lifecycle that confirmed it, not the one that published the post: a
   successor that put the same bytes may confirm a predecessor's post.
 - A reference published on a second channel for a digest already attached elsewhere, whose confirm
@@ -8072,6 +8149,9 @@ line in the daemon's log; no audit stream carries it.
 - `pin` has no quota in this revision; a mesh's admission hook decides any limit.
 - The daemon's data credential reads the index buckets by a body-selected leader read and the chat
   stream by sequence for `confirm-attach`; both reads are sealed in one module each.
+- A store change is judged when it is requested and again when the server starts. A hold that lands
+  between the two is not lost, but leaves `artifacts` unserved at the start until the binding is put
+  back.
 
 ---
 
@@ -8745,7 +8825,7 @@ The participant manager refuses a program that places a spawn on any other insta
 ## Appendix B: Profile ACLs
 
 This appendix is normative for the NATS binding. *(The operator-facing summary of these
-grants is [docs/identity-and-auth.mdx](docs/identity-and-auth.mdx).)* Names below use these
+grants is [docs/identity-authority.mdx](docs/identity-authority.mdx).)* Names below use these
 placeholders:
 
 - `P = cotal.<space>`
@@ -9212,6 +9292,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 | 2026-11-30 | **The owner reads back what it sent an agent (§6, §13.9, §13.12, §13.21, §13.22, Appendix B), additive.** The `agent` cluster advances to revision 8 with `sent` and `sent-item`, capability `agent.sent.read`, `authorities: ["owner"]`. The agent keeps a read-back store per endpoint open of every turn and command it accepted, at most 128 items and 4 MiB of bodies, evicting ended items oldest first. `sent` returns every kept item in one reply with `accepted` and `dropped`, so `items.length + dropped = accepted` proves the list whole; `sent-item` returns one item's state, text and answer, cut to fit 524,288 bytes and marked `{ of, kept }` when cut. The item schema reserves a `steer` kind no revision 8 agent lists. On a mesh that does not authenticate its owner both answer `unimplemented`. Presence `agentEndpoint` gains an optional boolean `sent`, and presence gains `sent: { waiting, seq }`. The queue takes one command at a time and answers an overlapping take once the first settles. An `interactive` ledger row and a static `agent-caller` gain the `owner` rows for `sent` and `sent-item`; no `grant` row admits them. The mint's `MAX_MINTED_JWT_BYTES` refusal now covers a user JWT released for the CONNECT line; the auth callout refuses, with a signed denial, a sealed authorization response larger than the cluster's smallest `max_payload`, and §13.12's operator assertion adds that response to its `max_payload` check. Earlier commands and their digests are unchanged. No subject changes. |
 | 2026-11-29 | **A principal-route caller refuses a request too large for its connection (§13.21), additive.** Before it subscribes or publishes, a caller refuses a request body over the sending connection's `max_payload` as `resource-exhausted`, `not-executed`, with an `ai.cotal.ep.request-size` detail giving `{ endpoint, command, bytes, limit }`. No subject, schema or digest changes. |
 | 2026-11-29 | **Permanent agent identity readers (§13.1), additive.** Define the agent ID and link operation ID grammars and the closed v1 identity record. No writer, credential, command or wire field is enabled. |
+| 2026-12-05 | **A direct path for the `artifacts` endpoint (§13.23), additive, draft names.** The cluster advances to revision 3. `put-begin` and `fetch-chunk` take an optional `accept: ["link"]`. On a store that takes bytes directly, `put-begin` returns a short-lived upload link with the SHA-256 and length signed in, `put-commit` commits only on the store's own full-object SHA-256 and length, and `fetch-chunk` returns a link for one range of at most 8 MiB; `put-chunk` and a caller without `accept` are refused by name. A link lives at most 5 minutes and is never written to a message, a history row or a log. Possession and reservations count only at the kept object's epoch. A store without the direct path is unchanged. |
 | 2026-11-28 | **The `artifacts` endpoint (§5, §13.23), additive, draft names.** A registered endpoint `artifacts` (cluster `ai.cotal.artifacts`, revision 2) serves the bytes an `artifact` part references: `put-begin`, `put-chunk`, `put-commit`, `fetch-begin`, `fetch-chunk`, `list`, `confirm-attach` and `pin`. An agent holds its request rows only when minted with the capability token `artifacts`; no baseline credential changes. Fetch and list check the channel read before anything that depends on the digest; every `confirm-attach` refusal for an unentitled caller is one tuple with no details; a lapsed reservation of a finished, unconfirmed commit emits `artifact.unconfirmed-commit`. The reference serves it from the delivery daemon only when asked (`cotal up --serve artifacts`). §5 names it as one transport for the referenced bytes. No existing subject, cluster or digest changes. |
 | 2026-11-26 | **Targeted session evictions run outside the in-order admin chain (Appendix B).** A slow eviction can hold one slot without holding the other targeted requests. A delivery daemon runs at most four `evictSessionConnections` requests at once, alongside other admin commands. The verb's request and reply are unchanged. |
 | 2026-11-25 | **A spawn runs only the variant and modes its model catalog lists (§13.6), breaking.** The Manager cluster advances to revision 58. A variant the catalog does not list was launched and then run at another effort by the harness; it is now refused. `spawn` takes `modes`, a map of mode ids to a toggle's boolean or a choice's option id. A `models` row MAY carry `isDefault`, `defaultVariant` and `modes`. Before anything is minted, the Manager refuses a variant or mode the connector's catalog does not list for the launched model, or for the default row when none is named, and refuses `modes` for a connector that does not render them or a runtime that starts seats elsewhere. A seat's modes are recorded with its launch and replayed on resume. A launch that names no variant and no mode is unchanged. |

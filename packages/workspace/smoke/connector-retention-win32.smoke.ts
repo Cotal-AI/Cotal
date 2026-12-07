@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -67,6 +67,22 @@ try {
   try {
     await once(child, "spawn");
     const pid = child.pid!;
+    await cell("a fresh Windows process pins the previous connector selection before reconciliation", () => {
+      const previousConfig = process.env.XDG_CONFIG_HOME!;
+      process.env.XDG_CONFIG_HOME = join(root, "previous-pin");
+      try {
+        const key = createHash("sha256").update(entry).digest("hex").slice(0, 24);
+        const sets = join(process.env.XDG_CONFIG_HOME, "cotal", "installs", key, "sets");
+        const prior = join(sets, "0.9.0", "cotal");
+        mkdirSync(join(prior, "extensions"), { recursive: true, mode: 0o700 });
+        writeFileSync(join(sets, "current.json"), JSON.stringify({ v: 1, entry, version: "0.9.0", root: prior }));
+        assert.deepEqual(workspace.connectorInventoryOrigin(), { version: "0.9.0", target: "1.0.0" });
+        assert.equal(workspace.pinConnectorConfig(), prior);
+        assert.equal(workspace.connectorConfigDir(), prior);
+        const holder = join(dirname(prior), "holders");
+        assert.ok(readdirSync(holder).some(file => JSON.parse(readFileSync(join(holder, file), "utf8")).root === prior));
+      } finally { process.env.XDG_CONFIG_HOME = previousConfig; }
+    });
     await cell("W14 legacy Windows selections migrate without moving a held root", () => {
       const previousConfig = process.env.XDG_CONFIG_HOME!;
       process.env.XDG_CONFIG_HOME = join(root, "migration");
@@ -115,8 +131,8 @@ try {
       return copy;
     });
     const contents = (path: string) => readFileSync(join(path, "extensions", "proof"), "utf8");
-    const reserve = (name: string, selected: string) => {
-      const hold = workspace.retainConnectorSeat("smoke", name);
+    const reserve = async (name: string, selected: string) => {
+      const hold = await workspace.retainConnectorSeat("smoke", name);
       assert.equal(hold.active, true);
       hold.launched(pid);
       const directory = join(dirname(selected), "holders");
@@ -129,7 +145,7 @@ try {
     };
     await cell("W1 repair publishes a sibling and keeps the live seat's original", async () => {
       const selected = seed();
-      const { record, hold } = reserve("live", selected);
+      const { record, hold } = await reserve("live", selected);
       const binding = win32ProcessBinding();
       assert.deepEqual(record.custody, { pid, start: binding.creationToken(pid), boot: String(binding.bootId()) });
       const copy = await mutate();
@@ -145,7 +161,7 @@ try {
     await cell("W2 known PID reuse and a known different boot permit prune", async () => {
       for (const field of ["start", "boot"] as const) {
         const selected = seed();
-        const { record, path } = reserve(field, selected);
+        const { record, path } = await reserve(field, selected);
         record.custody[field] = String(BigInt(record.custody[field]) - 1n);
         writeFileSync(path, JSON.stringify(record));
         await mutate();
@@ -155,7 +171,7 @@ try {
     await cell("W3 missing custody and unreadable process or boot keep the root", async () => {
       for (const missing of native ? ["record", "pid"] : ["record", "start", "boot"]) {
         const selected = seed();
-        const { record, path, hold } = reserve(String(missing), selected);
+        const { record, path, hold } = await reserve(String(missing), selected);
         if (missing === "record") delete record.custody.boot;
         else if (missing === "pid") record.custody.pid = 2147483647;
         else {
@@ -170,7 +186,7 @@ try {
     });
     await cell("W4 inherited update gets a new set and keeps live predecessor", async () => {
       const selected = seed();
-      const { hold } = reserve("predecessor", selected);
+      const { hold } = await reserve("predecessor", selected);
       writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
       try {
         await cell("W10 inherited selection refusal preserves earlier lineage", () => {
@@ -221,6 +237,30 @@ try {
         try { assert.throws(() => workspace.beginConnectorWrite(), /connector-(pin|write)\.lock.*lets another account write/); }
         finally { writable = undefined; rmSync(path); }
       }
+      assert.equal(workspace.connectorConfigDir(), selected);
+    });
+    // The file gates read the file's stat before the owner rule is asked, so they hold whoever owns the file: a lock or a
+    // record that is a folder (the lock) or has a second link is refused here and never reaches the owner or access list.
+    await cell("W16 a connector set lock that is a folder or has a second link is refused", () => {
+      const selected = seed();
+      const lock = join(dirname(selected), ".connector-pin.lock");
+      mkdirSync(lock);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector set lock is not a private file/); }
+      finally { rmSync(lock, { recursive: true }); }
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: "fixture" }));
+      linkSync(lock, `${lock}.second`);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector set lock is not a private file/); }
+      finally { rmSync(`${lock}.second`); rmSync(lock); }
+      assert.equal(workspace.connectorConfigDir(), selected);
+    });
+    await cell("W17 a connector selection record that has a second link is refused", () => {
+      const selected = seed();
+      const record = join(dirname(selected), "selection.json");
+      const kept = readFileSync(record);
+      linkSync(record, `${record}.second`);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector retention record is not a private file/); }
+      finally { rmSync(`${record}.second`); }
+      assert.deepEqual(readFileSync(record), kept);
       assert.equal(workspace.connectorConfigDir(), selected);
     });
     await cell("W8 copy preserves an extension peer junction without symlink privilege", async () => {
@@ -295,20 +335,20 @@ try {
     await cell("W7 same-Manager launch stays on the original root", async () => {
       const selected = seed();
       assert.equal(workspace.pinConnectorConfig(), selected);
-      const original = reserve("original-seat", selected);
+      const original = await reserve("original-seat", selected);
       const copy = await mutate();
       assert.notEqual(copy, selected);
       assert.equal(workspace.connectorConfigDir(), selected);
       assert.equal(contents(selected), "original");
       assert.equal(contents(copy), "new");
-      const later = reserve("same-manager-seat", selected);
+      const later = await reserve("same-manager-seat", selected);
       assert.equal(later.record.root, selected);
-      await cell("W9 an in-place package version change does not lose the Manager pin", () => {
+      await cell("W9 an in-place package version change does not lose the Manager pin", async () => {
         const previous = readFileSync(metadata);
         writeFileSync(metadata, '{"name":"cotal-ai","version":"1.0.1","bin":{"cotal":"./dist/cotal.js"}}');
         try {
           assert.equal(workspace.connectorConfigDir(), selected);
-          const next = reserve("seat-after-package-replacement", selected);
+          const next = await reserve("seat-after-package-replacement", selected);
           try { assert.equal(next.record.root, selected); } finally { next.hold.ended(); }
         } finally { writeFileSync(metadata, previous); }
       });
@@ -329,13 +369,13 @@ try {
           assert.equal(contents(selected), "original");
         } finally { writeFileSync(metadata, previous); }
       });
-      await cell("W13 pinned reads survive a missing installed manifest", () => {
+      await cell("W13 pinned reads survive a missing installed manifest", async () => {
         const aside = `${metadata}.aside`;
         renameSync(metadata, aside);
         try {
           assert.equal(workspace.connectorConfigDir(), selected);
           assert.equal(workspace.pinConnectorConfig(), selected);
-          const next = reserve("seat-without-installed-manifest", selected);
+          const next = await reserve("seat-without-installed-manifest", selected);
           try { assert.equal(next.record.root, selected); } finally { next.hold.ended(); }
         } finally { renameSync(aside, metadata); }
       });
@@ -347,7 +387,7 @@ try {
           });
           const workspace = await import(${JSON.stringify(module)});
           const root = workspace.pinConnectorConfig();
-          const holder = workspace.retainConnectorSeat("fresh-manager", "fresh-seat");
+          const holder = await workspace.retainConnectorSeat("fresh-manager", "fresh-seat");
           if (!holder.active) throw new Error("fresh seat did not reserve a holder");
           console.log(JSON.stringify(root));
           holder.ended();

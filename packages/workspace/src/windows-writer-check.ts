@@ -9,12 +9,12 @@ import { windowsWriterGap, type WindowsSecurity } from "./windows-writer-gap.js"
  *  root, and the chain is judged by {@link windowsWriterGap}, whose doc lists what it does not
  *  cover. An entry that cannot be read is a gap: the caller refuses on doubt. A binding that cannot
  *  be loaded throws its own error, which tells the person to reinstall. */
-export function localWriterGapWin32(path: string): { path: string; reason: string } | undefined {
-  return localWriterGapBatchWin32([{ path, link: false }]);
+export function localWriterGapWin32(path: string, requireEntryOwner = false): { path: string; reason: string } | undefined {
+  return localWriterGapBatchWin32([{ path, link: false }], requireEntryOwner);
 }
 
 /** Use one native query for a batch of entries, sharing descriptor reads of their common ancestors. */
-export function localWriterGapBatchWin32(entries: readonly { path: string; link: boolean }[]): { path: string; reason: string } | undefined {
+export function localWriterGapBatchWin32(entries: readonly { path: string; link: boolean }[], requireEntryOwner = false): { path: string; reason: string } | undefined {
   const chains = entries.map(({ path }) => parentChain(path));
   const paths = [...new Set(chains.flat())];
   const { security, self } = readWindowsBinding((binding, paths) => {
@@ -37,7 +37,7 @@ export function localWriterGapBatchWin32(entries: readonly { path: string; link:
       chain.push({ path, security: depth === 0 && entries[i]!.link ? { ...descriptor, reparse: false } : descriptor });
     }
     if (!self) return { path: paths[0]!, reason: "could not read this account" };
-    const gap = windowsWriterGap(chain, self);
+    const gap = windowsWriterGap(chain, self, requireEntryOwner);
     if (gap) return gap;
   }
 }

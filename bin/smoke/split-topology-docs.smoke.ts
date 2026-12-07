@@ -43,9 +43,9 @@ const remoteGuide = await guide("remote-supervision");
 const supervisionGuide = await guide("supervise-processes");
 const recoveryGuide = await guide("recover-a-mesh");
 const cli = (await Promise.all([
-  "cli-startup", "cli-shutdown", "cli-processes", "cli-services", "cli-selection", "cli-agent-control",
+  "cli-startup", "cli-startup-reference", "cli-shutdown", "cli-processes", "cli-services", "cli-selection", "cli-agent-control",
 ].map(async slug => (await readDocument(join(REPO, "docs", `${slug}.mdx`))).markdown))).join("\n\n");
-const config = (await readDocument(join(REPO, "docs/config.mdx"))).markdown;
+const config = (await Promise.all(["config", "config-reference"].map(async slug => (await readDocument(join(REPO, "docs", `${slug}.mdx`))).markdown))).join("\n\n");
 const control = (await Promise.all(["control-surface", "control-discovery", "control-lifecycle"].map(guide))).join(" ");
 const deliveryGuide = await guide("delivery-service-reference");
 const pid = read("packages/workspace/src/pid.ts");

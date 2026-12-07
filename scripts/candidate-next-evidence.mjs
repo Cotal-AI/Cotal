@@ -12,37 +12,119 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const cleanExit = (command, exit = 0) => command?.exit === exit && command.signal === null && command.timeout === false;
 const seededPackages = ['connector-claude-code', 'connector-opencode', 'connector-codex', 'connector-hermes', 'connector-jcode', 'pi', 'web'].map(name => `@cotal-ai/${name}`);
 const tmux = '@cotal-ai/tmux';
+const pendingRemedy = "Reconciliation pending: Run `cotal update` to reconcile this home's extensions.";
+
+const runtimeRow = reply => JSON.parse(reply.stdout).result?.items?.find(item => item.name === 'tmux');
+const payloadAt = (inventory, pkg, version) => [inventory?.extensions, inventory?.installedExtensions].every(entries =>
+  Array.isArray(entries) && entries.find(entry => entry.pkg === pkg)?.version === version);
+const tmuxRefused = (reply, previous, target) => {
+  if (!cleanExit(reply, 4)) return false;
+  const row = runtimeRow(reply);
+  return row?.state === 'installed' && row.package === tmux && row.reachable === null
+    && row.error === `${tmux} is ${previous} and this cotal is ${target} - run \`cotal update --self\` to reconcile this installation`;
+};
+const daemonAbsent = reply => cleanExit(reply, 2) && JSON.parse(reply.stdout).error?.cause?.code === 'NOT_RUNNING';
+const atCliVersion = (reply, target) => cleanExit(reply) && reply.stdout.trim().split(/\r?\n/, 1)[0] === `cotal-ai ${target}`;
+
+export function manualNpmStaleTmuxPassed(isolated, previous, target) {
+  const stale = isolated?.stale;
+  return daemonAbsent(isolated?.daemonBefore) && daemonAbsent(isolated.daemonAfter)
+    && atCliVersion(stale?.version, target) && stale.version.stdout.includes(pendingRemedy)
+    && payloadAt(stale, tmux, previous) && tmuxRefused(stale.runtimes, previous, target);
+}
+
+export function manualNpmCurrentPayloads(probe, target) {
+  if (!atCliVersion(probe?.version, target) || probe.version.stdout.includes('Reconciliation pending') || !cleanExit(probe.runtimes)) return false;
+  const row = runtimeRow(probe.runtimes);
+  return row?.state === 'installed' && row.package === tmux && row.error === null
+    && [...seededPackages, tmux].every(pkg => payloadAt(probe, pkg, target))
+    && probe.extensions.every(({pkg}) => payloadAt(probe, pkg, target));
+}
+
+export function manualNpmWorkerReconciled({ service, before, ready, blockedCall, previous, target }) {
+  if (!cleanExit(before) || !cleanExit(ready) || !cleanExit(service?.blocked) || !blockedCall) return false;
+  const source = JSON.parse(before.stdout).result, held = JSON.parse(service.blocked.stdout).result;
+  const published = JSON.parse(ready.stdout).result;
+  return payloadAt(service.before, tmux, previous) && service.request?.path === tmux
+    && Date.parse(service.request.at) <= Date.parse(blockedCall.startedAt)
+    && source?.version === previous && held?.state === 'ready' && held.version === previous
+    && held.generation?.installed === target && held.generation.running === previous
+    && published?.state === 'ready' && published.version === target
+    && Number.isSafeInteger(source.pid) && held.pid === source.pid && published.pid === source.pid
+    && typeof source.startedAt === 'string' && held.startedAt === source.startedAt && published.startedAt === source.startedAt
+    && manualNpmCurrentPayloads(service, target);
+}
 
 export function manualNpmOfflineLaunchPassed(offline, previous, target) {
-  if (!cleanExit(offline?.command) || !cleanExit(offline.runtimes, 4)) return false;
+  if (!cleanExit(offline?.command) || !tmuxRefused(offline.runtimes, previous, target)) return false;
   const versionedWarning = `! Could not reconcile ${tmux}@${previous} to ${target} after npm's registry attempts.`;
   const stderr = offline.command.stderr ?? '';
   const warning = stderr.split(/\r?\n/).filter(line => line.includes(versionedWarning));
-  const row = JSON.parse(offline.runtimes.stdout).result?.items?.find(item => item.name === 'tmux');
-  const atVersion = (pkg, version) => [offline.extensions, offline.installedExtensions].every(entries =>
-    Array.isArray(entries) && entries.find(entry => entry.pkg === pkg)?.version === version);
   return warning.length === 1 && /Run `(?:pnpm )?cotal update` when the registry is reachable\./.test(warning[0])
-    && seededPackages.every(pkg => atVersion(pkg, target)) && atVersion(tmux, previous)
-    && row?.state === 'installed' && row.package === tmux && row.reachable === null
-    && row.error === `${tmux} is ${previous} and this cotal is ${target} - run \`cotal update --self\` to reconcile this installation`;
+    && seededPackages.every(pkg => payloadAt(offline, pkg, target)) && payloadAt(offline, tmux, previous);
 }
 
-function manualNpmLaunchCallsBound(calls, offlineLaunch, onlineLaunch) {
+const afterCall = (call, time) => Date.parse(call?.startedAt) >= time && Date.parse(call.finishedAt) >= Date.parse(call.startedAt);
+const statusArgs = ['daemon', 'status', '--json'];
+const runtimeArgs = ['runtimes', '--json'];
+
+function boundManualNpmCall(calls, label, args, receipt, cli, home) {
+  const matches = calls.filter(call => call.label === label);
+  const call = matches[0];
+  if (matches.length !== 1 || call.home !== home || JSON.stringify(call.argv?.slice(-args.length)) !== JSON.stringify(args)) return;
+  if (cli && call.argv.at(-args.length - 1) !== cli && call.file !== cli) return;
+  if (receipt && !['exit', 'signal', 'timeout', 'stdout', 'stderr'].every(key => call[key] === receipt[key])) return;
+  return call;
+}
+
+function manualNpmLaunchCallsBound(calls, isolated, captured, nativeInstall, target) {
+  const {home, daemonBefore, stale, offline, online, daemonAfter} = isolated ?? {};
+  if (!isAbsolute(home ?? '') || home === nativeInstall.home || !daemonBefore || !stale?.version || !stale.runtimes || !offline?.command || !offline.runtimes || !online?.command || !online.version || !online.runtimes || !daemonAfter) return false;
+  const prefix = join(home, 'prefix'), cli = join(prefix, 'lib/node_modules/cotal-ai/dist/cotal.js');
+  const install = boundManualNpmCall(calls, 'isolated manual npm install target', ['install', '-g', '--prefix', prefix, `cotal-ai@${target}`, '--no-audit', '--no-fund'], undefined, undefined, home);
+  if (!cleanExit(install) || sameNpmPrefix(nativeInstall, prefix)) return false;
+  const status = ['daemon', 'status', '--daemon-home', join(home, 'daemon'), '--json'];
   const probes = [
-    ['bare manual npm launch gate when registry unreachable', ['space', 'forget', 'manual-npm-gate-offline'], offlineLaunch?.command],
-    ['bare manual npm runtimes while registry unreachable', ['runtimes', '--json'], offlineLaunch?.runtimes],
-    ['bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online'], onlineLaunch?.command],
+    ['isolated manual npm daemon absent before probes', status, daemonBefore],
+    ['isolated manual npm CLI version', ['--version'], stale.version],
+    ['isolated manual npm stale extension root', ['ext', '--json']],
+    ['isolated manual npm stale runtimes', runtimeArgs, stale.runtimes],
+    ['bare manual npm launch gate when registry unreachable', ['space', 'forget', 'manual-npm-gate-offline'], offline.command],
+    ['bare manual npm runtimes while registry unreachable', runtimeArgs, offline.runtimes],
+    ['offline manual npm extension root', ['ext', '--json']],
+    ['bare manual npm launch gate reconciles official extensions', ['space', 'forget', 'manual-npm-gate-online'], online.command],
+    ['bare manual npm version after launch gate', ['--version'], online.version],
+    ['bare manual npm runtimes after launch gate', runtimeArgs, online.runtimes],
+    ['reconciled manual npm extension root', ['ext', '--json']],
+    ['isolated manual npm daemon absent after probes', status, daemonAfter],
   ].map(([label, args, receipt]) => {
-    const match = calls.filter(call => call.label === label);
-    const call = match[0];
-    if (match.length !== 1 || !receipt || JSON.stringify(call.argv?.slice(-args.length)) !== JSON.stringify(args)) return undefined;
-    return ['exit', 'signal', 'timeout', 'stdout', 'stderr'].every(key => call[key] === receipt[key]) ? call : undefined;
+    const call = boundManualNpmCall(calls, label, args, receipt, cli, home);
+    return receipt || cleanExit(call) ? call : undefined;
   });
-  const [offline, runtimes, online] = probes;
-  if (!offline || !runtimes || !online) return false;
-  const afterOffline = Date.parse(offline.finishedAt), retry = Date.parse(online.startedAt);
-  return afterOffline <= Date.parse(runtimes.startedAt) && Date.parse(runtimes.finishedAt) <= retry
-    && retry - afterOffline < 60_000;
+  const offlineCall = probes.find(call => call?.label === 'bare manual npm launch gate when registry unreachable');
+  const onlineCall = probes.find(call => call?.label === 'bare manual npm launch gate reconciles official extensions');
+  return [install, ...probes, nativeInstall].every((call, i, sequence) => afterCall(call, i ? Date.parse(sequence[i - 1]?.finishedAt) : captured))
+    && Date.parse(onlineCall.startedAt) - Date.parse(offlineCall.finishedAt) < 60_000;
+}
+
+const sameNpmPrefix = (call, prefix) => call.argv?.[call.argv.indexOf('--prefix') + 1] === prefix;
+
+function manualNpmWorkerCallsBound({report, service, npmCall, readyCall, before, ready, previous, target, cli}) {
+  if (!service?.blocked || !service.version || !service.runtimes || JSON.stringify(readyCall.argv?.slice(-3)) !== JSON.stringify(statusArgs)) return false;
+  if (readyCall.argv.at(-4) !== cli && readyCall.file !== cli) return false;
+  const blockedCall = boundManualNpmCall(report.calls, 'native manual npm status during held tmux request', statusArgs, service.blocked, cli);
+  const inventoryBefore = boundManualNpmCall(report.calls, 'native manual npm extension root before install', ['ext', '--json'], undefined, cli);
+  const version = boundManualNpmCall(report.calls, 'native manual npm version at daemon readiness', ['--version'], service.version, cli);
+  const runtimes = boundManualNpmCall(report.calls, 'native manual npm runtimes at daemon readiness', runtimeArgs, service.runtimes, cli);
+  const inventory = boundManualNpmCall(report.calls, 'native manual npm extension root at daemon readiness', ['ext', '--json'], undefined, cli);
+  const firstWrite = report.calls.find(row => row.label === 'reset tmux to B before scheduled reconciliation');
+  return afterCall(blockedCall, Date.parse(npmCall.startedAt)) && afterCall(readyCall, Date.parse(blockedCall.finishedAt))
+    && afterCall(version, Date.parse(readyCall.finishedAt)) && afterCall(runtimes, Date.parse(version.finishedAt))
+    && cleanExit(inventoryBefore) && Date.parse(inventoryBefore.finishedAt) <= Date.parse(npmCall.startedAt)
+    && cleanExit(inventory) && afterCall(inventory, Date.parse(runtimes.finishedAt)) && afterCall(firstWrite, Date.parse(inventory.finishedAt))
+    && report.registryRequests?.some(row => row.path === service.request?.path && row.at === service.request?.at)
+    && Date.parse(service.request?.at) >= Date.parse(npmCall.startedAt)
+    && manualNpmWorkerReconciled({ service, before, ready, blockedCall, previous, target });
 }
 
 /** Bind the installed candidate's actual entry and package bytes before its updater runs. */
@@ -415,7 +497,7 @@ export function verifyCandidateNextEvidence({report, cell, output, sourceManifes
     } else if (followOnAction === 'npm') {
       const npmCalls = report.calls.filter(row => row.label === 'manual npm install follow-on target');
       const bareVersionCalls = report.calls.filter(row => row.label === 'bare manual npm CLI version observation');
-      const bareStatusCalls = report.calls.filter(row => row.label === 'bare manual npm daemon status' || row.label === 'wait for bare manual npm daemon generation');
+      const bareStatusCalls = report.calls.filter(row => ['bare manual npm daemon status', 'wait for bare manual npm daemon generation', 'native manual npm status during held tmux request'].includes(row.label));
       const reconcileCalls = report.calls.filter(row => row.label === 'reconcile manual npm follow-on target');
       assert.equal(npmCalls.length, 1, 'manual npm follow-on install call missing or duplicated');
       assert.equal(bareVersionCalls.length, 1, 'bare manual npm CLI version observation call missing or duplicated');
@@ -459,44 +541,35 @@ export function verifyCandidateNextEvidence({report, cell, output, sourceManifes
         if (entry.version === pair.followOnVersion) return true;
         return entry.version === pair.targetVersion && bareRemedy;
       });
-      const bareRuntimesRow = [0, 4].includes(archivedBare.runtimes?.exit) ? JSON.parse(archivedBare.runtimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-      const bareTmuxRefusedOk = [0, 4].includes(archivedBare.runtimes?.exit) && archivedBare.runtimes?.signal === null && archivedBare.runtimes?.timeout === false
-        && typeof bareRuntimesRow?.error === 'string'
-        && bareRuntimesRow.error.includes(`@cotal-ai/tmux is ${pair.targetVersion} and this cotal is ${pair.followOnVersion} - run \`cotal update --self\` to reconcile this installation`);
-      const offlineLaunchOk = manualNpmOfflineLaunchPassed(archivedBare.launchGateOffline, pair.targetVersion, pair.followOnVersion);
-      const gateReconcile = archivedBare.launchGateReconcile;
-      const gateReconcileHeader = String(gateReconcile?.version?.stdout ?? '').trim().split(/\r?\n/, 1)[0] === `cotal-ai ${pair.followOnVersion}`;
-      const gateTmuxRow = gateReconcile?.runtimes?.exit === 0 ? JSON.parse(gateReconcile.runtimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-      const gateReconcileOk = clean(gateReconcile?.command) && clean(gateReconcile?.version) && gateReconcileHeader
-        && !/Reconciliation pending/.test(String(gateReconcile?.version?.stdout ?? ''))
-        && clean(gateReconcile?.runtimes)
-        && gateTmuxRow?.state === 'installed' && gateTmuxRow?.package === '@cotal-ai/tmux' && gateTmuxRow?.error === null
-        && Array.isArray(gateReconcile?.extensions) && gateReconcile.extensions.length >= 8
-        && gateReconcile.extensions.every(entry => entry.version === pair.followOnVersion && gateReconcile.installedExtensions?.find(row => row.pkg === entry.pkg)?.version === pair.followOnVersion);
-      const scheduled = archivedBare.scheduledReconcile;
-      const scheduledHeader = String(scheduled?.version?.stdout ?? '').trim().split(/\r?\n/, 1)[0] === `cotal-ai ${pair.followOnVersion}`;
-      const scheduledTmuxRow = scheduled?.runtimes?.exit === 0 ? JSON.parse(scheduled.runtimes.stdout).result?.items?.find(row => row.name === 'tmux') : undefined;
-      const scheduledOk = /Reconciliation pending: Run `cotal update` to reconcile this home's extensions\./.test(String(scheduled?.pendingBefore?.stdout ?? ''))
+      const {isolated, service, scheduledReconcile: scheduled} = archivedBare;
+      const bareInventory = boundManualNpmCall(report.calls, 'bare manual npm extension root', ['ext', '--json'], undefined, invocation.argv[0]);
+      const workerOk = cell.platform !== 'linux' || manualNpmWorkerCallsBound({report, service, npmCall, readyCall: bareStatusCall,
+        before: hop.intermediate.status, ready: archivedBare.daemonStatus, previous: pair.targetVersion, target: pair.followOnVersion, cli: invocation.argv[0]});
+      const scheduledOk = atCliVersion(scheduled?.pendingBefore, pair.followOnVersion) && scheduled.pendingBefore.stdout.includes(pendingRemedy)
         && scheduled?.attempt?.version === pair.followOnVersion
         && scheduled?.attempt?.result === `updated to ${pair.followOnVersion}`
-        && clean(scheduled?.version) && scheduledHeader
-        && !/Reconciliation pending/.test(String(scheduled?.version?.stdout ?? ''))
-        && clean(scheduled?.runtimes)
-        && scheduledTmuxRow?.state === 'installed' && scheduledTmuxRow?.package === '@cotal-ai/tmux' && scheduledTmuxRow?.error === null
-        && Array.isArray(scheduled?.extensions) && scheduled.extensions.length >= 8
-        && scheduled.extensions.every(entry => entry.version === pair.followOnVersion && scheduled.installedExtensions?.find(row => row.pkg === entry.pkg)?.version === pair.followOnVersion);
-      bareManualNpm = clean(archivedBare.version) && bareCliHeader
+        && manualNpmCurrentPayloads(scheduled, pair.followOnVersion);
+      const scheduledCommands = [
+        ['manual npm version before scheduled reconciliation', ['--version'], scheduled?.pendingBefore],
+        ['manual npm version after scheduled reconciliation', ['--version'], scheduled?.version],
+        ['manual npm runtimes after scheduled reconciliation', runtimeArgs, scheduled?.runtimes],
+        ['manual npm daemon status after scheduled reconciliation', statusArgs, scheduled?.daemonStatus],
+      ];
+      const scheduledCalls = scheduledCommands.map(([label, args, receipt]) => receipt && boundManualNpmCall(report.calls, label, args, receipt, invocation.argv[0]));
+      const scheduledBound = [...scheduledCalls, reconcileCall].every((call, i, sequence) => afterCall(call, Date.parse(i ? sequence[i - 1]?.finishedAt : bareStatusCall.finishedAt)));
+      bareManualNpm = clean(archivedBare.version) && bareCliHeader && cleanExit(bareInventory)
+        && afterCall(bareInventory, Date.parse(bareVersionCall.finishedAt)) && afterCall(bareStatusCalls[0], Date.parse(bareInventory.finishedAt))
         && archivedBare.route?.updateRoute === 'in-place'
         && archivedBare.route?.selectedCliVersion === pair.followOnVersion
         && archivedBare.route?.packageManagerRecordVersion === pair.followOnVersion
         && clean(archivedBare.daemonStatus) && bareDaemon?.state === 'ready' && bareDaemon?.version === pair.followOnVersion
         && archivedBare.recovery === null
         && bareExtensionsOk
-        && bareTmuxRefusedOk
-        && offlineLaunchOk
-        && gateReconcileOk
-        && manualNpmLaunchCallsBound(report.calls, archivedBare.launchGateOffline, gateReconcile)
-        && scheduledOk;
+        && manualNpmStaleTmuxPassed(isolated, pair.targetVersion, pair.followOnVersion)
+        && manualNpmOfflineLaunchPassed(isolated.offline, pair.targetVersion, pair.followOnVersion)
+        && clean(isolated.online?.command) && manualNpmCurrentPayloads(isolated.online, pair.followOnVersion)
+        && manualNpmLaunchCallsBound(report.calls, isolated, captured, npmCall, pair.followOnVersion)
+        && workerOk && scheduledOk && scheduledBound;
       followOnSuccess = clean(hop.followOn?.npmInstall) && bareManualNpm && clean(hop.followOn?.update);
     } else {
       assert.equal(report.layout, 'installer');

@@ -1,5 +1,40 @@
 # @cotal-ai/connector-opencode
 
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+### Minor Changes
+
+- 1b4c40a: OpenCode saved sessions. On Linux, the saved-session launch picker lists up to 16 of the operator's OpenCode 2.4.3 sessions recorded for the exact launch directory, read through their running OpenCode background service. The connector never opens the store itself and starts no service; with none running it lists nothing. Each row is titled "OpenCode session" with its date. A selection is exported again, refused if it changed since it was listed, and forked into the new agent's own store through the same approved path as a live fork. A raw session id is still refused.
+  
+  Connectors gain an optional `sessions.capture`. A Manager calls it when it redeems a saved-session handle and passes the bytes to the launch as `resumeSource.snapshot`. Codex now uses it too, so a saved Codex fork follows the live-fork path and the new seat's record no longer keeps the source thread id.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Minor Changes
+
+- 75b1b54: Managed OpenCode 2 seats stay reachable on the mesh while idle. They require OpenCode 2.1.2 or later in the 2.x line and exit if OpenCode unloads the Cotal plugin without reloading it.
+
+### Patch Changes
+
+- 9942d78: OpenCode 2.4.3 is the qualified build for managed native controls, Compact, model choices, and saved-session forks. The connector no longer lists OpenCode 2.0.20 for these features because managed seats already refuse that build.
+- d10dc26: Managed OpenCode 2.4.3 seats load an edited Cotal plugin and return to their original session. The replacement reuses the seat's launch settings without restoring its launch file.
+
 ## 0.193.1
 
 No changes in this release.

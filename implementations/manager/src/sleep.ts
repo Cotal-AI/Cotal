@@ -1,6 +1,7 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { DEV_OWNER, parsePrincipalKey, rejectionText, type Connector, type ControlReply, type EpCaller } from "@cotal-ai/core";
+import { DEV_OWNER, parsePrincipalKey, rejectionText, type ControlReply, type EpCaller } from "@cotal-ai/core";
 import { bootToken, processStatFields } from "@cotal-ai/seat";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -16,7 +17,7 @@ import {
   reportHeldSeatRecord, writeAsleepSeatRecord, type AsleepSeatRecord,
 } from "./resume.js";
 import {
-  authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat,
+  authorizeSleepTarget, buildAsleepPsRow, preValidateWakeAuthority, relaunchSleepingSeat, wakeDidNotStart,
   retireFencedSleepingSeat, seatActorOf, seatIdOf, seatOwnerOf, sha256File, type AsleepPsRow,
   renewSleepingStaticCredIfNeeded,
 } from "./sleep-relaunch.js";
@@ -326,7 +327,7 @@ export class ManagerSleep {
     if (a.handedOff || a.delegated) {
       return { ok: false, code: "UNSUPPORTED", error: `${name} runs under delegated execution and cannot sleep`, outcome: "not-executed" };
     }
-    let connector: Connector;
+    let connector: ExecutionConnector;
     try {
       connector = await this.m["resolveConnector"](a.agent);
     } catch (error) {
@@ -554,9 +555,13 @@ export class ManagerSleep {
     if (!preAuth.ok) return preAuth.reply;
     entry.record = preAuth.record;
 
-    const fenced = await this.fenceEntryKeepers(entry, false);
+    const fenced = await this.fenceEntryKeepers(entry, false)
+      .catch((error: unknown) => {
+        entry.keeper = undefined;
+        return { ok: false as const, cause: rejectionText(error) };
+      });
     if (!fenced.ok) {
-      return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not fence presence-keeper for ${name} before wake (${fenced.error}); ${name} stays asleep` };
+      return wakeDidNotStart(name, "cause" in fenced ? fenced.cause : `could not fence the presence keeper (${fenced.error})`);
     }
 
     const relaunched = await relaunchSleepingSeat(
@@ -570,8 +575,13 @@ export class ManagerSleep {
       now,
     );
     if (!relaunched.ok) {
-      if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") await this.restartKeeperAfterFailedWake(entry);
-      return { ok: false, code: relaunched.code ?? "DEPENDENCY_UNAVAILABLE", error: relaunched.error };
+      if (!this.m["agents"].has(name) && relaunched.code !== "OPERATION_UNKNOWN") {
+        await this.restartKeeperAfterFailedWake(entry);
+        if (entry.record.state !== "asleep") {
+          return { ok: false, code: "OPERATION_UNKNOWN", error: `could not record ${name} as asleep after its failed wake; custody was kept` };
+        }
+      }
+      return relaunched;
     }
     const managed = this.m["agents"].get(name)!;
     try {
@@ -605,26 +615,20 @@ export class ManagerSleep {
   }
 
   private async fenceEntryKeepers(entry: AsleepSeatEntry, deleteKey: boolean): Promise<{ ok: true } | { ok: false; error: string }> {
-    const deps = this.keeperDeps(entry);
-    if (entry.keeper) {
-      const res = await entry.keeper.closeAndFence({ deleteKey });
-      entry.keeper = undefined;
-      if (!res.ok) {
-        entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: res.remaining } };
-        writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-        return { ok: false, error: res.error };
-      }
-    } else if (entry.record.sleep.keepers?.length) {
-      const res = await fencePresenceKeepers(deps, entry.record.sleep.keepers);
-      if (!res.ok) {
-        entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: res.remaining } };
-        writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-        return { ok: false, error: res.error };
-      }
+    const fenced = entry.keeper
+      ? await entry.keeper.closeAndFence({ deleteKey })
+      : await fencePresenceKeepers(this.keeperDeps(entry), entry.record.sleep.keepers ?? []);
+    entry.keeper = undefined;
+    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: fenced.ok ? [] : fenced.remaining } };
+    try {
+      writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
+    } catch (error) {
+      const cause = rejectionText(error);
+      throw new Error(fenced.ok
+        ? `the presence-keeper fence completed but the seat record could not be updated (${cause})`
+        : `could not fence the presence keeper and could not update the seat record (fence: ${fenced.error}; record: ${cause})`, { cause: error });
     }
-    entry.record = { ...entry.record, sleep: { ...entry.record.sleep, keepers: [] } };
-    writeAsleepSeatRecord(this.config.workspaceRoot, entry.record);
-    return { ok: true };
+    return fenced;
   }
 
   private async restartKeeperAfterFailedWake(entry: AsleepSeatEntry): Promise<void> {

@@ -43,7 +43,12 @@ env:
   DO_NOT_TRACK: 1
 
 jobs:
+  workspace-native:
+    uses: ./.github/workflows/workspace-native.yml
+    with:
+      architectures: '["x64"]'
   standin:
+    needs: workspace-native
     name: Control exchange / Windows stand-ins
     runs-on: windows-latest
     timeout-minutes: 20
@@ -56,7 +61,10 @@ jobs:
           cache: pnpm
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      # Only what the exchange, the hook bundle and the victim server need; none of it is native.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: workspace-native-x64
+          path: packages/workspace/build/Release/win32-x64
       - name: Build
         run: pnpm --filter @cotal-ai/core --filter @cotal-ai/connector-core --filter @cotal-ai/connector-claude-code build
       - name: Control exchange smoke

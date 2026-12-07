@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRequire } from "node:module";
 import { forTerminal } from "../src/model";
-import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
+import { appUpdateNotice, renderAppUpdate, appliedUpdateSummary, connectorRepairProgress, updateStillClosing, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt } from "../src/app-update";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
 for (const [state, automatic, expected] of [
@@ -10,7 +10,7 @@ for (const [state, automatic, expected] of [
   [{ phase: "idle" }, true, "Updates have not been checked yet."],
   [{ phase: "checking" }, true, "Checking for desktop updates…"],
   [{ phase: "current" }, true, "You are up to date."],
-  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Restart to update."],
+  [{ phase: "available", version: "0.165.0" }, false, "Version 0.165.0 is available. Automatic updates are off. Choose Download update."],
   [{ phase: "downloading", version: "0.165.0", downloaded: 25, total: 100 }, true, "Downloading Cotal 0.165.0 (25%)…"],
   [{ phase: "ready", version: "0.165.0" }, true, "Cotal 0.165.0 is downloaded and verified. Restart to update, or close the window to update automatically."],
   [{ phase: "available", version: "0.165.0", reason: "An app operation is still running. The update will wait." }, true, "Version 0.165.0 is available. An app operation is still running. The update will wait."],
@@ -42,14 +42,45 @@ test("Updated requires target service, readable agents and ready Manager invento
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true };
   const ready = { state: "ready", version: "0.164.9", agents: [], managers: [{ state: "answering", instanceId: "fixture", connectors: [{ state: "available" }] }] };
   assert.equal(appliedUpdateSummary(receipt, "0.164.9", ready), "Updated to Cotal 0.164.9.");
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", undefined)!, /Waiting for the background service/);
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", undefined), "Restarting the background service…");
   assert.match(appliedUpdateSummary(receipt, "0.164.8", ready)!, /has not been confirmed/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /activation: 1 seat\(s\) in team/);
+  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: "1 seat(s) in team" } })!, /Waiting for running agents/);
   const workflow = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space team to finish, which can take days if the run is paused.";
-  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } }), workflow);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] })!, /readable agent inventory/);
-  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] })!, /agent applications to be ready/);
-  assert.match(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready)!, /Permission denied/);
+  assert.match(appliedUpdateSummary(receipt, "0.164.9", { ...ready, version: "0.164.8", generation: { waiting: workflow } })!, /Waiting for a workflow/);
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, agents: [{ state: "unreadable", space: "team" }] }), "Checking agent apps…");
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", { ...ready, managers: [{ state: "starting" }] }), "Checking agent apps…");
+  assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
+});
+
+test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: true, reason: "Setup code 20: 1 agent(s) are running. Stop them and choose Retry." };
+  assert.equal(appliedUpdateSummary(receipt, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because an agent was using files it replaces. Nothing changed. Try again once no agent is running.");
+});
+
+test("a pending retained handover names continuity while the target service is away", () => {
+  const receipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, continuity: { state: "pending", before: {} } } as unknown as AppUpdateReceipt;
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", undefined), "Restarting the background service… Your agents keep running.");
+});
+
+test("code 23 readiness and continuity loss are distinct outcomes", () => {
+  const base = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, code: 23 } as const;
+  const receipt = (outcome: string, state: string, lost: unknown[] = []) => ({ ...base, outcome, continuity: { state, lost } }) as unknown as AppUpdateReceipt;
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Cotal 0.164.9 is installed, but its background service has not answered. Repair starts it.");
+  for (const [lost, expected] of [
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but writer stopped while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but writer was restarted while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) were restarted while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped or were restarted while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing, and writer stopped with it."],
+    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the agent host for team, writer, reviewer."],
+    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the agent host for team."],
+  ] as const) {
+    assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
+  }
+  const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
 });
 
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
@@ -101,4 +132,32 @@ test("a program still running from the installation is named as the thing to clo
   assert.match(stoppedPartwayRecovery(stopped, { phase: "downloading", version: "0.164.9", downloaded: 1, total: 4 })!.description, /Downloading Cotal 0\.164\.9 \(25%\)/);
   assert.equal(stoppedPartwayRecovery(stopped, { phase: "available", version: "0.164.9" }, true)?.busy, true);
   assert.equal(stoppedPartwayRecovery(receipt, { phase: "available", version: "0.164.9" }), undefined);
+});
+
+test("connector repair progress follows the Manager's startup phase and nothing else", () => {
+  const startedAt = "2026-12-05T07:00:00.000Z";
+  const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } };
+  assert.deepEqual(connectorRepairProgress({ managers: [repairing] }), { text: "Updating agent app connectors for acme-team", startedAt: Date.parse(startedAt) });
+  assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, reason: "Updating agent app connectors" }] }), undefined);
+  assert.equal(connectorRepairProgress(undefined), undefined);
+});
+
+test("a refused hosted Manager ends connector repair progress", () => {
+  const repairing = { space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
+  const refused = { space: "research", state: "refused", hostingIntent: true, startupFailure: "connector-generation-mismatch" };
+  assert.equal(connectorRepairProgress({ managers: [repairing, refused] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, state: "refused" }] }), undefined);
+});
+
+test("connector repair progress ignores Managers the account does not host", () => {
+  const repairing = { space: "acme-team", state: "starting", startupPhase: { kind: "connector-repair", startedAt: "2026-12-05T07:00:00.000Z" } };
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ ...repairing, hostingIntent: false }, { space: "other", state: "refused", hostingIntent: false }] }), undefined);
+  assert.equal(connectorRepairProgress({ managers: [{ space: "other", state: "refused", hostingIntent: false }, { ...repairing, hostingIntent: true }] })?.text, "Updating agent app connectors for acme-team");
+});
+
+test("connector repair progress ignores a phase without a readable start", () => {
+  const phase = (startedAt: unknown) => ({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "connector-repair", startedAt } }] });
+  for (const startedAt of [undefined, "", "yesterday", 1733382000000, null]) assert.equal(connectorRepairProgress(phase(startedAt)), undefined, String(startedAt));
+  assert.equal(connectorRepairProgress({ managers: [{ space: "acme-team", state: "starting", hostingIntent: true, startupPhase: { kind: "other", startedAt: "2026-12-05T07:00:00.000Z" } }] }), undefined);
 });

@@ -152,6 +152,12 @@ export async function importExtensionEntry(pkg: string, version: string, remedy:
 /** Process-wide single-flight serializer: two `import()`s must not share a staging/validation window,
  *  so their advertised-key checks can't interleave. */
 let loadChain: Promise<void> = Promise.resolve();
+const installedProviders = new WeakMap<Extension, string>();
+
+/** Identify a live provider registered by materializing an installed package. */
+export function installedProviderPackage(provider: Extension): string | undefined {
+  return installedProviders.get(provider);
+}
 
 function enqueueLoad(load: () => Promise<void>): Promise<void> {
   const run = loadChain.then(load);
@@ -234,6 +240,7 @@ async function loadOne(ext: InstalledExtension, advertised: ExtensionRef): Promi
     );
   }
   registry.commitStaged(staged);
+  for (const provider of staged) installedProviders.set(provider, pkg);
 }
 
 /**

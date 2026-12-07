@@ -114,7 +114,7 @@ export function startTuiControl(host: TuiControlHost): { server: Server; attach(
     if (host.stopping() || child) return;
     session = next;
     const [command, ...args] = host.argv(next);
-    const tui = spawn(command, args, { env: host.env, stdio: "inherit" });
+    const tui = spawn(command, args, { env: host.env, stdio: "inherit", windowsHide: true });
     child = tui;
     tui.on("exit", (code, signal) => {
       if (child !== tui) return;

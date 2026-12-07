@@ -223,7 +223,7 @@ Each row names a thing, every place that must stay in sync on it, and why.
 | Thing | Must stay in sync across | Why |
 |---|---|---|
 | Marketplace name `cotal-mesh` | `MARKETPLACE` in the claude connector's [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts) (the materialized `marketplace.json`), and the repo's [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) | Setup installs and verifies the plugin as `cotal@cotal-mesh`. The wake channel does not use this name. Its `CHANNEL_REF` in [`extension.ts`](../extensions/connector-claude-code/src/extension.ts) is `server:cotal`. |
-| Plugin assets | The copy list `COTAL_ASSETS` in the claude connector's own [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts) (`dist/seat.cjs`, `dist/mcp.cjs`, `dist/hook.cjs`, `dist/monitor.cjs`, `dist/command-reader.cjs`, `.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`, `hooks/index.js`, `hooks/native-wake.js`, `hooks/commands.js`, `hooks/stream.js`, `monitors/monitors.json`, plus the `dist/cli.json` that setup writes beside them), its `package.json` `files` field, and the release tree's list in [`scripts/materialize-claude-plugin.mjs`](../scripts/materialize-claude-plugin.mjs) | The connector materializes its own plugin, and the base CLI has no copy of the list. A missing or renamed asset breaks the install. The release script refuses a plugin whose `.mcp.json` or hooks reference a file it did not copy, or whose hooks modules import one. |
+| Plugin assets | The copy list `COTAL_ASSETS` in the claude connector's own [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts), its `package.json` `files` field, and the release tree's list in [`scripts/materialize-claude-plugin.mjs`](../scripts/materialize-claude-plugin.mjs) | The connector materializes its own plugin and writes `dist/cli.json`. On Windows it copies the process identity binding for the running Node architecture. The Git marketplace includes both Windows bindings and refuses assembly if either is missing or fails verification. The release script also checks files referenced by `.mcp.json` and the hooks. |
 | `cotal` plugin copy | `materializeCotal` and `refresh` in the claude connector's `src/setup.ts`. `pluginVersion` stamps the release, then `+`, then a digest of every file setup copies, `cli.json` included. | A repeat `cotal setup` and `cotal update` replace the materialized payload. They update existing registrations with Claude's own plugin command. Refresh keeps disabled settings and verifies the recorded version and the resolved files. Status checks the same payload rather than trusting the marketplace alone. Running sessions need a plugin reload or a restart. |
 | Claude Desktop entry | `desktopConfigPath`, `desktopRunning`, and the `cotal` server name in the claude connector's `src/desktop-config.ts`, and `desktopEntry` in its `src/setup.ts` | Desktop reads its config only when it starts, and writes that copy back during ordinary use. So on macOS, `writeDesktopEntry` writes nothing while a process runs whose `ps -A -o comm=` path ends in `/Claude.app/Contents/MacOS/Claude`. On Windows, setup writes the entry even while Desktop runs. The entry runs the materialized `dist/seat.cjs` with `--desktop`, so the materialize path and the entry must agree. |
 | `Connector.pluginRoot` | The contract in [`packages/core/src/connector.ts`](../packages/core/src/connector.ts), and the value the claude connector's `extension.ts` sets | It declares that a connector ships installable plugin assets. The application picker phrases its hint from it. |
@@ -292,7 +292,7 @@ daemon, the durable backstop, in auth mode only. Open mode has none. They re-exe
 detached with a pre-minted scoped `delivery.creds`.
 
 The starter writes `.cotal/delivery.<key>.pid` and `.cotal/delivery.<key>.log`, where `<key>` is
-the space key ([Config](config.mdx#project-files)). Because the names carry the key, one root can run
+the space key ([Config](config-reference.mdx#project-files)). Because the names carry the key, one root can run
 one daemon per space.
 
 ### The manager writes its own pidfile
@@ -306,7 +306,7 @@ The starter writes `.cotal/manager.<key>.log`, and `managerUp(space)` checks tha
 record. The manager itself writes `.cotal/manager.<key>.pid`. That way, a supervisor started by a
 container entrypoint, by cron, or by hand is recorded the same way as a detached `cotal up`. Readers
 verify that the recorded pid is alive and is a supervisor before they trust it
-([Config](config.mdx#project-files)).
+([Config](config-reference.mdx#project-files)).
 
 ### The web dashboard is not started by `cotal up`
 

@@ -10,29 +10,6 @@ import { managerCleanupFile } from "./manager-cleanup.js";
 import type { Live, ProbeSession } from "./manager.js";
 import { ManagerUnit, type ManagerChild } from "./manager-unit.js";
 
-export const safeDiagnostic = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, "").replace(/eyJ[A-Za-z0-9_.-]*/g, "<redacted>");
-
-// Each pipe has its own line boundary. Discard oversized lines in full so a split credential cannot be reconstructed.
-export function managerLogLines(accept: (line: string) => void) {
-  let pending = "", dropping = false;
-  return (text: string, end = false) => {
-    for (const part of text.split(/(?<=\n)/)) {
-      if (!dropping) {
-        if (pending.length + part.length > 16_384) { pending = ""; dropping = true; }
-        else pending += part;
-      }
-      if (part.endsWith("\n")) {
-        accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
-        pending = ""; dropping = false;
-      }
-    }
-    if (end && (pending || dropping)) {
-      accept(dropping ? "<oversized Manager log line omitted>\n" : safeDiagnostic(pending));
-      pending = ""; dropping = false;
-    }
-  };
-}
-
 /** What the child-control helpers read from createHostedManagers. Both are bound once before the
  *  helpers are built and never reassigned. */
 export interface HostedManagerChildrenDeps {
@@ -45,11 +22,12 @@ export class HostedWorkflowsActive extends Error {
 }
 
 export type HostedGenerationWork = { seats: number; workflowsActive: boolean; runId?: string };
+type StartupDeadline = { reason: string; lastLine?: string; log: (reason: string) => void };
 export interface HostedManagerChildren {
   generationCall: (child: ManagerChild, attemptId: string, op: "inspect" | "hold-workflows" | "hold-service" | "prepare" | "abort") => Promise<HostedGenerationWork | undefined>;
   isRateLimited: (error: unknown) => boolean;
   closeProbeSession: (l: Live, expected?: ProbeSession) => void;
-  stopChild: (l: Live) => Promise<void>;
+  stopChild: (l: Live, deadline?: StartupDeadline) => Promise<string | undefined>;
   spaces: (refusals?: boolean) => string[];
 }
 
@@ -57,7 +35,7 @@ export interface HostedManagerChildren {
 export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedManagerChildren {
   const { home, notify } = deps;
   const generationCall: HostedManagerChildren["generationCall"] = (child, attemptId, op) => new Promise((resolve, reject) => {
-    if (child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
+    if (child instanceof ManagerUnit ? !child.connected : child.exitCode !== null || child.signalCode !== null) { resolve(undefined); return; }
     const finish = (error?: Error) => {
       clearTimeout(timer);
       child.off("message", receive);
@@ -93,10 +71,10 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     l.probeSession = undefined;
     void drainAndClose(current.nc, 2000).catch(() => {});
   };
-  function stopChild(l: Live): Promise<void> {
-    return l.stopTask ??= stopChildOnce(l).finally(() => { l.stopTask = undefined; });
+  function stopChild(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
+    return l.stopTask ??= stopChildOnce(l, deadline).finally(() => { l.stopTask = undefined; });
   }
-  async function stopChildOnce(l: Live): Promise<void> {
+  async function stopChildOnce(l: Live, deadline?: StartupDeadline): Promise<string | undefined> {
     closeProbeSession(l);
     const child = l.child;
     if (!child) return;
@@ -110,10 +88,12 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
       catch { /* Unknown inventory receives the ceiling, never an assumed empty inventory. */ }
     }
     const graceMs = seats === undefined ? 60_000 : Math.min(60_000, 15_000 + seats * 5000);
+    let requested = false;
     if (child instanceof ManagerUnit) {
-      try { await child.stop(); } catch { await child.signal("SIGTERM"); }
+      try { requested = await child.stop(); }
+      catch { requested = await child.signal("SIGTERM"); }
     }
-    else if (child.connected) child.disconnect();
+    else if (child.connected) { child.disconnect(); requested = true; }
     // Signal only this retained ChildProcess. Never rediscover a child from a recorded pid.
     const ended = async (ms: number) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -122,19 +102,24 @@ export function hostedManagerChildren(deps: HostedManagerChildrenDeps): HostedMa
     };
     if (await ended(graceMs)) l.view = { ...l.view, lastStop: "graceful" };
     else {
-      if (child instanceof ManagerUnit) await child.signal("SIGTERM");
-      else if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+      if (child instanceof ManagerUnit ? await child.signal("SIGTERM") : child.exitCode === null && child.signalCode === null && child.kill("SIGTERM")) requested = true;
       if (await ended(2000)) l.view = { ...l.view, lastStop: "terminated" };
       else {
-        if (child instanceof ManagerUnit) await child.signal("SIGKILL");
-        else if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+        if (child instanceof ManagerUnit ? await child.signal("SIGKILL") : child.exitCode === null && child.signalCode === null && child.kill("SIGKILL")) requested = true;
         if (!(await ended(2000))) throw new Error("the daemon's owned Manager child did not confirm exit after SIGKILL");
         l.view = { ...l.view, lastStop: "killed" };
       }
     }
     l.child = undefined;
     l.agents = undefined;
+    const deadlineReason = requested ? deadline?.reason : undefined;
+    if (deadline && deadlineReason) {
+      const detail = deadline.lastLine ? `${deadlineReason}. Last startup line: ${deadline.lastLine}` : deadlineReason;
+      l.view = { ...l.view, lastExit: detail };
+      deadline.log(`${detail}\n`);
+    }
     notify();
+    return deadlineReason;
   }
   const spaces = (refusals = false): string[] => {
     let entries: string[];

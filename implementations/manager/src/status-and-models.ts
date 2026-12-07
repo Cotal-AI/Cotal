@@ -1,11 +1,12 @@
 import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
-import type { Connector, ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
+import type { ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
 import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
-import { ConnectorNotInstalled } from "./harness-resolution.js";
+import { ConnectorNotInstalled, type ExecutionConnector } from "./execution-connector.js";
+import { observeSeat } from "./runtime/seat-observation.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -128,7 +129,7 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    const one = async (connector: Connector): Promise<ConnectorModelCatalog | { readError: string }> => {
+    const one = async (connector: ExecutionConnector): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
@@ -142,7 +143,7 @@ export class StatusAndModels {
     };
 
     if (requested) {
-      let connector: Connector;
+      let connector: ExecutionConnector;
       try {
         connector = await this.resolveConnector(requested);
       } catch (e) {
@@ -161,7 +162,7 @@ export class StatusAndModels {
     // failure becomes an `error:` catalog row and never blocks the healthy ones.
     const catalogs = await Promise.all(
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
-        let connector: Connector;
+        let connector: ExecutionConnector;
         try {
           connector = await this.resolveConnector(name);
         } catch (e) {
@@ -331,6 +332,7 @@ export class StatusAndModels {
       const offlineSince = view.state === "current" && this.parts.seatStop.isOwnPresence(a, seen) && seen.status === "offline" && Number.isSafeInteger(seen.ts) && seen.ts >= 0
         ? seen.ts
         : undefined;
+      const { pid, status } = observeSeat(a.handle);
       return {
         name: a.name,
         // The spawned agent's id (nkey, or the user-mode principal) — lets an operator tool (e.g.
@@ -341,7 +343,7 @@ export class StatusAndModels {
         agent: a.agent,
         space: this.config.space,
         mode: a.handle.kind,
-        status: a.handle.status(),
+        status,
         uptimeMs: Date.now() - a.startedAt,
         mesh: seen?.status ?? "absent",
         ...(a.joinIssue ? { joinHealth: { state: "degraded" as const, reason: a.joinIssue } } : {}),
@@ -365,7 +367,7 @@ export class StatusAndModels {
         variant: a.launch.variant,
         ...(provider ? { provider } : {}),
         cwd: a.launch.cwd,
-        pid: a.handle.pid,
+        pid,
         spawner: a.spawner,
         instanceId: this.managerInstanceId,
         host: hostname(),

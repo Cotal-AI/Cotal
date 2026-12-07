@@ -21,7 +21,7 @@ interface Deps {
   running(): boolean;
 }
 
-/** These read routes were measured on OpenCode 2.0.20 and 2.4.3. Other builds must be qualified separately. */
+/** These read routes are qualified for managed seats on OpenCode 2.4.3. */
 const ROUTES = {
   mcp: ["/api/mcp"],
   extensions: ["/api/plugin", "/api/skill"],
@@ -53,7 +53,7 @@ function taskJobPath(sessionID: string, kind: TaskJobKind): string {
 export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; event(ev: OpenCode2Event): void } {
   const version = qualifiedOpenCode2Version(deps.version);
   const header = deps.header ?? nativeHeaders();
-  const readers = nativeReaders(deps, header, version === "2.4.3");
+  const readers = nativeReaders(deps, header);
   const kinds = new Set<NativeKind>(version ? (Object.keys(ROUTES) as Kind[]).filter((kind) => kind !== "accounts" || deps.profileOwned) : []);
   if (version) {
     kinds.add("history");
@@ -124,12 +124,12 @@ export function opencodeNative2(deps: Deps): { dispatcher: NativeDispatcher; eve
 
 type Get = (path: string) => Promise<unknown>;
 
-function nativeReaders(deps: Deps, header: Header, v243: boolean): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
+function nativeReaders(deps: Deps, header: Header): Record<Kind, (get: Get) => Promise<NativeRow[]>> {
   return {
-    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0]), v243),
+    mcp: async (get) => mcpRows(header, await get(ROUTES.mcp[0])),
     extensions: async (get) => {
       const [plugins, skills] = await Promise.all(ROUTES.extensions.map(get));
-      return extensions(header, plugins, skills, v243);
+      return extensions(header, plugins, skills);
     },
     sessions: async (get) => sessionRows(header, deps, get),
     rules: async (get) => rules(header, await ownedSession(deps, get, ROUTES.rules[0])),
@@ -174,14 +174,14 @@ function jobRecords(header: Header, sessionID: string, kind: TaskJobKind, value:
 
 const PLAIN_LABEL = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._-]{0,119}$/u;
 
-function mcpRows(header: Header, value: unknown, v243: boolean): NativeRows["mcp"][] {
+function mcpRows(header: Header, value: unknown): NativeRows["mcp"][] {
   return array(object(value).data).map((value): NativeRows["mcp"] => {
     const entry = object(value);
     const name = identity(entry.name);
     const row = header("mcp", name, safeName(name) ?? "MCP server", "profile");
     const connection = mcpState(object(entry.status).status);
     const title = entry.title;
-    const description = v243 && connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
+    const description = connection === "connected" && typeof title === "string" && title !== row.title && PLAIN_LABEL.test(title) ? title : undefined;
     return { ...row, origin: "configured", transport: "other", connection, ...(description && { description }) };
   }).sort(byTitle);
 }
@@ -197,16 +197,15 @@ function mcpState(value: unknown): NativeRows["mcp"]["connection"] {
 
 const SKILL_ADDRESS_SYNTAX = /[/\\@]|\b[A-Za-z][A-Za-z0-9+.-]*:\S/u;
 
-function extensions(header: Header, plugins: unknown, skills: unknown, v243: boolean): NativeRows["extensions"][] {
+function extensions(header: Header, plugins: unknown, skills: unknown): NativeRows["extensions"][] {
   const skillRows = array(object(skills).data).map((value): NativeRows["extensions"] => {
     const { id, name, path, description } = object(value);
     const key = identity(id);
     const title = typeof name === "string" && PLAIN_LABEL.test(name) ? name : safeName(key) ?? "Skill";
     const summary = typeof description === "string" && !SKILL_ADDRESS_SYNTAX.test(description)
       ? oneLine(description.replace(/\p{C}+/gu, " "), 240) : "";
-    // These are the bundled registrations of the two qualified builds, not a guess from the display name.
-    const builtin = (key === "opencode" || key === "report" || (v243 && key === "browser")) &&
-      path === (v243 ? `skill://${key}/SKILL.md` : `/builtin/${key}.md`);
+    // Identify bundled skills by their native registration coordinates.
+    const builtin = (key === "opencode" || key === "report" || key === "browser") && path === `skill://${key}/SKILL.md`;
     return { ...header("extensions", `skill:${key}`, title, builtin ? "managed" : "project"), category: "skill",
       ...(builtin && { origin: "builtin" }), ...(summary && { description: summary }) };
   });

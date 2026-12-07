@@ -18,7 +18,7 @@
  * connector's own launch config injects, as 2.2.5 does, and the reply leaves them out; one sent
  * anyway ends `refused` with `failed-precondition` and never reaches OpenCode. `command` answers an id at once, and
  * `command-state` reads how far each command got. A listed command and a listed skill each run under
- * that name as an idle turn of their own; the first turn carries the persona's `system` field when
+ * that name as an idle turn of their own; the persona is verified on the session before a turn when
  * that turn is a command; a command sent while a turn runs is queued and can be cancelled, and after
  * that turn a waiting message goes before the next queued command, which then runs; an unknown name
  * ends `refused` with `not-found`, another 4xx `refused` with `failed-precondition` and a 5xx `unknown`
@@ -119,7 +119,7 @@ async function checkReloadCustody(): Promise<void> {
 }
 await checkReloadCustody();
 
-for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
+for (const [version, qualified] of [["opencode v2.0.20", false], ["opencode v2.4.3", true], ["opencode v2.4.2", false], ["opencode v2.4.3-rc.1", false]] as const) {
   let title: string | undefined = "Owner\n\u001b" + "🧭".repeat(123);
   let directory: string | undefined = "/work/fixture";
   const { dispatcher, event } = opencodeNative2({
@@ -132,7 +132,7 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   });
   const current = version === "opencode v2.4.3";
   check(`${version}: Checkpoints requires a qualified build and task Stop still requires 2.4.3`,
-    dispatcher.kinds.size === (qualified ? (current ? 8 : 7) : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === qualified &&
+    dispatcher.kinds.size === (qualified ? 8 : 0) && dispatcher.kinds.has("tasks") === current && dispatcher.kinds.has("checkpoints") === qualified &&
     !dispatcher.kinds.has("accounts") && (dispatcher.actions?.size ?? 0) === Number(current) &&
     Boolean(dispatcher.actions?.has("task-stop")) === current && (dispatcher.unsupported?.() === undefined) === qualified);
   let hints = 0;
@@ -161,7 +161,7 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
     event({ type, data, location: { directory: "/work/fixture", workspaceID: "other-workspace" } });
     check(`${version}: ${type} needs the launch directory without a workspace ID`, hints === before);
     event({ type, data, location: { directory: "/work/fixture" } });
-    check(`${version}: both qualified builds forward launch-directory ${type}`, hints - before === Number(qualified));
+    check(`${version}: only the qualified build forwards launch-directory ${type}`, hints - before === Number(qualified));
   }
   const beforeConfig = hints;
   event({ type: "config.updated", location: { directory: "/work/fixture" } });
@@ -190,8 +190,8 @@ for (const [version, qualified] of [["opencode v2.0.20", true], ["opencode v2.4.
   check(`${version}: restoring the launch location restores the opaque row`, (await dispatcher.read(query)).items[0]?.id === view.items[0]?.id);
 }
 
-for (const version of ["2.0.20", "2.4.3"]) {
-  const modern = version === "2.4.3";
+{
+  const version = "2.4.3";
   let title = "Résumé Helper";
   const { dispatcher } = opencodeNative2({
     api: async <T>(path: string): Promise<T> => {
@@ -207,123 +207,119 @@ for (const version of ["2.0.20", "2.4.3"]) {
   const query = { kind: "mcp", limit: 2 } as const;
   const view = await dispatcher.read(query);
   check(`${version}: only a connected 2.4.3 server shows its plain display title separately`,
-    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === (modern ? title : undefined) &&
+    view.items[0]?.title === "fixture-mcp" && view.items[0]?.description === title &&
     view.items[1]?.description === undefined && !JSON.stringify(view.items).includes("private error") &&
     AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "mcp", revision: "test-revision-1234", items: view.items }));
   title = "https://private.fixture.invalid/raw";
   const changed = await dispatcher.read(query);
   check(`${version}: omitting an unsafe title keeps the registration and ID`, changed.items[0]?.description === undefined &&
-    changed.items[0]?.id === view.items[0]?.id && (changed.snapshot !== view.snapshot) === modern);
+    changed.items[0]?.id === view.items[0]?.id && changed.snapshot !== view.snapshot);
 }
 
 async function checkNativePluginStatus(): Promise<void> {
-  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
-    let state: { status: "active" | "failed"; error?: string } = { status: "active" };
-    const { dispatcher } = opencodeNative2({
-      api: async <T>(path: string): Promise<T> => {
-        if (path === "/api/skill") return { data: [] } as T;
-        if (path !== "/api/plugin") throw new Error("unexpected native read");
-        return { data: [{ id: "fixture-plugin", state, source: { type: "local", path: "/private/plugin.ts" } }] } as T;
-      },
-      version, signal: new AbortController().signal, profileOwned: false,
-      session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
-    });
-    const query = { kind: "extensions", limit: 1 } as const;
-    const active = await dispatcher.read(query);
-    state = { status: "failed", error: "private error one" };
-    const failed = await dispatcher.read(query);
-    state = { status: "failed", error: "private error two" };
-    const repeated = await dispatcher.read(query);
-    const before = active.items[0], row = failed.items[0];
-    check(`${version}: a failed plugin is labelled without leaking its source or claiming it is off`,
-      before !== undefined && "category" in before && before.enabled === true && !before.description &&
-      row !== undefined && "category" in row && row.enabled === undefined && row.description === "Failed to load" && !row.actions.length &&
-      row.id === before.id && !JSON.stringify(row).includes("private") &&
-      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: failed.items }));
-    check(`${version}: only a projected plugin status change alters the inventory snapshot`,
-      active.snapshot !== failed.snapshot && failed.snapshot === repeated.snapshot);
-  }
+  const version = "opencode v2.4.3";
+  let state: { status: "active" | "failed"; error?: string } = { status: "active" };
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string): Promise<T> => {
+      if (path === "/api/skill") return { data: [] } as T;
+      if (path !== "/api/plugin") throw new Error("unexpected native read");
+      return { data: [{ id: "fixture-plugin", state, source: { type: "local", path: "/private/plugin.ts" } }] } as T;
+    },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => "ses_fixture", sessionReady: async () => "ses_fixture", running: () => false,
+  });
+  const query = { kind: "extensions", limit: 1 } as const;
+  const active = await dispatcher.read(query);
+  state = { status: "failed", error: "private error one" };
+  const failed = await dispatcher.read(query);
+  state = { status: "failed", error: "private error two" };
+  const repeated = await dispatcher.read(query);
+  const before = active.items[0], row = failed.items[0];
+  check(`${version}: a failed plugin is labelled without leaking its source or claiming it is off`,
+    before !== undefined && "category" in before && before.enabled === true && !before.description &&
+    row !== undefined && "category" in row && row.enabled === undefined && row.description === "Failed to load" && !row.actions.length &&
+    row.id === before.id && !JSON.stringify(row).includes("private") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: failed.items }));
+  check(`${version}: only a projected plugin status change alters the inventory snapshot`,
+    active.snapshot !== failed.snapshot && failed.snapshot === repeated.snapshot);
 }
 await checkNativePluginStatus();
 
 async function checkNativeSkillNames(): Promise<void> {
-  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
-    let name = "Review Assistant";
-    let description = "Review diffs.\nFlag defects.\u0000";
-    const { dispatcher } = opencodeNative2({
-      api: async <T>(path: string): Promise<T> => {
-        if (path === "/api/plugin") return { data: [] } as T;
-        if (path !== "/api/skill") throw new Error("unexpected native read");
-        return { data: [
-          { id: "stored-skill", name, description, path: "/private/skill/SKILL.md", content: "private skill body" },
-          { id: "unsafe-label", name: "https://private.invalid/skill", description: "See /private/skill/SKILL.md" },
-          { id: "long-label", name: "a".repeat(121), description: "🧭".repeat(241) },
-          { id: "/private/native-id", name: "/private/native-label", description: "Use file:private-resource" },
-        ] } as T;
-      },
-      version, signal: new AbortController().signal, profileOwned: false,
-      session: () => undefined, sessionReady: async () => undefined, running: () => false,
-    });
-    const query = { kind: "extensions", limit: 20 } as const;
-    const first = await dispatcher.read(query);
-    check(`${version}: plain skill labels replace storage IDs without exposing paths, URLs or content`,
-      first.items.map(row => row.title).join("|") === "Review Assistant|Skill|long-label|unsafe-label" &&
-      first.items.every(row => !row.actions.length) && !JSON.stringify(first.items).includes("private") &&
-      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
-    const before = first.items.find(row => row.title === "Review Assistant");
-    check(`${version}: summaries are one line, bounded by code points, and omit path and address syntax`,
-      before?.description === "Review diffs. Flag defects." && first.items.find(row => row.title === "long-label")?.description === `${"🧭".repeat(239)}…` &&
-      first.items.filter(row => row.description !== undefined).length === 2);
-    description = "Review for regressions.";
-    const described = await dispatcher.read(query);
-    const newSummary = described.items.find(row => row.id === before?.id);
-    check(`${version}: changing only the summary updates the snapshot without replacing its row`,
-      newSummary?.description === description && newSummary.title === name && described.snapshot !== first.snapshot);
-    name = "Résumé Helper";
-    const updated = await dispatcher.read(query);
-    const after = updated.items.find(row => row.title === name);
-    check(`${version}: changing a reported skill label keeps its opaque ID and changes the view snapshot`,
-      before !== undefined && after?.id === before.id && updated.snapshot !== first.snapshot);
-  }
+  const version = "opencode v2.4.3";
+  let name = "Review Assistant";
+  let description = "Review diffs.\nFlag defects.\u0000";
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(path: string): Promise<T> => {
+      if (path === "/api/plugin") return { data: [] } as T;
+      if (path !== "/api/skill") throw new Error("unexpected native read");
+      return { data: [
+        { id: "stored-skill", name, description, path: "/private/skill/SKILL.md", content: "private skill body" },
+        { id: "unsafe-label", name: "https://private.invalid/skill", description: "See /private/skill/SKILL.md" },
+        { id: "long-label", name: "a".repeat(121), description: "🧭".repeat(241) },
+        { id: "/private/native-id", name: "/private/native-label", description: "Use file:private-resource" },
+      ] } as T;
+    },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  });
+  const query = { kind: "extensions", limit: 20 } as const;
+  const first = await dispatcher.read(query);
+  check(`${version}: plain skill labels replace storage IDs without exposing paths, URLs or content`,
+    first.items.map(row => row.title).join("|") === "Review Assistant|Skill|long-label|unsafe-label" &&
+    first.items.every(row => !row.actions.length) && !JSON.stringify(first.items).includes("private") &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+  const before = first.items.find(row => row.title === "Review Assistant");
+  check(`${version}: summaries are one line, bounded by code points, and omit path and address syntax`,
+    before?.description === "Review diffs. Flag defects." && first.items.find(row => row.title === "long-label")?.description === `${"🧭".repeat(239)}…` &&
+    first.items.filter(row => row.description !== undefined).length === 2);
+  description = "Review for regressions.";
+  const described = await dispatcher.read(query);
+  const newSummary = described.items.find(row => row.id === before?.id);
+  check(`${version}: changing only the summary updates the snapshot without replacing its row`,
+    newSummary?.description === description && newSummary.title === name && described.snapshot !== first.snapshot);
+  name = "Résumé Helper";
+  const updated = await dispatcher.read(query);
+  const after = updated.items.find(row => row.title === name);
+  check(`${version}: changing a reported skill label keeps its opaque ID and changes the view snapshot`,
+    before !== undefined && after?.id === before.id && updated.snapshot !== first.snapshot);
 }
 await checkNativeSkillNames();
 
 async function checkNativeBundledSkills(): Promise<void> {
-  for (const version of ["opencode v2.0.20", "opencode v2.4.3"]) {
-    const current = version.endsWith("2.4.3");
-    const bundledPath = current ? "skill://opencode/SKILL.md" : "/builtin/opencode.md";
-    let path = bundledPath;
-    const { dispatcher } = opencodeNative2({
-      api: async <T>(route: string): Promise<T> => {
-        if (route === "/api/plugin") return { data: [] } as T;
-        if (route !== "/api/skill") throw new Error("unexpected native read");
-        return { data: [
-          { id: "opencode", name: "OpenCode", path },
-          { id: "project-open", name: "OpenCode", path: "/private/opencode/SKILL.md" },
-          { id: "browser", name: "Browser", path: "skill://browser/SKILL.md" },
-          { id: "report", name: "Report", path: current ? "/builtin/report.md" : "skill://report/SKILL.md" },
-          { id: "other", name: "Other", path: current ? "skill://other/SKILL.md" : "/builtin/other.md" },
-        ] } as T;
-      },
-      version, signal: new AbortController().signal, profileOwned: false,
-      session: () => undefined, sessionReady: async () => undefined, running: () => false,
-    });
-    const query = { kind: "extensions", limit: 20 } as const;
-    const first = await dispatcher.read(query);
-    const bundled = first.items.filter(row => "origin" in row && row.origin === "builtin");
-    check(`${version}: only known bundled coordinates get a Built in label`,
-      bundled.map(row => row.title).join("|") === (current ? "Browser|OpenCode" : "OpenCode") &&
-      bundled.every(row => row.scope === "managed" && !row.actions.length) &&
-      first.items.filter(row => row.title === "OpenCode" && row.scope === "project").length === 1 &&
-      !/skill:\/\/|\/builtin\/|\/private\//.test(JSON.stringify(first.items)) &&
-      AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
-    const id = bundled.find(row => row.title === "OpenCode")?.id;
-    path = "/private/replacement/SKILL.md";
-    const changed = await dispatcher.read(query);
-    const replacement = changed.items.find(row => row.id === id);
-    check(`${version}: a project registration using the same native ID is not labelled built in`,
-      replacement?.scope === "project" && !("origin" in replacement) && changed.snapshot !== first.snapshot);
-  }
+  const version = "opencode v2.4.3";
+  const bundledPath = "skill://opencode/SKILL.md";
+  let path = bundledPath;
+  const { dispatcher } = opencodeNative2({
+    api: async <T>(route: string): Promise<T> => {
+      if (route === "/api/plugin") return { data: [] } as T;
+      if (route !== "/api/skill") throw new Error("unexpected native read");
+      return { data: [
+        { id: "opencode", name: "OpenCode", path },
+        { id: "project-open", name: "OpenCode", path: "/private/opencode/SKILL.md" },
+        { id: "browser", name: "Browser", path: "skill://browser/SKILL.md" },
+        { id: "report", name: "Report", path: "/builtin/report.md" },
+        { id: "other", name: "Other", path: "skill://other/SKILL.md" },
+      ] } as T;
+    },
+    version, signal: new AbortController().signal, profileOwned: false,
+    session: () => undefined, sessionReady: async () => undefined, running: () => false,
+  });
+  const query = { kind: "extensions", limit: 20 } as const;
+  const first = await dispatcher.read(query);
+  const bundled = first.items.filter(row => "origin" in row && row.origin === "builtin");
+  check(`${version}: only known bundled coordinates get a Built in label`,
+    bundled.map(row => row.title).join("|") === "Browser|OpenCode" &&
+    bundled.every(row => row.scope === "managed" && !row.actions.length) &&
+    first.items.filter(row => row.title === "OpenCode" && row.scope === "project").length === 1 &&
+    !/skill:\/\/|\/builtin\/|\/private\//.test(JSON.stringify(first.items)) &&
+    AGENT_CONTRACTS["native-controls"].output.validate({ runtime: { id: "test-runtime", startedAt: 1 }, kind: "extensions", revision: "test-revision-1234", items: first.items }));
+  const id = bundled.find(row => row.title === "OpenCode")?.id;
+  path = "/private/replacement/SKILL.md";
+  const changed = await dispatcher.read(query);
+  const replacement = changed.items.find(row => row.id === id);
+  check(`${version}: a project registration using the same native ID is not labelled built in`,
+    replacement?.scope === "project" && !("origin" in replacement) && changed.snapshot !== first.snapshot);
 }
 await checkNativeBundledSkills();
 
@@ -523,7 +519,7 @@ async function checkNativeCheckpoints(version: string): Promise<void> {
   staged = false; change = false; moveDuringRead = true;
   check(`${version}: refuses checkpoints if the current session moves during the read`, await denied());
 }
-for (const version of ["2.0.20", "2.4.3"]) await checkNativeCheckpoints(version);
+await checkNativeCheckpoints("2.4.3");
 
 async function checkForkSource() {
   const id = "ses_owned";
@@ -667,8 +663,8 @@ async function checkCompact(): Promise<void> {
     check(`OpenCode Compact cannot confirm a ${kind === "move" ? "replaced session" : "different record"}`, !result.ok &&
       result.error instanceof Error && result.error.message === "OpenCode did not confirm the result of Compact.");
   }
-  check("only the qualified OpenCode builds offer Compact", ["opencode v2.0.20", "opencode v2.4.3"].every(supportsCompact2) &&
-    [undefined, "2.0.19", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
+  check("only the qualified OpenCode builds offer Compact", supportsCompact2("opencode v2.4.3") &&
+    [undefined, "2.0.19", "2.0.20", "2.0.20-rc.1", "2.4.2", "2.4.3-rc.1", "2.4.4"].every(v => !supportsCompact2(v)));
 }
 await checkCompact();
 const WAIT = 15_000;
@@ -751,6 +747,9 @@ const calls: string[] = [];
 const bodies: Record<string, unknown>[] = [];
 const unexpected: string[] = [];
 const basic = `Basic ${Buffer.from("opencode:smoke-secret").toString("base64")}`;
+const instructions = `/api/experimental/session/${SID}/instructions/entries`;
+let instructionValue: string | undefined;
+let instructionsRead = false;
 const json = (res: ServerResponse, status: number, body: unknown) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 const oc = createServer((req, res) => {
   if (req.headers.authorization !== basic) return void res.writeHead(401).end();
@@ -759,6 +758,14 @@ const oc = createServer((req, res) => {
   req.on("data", (d) => (raw += d));
   req.on("end", () => {
     if (req.method === "POST" && req.url === "/api/session") return json(res, 200, { data: { id: SID, location } });
+    if (req.method === "PUT" && req.url === `${instructions}/cotal-persona`) {
+      instructionValue = (JSON.parse(raw) as { value: string }).value;
+      return void res.writeHead(204).end();
+    }
+    if (req.method === "GET" && req.url === instructions) {
+      instructionsRead = true;
+      return json(res, 200, { data: [{ key: "cotal-persona", value: instructionValue }] });
+    }
     if (req.method === "GET" && req.url === "/api/command") return json(res, 200, { location, data: answerList(req.url, COMMANDS) });
     if (req.method === "GET" && req.url === "/api/mcp") return json(res, 200, { data: [] });
     if (req.method === "GET" && req.url === "/api/config") return json(res, 500, { message: "never-forward-this-value" });
@@ -1051,7 +1058,8 @@ try {
   check("a listed command is accepted and runs under the listed name: it reads started, and OpenCode got POST /command",
     ran.verdict === "ok" && ran.label === "started" && same(calls, ["command review"]), [ran.verdict, ran.label, calls]);
   const first = bodies[0] as { name?: string; text?: string; system?: string } | undefined;
-  check("the first turn is that command, and it carries the persona", first?.name === "review" && first.text === "src/" && typeof first.system === "string" && first.system.startsWith(PERSONA), first);
+  check("the first turn is that command, with the persona already verified on the session",
+    first?.name === "review" && first.text === "src/" && first.system === undefined && instructionsRead && instructionValue?.startsWith(PERSONA), first);
   feed("session.execution.started");
   await webEp.unicast(`${A}.cody`, "hello from the inbox");
   const dropped = await queue({ target: "command", name: "init" });

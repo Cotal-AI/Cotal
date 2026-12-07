@@ -1,17 +1,19 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { UserProvision, userProvisionDeps, type ProvisionUserAgentOpts, type ProvisionedUserAgent, type UserAgentRefusal } from "./user-provision.js";
 import { TurnRelay, goalKey, TURN_ANSWER_RETENTION_MS, type PendingTurn, type OnceRetire, type TurnAcceptance } from "./turn-relay.js";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CotalEndpoint, accountFromCreds, DEFAULT_SERVER, DEV_OWNER, injectedSecretStoreIdentity, type DeprovisionResourceAccounting, type IssuedBinding, type IssuedStore, mintLifecycleUid, parsePrincipalKey, principalKey, probeConnect, resolveAuthProvider } from "@cotal-ai/core";
-import { retainConnectorSeat } from "@cotal-ai/workspace";
-import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, manifestExtensionNames, materializeFromManifest, runtimeInstallHint, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
-import type { PersonaEndpoint, RunAdmission, Connector, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeProvider, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
+import { agentSecretKeyForFile, DEFAULT_SEAT_CAP, findCotalRoot, loadManagerInstanceIdentity, spaceKey, userAuthStateDir, workspaceSecretStore, type ManagerInstanceIdentity, type SeatCap } from "@cotal-ai/workspace";
+import type { PersonaEndpoint, RunAdmission, FixedOptions, LaunchModes, ControlReply, EpCaller, LaunchSpec, Presence, RuntimeReference, SecretStore, SpaceAuth, StartupOutcome } from "@cotal-ai/core";
 import {
   createRuntime,
   isCustodialRuntime,
+  materializeSeatRuntime,
   requireRuntimeAdopt,
   type AgentHandle,
+  type ExecutionRuntime,
   type Runtime,
   type RuntimeMode,
 } from "./runtime/index.js";
@@ -581,7 +583,7 @@ export class Manager {
   declare private readonly runtime: Runtime;
   /** One backend per kind a seat has asked for, beside {@link runtime}. The manager's own runtime
    *  stays the default and is never replaced by a later seat's choice. */
-  private readonly runtimes = new Map<string, Runtime>();
+  private readonly runtimes = new Map<string, ExecutionRuntime>();
   /** Internal test seam. Production leaves this undefined and uses the scoped delivery-admin evictor. */
   protected staticLifecycleEvict?: (principal: string) => Promise<import("@cotal-ai/core").EvictionResult>;
   protected readonly agents = new Map<string, ManagedAgent>();
@@ -954,18 +956,11 @@ export class Manager {
     return this.runtime;
   }
 
-  /** Import the installed extension that provides a seat's runtime before {@link runtimeFor}
-   *  resolves it, as {@link resolveConnector} does for a connector. On the published binary the
-   *  manager process imports only its own runtime, so a seat that names another installed runtime
-   *  found nothing in the registry and was refused as unknown. The manifest is consulted first, so a
-   *  live `cotal ext remove` refuses the next launch even while an earlier import keeps the provider
-   *  registered; seats already on that runtime keep their cached backend. A library composition
-   *  resolves only what its root imported. The refusal names an official runtime's package. */
+  /** Check installed runtime membership before resolving a backend for a new seat. */
   protected async loadSeatRuntime(kind: string | undefined): Promise<void> {
     const asked = kind?.trim();
-    if (!this.installedExtensions || this.config.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
-    if (!manifestExtensionNames("runtime").includes(asked)) throw new Error(runtimeInstallHint(asked));
-    await materializeFromManifest<RuntimeProvider>({ kind: "runtime", name: asked }, { hint: (ref) => runtimeInstallHint(ref.name), expectedGeneration: this.config.expectedConnectorGeneration });
+    if (!this.installedExtensions || this.execution === "none" || !asked || asked === "auto" || asked === "pty" || asked === this.runtime.kind) return;
+    await materializeSeatRuntime(asked, this.config.expectedConnectorGeneration);
   }
 
   /** The backend one seat launches, restarts, and is reaped through. An omitted or blank choice is
@@ -973,7 +968,7 @@ export class Manager {
    *  for every later seat of that kind. The manager's own runtime is never replaced. An unknown or
    *  unreachable runtime throws, and pooled control refuses a custodial one by the same rule the
    *  constructor applied to the manager's own. */
-  protected runtimeFor(kind: string | undefined): Runtime {
+  protected runtimeFor(kind: string | undefined): ExecutionRuntime {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const asked = kind?.trim();
     if (!asked) return this.runtime;
@@ -1724,7 +1719,7 @@ export class Manager {
     return this.sessionRecovery.readManagedSessionState(a);
   }
 
-  protected retainedSessionId(entry: ManagerResumeAgent, connector: Connector): string | undefined {
+  protected retainedSessionId(entry: ManagerResumeAgent, connector: ExecutionConnector): string | undefined {
     return this.sessionRecovery.retainedSessionId(entry, connector);
   }
 
@@ -1812,7 +1807,7 @@ export class Manager {
   /** {@link HarnessResolution.capabilityRefusal}. */
   protected capabilityRefusal(...args: Parameters<HarnessResolution["capabilityRefusal"]>): ReturnType<HarnessResolution["capabilityRefusal"]> { return this.harnessResolutionComponent.capabilityRefusal(...args); }
   /** {@link SeatLaunch.onceRefusal}. */
-  onceRefusal(connector: Connector, runtime: Runtime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): string | undefined { return this.seatLaunch.onceRefusal(connector, runtime, launch, spawner, hooks); }
+  onceRefusal(...args: Parameters<SeatLaunch["onceRefusal"]>): ReturnType<SeatLaunch["onceRefusal"]> { return this.seatLaunch.onceRefusal(...args); }
 
   /** {@link HarnessResolution.eventsRefusal}. */
   protected eventsRefusal(...args: Parameters<HarnessResolution["eventsRefusal"]>): ReturnType<HarnessResolution["eventsRefusal"]> { return this.harnessResolutionComponent.eventsRefusal(...args); }
@@ -2174,16 +2169,16 @@ export class Manager {
     return this.seatCustody.recordSlotCustody(a, runtime);
   }
 
-  protected reserveCustody(runtime: Runtime): RuntimeReference | undefined {
+  protected reserveCustody(runtime: ExecutionRuntime): ReturnType<SeatCustody["reserveCustody"]> {
     return this.seatCustody.reserveCustody(runtime);
   }
 
-  protected spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined): Promise<AgentHandle> {
+  protected spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined): Promise<AgentHandle> {
     return this.seatCustody.spawnCustodied(runtime, name, spec, cwd, reserved);
   }
 
   /** Keep launch provenance independent of status and runtime wire contracts: {@link watchConnectorHolder}. */
-  protected watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>): void { watchConnectorHolder(handle, holder); }
+  protected watchConnectorHolder(...args: Parameters<typeof watchConnectorHolder>): void { watchConnectorHolder(...args); }
 
   protected refreshSeatRecord(a: ManagedAgent): void {
     return this.seatCustody.refreshSeatRecord(a);

@@ -491,8 +491,8 @@ cotal down -f <cotal.yaml> | --run <id> [--dry-run]
 | `--space <name>` | current space | With service names: the space whose saved definitions to stop. A controller stack stop or preview accepts a name that matches the project's recorded space and refuses a different name. On a retained legacy stack, a bare preview uses it to check the project's space, but a stop that uses the pidfile sweep requires omitting it. |
 | `--dry-run` | off | Print the manifest teardown, the named service stop or the bare stack preview, mutate nothing. On retained legacy roots, `down -f <file> --dry-run` previews this root's recorded stack when the manifest can be read and no additive ledger exists. Controller-owned roots refuse `--file` and `--run`; use `cotal down --dry-run` there. On legacy roots, an explicit `--run` stays on the ledger lookup, and a ledger teardown has no `--json` or `--plain` output |
 | `--with-agents` | off | Bare whole stack only: also stop and deprovision every managed agent |
-| `--abandon-stop <request-id>` | none | Controller stack, with `--yes`: abandon a member's stop that no receipt settles, then stop the stack. See the settlement rules under [up](cli-startup.mdx#up) |
-| `--abandon-launch <instance-id>` | none | Controller stack, with `--yes`: record failed a member launch whose record names no process, then stop the stack. See the settlement rules under [up](cli-startup.mdx#up) |
+| `--abandon-stop <request-id>` | none | Controller stack, with `--yes`: abandon a member's stop that no receipt settles, then stop the stack. See the settlement rules under [up](cli-startup-reference.mdx#up) |
+| `--abandon-launch <instance-id>` | none | Controller stack, with `--yes`: record failed a member launch whose record names no process, then stop the stack. See the settlement rules under [up](cli-startup-reference.mdx#up) |
 | `--preserve-state` | off | Bare whole stack only: fence the manager, retain principals and durable state, stop and prove the stack down, then publish `ready` |
 | `--store-dir <dir>` | the recorded store, else `.cotal/nats` | With `--preserve-state`: the store to cut. A different path refuses `CONFLICT` before anything stops. Omit the flag or use the suggested shell-quoted option to name the recorded store |
 | `--session-store <dir>` | none | With `--preserve-state`: a harness transcript store directory to capture with every continuation-capable retained seat. Repeatable. No default and never inferred from a connector name; a path that does not exist or is not a directory is refused before anything stops |
@@ -574,7 +574,7 @@ names `rm <pidfile>` and the same `cotal down`. A bare `down` or
 `down --dry-run` whose `--space` names a space whose stack is recorded in another folder refuses
 `TARGET_NOT_FOUND`, exit 2, naming that folder and the stop or preview to run there. The preview keeps
 `--json` or `--plain` when requested. The
-`-f` / `--run` forms tear down a [manifest deploy](cli-startup.mdx#manifest-deploys) without stopping the whole mesh
+`-f` / `--run` forms tear down a [manifest deploy](cli-startup-reference.mdx#manifest-deploys) without stopping the whole mesh
 and cannot be combined with service names or `--space`.
 
 A pinned manager with no spare-capability record is not signalled by bare `cotal down`. A current
@@ -794,7 +794,9 @@ cotal clean restore-fallback --attempt <id> --force [--discard-history]
 | `--discard-history` | off | `restore-fallback`: also delete an old store that holds the only copy of the history or workflow runs the restore left out |
 
 One configurable cleanup verb; every target requires `--force`, except a `--dry-run` of `store` or `all`.
-It takes one target and no extra positional arguments. A channel name after `history` refuses
+With both flags, a successful preview exits 0 and warns on stderr that it ignored `--force`.
+Use `--dry-run` to preview. To remove data, pass `--force` without `--dry-run`.
+The command takes one target and no extra positional arguments. A channel name after `history` refuses
 `USAGE_INVALID` (exit 1); it does not narrow the purge. The dry run quotes an explicit `--store-dir`
 value in its printed force command so it stays one shell argument. A run without `--force` refuses
 `USAGE_INVALID` (exit 1) and prints the command to run, keeping `--store-dir` for `store` and `all`
@@ -822,7 +824,7 @@ the intended real store path as `--store-dir`.
 
 - `history` purges the retained message backlog on the **running** broker (channels, plus DMs
   with `--dms`). A stream that is not on the broker is already clear: the command purges the streams
-  that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging.mdx#history), which stays as an alias.
+  that are there, and a missing one counts as 0 messages. The same operation as [`history clear`](cli-messaging-reference.mdx#history), which stays as an alias.
 - `store` deletes the **stopped** mesh's JetStream store (`.cotal/nats`): streams, durable
   consumers, and messages. This is the reset for stale on-disk broker state, e.g. durables
   minted by an older, incompatible Cotal generation surviving a `down`/`up` cycle. It removes the
@@ -894,7 +896,7 @@ are always refused. A store in the project folder itself, as `up --store-dir .` 
 `CONFLICT` (exit 2), since the folder holds the project's own files; its Next names the store's own
 entries to remove by hand once the space is stopped. Its contents are not checked, so a directory that holds only a `jetstream/`
 directory is removed as a store, whatever that directory holds. The one exception is another
-space's data: when another space uses the store folder, as [up](cli-startup.mdx#up) checks it, `store` and `all`
+space's data: when another space uses the store folder, as [up](cli-startup-reference.mdx#up) checks it, `store` and `all`
 and their dry runs refuse `CONFLICT` (exit 2), name that space, its root and its streams, and remove
 nothing. Keep the folder while either space needs its history; once neither does, stop both and
 remove it by hand.
@@ -903,7 +905,7 @@ In a folder whose `.cotal` is a link, every target but `history`, and both dry r
 anything reads through it: `CONFLICT`, exit 2, naming the link and where it leads, or
 `TARGET_NOT_FOUND` for a link that leads nowhere, which is not passed over to the records of a
 folder above it. When the link leads to this folder's own records, moved away and linked back, the
-Next names moving them back, as [up](cli-startup.mdx#up) does. When the link leads to another
+Next names moving them back, as [up](cli-startup-reference.mdx#up) does. When the link leads to another
 project's `.cotal`, the Next gives the command to run in that project with the requested target
 and flags, including `--dry-run`. It prints a relative `--store-dir` as an absolute path so the
 retry selects the same directory.
@@ -956,7 +958,7 @@ Both routes select a space this machine started. A space with a locally started 
 selected by it. A controller stack that a completed `down` stopped has no registration; its
 prepared record and stack journal at the same root name its broker address, store and mode, and a
 reset keeps both, so a later `up` starts it again in the same mode. No reset changes a stack's mode;
-[up](cli-startup.mdx#up) names the way to run another one. After `reset space` of a user-auth space, that
+[up](cli-startup-reference.mdx#up) names the way to run another one. After `reset space` of a user-auth space, that
 `up` needs `--user-auth --idp <auth base URL>`, as described below. Both routes refuse `TARGET_NOT_FOUND`
 and name `cotal up` for a stack that never started and has no adopted store. A prepared space
 no stack has run for also names `cotal space forget`. An adopted stack with a recorded store that

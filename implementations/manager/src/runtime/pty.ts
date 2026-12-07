@@ -34,7 +34,13 @@ export class LegacyPtyRuntime implements Runtime {
     // adapt — a `.cmd`/`.bat` shim runs through cmd.exe with a pre-escaped command line. Resolve
     // against `spec.env` (the env we actually launch with), not the manager's, so executable
     // selection stays inside the launch env's isolation.
-    const { command, args } = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
+    let launch: ReturnType<typeof preparePtyLaunch>;
+    try {
+      launch = preparePtyLaunch(spec.command, spec.args, spec.env ?? {});
+    } catch {
+      // The Windows command-line builder's diagnostic can quote the launch arguments.
+      throw new SpawnRefused("could not resolve or prepare the terminal command");
+    }
     // Honor LaunchSpec.confirm literally: match the connector-owned text in normalized early output,
     // press Enter exactly once when it appears, and fail loud if the declared gate never materializes.
     // Built before the child exists, so a prompt that cannot match is a refusal.
@@ -45,7 +51,7 @@ export class LegacyPtyRuntime implements Runtime {
     } catch (err) {
       throw new SpawnRefused((err as Error).message);
     }
-    const proc = pty.spawn(command, args, {
+    const proc = pty.spawn(launch.command, launch.args, {
       name: "xterm-256color",
       cols: DEFAULT_COLS,
       rows: DEFAULT_ROWS,

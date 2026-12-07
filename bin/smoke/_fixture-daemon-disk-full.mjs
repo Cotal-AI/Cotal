@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { smokeTelemetryOff } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 assert.equal(process.pid, 1, "the fixture must own its disposable PID namespace");
 const disk = process.argv[2];
@@ -12,7 +13,7 @@ const home = join(disk, "home");
 Object.assign(process.env, {
   HOME: home, COTAL_HOME: home, TMPDIR: join(disk, "tmp"),
   XDG_RUNTIME_DIR: join(disk, "run"), XDG_CONFIG_HOME: join(disk, "config"),
-  COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off",
+  COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff,
 });
 for (const key of ["TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME"]) mkdirSync(process.env[key], { mode: 0o700 });
 process.chdir(home);
@@ -179,27 +180,20 @@ async function settingsCell() {
 async function cachedUpdateCell() {
   const { acquireLock } = await import("@cotal-ai/core");
   const lock = join(home, "update-check.lock");
-  const desktopCheck = () => {
-    const result = spawnSync(process.execPath, [cli, "daemon", "desktop"], {
-      input: '{"op":"update-check"}\n', encoding: "utf8", timeout: 12_000, killSignal: "SIGKILL",
-    });
-    if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    const frames = result.stdout.trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(frames.length, 1, result.stdout);
-    assert.equal(frames[0].event, "result");
-    assert.equal(frames[0].ok, true, result.stdout);
-    return frames[0].result;
+  const checkUpdate = async () => {
+    const reply = await frame("update-check");
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply.result;
   };
   const cached = snapshot(cacheFile);
-  const before = desktopCheck();
+  const before = await checkUpdate();
   assert.equal(before.diskFull, undefined);
   assert.equal(before.update.latest, "0.0.1");
   assert.equal(before.update.lastCheck, new Date(checkedAt).toISOString());
   const fill = exhaust(disk);
   try {
     assert.throws(() => acquireLock(lock, { label: "update check", waitMs: 0 }), { code: "ENOSPC" });
-    const full = desktopCheck();
+    const full = await checkUpdate();
     assert.equal(full.pid, daemon.pid);
     assert.equal(full.diskFull, true);
     assert.deepEqual(full.update, before.update);
@@ -209,7 +203,7 @@ async function cachedUpdateCell() {
   } finally { rmSync(fill); }
   assert.equal((await status()).diskFull, undefined);
   assert.deepEqual(snapshot(cacheFile), cached);
-  console.log("  ✓ desktop manual update check exits 0 with the cached result on real lock ENOSPC and the same daemon shows the Disk row");
+  console.log("  ✓ daemon update check returns its cached result on real lock ENOSPC and the same daemon shows the Disk row");
 }
 
 async function managerCell() {
@@ -274,6 +268,8 @@ async function accountCleanupCell() {
   const { writeManagerCleanup, managerCleanupFile } = await import("../dist/daemon/manager-cleanup.js");
   const { workspaceSecretStore } = await import("@cotal-ai/workspace");
   const space = "disk-full-cleanup", ownerKey = "private-fixture-owner";
+  const issuer = "https://idp.example.invalid";
+  const identity = { idpUrl: `${issuer}/api/auth`, issuer, sub: "disk-full-owner" };
   const saved = join(records, "account-spaces.json");
   writeFileSync(saved, JSON.stringify({ v: 1, spaces: { [space]: { owner: ownerKey, id: "fixture-binding", revision: 1 } } }), { mode: 0o600, flag: "wx" });
   writeManagerCleanup(home, { version: 1, space, provider: "fixture", root: home, storeIdentity: workspaceSecretStore(home).identity, instanceId: "cotalfixtureinstance00000000", phase: "hosted" });
@@ -285,7 +281,7 @@ async function accountCleanupCell() {
   const account = createAccountReconciler(home, services, managers, state.observe);
   const inodes = exhaustInodes();
   try {
-    await account.apply({ ownerKey }, { spaces: [] }, 2, {});
+    await account.apply({ ...identity, ownerKey }, { v: 1, account: identity, spaces: [] }, 2, {});
     assert.match(account.view().find(row => row.space === space).lastRefusal, /disconnect refused/);
     assert.ok(observed.some(({ error, folder }) => error.code === "ENOSPC" && folder === dirname(cleanup)), "Manager cleanup observes the actual refused write before account code catches it");
     assert.equal(state.full(), true);

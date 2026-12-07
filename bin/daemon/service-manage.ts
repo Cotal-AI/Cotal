@@ -18,6 +18,7 @@ import { encode, type DaemonResponse } from "./protocol.js";
 import { applyUninstall, clearPersonStop, installationOwner, installedDaemonIdentity, preflightInstalledDaemon, recordedUnit, restartWindowsInstalled } from "./install.js";
 import { offlineHostedAgents } from "./manager-unit-offline.js";
 import { nativeRun } from "./install-native-run.js";
+import { pendingServiceRemoval } from "./install-removal.js";
 
 export interface ServiceLine {
   readonly id: string;
@@ -492,7 +493,7 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
     return { state: removed.state, unit: removed.unit };
   } catch (error) {
     const after = await servicePortrait(paths, home, opts);
-    if (after.availability === "absent") return { state: "removed" as const };
+    if (after.availability === "absent" && !pendingServiceRemoval(paths)) return { state: "removed" as const };
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be removed.", { native: { code: "REMOVE_FAILED" }, cause: error });
   }
 }
@@ -500,7 +501,7 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
 export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
   if (req.op === "service") return servicePortrait(paths, home, opts);
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
-  if (req.confirm !== true && process.platform === "linux") {
+  if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
     if (typeof identity !== "string" && identity.same) {
       const lines = await readAgentLines(paths, opts, home);

@@ -443,6 +443,22 @@ export interface ConnectorSessions {
    *  harness did not answer. A rejection's text and a `supported: false` reason stay in the Manager's
    *  host log. */
   list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
+  /** The exact snapshot of one listed session at the store and revision it was listed at, for a
+   *  connector whose launch cannot read its store itself. A manager calls it when it redeems that
+   *  session's handle and hands the bytes to the launch as {@link SavedSessionSource.snapshot}, up to
+   *  {@link LOCAL_FORK_SNAPSHOT_MAX_BYTES}. Starts no model and changes no saved state. Rejects when
+   *  the store or the session changed since the listing, or the harness did not answer; the text
+   *  stays in the Manager's host log. */
+  capture?(opts: SavedSessionCaptureOpts): Promise<Uint8Array>;
+}
+
+/** The listed session {@link ConnectorSessions.capture} reads. */
+export interface SavedSessionCaptureOpts extends SavedSessionListOpts {
+  /** The listed row's native id. */
+  id: string;
+  /** The store and revision the row was listed at. */
+  store: string;
+  revision: string;
 }
 
 /** Manager-facing wrapper for one connector's catalog lookup. */
@@ -516,11 +532,12 @@ export interface Connector extends Extension {
    *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
   seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
   /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
-   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} offers
-   *  them. */
+   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} or
+   *  {@link supportsSnapshotFork} offers them; one that sets only the second forks a listed row
+   *  through its handle and still refuses a raw id. */
   readonly sessions?: ConnectorSessions;
   /** Can capture a process-pinned local fork source and accept its approved snapshot at launch.
-   * Does not enable raw-ID resume or listing a closed store. */
+   * Does not enable raw-ID resume. A closed store is listed only through {@link sessions}. */
   readonly supportsSnapshotFork?: true;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and

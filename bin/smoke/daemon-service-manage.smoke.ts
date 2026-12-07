@@ -8,17 +8,18 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { acquireLock } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
+import { verifyLinuxServiceNode } from "../daemon/service-node.js";
 
 const { check, finish } = createSuite();
 
@@ -60,7 +61,7 @@ if (process.platform !== "linux") {
     Object.assign(env, {
       HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: cotal,
       XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(root, "state"),
-      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
     });
     mkdtempReady(join(root, "state"));
     const operations = (): string[] => existsSync(calls)
@@ -107,13 +108,33 @@ if (process.platform !== "linux") {
     const argv = execLines.length === 1 ? systemdArgv(execLines[0]![1]!) : [];
     const daemonAt = argv.indexOf("daemon");
     const entry = daemonAt >= 2 ? argv[daemonAt - 1] : undefined;
+    const runningNode = readFileSync("/proc/self/exe");
+    const privateNode = join(resolvedHome, "service-node", `${createHash("sha256").update(runningNode).digest("hex")}-node`);
     check("install records one unit this CLI can identify", installed.status === 0 && installed.doc?.result?.state === "installed"
       && execLines.length === 1 && execLines[0]![0] === `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`
       && argv.includes("--max-semi-space-size=1") && argv[daemonAt + 1] === "serve" && argv[daemonAt + 2] === "--daemon-home" && argv[daemonAt + 3] === resolvedHome
-      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && realpathSync(argv[0]!) === realpathSync(process.execPath)
+      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && argv[0] === privateNode
       && unitBytes.includes("Environment=COTAL_DAEMON_NATIVE_SERVICE=1")
       && receipt?.mechanism === "systemd-user" && receipt.unit === unitName && receipt.unitPath === unitPath && receipt.daemonHome === resolvedHome
       && receipt.unitSha256 === createHash("sha256").update(unitBytes).digest("hex"), { status: installed.status, error: installed.doc?.error ?? installed.stderr, stdout: installed.stdout });
+    verifyLinuxServiceNode(resolvedHome, privateNode);
+    check("the verified private Node contains the running Node's exact bytes", readFileSync(privateNode).equals(runningNode));
+
+    const foreignNode = join(root, "foreign-node");
+    copyFileSync("/proc/self/exe", foreignNode);
+    const foreignSource = unitBytes.replace(execLines[0]![0], () => `ExecStart=${[foreignNode, ...argv.slice(1)].map(part => unitValue(part, true)).join(" ")}`);
+    const receiptBytes = readFileSync(receiptPath);
+    const foreignReceipt = `${JSON.stringify({ ...receipt, unitSha256: createHash("sha256").update(foreignSource).digest("hex") })}\n`;
+    try {
+      writeFileSync(unitPath, foreignSource);
+      writeFileSync(receiptPath, foreignReceipt);
+      const refused = run("install", ["--dry-run"]);
+      check("install refuses a byte-identical Node outside the recorded private store", refused.status === 2
+        && refused.doc?.error?.code === "CONFLICT" && refused.doc.error.message?.includes("pins a different Node runtime") === true, refused.doc ?? refused.stderr);
+    } finally {
+      writeFileSync(unitPath, unitBytes);
+      writeFileSync(receiptPath, receiptBytes);
+    }
 
     const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
     const portrait = desktop({ op: "service" });
@@ -377,6 +398,18 @@ if (process.platform !== "linux") {
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
       && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
+
+    check("the service can be installed again for the interrupted removal case", run("install").status === 0);
+    patchContext({ failDaemonReload: true });
+    const interrupted = desktop({ op: "remove-service", confirm: true, agents: [] });
+    const removalIntent = join(home, "service-removal.json");
+    check("an interrupted removal retains the receipt and does not report success", interrupted.frame?.ok === false && !existsSync(unitPath) && existsSync(receiptPath) && existsSync(removalIntent), interrupted.frame);
+    patchContext({ failDaemonReload: false, observeMissingUnit: true });
+    const recovery = desktop({ op: "repair-plan" });
+    check("Repair offers to recover the interrupted removal", recovery.frame?.ok === true && recovery.stdout.includes("Removal of the background service did not finish.") && !recovery.stdout.includes("reinstall"), recovery.frame);
+    const resumed = run("install");
+    check("the next install finishes removal and publishes a matching fresh source and receipt", resumed.status === 0 && existsSync(unitPath) && existsSync(receiptPath) && !existsSync(removalIntent)
+      && JSON.parse(readFileSync(receiptPath, "utf8")).unitSha256 === createHash("sha256").update(readFileSync(unitPath)).digest("hex"), resumed);
   } finally {
     server?.close();
     rmSync(root, { recursive: true, force: true });

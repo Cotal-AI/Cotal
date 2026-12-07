@@ -167,7 +167,7 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
     writeFileSync(attempt, JSON.stringify({ version: first, failures: 1, result: 'due', next: 0 }));
     if (!releaseHold) writeFileSync(cache, JSON.stringify({ v: 1, latest: first, attemptedAt: Date.now(), checkedAt: Date.now(), firstSeenAt: Date.now() - hour - 1000 }));
     const { automaticUpdates } = await import('../dist/daemon/auto-update.js');
-    updater = automaticUpdates({ version: previous, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: () => {} });
+    updater = automaticUpdates({ version: previous, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: () => {} });
     async function settled(expected, version = first) {
      const deadline = Date.now() + 90000;
      while (Date.now() < deadline) {
@@ -561,7 +561,7 @@ console.log('COTAL_PREINSTALL_RESULT ' + JSON.stringify({ v: 1, nonce, installed
   let starts = 0, finishes = 0;
   const reports = [];
   mock.timers.enable({ apis: ['setInterval'] });
-  const schedule = () => automaticUpdates({ version: previous, eligible: () => true, prepare: async () => { starts++; }, abort: async () => { finishes++; }, report: line => reports.push(line) });
+  const schedule = () => automaticUpdates({ version: previous, testDetachedUpdater: true, eligible: () => true, prepare: async () => { starts++; }, abort: async () => { finishes++; }, report: line => reports.push(line) });
   updater = schedule();
   const expectFailure = async (count, failures) => {
    mock.timers.tick(30_000);

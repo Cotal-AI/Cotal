@@ -13,6 +13,7 @@ import {
   SEEDED_EXTENSIONS,
   bindExtensionPeers,
   connectorConfigDir,
+  downgradeConnectorSource,
   connectorMetadataStale,
   extensionPackageDir,
   extensionsDir,
@@ -214,8 +215,10 @@ async function reconcile(mode: Mode, automatic = false, resumeFirstSeed = false,
 async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
   assertConnectorWriteGeneration();
   const generation = seedGeneration();
-  const downgrade = seedDowngradeRefusal(generation);
+  const downgrade = seedDowngradeRefusal(generation, true);
   if (downgrade) throw downgrade;
+  const previous = newerSeedGeneration(generation);
+  if (previous && downgradeConnectorSource()) return reconcileDowngradedSeed(previous, generation, selfUpdate);
   if (mode === "repair" && !automatic) {
     assertReleasedSeedWriter(generation, "reconcile");
     const release = claimUpdateClosureAccess();
@@ -234,6 +237,28 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
   return withConnectorWrite(() => reconcileWriting(mode, generation, automatic, resumeFirstSeed, selfUpdate, retryFailed));
 }
 
+function newerSeedGeneration(generation: string): string | undefined {
+  try {
+    const previous = readStamp()?.generation;
+    return previous && isValidSemver(previous) && isStrictlyNewer(previous, generation) ? previous : undefined;
+  } catch { return; }
+}
+
+async function reconcileDowngradedSeed(previous: string, generation: string, selfUpdate: boolean): Promise<ReconcileResult> {
+  const release = claimUpdateClosureAccess();
+  try {
+    const result = await withConnectorWrite(async () => {
+      // The downgrade is confined to an unpublished copy. The normal verify path installs the
+      // actual shipped payloads and checks them before it writes the new generation stamp.
+      const result = await reconcileWriting("verify", generation, false, false, selfUpdate, false, true);
+      if (readStamp()?.generation !== generation) throw new Error("the older connector generation was not verified");
+      return result;
+    }, true);
+    console.error(`Reconciled connectors from ${previous} to installed release ${generation} in a separate connector set.`);
+    return result;
+  } finally { release(); }
+}
+
 /** Whether a plain automatic reconcile has nothing to do: no crash state to resume, and a current, healthy stamp. */
 function steadyState(generation: string): boolean {
   if (readCursor() || recoveryPending()) return false;
@@ -243,7 +268,7 @@ function steadyState(generation: string): boolean {
   return readWitness() !== undefined && authorityIntact() && builtinsAccounted() && builtinsMetadataCurrent() && !extensionsInventoryMissing() && officialExtensionsCurrent(generation) && readStamp()?.generation === generation && !reconcileLockActive();
 }
 
-async function reconcileWriting(mode: Mode, generation: string, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean): Promise<ReconcileResult> {
+async function reconcileWriting(mode: Mode, generation: string, automatic: boolean, resumeFirstSeed: boolean, selfUpdate: boolean, retryFailed: boolean, downgrade = false): Promise<ReconcileResult> {
   // Cheap lock-free pre-check: the steady state (stamp current, authority intact) is the common case
   // on EVERY command and must not pay a lock acquire. Health checks run FIRST so a lost authority or a
   // crashed reconcile is caught before the stamp is trusted.
@@ -345,7 +370,7 @@ async function reconcileWriting(mode: Mode, generation: string, automatic: boole
         releaseMutation = claimExtensionMutation({ waitMs: 30000 });
         if (JSON.stringify(loadExtensionsManifest()) !== before)
           throw new Error("installed extensions changed during connector refresh; retry the upgrade before committing its generation");
-      }, checkInterrupted, resumeFirstSeed, retryFailed, automatic);
+      }, checkInterrupted, resumeFirstSeed, retryFailed, automatic, downgrade);
       if (automatic && !result.noop) pruneRetainedConnectorConfig();
       return result;
     } catch (e) {
@@ -510,7 +535,7 @@ function officialExtensionsCurrent(generation: string): boolean {
   }
 }
 
-async function runUnderLocks(mode: Mode, generation: string, nonce: string, refreshInstalls: () => Promise<void>, checkInterrupted: (verifiedInstall?: boolean) => Promise<void>, resumeFirstSeed: boolean, retryFailed: boolean, automatic: boolean): Promise<ReconcileResult> {
+async function runUnderLocks(mode: Mode, generation: string, nonce: string, refreshInstalls: () => Promise<void>, checkInterrupted: (verifiedInstall?: boolean) => Promise<void>, resumeFirstSeed: boolean, retryFailed: boolean, automatic: boolean, downgrade = false): Promise<ReconcileResult> {
   // Refuse to touch the prefix while an orphaned seed child (a crashed parent's still-running
   // installer) is mutating it. Reclaiming the lock does not stop that process. An unprovable
   // pending marker or corrupt record stays fail-loud.
@@ -537,8 +562,8 @@ async function runUnderLocks(mode: Mode, generation: string, nonce: string, refr
   //
   // Every mode refuses a backward migration, including force/reset. A shadowed older executable
   // must not replace a newer machine-wide generation. Check before any maintenance quarantine.
-  const downgrade = seedDowngradeRefusal(generation);
-  if (downgrade) throw downgrade;
+  const refusal = downgrade ? undefined : seedDowngradeRefusal(generation, false);
+  if (refusal) throw refusal;
 
   // A competing writer may have changed the cursor or committed while setup waited for the locks.
   if (mode === "auto" && canResumeSeed(readCursor(), generation, resumeFirstSeed, retryFailed)) mode = "repair";
@@ -816,7 +841,7 @@ async function installVerifiedSet(
   const { installExtensionSet } = await import("../commands/ext.js");
   for (const { pkg } of operators) console.error(c.dim(`Reconciling extension ${pkg}@${generation}`));
   try {
-    await installExtensionSet([...builtIns, ...operators], console.error, { verifyOfflineReleases: true });
+    await installExtensionSet([...builtIns, ...operators], console.error, { isolate: true, verifyOfflineReleases: true });
   } catch (error) {
     if (builtIns.length || !operators.length || !(error instanceof Error)) throw error;
     const detail = `${operators.map(({ pkg }) => pkg).join(", ")}: ${error.message}`;
@@ -832,7 +857,7 @@ async function installVerifiedSet(
 export function deferredSeedRefusal(): Error | undefined {
   const generation = seedGeneration();
   if (extensionsInventoryMissing()) {
-    const downgrade = seedDowngradeRefusal(generation);
+    const downgrade = seedDowngradeRefusal(generation, true);
     if (downgrade) return downgrade;
     console.error(`the extensions inventory is missing. Run \`${displayCmd()} ext seed --repair\` to preserve the damaged file and rebuild the built-in inventory.`);
     return undefined;
@@ -849,13 +874,13 @@ export function deferredSeedRefusal(): Error | undefined {
   } catch (error) {
     return error as Error;
   }
-  return seedDowngradeRefusal(generation);
+  return seedDowngradeRefusal(generation, true);
 }
 
 /** The refusal an executable older than the seed store's generation meets before it writes anything,
  *  or undefined when the store is not newer than `generation`. It names the store, because restoring
  *  that store is what lets this executable run, and gives the versions as context. */
-export function seedDowngradeRefusal(generation: string = seedGeneration()): Error | undefined {
+export function seedDowngradeRefusal(generation: string = seedGeneration(), allowRecovery = false): Error | undefined {
   let storeGeneration: string | undefined;
   try {
     storeGeneration = readStamp()?.generation;
@@ -865,7 +890,7 @@ export function seedDowngradeRefusal(generation: string = seedGeneration()): Err
   if (
     storeGeneration !== undefined &&
     isValidSemver(storeGeneration) &&
-    isStrictlyNewer(storeGeneration, generation)
+    isStrictlyNewer(storeGeneration, generation) && !(allowRecovery && downgradeConnectorSource())
   ) {
     const newerExecutable = verifiedCotalExecutables().find(
       (candidate) => compareSemver(candidate.version, storeGeneration) >= 0,

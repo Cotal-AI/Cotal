@@ -50,6 +50,30 @@ async function registerAfterContention<T>(register: () => Promise<T>, deadline: 
   }
 }
 
+async function verifyContractArtifacts(
+  store: Awaited<ReturnType<typeof contractStoreContext>>,
+  all: Parameters<typeof contractArtifactCanonicalBytes>[0][],
+  progress: { verified: number },
+): Promise<void> {
+  // A restart usually finds the same immutable artifacts. Read and verify them instead of
+  // spending a failed create before each read. Publish only on an observed miss, using the
+  // same create-only fence in case another Manager publishes the artifact first.
+  for (let offset = 0; offset < all.length; offset += 32) {
+    // Settle all work in the batch before closing a failed connection.
+    const results = await Promise.allSettled(all.slice(offset, offset + 32).map(async value => {
+      const bytes = contractArtifactCanonicalBytes(value);
+      if (await fetchContractArtifact(store, contractArtifactDigestHex(bytes)) === undefined)
+        await publishContractArtifact(store, bytes);
+    }));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    const done = offset + results.length;
+    if (done > progress.verified) {
+      progress.verified = done;
+      console.error(`manager registration: verified ${done} of ${all.length} contract artifacts`);
+    }
+  }
+}
+
 /**
  * Run registration with host-issued prepare authority, scoped to one manager instance. Fresh
  * prepare authority can resume the same frozen operation after the broker expires its executor.
@@ -77,6 +101,8 @@ export async function registerRemoteManagerAuthority(args: {
   const identity = credsClaims(prepareCreds).sub;
   const account = accountFromCreds(prepareCreds);
   let contentionDeadline: number | undefined;
+  const artifactProgress = { verified: 0 };
+  const verifiedHolders = new Set<string>();
   let lastProgressAt = 0;
   const onRevocationProgress: NonNullable<EpIssuanceBarrier["onRevocationProgress"]> = ({ revoked, total }) => {
     const now = Date.now();
@@ -123,18 +149,7 @@ export async function registerRemoteManagerAuthority(args: {
       const artifacts = managerClusterArtifacts();
       const all = [...managerAuthorityContractSource().artifacts, artifacts.document, artifacts.manifest];
       console.error(`manager registration: verifying ${all.length} contract artifacts and publishing any that are missing`);
-      // A restart usually finds the same immutable artifacts. Read and verify them instead of
-      // spending a failed create before each read. Publish only on an observed miss, using the
-      // same create-only fence in case another Manager publishes the artifact first.
-      for (let offset = 0; offset < all.length; offset += 32) {
-        // Settle all work in the batch before closing a failed connection.
-        const results = await Promise.allSettled(all.slice(offset, offset + 32).map(async value => {
-          const bytes = contractArtifactCanonicalBytes(value);
-          if (await fetchContractArtifact(store, contractArtifactDigestHex(bytes)) === undefined)
-            await publishContractArtifact(store, bytes);
-        }));
-        for (const result of results) if (result.status === "rejected") throw result.reason;
-      }
+      await verifyContractArtifacts(store, all, artifactProgress);
       console.error("manager registration: contract artifacts verified; acquiring the serving registration");
       const readClusterArtifact = async (digest: string): Promise<unknown> => {
         // Manifest references include sha256:, but the store uses the bare hex digest.
@@ -154,6 +169,11 @@ export async function registerRemoteManagerAuthority(args: {
             const gone = await args.evict(holders);
             if (gone.length !== holders.length || holders.some((_, i) => gone[i] !== true))
               maintenanceFailure = { error: new Error("host eviction did not verify every requested holder") };
+            if (gone.length === holders.length) {
+              const before = verifiedHolders.size;
+              for (const [index, holder] of holders.entries()) if (gone[index] === true) verifiedHolders.add(holder);
+              if (verifiedHolders.size > before) console.error(`manager registration: verified eviction for ${verifiedHolders.size} superseded holders`);
+            }
             // Core still records successful verdicts before reporting any unverified holders.
             return gone;
           } catch (error) {

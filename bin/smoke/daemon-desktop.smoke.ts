@@ -9,7 +9,7 @@ import { PassThrough, Readable } from "node:stream";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { homeCotalDir, recordMesh, spaceSegment } from "@cotal-ai/workspace";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { openVerified, readLine } from "../daemon/client.js";
@@ -43,6 +43,8 @@ await assert.rejects(readDesktopRequest(Readable.from(['{"op":"status"}\n{"op":"
 check("one framed request is decoded", (await readDesktopRequest(Readable.from(['{"op":"status"}\n']))).op === "status");
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** Hides /run/user/<uid> from a bridge child, so a configured runtime that cannot be used is refused as on a machine with no per-user directory. */
+const noPerUserRuntime = new URL("fixtures/no-per-user-runtime.mjs", import.meta.url).href;
 const root = mkdtempSync(join(tmpdir(), "cotal-desktop-")); chmodSync(root, 0o700);
 // Restoration-only entries, never a child environment.
 const saved = Object.entries(process.env);
@@ -61,13 +63,13 @@ async function request(value: unknown, opts: { runtime?: boolean | string; daemo
   const env: NodeJS.ProcessEnv = {
     HOME: process.env.HOME, COTAL_HOME: process.env.COTAL_HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_DATA_HOME: process.env.XDG_DATA_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
-    TMPDIR: root, DO_NOT_TRACK: "1", POSIXLY_CORRECT: process.env.POSIXLY_CORRECT,
+    TMPDIR: root, POSIXLY_CORRECT: process.env.POSIXLY_CORRECT,
     ...native.env,
   };
   if (opts.runtime === false) delete env.XDG_RUNTIME_DIR;
   else if (typeof opts.runtime === "string") env.XDG_RUNTIME_DIR = opts.runtime;
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [...(typeof opts.runtime === "string" ? ["--import", noPerUserRuntime] : []), "--import", native.preload, "--import", import.meta.resolve("tsx"), join(repo, "bin/cotal.ts"), "daemon", ...(opts.cli ?? ["desktop"]), ...(opts.daemonHome ? ["--daemon-home", opts.daemonHome] : [])], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const deadline = setTimeout(() => { child.kill("SIGKILL"); }, 30_000);
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); if (stdout.length > 256 * 1024) child.kill("SIGKILL"); });
@@ -269,11 +271,11 @@ try {
     output: skewOutput });
   check("status-watch streams the compatible service's actual version", skewFrames[0]?.event === "status" && skewFrames[0]?.result.version === "0.0.0-test-skew");
   const update = { current: "0.0.0-test-skew", automatic: false, failures: 0, lastResult: "fixture" };
-  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, updateCheck: async () => update, peerUid: (sock) => peerCredentials(sock).uid });
+  daemon = await serveDaemon({ paths, version: "0.0.0-test-skew", updateStatus: () => update, peerUid: (sock) => peerCredentials(sock).uid });
   daemon.generationPending(version, "The old service cannot activate. Run `cotal daemon restart`.");
   const pending = await request({ op: "status" });
   check("desktop status does not expose a terminal instruction in generation state", !JSON.stringify(pending.result.generation).includes("cotal daemon restart"));
-  for (const op of ["name", "update-settings", "update-check"] as const) {
+  for (const op of ["name", "update-settings"] as const) {
     const reply = await request({ op });
     check(`${op} returns sanitized generation state`, reply.ok && !JSON.stringify(reply.result).includes("cotal daemon restart"));
   }

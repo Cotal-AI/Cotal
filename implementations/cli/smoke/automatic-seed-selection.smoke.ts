@@ -2,7 +2,7 @@ import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -19,7 +19,8 @@ writeFileSync(join(entry, "../..", "package.json"), JSON.stringify({ name: "cota
 const guard = pathToFileURL(join(import.meta.dirname, "../src/seed/manager-guard.ts")).href;
 let passed = 0;
 const isolated = process.argv.includes("--isolated-retention");
-for (const scenario of isolated ? [] : ["selected", "canonical", "invalid", "downgrade"] as const) {
+const commandOnly = process.argv.includes("--reconciled-command");
+for (const scenario of isolated || commandOnly ? [] : ["selected", "canonical", "invalid", "downgrade"] as const) {
   const home = join(root, scenario);
   mkdirSync(join(home, "config/cotal/seed"), { recursive: true, mode: 0o700 });
   const script = `
@@ -143,7 +144,7 @@ function checkCensusDeadline(entry: string, sandbox: string, env: NodeJS.Process
   assert.match(result.stderr, /Connector set 0\.0\.10 kept .* the process check reached its time limit\. Run `(?:pnpm )?cotal ext seed` again/);
 }
 
-async function checkInstalledSeedCollection(): Promise<void> {
+async function checkInstalledSeedCollection(only?: "command" | "inventory"): Promise<void> {
   const repo = join(import.meta.dirname, "../../..");
   const sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), "seed-collection-")));
   const home = join(sandbox, "home"), config = join(home, "config"), run = join(home, "run");
@@ -179,6 +180,82 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   const invoke = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox,
     env: { ...env, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
+  function checkReconciledCommand(): void {
+    const name = "reconciled-command-probe";
+    const prior = join(retained(cli, oldest, true), "cotal");
+    json(join(prior, "seed", "authority.bak.json"), { everSeeded: Object.keys(SEEDED_EXTENSIONS) });
+    const pkg = join(prior, "extensions", "node_modules", name);
+    mkdirSync(pkg, { recursive: true, mode: 0o700 });
+    json(join(pkg, "package.json"), { name, version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } });
+    writeFileSync(join(pkg, "index.js"), `import { registry } from '@cotal-ai/core';
+      registry.register({ kind: 'connector', name: '${name}', requires: [], buildLaunch: () => ({ command: 'true', args: [] }) },
+        { kind: 'command', name: '${name}', summary: 'fixture', flags: [{ name: 'value', type: 'string' }], run(args) { console.log('provider ran: ' + args.values.value); } });`);
+    json(join(prior, "extensions", "extensions.json"), { extensions: [{ pkg: name, version: "1.0.0", spec: name, commands: [{ name, summary: "fixture" }], provides: [{ kind: "connector", name }, { kind: "command", name }] }] });
+    const first = invoke([name, "--value", "first-invocation"], true);
+    assert.equal(first.status, 0, first.stdout + first.stderr);
+    assert.equal(first.stdout.trim(), "provider ran: first-invocation");
+    assert.doesNotMatch(first.stderr, /the built-in wins/);
+    assert.ok(existsSync(join(dirname(dirname(prior)), version, "selection.json")));
+    passed++;
+  }
+  function checkInventoryAndPin(): void {
+    const name = "connector-selection-probe";
+    const pkg = join(sandbox, name);
+    mkdirSync(pkg, { mode: 0o700 });
+    json(join(pkg, "package.json"), { name, version: "1.0.0", type: "module", main: "index.js", peerDependencies: { "@cotal-ai/core": "*" } });
+    writeFileSync(join(pkg, "index.js"), `import {registry} from '@cotal-ai/core'; registry.register({kind:'command',name:'${name}',summary:'fixture',run(){console.log('provider ran');}});`);
+    const clean = join(sandbox, "inventory-config");
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox, env: { ...env, XDG_CONFIG_HOME: clean }, encoding: "utf8", timeout: 45_000 });
+    const added = run("ext", "add", pkg);
+    assert.equal(added.status, 0, added.stderr);
+    const root = run("ext", "root").stdout.trim();
+    const set = dirname(dirname(root));
+    const fresh = run(name);
+    assert.equal(fresh.status, 0, fresh.stderr);
+    assert.match(fresh.stdout, /provider ran/);
+    const predecessor = join(sandbox, "predecessor-config");
+    const priorSet = join(predecessor, "cotal", "installs", basename(dirname(dirname(set))), "sets", "0.0.1");
+    const priorConfig = join(priorSet, "cotal");
+    mkdirSync(priorSet, { recursive: true, mode: 0o700 });
+    cpSync(dirname(root), priorConfig, { recursive: true, verbatimSymlinks: true });
+    chmodSync(priorConfig, 0o700);
+    const seed = join(priorConfig, "seed");
+    mkdirSync(seed, { recursive: true, mode: 0o700 });
+    json(join(seed, "authority.json"), { everSeeded: Object.keys(SEEDED_EXTENSIONS) });
+    json(join(seed, "authority.bak.json"), { everSeeded: Object.keys(SEEDED_EXTENSIONS) });
+    json(join(seed, "witness.json"), { initialized: true, firstGeneration: "0.0.1" });
+    json(join(seed, "stamp.json"), { generation: "0.0.1" });
+    json(join(dirname(priorSet), "current.json"), { v: 1, entry: cli, version: "0.0.1", root: priorConfig });
+    const prior = (args: string[], automatic = false) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox, env: { ...env, XDG_CONFIG_HOME: predecessor, COTAL_SKIP_CONNECTOR_SEED: automatic ? undefined : "1" }, encoding: "utf8", timeout: 45_000 });
+    const priorList = prior(["ext", "list", "--json"]);
+    assert.match(priorList.stdout, /from 0\.0\.1; reconciliation to .* pending/, priorList.stderr);
+    const migrated = prior([name], true);
+    assert.equal(migrated.status, 0, migrated.stdout + migrated.stderr);
+    assert.match(migrated.stdout, /provider ran/);
+    assert.doesNotMatch(prior(["ext", "list", "--json"]).stdout, /reconciliation to .* pending/);
+    json(join(set, "selection.json"), { v: 1, entry: cli, version, root: dirname(root) });
+    rmSync(join(set, "holders"), { recursive: true, force: true });
+    writeFileSync(join(set, "holders"), "blocked");
+    const blocked = run(name);
+    assert.equal(blocked.status, 1, blocked.stdout + blocked.stderr);
+    assert.ok(blocked.stderr.includes(join(set, "holders")), blocked.stderr);
+    assert.doesNotMatch(blocked.stdout, /provider ran/);
+    const manifest = JSON.parse(readFileSync(join(root, "extensions.json"), "utf8"));
+    const legacy = join(sandbox, "legacy-config");
+    mkdirSync(join(legacy, "cotal", "extensions"), { recursive: true, mode: 0o700 });
+    json(join(legacy, "cotal", "extensions", "extensions.json"), manifest);
+    const fallback = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd: sandbox, env: { ...env, XDG_CONFIG_HOME: legacy }, encoding: "utf8", timeout: 45_000 });
+    for (const args of [["ext", "list", "--json"], ["status", "--json"]]) {
+      const read = fallback(...args);
+      assert.match(read.stdout, /legacy shared inventory/);
+      assert.ok(read.stdout.includes(`reconciliation to ${version} pending`));
+    }
+    const refused = fallback(name);
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+    assert.match(refused.stderr, /legacy shared connector inventory.*ext seed --repair/);
+    assert.doesNotMatch(refused.stdout, /provider ran/);
+    passed++;
+  }
   async function checkIsolatedCollection(): Promise<void> {
     const otherUidSet = retained(cli, "0.0.10");
     await checkOtherUid(env, () => {
@@ -218,6 +295,9 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
   try {
     install(cli, version);
+    if (only === "command") { checkReconciledCommand(); return; }
+    if (!isolated) checkInventoryAndPin();
+    if (only === "inventory") return;
     install(foreign, other);
     const idleSet = retained(cli, oldest), heldSet = retained(cli, held), unreadableSet = retained(cli, unreadable);
     const own = retained(cli, version, true), separate = retained(foreign, other, true);
@@ -312,12 +392,17 @@ async function checkInstalledSeedCollection(): Promise<void> {
   }
 }
 
-if (process.platform === "linux") {
+if (process.platform === "linux" && commandOnly) {
+  await checkInstalledSeedCollection("command");
+} else if (process.platform === "linux") {
   const cells = isolated ? 0 : isolatedCollection();
-  if (cells) passed += cells;
-  else {
+  if (cells) {
+    passed += cells;
+    await checkInstalledSeedCollection("inventory");
+  } else {
     await checkInstalledSeedCollection();
     passed++;
   }
+  if (!isolated) await checkInstalledSeedCollection("command");
 }
 emitSentinel({ passed, failed: 0 });

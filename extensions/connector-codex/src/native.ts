@@ -146,11 +146,7 @@ export function codexNative(host: () => NativeHost): NativeDispatcher {
     async accounts() {
       return { snapshot: snapshot("accounts"), items: accountRows(await ask("account/read", { refreshToken: false }), idOf("accounts", "codex")) };
     },
-    async limits(q) {
-      const rows = limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n));
-      // An explicit quota read can change the visible windows without a native notification.
-      return pageOf(rows, q, idOf(snapshot("limits"), JSON.stringify(rows)));
-    },
+    limits: (q) => readRateLimits(q, ask, idOf, snapshot),
     async hooks(q) {
       return pageOf(hookRows(await ask("hooks/list", { threadId: thread() }), (n) => idOf("hooks", n)), q, snapshot("hooks"));
     },
@@ -292,6 +288,15 @@ async function readTaskGoal(host: NativeHost, threadId: string): Promise<unknown
     if (error instanceof AppServerRpcError && error.code === -32600 && error.message === "goals feature is disabled") return undefined;
     throw error;
   }
+}
+
+async function readRateLimits(
+  q: NativeReadQuery, ask: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  idOf: (kind: string, native: string) => string, snapshot: (kind: string) => string,
+) {
+  const rows = limitRows(await ask("account/rateLimits/read", { excludeResetCreditDetails: true }), (n) => idOf("limits", n));
+  // An explicit quota read can change the visible windows without a native notification.
+  return pageOf(rows, q, idOf(snapshot("limits"), JSON.stringify(rows)));
 }
 
 /** One page of a list read whole: the position is an offset this module issued. */

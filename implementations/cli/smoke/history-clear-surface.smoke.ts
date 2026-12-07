@@ -448,7 +448,7 @@ check("history help tells reads and previews to omit --force", rootHelp.status =
 const help = run(["history", "clear", "--help"]);
 check("help for history clear lists --yes, --dry-run and its structured outputs", help.status === 0 && help.stdout.includes("--yes") && help.stdout.includes("--dry-run") && help.stdout.includes("Structured output: json, plain"), help.stdout.slice(0, 1600));
 
-const docs = (await readDocument(join(REPO, "docs", "cli-messaging.mdx"))).markdown;
+const docs = (await readDocument(join(REPO, "docs", "cli-messaging-reference.mdx"))).markdown;
 const start = docs.indexOf("\n## history\n");
 const section = docs.slice(start, docs.indexOf("\n## ", start + 1));
 const clearLine = section.split("\n").find((line) => line.startsWith("cotal history clear")) ?? "";

@@ -319,21 +319,37 @@ interface HermesFork {
 function forkHermesSession(opts: { sourceHome: string | undefined; source: string; seatHome: string; approved?: string; env?: NodeJS.ProcessEnv }): HermesFork {
   const env = opts.env ?? process.env;
   const retained = isHermesForkRef(opts.source);
-  if ((retained && (opts.sourceHome !== undefined || opts.approved !== undefined)) || (!retained && !opts.sourceHome))
+  const live = liveApproval(opts.approved);
+  if ((retained && (opts.sourceHome !== undefined || opts.approved !== undefined)) || (!retained && !live && !opts.sourceHome) || (live && opts.sourceHome !== undefined))
     throw new LaunchRefused("the Hermes launcher received incompatible fork inputs");
   const fork = retained ? ["fork-retained", opts.seatHome, opts.source, process.cwd()]
+    : live ? ["fork-snapshot", opts.source, opts.seatHome]
     : [opts.approved === undefined ? "fork" : "fork-bound", opts.sourceHome!, opts.source, opts.seatHome];
   if (!retained) mkdirSync(opts.seatHome, { recursive: true });
   // `-P` keeps the plugin directory off sys.path: its tools.py would shadow Hermes' own `tools`.
   const r = spawnSync(
     hermesUvCommand(env),
     ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), ...fork],
-    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, input: opts.approved, windowsHide: true },
+    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, input: live ?? opts.approved, windowsHide: true },
   );
   if (r.error) throw new Error(`could not run the Hermes session fork via uv: ${r.error.message}`);
   if (r.status === 3) throw new LaunchRefused(r.stderr.trim());
   if (r.status !== 0) throw new Error(`the Hermes session fork failed (exit ${r.status ?? r.signal}): ${r.stderr.trim()}`);
   return JSON.parse(r.stdout.trim().split("\n").pop() ?? "") as HermesFork;
+}
+
+/** The approval of a running seat's export as resume.py's `fork-snapshot` reads it, with the export
+ *  read from the private file the launch wrote it to, or undefined for any other approval. */
+function liveApproval(approved: string | undefined): string | undefined {
+  if (approved === undefined) return undefined;
+  let parsed: Record<string, unknown>;
+  try { parsed = JSON.parse(approved) as Record<string, unknown>; } catch { throw new LaunchRefused("the Hermes launcher received an unreadable fork approval"); }
+  if (parsed.snapshot === undefined) return undefined;
+  if (typeof parsed.snapshot !== "string" || !isAbsolute(parsed.snapshot))
+    throw new LaunchRefused("the Hermes launcher received incompatible fork inputs");
+  let snapshot: string;
+  try { snapshot = readFileSync(parsed.snapshot, "utf8"); } catch { throw new LaunchRefused("the approved live Hermes session is gone; list the session again"); }
+  return JSON.stringify({ ...parsed, snapshot });
 }
 
 /** Files the launcher itself created, rather than those already tracked by `buildLaunch`. */

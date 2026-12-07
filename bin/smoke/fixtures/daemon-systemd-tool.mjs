@@ -1,5 +1,5 @@
 // Subprocess fixture only: never invokes systemd or changes linger. Records operation names, not argv.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { basename } from "node:path";
 const context = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, "utf8"));
@@ -64,7 +64,7 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   const fields = {
     Id: unit,
-    LoadState: "loaded",
+    LoadState: context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`) ? "not-found" : "loaded",
     FragmentPath: `${context.config}/systemd/user/${unit}`,
     DropInPaths: context.dropInPaths ?? "",
     NeedDaemonReload: context.needDaemonReload ?? "no",
@@ -117,12 +117,17 @@ if (basename(process.argv[1]) === "loginctl") {
     process.exit(1);
   }
   if (operation === "start" && context.nativeEntry) {
-    spawnSync(process.execPath, [context.nativeEntry, "daemon", "serve"], {
+    const args = [context.nativeEntry, "daemon", "serve"];
+    const options = {
       cwd: context.home,
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1" },
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" },
       stdio: "ignore",
-      timeout: 10_000,
-    });
+    };
+    if (context.startedPidFile) {
+      const daemon = spawn(process.execPath, args, { ...options, detached: true });
+      writeFileSync(context.startedPidFile, String(daemon.pid), { mode: 0o600 });
+      daemon.unref();
+    } else spawnSync(process.execPath, args, { ...options, timeout: 10_000 });
   }
 }
 appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");

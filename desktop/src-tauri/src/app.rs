@@ -27,7 +27,8 @@ struct ActiveWatch(std::sync::Mutex<Option<(u32, tauri_plugin_shell::process::Co
 /// update ends it from outside (the updater exits it; setup's running-app check terminates it), so a
 /// bridge would keep running the installation's own Node and hold its files while setup replaces them.
 /// Each bridge joins one job that ends when the app's last handle to it closes, however the app ends.
-/// Silent breakaway keeps anything a bridge starts out of the job, as the service launcher's job does.
+/// General requests allow service launchers to survive. Codex replacement keeps its children in a
+/// request-owned job so they also stop if the app drops the bridge before its normal cleanup.
 #[cfg(windows)]
 mod bridge_job {
     use std::sync::OnceLock;
@@ -36,34 +37,45 @@ mod bridge_job {
     use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
 
-    struct Job(HANDLE);
-    // The handle is only ever passed to AssignProcessToJobObject, and it is never closed: the app
-    // holds it until the app itself ends, which is what closes the job.
+    pub(super) struct Job(HANDLE);
+    impl Drop for Job {
+        fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+    }
     unsafe impl Send for Job {}
     unsafe impl Sync for Job {}
 
-    fn job() -> Option<&'static Job> {
-        static JOB: OnceLock<Option<Job>> = OnceLock::new();
-        JOB.get_or_init(|| unsafe {
+    fn new_job(allow_breakaway: bool) -> Option<Job> {
+        unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null()).ok()?;
             let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if allow_breakaway { limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK; }
             if SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).is_err() {
                 let _ = CloseHandle(job);
                 return None;
             }
             Some(Job(job))
-        }).as_ref()
+        }
     }
 
     /// A bridge that cannot join still answers its request. Setup then waits for it to exit before it
     /// replaces any file, so a failure here costs time, never a half-replaced installation.
     pub(super) fn adopt(pid: u32) {
-        let Some(job) = job() else { return };
+        static BRIDGE_JOB: OnceLock<Option<Job>> = OnceLock::new();
+        if let Some(job) = BRIDGE_JOB.get_or_init(|| new_job(true)) { assign(job, pid); }
+    }
+
+    pub(super) fn installer(pid: u32) -> Option<Job> {
+        let job = new_job(false)?;
+        assign(&job, pid).then_some(job)
+    }
+
+    fn assign(job: &Job, pid: u32) -> bool {
         unsafe {
-            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return };
-            let _ = AssignProcessToJobObject(job.0, process);
+            let Ok(process) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, pid) else { return false };
+            let assigned = AssignProcessToJobObject(job.0, process).is_ok();
             let _ = CloseHandle(process);
+            assigned
         }
     }
 }
@@ -97,18 +109,28 @@ async fn daemon_request(
     run_request(&app, &slots, request, Some(on_event)).await
 }
 
+/// What a request is refused with when every slot is taken. Nothing was sent to the service.
+pub(crate) const SLOTS_BUSY: &str = "Too many app requests are running. Wait for an operation to finish.";
+/// How long a request that waits for a slot waits before it gives up with `SLOTS_BUSY`.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>) -> Result<Value, String> {
+    run_request_with(app, slots, request, on_event, false).await
+}
+
+/// Like `run_request`, but waits for a slot instead of being refused for lack of one.
+pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest) -> Result<Value, String> {
+    run_request_with(app, slots, request, None, true).await
+}
+
+async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool) -> Result<Value, String> {
     let is_watch = request.is_watch();
     let _permit = if is_watch {
         None
+    } else if wait {
+        Some(tokio::time::timeout(SLOT_WAIT, slots.0.clone().acquire_owned()).await.map_err(|_| SLOTS_BUSY)?.map_err(|_| SLOTS_BUSY)?)
     } else {
-        Some(
-            slots
-                .0
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| "Too many app requests are running. Wait for an operation to finish.")?,
-        )
+        Some(slots.0.clone().try_acquire_owned().map_err(|_| SLOTS_BUSY)?)
     };
     request.validate()?;
     let operation = match &request {
@@ -142,7 +164,9 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                 .into(),
         );
     }
-    let env = std::env::vars().filter(|(key, _)| daemon_env_key(key));
+    let env = std::env::vars().filter(|(key, value)| {
+        daemon_env_key(key) && (!key.eq_ignore_ascii_case("CODEX_HOME") || std::path::Path::new(value.trim()).is_absolute())
+    });
     let command = app
         .shell()
         .sidecar(NODE_SIDECAR)
@@ -158,7 +182,23 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
     #[cfg(windows)]
-    bridge_job::adopt(watch_pid);
+    let _installer_job = {
+        let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
+        if replacing {
+            let Some(job) = bridge_job::installer(watch_pid) else {
+                let _ = child.kill();
+                return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{
+                    "code":"OPERATION_FAILED",
+                    "message":"Cotal couldn’t start a Windows process group for the Codex installer. Choose Check again.",
+                    "native":{"code":"CODEX_REPLACE_FAILED","detail":{"recovery":"check-again"}}
+                }}));
+            };
+            Some(job)
+        } else {
+            bridge_job::adopt(watch_pid);
+            None
+        }
+    };
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
@@ -190,7 +230,7 @@ pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: 
                     let mut frame: Value = serde_json::from_slice(&line).map_err(|_| "The daemon client returned an invalid JSON frame.")?;
                     if frame.get("v").and_then(Value::as_u64) != Some(1) { return Err("The daemon client protocol is unsupported.".into()); }
                     match frame.get("event").and_then(Value::as_str) {
-                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
+                        Some("login-prompt" | "setup-progress" | "agent-app-progress" | "repair-progress" | "logout-cleanup") => on_event.as_ref().ok_or("Unexpected progress from the update preference reader.")?.send(frame).map_err(|_| "The application closed its progress view.")?,
                         Some("status") if is_watch => {
                             if agent_terminal.is_none() { agent_terminal = Some(terminal_available().await); }
                             frame["result"]["agentTerminal"] = Value::Bool(agent_terminal.unwrap_or(false));
@@ -293,6 +333,28 @@ fn open_browser(app: AppHandle, url: String) -> Result<(), String> {
     app.opener()
         .open_url(url.as_str(), None::<&str>)
         .map_err(|_| "The browser could not be opened.".into())
+}
+
+#[tauri::command]
+#[cfg(windows)]
+fn open_codex_recovery() -> Result<(), String> {
+    let system = std::env::var_os("SystemRoot").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("Windows recovery tools could not be found.")?;
+    let folder = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or("The Codex folder could not be found.")?
+        .join(r"Programs\OpenAI\Codex\bin");
+    if !folder.is_dir() { return Err("The Codex folder could not be found.".into()); }
+    std::process::Command::new(system.join("explorer.exe"))
+        .arg(folder).current_dir(system.join("System32")).spawn().map(|_| ())
+        .map_err(|_| "The Codex folder could not be opened.".into())
+}
+
+#[tauri::command]
+#[cfg(not(windows))]
+fn open_codex_recovery() -> Result<(), String> {
+    Err("This Codex recovery action is unavailable.".into())
 }
 
 #[tauri::command]
@@ -409,9 +471,12 @@ pub fn run() {
             daemon_request,
             app_platform,
             open_browser,
+            open_codex_recovery,
             set_connection_state,
             first_paint,
             crate::native_presence::desktop_presence,
+            crate::command_line::desktop_commands::prepare_command_line,
+            crate::command_line::desktop_commands::take_command_line_note,
             crate::native_presence::set_login_preference,
             crate::native_presence::dismiss_presence_offer,
             crate::native_presence::move_to_applications,
@@ -423,6 +488,7 @@ pub fn run() {
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
             crate::updater::app_update_receipt,
+            crate::updater::app_update_service_record,
             crate::linux_package::linux_package_format
         ])
         .setup(|app| {
@@ -431,18 +497,13 @@ pub fn run() {
                 app.handle().plugin(tauri_plugin_updater::Builder::new()
                     .pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())?;
                 app.manage(crate::updater::load(app.handle()));
+                crate::updater::watch_service(app.handle().clone());
             }
             let window = app.get_webview_window("main").ok_or("The main window is unavailable.")?;
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;
             #[cfg(target_os = "macos")]
             app.handle().set_activation_policy(tauri::ActivationPolicy::Accessory)?;
-            #[allow(unused_mut)]
-            let mut presence = native_presence::load(app.handle())?;
-            #[cfg(target_os = "macos")]
-            if let Err(reason) = crate::command_line::ensure_on_shell_path(app.handle()) {
-                presence.1 = Some(match presence.1.take() { Some(notice) => format!("{notice}\n{reason}"), None => reason });
-            }
-            app.manage(presence);
+            app.manage(native_presence::load(app.handle())?);
             let status = MenuItem::with_id(app, "status", "Starting", false, None::<&str>)?;
             let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
             let repair = MenuItem::with_id(app, "repair", "Repair…", true, None::<&str>)?;

@@ -168,7 +168,8 @@ async function stoppedServiceStaysStopped() {
     assert.ok(existsSync(join(paths.state, "service-stopped-by-you")));
     scheduler.mutations.length = 0;
     await assert.rejects(restartInstalled(paths, home), { native: { code: "RESTART_STOPPED" } });
-    const lifecycle = await windowsGenerationLifecycle(paths, Date.now() + 5000);
+    const deadline = performance.now() + 5000;
+    const lifecycle = await windowsGenerationLifecycle(paths, () => deadline - performance.now());
     const lines: string[] = [], log = console.log;
     try {
       console.log = (line: string) => { lines.push(line); };

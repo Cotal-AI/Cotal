@@ -7,8 +7,8 @@
  * 4. End the session (`signOutIdpSession`) and record the signed-out computer state.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
   clearSharedServiceSessions,
@@ -33,6 +33,7 @@ import {
   type MeshEntry,
 } from "@cotal-ai/workspace";
 import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
+import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
@@ -44,7 +45,10 @@ import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
 import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
+import { fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 import { createServiceConnections } from "./service.js";
+
+export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 
 export type LogoutErrorEnvelope = {
   readonly code: "AGENTS_RUNNING" | "MANAGER_UNAVAILABLE" | "DEPENDENCY_UNAVAILABLE" | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL";
@@ -158,104 +162,6 @@ export function classifyLogoutSessionReadError(home: string, error: unknown): {
     detail: { file: "session", fix: perm ? "permissions" : "damaged" },
     targetPath,
   };
-}
-
-function verifyAncestorsInsideHome(resolvedHome: string, resolvedTarget: string): boolean {
-  const rel = relative(resolvedHome, resolvedTarget);
-  if (rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) return false;
-  const uid = process.platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
-  const chain: string[] = [resolvedHome];
-  if (rel) {
-    let cur = resolvedHome;
-    for (const part of rel.split(/[\\/]+/).filter(Boolean)) {
-      cur = join(cur, part);
-      chain.push(cur);
-    }
-  }
-  for (let i = 0; i < chain.length - 1; i++) {
-    let st: ReturnType<typeof lstatSync>;
-    try { st = lstatSync(chain[i]!); } catch { return false; }
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    if (uid !== undefined && st.uid !== uid) return false;
-  }
-  return true;
-}
-
-const LINUX_O_PATH = 0x200000;
-const DARWIN_O_SYMLINK = 0x200000;
-const DARWIN_O_EVTONLY = 0x8000;
-
-export function canFixOwnedEntryModeOnPlatform(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "linux" || platform === "darwin";
-}
-
-export function fixSingleOwnedEntryMode(
-  home: string,
-  targetPath: string,
-  addBits: number,
-  expectDir: boolean,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  if (!canFixOwnedEntryModeOnPlatform(platform)) return false;
-  const resolvedHome = resolve(home);
-  const resolvedTarget = resolve(targetPath);
-  if (!verifyAncestorsInsideHome(resolvedHome, resolvedTarget)) return false;
-  const uid = platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(resolvedTarget);
-  } catch {
-    return false;
-  }
-  if (st.isSymbolicLink()) return false;
-  if (expectDir ? !st.isDirectory() : !st.isFile()) return false;
-  if (uid !== undefined && st.uid !== uid) return false;
-  const newMode = (st.mode & 0o777) | (addBits & 0o700);
-  if (platform === "linux") {
-    let fd: number;
-    try {
-      fd = openSync(resolvedTarget, LINUX_O_PATH | (fsConstants.O_NOFOLLOW ?? 0));
-    } catch {
-      return false;
-    }
-    try {
-      const fst = fstatSync(fd);
-      if (fst.isSymbolicLink() || fst.dev !== st.dev || fst.ino !== st.ino) return false;
-      if (expectDir ? !fst.isDirectory() : !fst.isFile()) return false;
-      if (uid !== undefined && fst.uid !== uid) return false;
-      chmodSync(`/proc/self/fd/${fd}`, newMode);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      closeSync(fd);
-    }
-  }
-  if (platform === "darwin") {
-    let fd: number | undefined;
-    try {
-      fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | DARWIN_O_EVTONLY);
-    } catch {
-      try {
-        fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | (fsConstants.O_RDONLY ?? 0));
-      } catch {}
-    }
-    if (fd !== undefined) {
-      try {
-        const fst = fstatSync(fd);
-        if (fst.isSymbolicLink() || fst.dev !== st.dev || fst.ino !== st.ino) return false;
-        if (expectDir ? !fst.isDirectory() : !fst.isFile()) return false;
-        if (uid !== undefined && fst.uid !== uid) return false;
-        fchmodSync(fd, newMode);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        closeSync(fd);
-      }
-    }
-  }
-  return false;
 }
 
 function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): {
@@ -1125,7 +1031,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   } catch {
     const prior = [
       serviceStores.length ? "Cotal cleared shared Manager service sign-ins." : "",
-      removedRegistrations.length ? `Cotal removed catalog spaces: ${removedRegistrations.join(", ")}.` : "",
+      removedRegistrations.length ? `Cotal removed these spaces from this computer: ${removedRegistrations.join(", ")}.` : "",
     ].filter(Boolean).join(" ");
     return localOnlyFailure(`${prior ? `${prior} ` : ""}Cotal couldn't confirm that local sign-out finished.`, disconnectedSpaces, session !== undefined);
   }
@@ -1177,6 +1083,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   normalized: string;
   local: boolean;
   owner: string | undefined;
+  sub?: string;
+  onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
   skippedManagerServices: readonly string[];
@@ -1186,7 +1094,7 @@ async function finalizeDaemonIdpSignOut(opts: {
 }): Promise<DaemonLogoutOutcome> {
   const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
   try {
-    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local }));
+    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, onConversationCleanup: opts.onConversationCleanup }));
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {
       if (owner) reconciler.logoutOwner(owner);
@@ -1221,6 +1129,10 @@ async function finalizeDaemonIdpSignOut(opts: {
         else if (change.kind === "idp-session" && "revoked" in change && change.revoked === true) changed.push({ kind: "idp-session", idp: normalized, revoked: true });
       }
       if (changed.some(change => change.kind === "local-login")) {
+        if (opts.sub) {
+          try { recordLogoutCleanup(home, { idp: normalized, sub: opts.sub }); }
+          catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
+        }
         if (owner) reconciler.logoutOwner(owner);
         account.signedIn(normalized);
       }
@@ -1255,6 +1167,7 @@ export async function runDaemonLogout(opts: {
   fixPermissions?: boolean;
   localOnly?: boolean;
   serviceStopped?: boolean;
+  onConversationCleanup?: () => void;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
@@ -1318,7 +1231,7 @@ export async function runDaemonLogout(opts: {
       if (disconnectError) return { ok: false, error: disconnectError };
     }
     const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers });
+    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
   } finally {
     releaseAccountLogout();
   }
@@ -1433,6 +1346,7 @@ export async function runStoppedDaemonLogout(opts: {
   stopAgents?: boolean;
   fixPermissions?: boolean;
   localOnly?: boolean;
+  onConversationCleanup?: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const { paths, home, daemonHome, version = installedGenerationVersion(), idp, local = false, stopAgents = false, fixPermissions = false, localOnly = false } = opts;
   const normalized = normalizeIdpUrl(idp);
@@ -1512,7 +1426,7 @@ export async function runStoppedDaemonLogout(opts: {
         beginLogout: async () => () => {},
         signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
-      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {} });
+      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {
       await managers.close();
       await services.close();

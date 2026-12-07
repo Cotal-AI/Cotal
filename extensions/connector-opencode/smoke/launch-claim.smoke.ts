@@ -35,7 +35,7 @@ const root = mkdtempSync(join(tmpdir(), "cotal-oc-claim-"));
 const stub = join(root, "opencode");
 writeFileSync(stub, `#!/bin/sh
 case "$1" in
-  --version) sleep 1; echo "1.2.3" ;;
+  --version) sleep 1; echo "\${STUB_VERSION:-1.2.3}" ;;
   serve)
     echo "first-run dependency preparation"
     if [ "$STUB_FAIL" = 1 ]; then echo "dependency install refused" >&2; exit 7; fi
@@ -112,6 +112,13 @@ try {
     expect(log.includes("first-run dependency preparation") && log.includes("dependency install refused"), { log });
     expect((statSync(join(agentHome, logs[0])).mode & 0o777) === 0o600, { mode: statSync(join(agentHome, logs[0])).mode });
     expect(failedBoot.out().includes(`boot log: ${join(agentHome, logs[0])}`) && failedBoot.out().trimEnd().endsWith("Last output: first-run dependency preparation | dependency install refused"), { out: failedBoot.out() });
+  });
+
+  await check("OpenCode 2 without the idle opt-out refuses before starting a server", async () => {
+    const refused = launch({ STUB_VERSION: "opencode v2.0.20" });
+    const code = await refused.exited;
+    expect(code === 1 && refused.out().includes("use OpenCode 2.1.2 or later") &&
+      !refused.out().includes("OpenCode boot log:") && liveServes() === 0, { code, out: refused.out() });
   });
 
   await check("a serve that exits 0 before the session handshake fails the launch", async () => {
@@ -197,4 +204,4 @@ try {
 
 console.log(`\nopencode-launch-claim.smoke: ${passed} passed, ${failed} failed`);
 emitSentinel({ passed, failed });
-if (failed > 0 || passed !== 9) process.exitCode = 1;
+if (failed > 0 || passed !== 10) process.exitCode = 1;

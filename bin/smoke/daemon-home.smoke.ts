@@ -70,7 +70,7 @@ import { chmodSync, closeSync, constants, existsSync, linkSync, lstatSync, mkdir
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { flockExclusiveNb } from "@cotal-ai/seat";
 import { saveIdpSession } from "@cotal-ai/auth";
@@ -89,6 +89,8 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = join(here, "..", "..");
 const builtBin = join(repo, "bin", "dist", "cotal.js");
+/** Child options that hide /run/user/<uid>, so a cell can show the refusal for a machine with no per-user runtime directory. */
+const noPerUserRuntime = { NODE_OPTIONS: `--import ${pathToFileURL(join(here, "fixtures", "no-per-user-runtime.mjs")).href}` };
 if (!existsSync(builtBin)) {
   console.error(`✗ ${builtBin} missing - build first: pnpm --filter cotal-ai... build`);
   process.exit(1);
@@ -138,7 +140,7 @@ const lockFree = (d: string): boolean => {
 const childEnv: NodeJS.ProcessEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: user, XDG_CONFIG_HOME: join(user, "config"), XDG_STATE_HOME: join(user, "state"), XDG_CACHE_HOME: join(user, "cache"),
-  XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", NO_COLOR: "1", DO_NOT_TRACK: "1",
+  XDG_RUNTIME_DIR: rt, COTAL_HOME: home, COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", NO_COLOR: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off",
 };
 const native = join(root, "native"), emptyPath = join(root, "empty-path");
 for (const dir of [native, emptyPath]) mkdirSync(dir, { mode: 0o700 });
@@ -347,7 +349,7 @@ try {
     const longRuntime = join(root, "r".repeat(116 - Buffer.byteLength(root) - 1));
     mkdirSync(longRuntime, { mode: 0o700 });
     for (const args of [["serve"], ["serve", "--daemon-home", managed], ["status", "--daemon-home", managed]]) {
-      const { status, doc } = await cli([...args, "--json"], 30_000, { ...childEnv, XDG_RUNTIME_DIR: longRuntime });
+      const { status, doc } = await cli([...args, "--json"], 30_000, { ...childEnv, ...noPerUserRuntime, XDG_RUNTIME_DIR: longRuntime });
       check(`H0c ${args.join(" ")} keeps the socket-length refusal`, status === 2 && doc.error?.code === "TARGET_UNAVAILABLE" && doc.error.cause?.code === "NO_RUNTIME_DIR", doc);
       check(`H0c ${args.join(" ")} points to the same shorter private runtime for daemon and clients`, doc.error?.remedy === "Set XDG_RUNTIME_DIR to a shorter private directory owned by your user with mode 0700. Use the same XDG_RUNTIME_DIR for the daemon and its clients.", doc.error);
     }
@@ -356,7 +358,7 @@ try {
 
   await cell("H0d a missing runtime refuses status and serve before creating state", async () => {
     const missingRuntime = join(root, "absent-runtime");
-    const env = { ...childEnv, XDG_RUNTIME_DIR: missingRuntime };
+    const env = { ...childEnv, ...noPerUserRuntime, XDG_RUNTIME_DIR: missingRuntime };
     for (const mode of ["status", "serve"]) {
       const result = await builtCli([mode, "--daemon-home", managed, "--json"], 30_000, env);
       const { status, doc } = result;
@@ -369,7 +371,7 @@ try {
   await cell("a runtime file refuses status and serve before creating state", async () => {
     const runtimeFile = join(root, "runtime-file");
     writeFileSync(runtimeFile, "keep this file");
-    const env = { ...childEnv, XDG_RUNTIME_DIR: runtimeFile };
+    const env = { ...childEnv, ...noPerUserRuntime, XDG_RUNTIME_DIR: runtimeFile };
     for (const mode of ["status", "serve"]) {
       const result = await builtCli([mode, "--daemon-home", managed, "--json"], 30_000, env);
       const { status, doc } = result;
@@ -395,7 +397,8 @@ try {
       const after = await cli(["status", ...args, "--json"], 30_000, env);
       check("H0e status reaches the foreground daemon", after.status === 0 && after.doc.result?.pid === daemon.child.pid, after);
       check("H0e keeps the configured runtime at 0755 and protects the socket directory at 0700", (lstatSync(nearLimit).mode & 0o777) === 0o755 && daemon.socket !== undefined && (lstatSync(dirname(daemon.socket)).mode & 0o777) === 0o700);
-      check("H0e only the published socket remains", daemon.socket !== undefined && readdirSync(dirname(daemon.socket)).join() === "daemon.sock", daemon.err);
+      const entries = daemon.socket === undefined ? [] : readdirSync(dirname(daemon.socket)).sort();
+      check("H0e only the published socket and endpoint lock remain", entries.length === 2 && entries[0] === "daemon.sock" && entries[1] === "daemon.sock.lock", entries);
     } finally {
       await stop(daemon);
     }
@@ -412,7 +415,8 @@ try {
       const invalid = await builtCli([mode, "--space", "bad.space", "--json"]);
       check(`H0 running ${mode} reports the same malformed space as status`, invalid.status === 1 && invalid.doc.error?.code === "USAGE_INVALID" && invalid.doc.error.cause?.code === "BAD_FIELD" && invalid.doc.error.remedy === undefined && invalid.doc.error.message === invalidSpace.doc.error?.message, invalid);
     }
-    check("H0 the runtime dir holds exactly the legacy socket", JSON.stringify(runtimeEntries()) === JSON.stringify(["daemon.sock"]), runtimeEntries());
+    const entries = runtimeEntries();
+    check("H0 the runtime dir holds exactly the legacy socket and endpoint lock", entries.length === 2 && entries[0] === "daemon.sock" && entries[1] === "daemon.sock.lock", entries);
   });
 
   await cell("H0b a default daemon's COTAL_HOME mismatch has actionable recovery advice", async () => {

@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-codex",
   "description": "Cotal connector for OpenAI Codex: a host-mode peer driving codex app-server, and a plugin that connects your own Codex conversations to local or signed-in meshes.",
-  "version": "0.193.1",
+  "version": "0.198.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -18,7 +18,7 @@
     }
   },
   "scripts": {
-    "test": "tsx smoke/codex-args.smoke.ts && tsx smoke/model-catalog.smoke.ts && tsx smoke/thread-binding.smoke.ts && tsx smoke/mcp-version.smoke.ts && tsx smoke/personal-binding.smoke.ts && tsx smoke/personal-rollout-read.smoke.ts && tsx smoke/personal-approval-resume.smoke.ts && tsx smoke/setup-refresh.smoke.ts && tsx smoke/plugin-list-buffer.smoke.ts",
+    "test": "tsx smoke/codex-args.smoke.ts && tsx smoke/model-catalog.smoke.ts && tsx smoke/thread-binding.smoke.ts && tsx smoke/mcp-version.smoke.ts && tsx smoke/personal-binding.smoke.ts && tsx smoke/personal-rollout-read.smoke.ts && tsx smoke/personal-approval-resume.smoke.ts && tsx smoke/setup-refresh.smoke.ts && tsx smoke/plugin-list-buffer.smoke.ts && tsx smoke/saved-sessions.smoke.ts",
     "smoke:quiesce-continuation": "tsx smoke/quiesce-continuation.smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json --emitDeclarationOnly && pnpm run bundle",

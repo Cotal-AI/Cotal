@@ -27,10 +27,10 @@ export async function acpLoadFailure(pkg: string | undefined, error: unknown, wo
   if (!fix) return undefined;
   process.stderr.write(`Bringing ${pkg} to this Cotal's version with \`cotal ${fix.join(" ")}\`, then signing in.\n`);
   const [node, ...entry] = selfArgv();
-  const fixed = spawnSync(node!, [...entry, ...fix], { stdio: "inherit" });
+  const fixed = spawnSync(node!, [...entry, ...fix], { stdio: "inherit", windowsHide: true });
   if (fixed.error) throw fixed.error;
   if (fixed.status !== 0) return fixed.status ?? 1;
-  const signedIn = spawnSync(node!, [...entry, "acp", ...words], { stdio: "inherit" });
+  const signedIn = spawnSync(node!, [...entry, "acp", ...words], { stdio: "inherit", windowsHide: true });
   if (signedIn.error) throw signedIn.error;
   return signedIn.status ?? 1;
 }
@@ -41,14 +41,14 @@ export async function acpLoadFailure(pkg: string | undefined, error: unknown, wo
 async function serveAcpRefusal(why: string, canFix: boolean): Promise<void> {
   const send = (message: Record<string, unknown>): void => void process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
-    let request: { id?: unknown; method?: unknown };
+    let request: { id?: unknown; method?: unknown } | null;
     try {
-      request = JSON.parse(line) as { id?: unknown; method?: unknown };
+      request = JSON.parse(line) as { id?: unknown; method?: unknown } | null;
     } catch {
       continue;
     }
-    // A notification, or a response to nothing this agent asked: there is nothing to answer.
-    if (request.id === undefined || request.id === null || typeof request.method !== "string") continue;
+    // A line that is no request, a notification, or a response to nothing this agent asked: there is nothing to answer.
+    if (request === null || request.id === undefined || request.id === null || typeof request.method !== "string") continue;
     if (request.method === "initialize") {
       send({ id: request.id, result: {
         protocolVersion: 1,

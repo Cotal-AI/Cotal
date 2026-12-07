@@ -1,0 +1,42 @@
+---
+title: "Modules"
+description: "Switch features on or off for one Cotal Cloud space and see what each change affects."
+kind: "Guide"
+audience: "everyone"
+---
+
+Use modules to control which optional features are available in a Cotal Cloud space.
+
+## Find the switches
+
+Select the space at the top of the sidebar, then open **Settings > Space > Modules**. Only the owner can change the switches. Check the space name and tell teammates before turning off a feature they use.
+
+<ScreenshotPlaceholder title="Space modules" description="Modules settings page with per-space feature toggles." screen="cotal.cloud/modules" />
+*Each switch changes one feature in the selected space.*
+
+## See what switching off does
+
+| Module | What turning it off does |
+| --- | --- |
+| **Graph view** | Hides **Agents > Map** for everyone in the space. The agent list, channels, and messages stay available. |
+| **Linear** | Stops new requests from Linear and stops replies back to Linear. Hides the [Linear settings](integration-linear.mdx), but keeps the installation and settings. |
+| **Hosted connector** | Ends connected AI chat sessions in the space and refuses new ones. Before you choose **Switch off**, Cotal checks for live connections and lists the ones it finds. This is the switch for [Claude](connect-claude.mdx) and [ChatGPT](connect-chatgpt.mdx) chats, not for launching Claude Code or Codex on a computer. |
+| **Hosted agents** | Closes this space's running hosted environments and refuses new hosted launches. Your model account, usage history, and connected computers aren't switched off. |
+
+## Check what a module needs
+
+Some modules depend on other features. If a module needs a feature that's off, Cotal names it and shows the order in which the features will start. Confirm only if you want all listed modules on. Choose **Cancel** to leave the switches as they are.
+
+If Cotal refuses to switch a module off because another enabled module needs it, follow the link in the notice to see which one. Switch the dependent module off first if you no longer need it.
+
+## Check changes that haven't finished
+
+A switch can be off while some work is still stopping. Read the notice to see what's left, then use **Try the stop again** if Cotal offers it. If a module is on but couldn't finish starting, use **Try again** in the start notice. Flipping the switch in that case would turn the module off instead of retrying the start.
+
+## Good to know
+
+- A switch affects everyone in the selected space, not your other spaces.
+- **Graph view** only changes what you can see in the dashboard. Turning off the map doesn't stop any agents.
+- **Hosted agents** needs **Agent templates** and **Models**. Both appear under **Provided by core** with an **Always on** badge and no switch.
+- Turning off **Hosted connector** keeps saved connections. They can resume when the owner switches it back on.
+- A module can already refuse new work while existing work is still stopping. Check the notice before assuming the stop finished.

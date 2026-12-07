@@ -4,6 +4,24 @@ import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import * as baseline from './automatic-update-platform-baseline.mjs';
 import { ServerResponse } from 'node:http';
+import { hostedConsentSeatRetained, retainsHostedConsentSeat } from './hosted-consent-seat.mjs';
+
+test('hosted stop consent preserves the lifecycle for retaining Linux releases', () => {
+  assert.equal(retainsHostedConsentSeat('0.164.10'), false);
+  assert.equal(retainsHostedConsentSeat('0.193.1'), false);
+  assert.equal(retainsHostedConsentSeat('0.194.0'), true);
+  assert.equal(retainsHostedConsentSeat('0.197.1'), true);
+  const seat = {name: 'upgrade_proof_worker', id: 'owner.worker', lifecycleUid: 'original', status: 'running'};
+  const inventory = (instanceId, current) => JSON.stringify({result: {kind: 'seats', items: [current], managers: [{instanceId, state: 'answered'}]}});
+  const report = {agentBefore: inventory('previous', seat), managerHost: {space: 'space', after: {exit: 0, stdout: inventory('successor', seat)}, statusAfter: {exit: 0, stdout: JSON.stringify({result: {managers: [{space: 'space', state: 'answering', instanceId: 'successor'}]}})}}};
+  assert(hostedConsentSeatRetained(report));
+  for (const current of [{...seat, lifecycleUid: 'different'}, {...seat, id: 'other.worker'}, {...seat, status: 'exited'}]) {
+    report.managerHost.after.stdout = inventory('successor', current);
+    assert.equal(hostedConsentSeatRetained(report), false);
+  }
+  report.managerHost.after.stdout = inventory('wrong-manager', seat);
+  assert.equal(hostedConsentSeatRetained(report), false);
+});
 
 test('historical source bootstrap cutoff is isolated from the upgrade environment', () => {
   const env = { PATH: '/node', npm_config_before: 'old', NPM_CONFIG_BEFORE: 'other' };
@@ -19,8 +37,11 @@ test('historical source bootstrap cutoff is isolated from the upgrade environmen
   assert(driver.includes('npmBefore: (bootstrapEnvironment ?? env).npm_config_before ?? null'));
 });
 
-test('extension observations ask the driven CLI each time and read that root on disk', async () => {
+test('extension observations ask the driven CLI each time and read that root on disk', async t => {
   const config = mkdtempSync(join(tmpdir(), 'extension-root-'));
+  t.after(() => rmSync(config, { recursive: true, force: true }));
+  mkdirSync(join(config, 'extensions'));
+  writeFileSync(join(config, 'extensions', 'extensions.json'), JSON.stringify({ extensions: [{ version: 'legacy' }] }));
   const roots = ['old', 'selected', 'manual'].map(name => join(config, name));
   const entries = roots.map((root, index) => {
     mkdirSync(root);
@@ -34,28 +55,28 @@ test('extension observations ask the driven CLI each time and read that root on 
     return { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { kind: 'extensions', root: roots[calls++], items: [{ version: 'untrusted-display' }] } }) };
   };
   for (let i = 0; i < roots.length; i++) {
-    const observed = await baseline.observedExtensions({ config, run, platform: 'linux' });
+    const observed = await baseline.observedExtensions({ config, run });
     assert.equal(observed.root, roots[i]);
     assert.deepEqual(observed.extensions, [entries[i]]);
   }
   assert.equal(calls, 3);
 });
 
-test('extension root observation refuses missing or malformed public results without a canonical fallback', async () => {
+test('extension root observation refuses missing or malformed public results without a canonical fallback', async t => {
   const config = mkdtempSync(join(tmpdir(), 'extension-invalid-'));
+  t.after(() => rmSync(config, { recursive: true, force: true }));
   const valid = { exit: 0, signal: null, timeout: false, stdout: JSON.stringify({ result: { kind: 'extensions', root: config } }) };
   for (const change of [{ exit: 1 }, { signal: 'SIGTERM' }, { timeout: true }, { stdout: 'not json' }, { stdout: '{}' }, { stdout: JSON.stringify({ result: { kind: 'extensions', root: 'relative' } }) }]) {
-    await assert.rejects(baseline.observedExtensions({ config, platform: 'linux', run: async () => ({ ...valid, ...change }) }));
+    await assert.rejects(baseline.observedExtensions({ config, run: async () => ({ ...valid, ...change }) }));
   }
-  for (const route of [{ platform: 'win32' }, { layout: 'checkout' }]) {
-    const observed = await baseline.observedExtensions({ config, ...route, run: async () => assert.fail('unsupported routes must remain canonical') });
-    assert.equal(observed.root, join(config, 'extensions'));
-    assert.deepEqual(observed.extensions, []);
-  }
+  const observed = await baseline.observedExtensions({ config, layout: 'checkout', run: async () => assert.fail('checkout must remain canonical') });
+  assert.equal(observed.root, join(config, 'extensions'));
+  assert.deepEqual(observed.extensions, []);
 });
 
-test('earlier extension inventory checks the original manifest and recorded package bytes', () => {
+test('earlier extension inventory checks the original manifest and recorded package bytes', t => {
   const root = mkdtempSync(join(tmpdir(), 'extension-inventory-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const extensions = [{ pkg: '@cotal-ai/tmux', version: '0.166.0' }];
   const pkg = join(root, 'node_modules/@cotal-ai/tmux');
   mkdirSync(pkg, { recursive: true });
@@ -73,8 +94,11 @@ test('earlier extension inventory checks the original manifest and recorded pack
 
 test('driver reobserves roots at update and manual npm boundaries and requires earlier-prefix safety for refusals', () => {
   const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
-  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'reconciled manual npm extension root', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
+  for (const label of ['extension root before update', 'extension root after update', 'bare manual npm extension root', 'offline manual npm extension root', 'native manual npm extension root before install', 'native manual npm extension root at daemon readiness', 'scheduled manual npm extension root observation', 'scheduled manual npm final extension root']) {
     assert(driver.includes(`await observeExtensions('${label}')`), label);
+  }
+  for (const label of ['isolated manual npm stale extension root', 'reconciled manual npm extension root']) {
+    assert(driver.includes(`await observe('${label}')`), label);
   }
   assert(driver.includes("check('earlier extension prefix unchanged'"));
   assert(driver.includes('extensionSourceInventory(extensionsBefore.root, report.extensionsBefore)'));
@@ -137,8 +161,10 @@ test('owned local fixture keeps its recorded identity and bytes while every othe
   assert.deepEqual(baseline.extensionVersionChecks(copied), {recorded: true, installed: false});
 });
 
-test('owned fixture invariant uses real immutable file bytes and the driver records both inventories', () => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'fixture-invariant-')));
+test('owned fixture invariant uses real immutable file bytes and the driver records both inventories', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'fixture-invariant-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const root = realpathSync(directory);
   const path = join(root, 'fixture');
   mkdirSync(path);
   const source = {'package.json': JSON.stringify({name: 'cotal-upgrade-native-fixture', version: '0.164.11'}), 'index.js': 'export const fixture = true;', 'seat.mjs': 'setInterval(() => {}, 1000);', 'record-seat.mjs': '// owned recorder'};
@@ -278,7 +304,7 @@ test('documented hosted Manager command and container cleanup are extracted with
   assert(source.includes("['daemon', 'status', '--space', report.managerHost.space, '--json']"));
   assert(source.includes("['ps', '--on', current.instanceId, '--space', report.managerHost.space, '--json']"));
   assert(source.includes("const home = hosted && (state === 'daemon' || daemonHostedManager) ? homedir()"));
-  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign"));
+  assert(source.includes("if (!(hosted && (state === 'daemon' || daemonHostedManager))) Object.assign(env, { COTAL_HOME: join(home, '.cotal'), ...(windowsCell ? {} : { XDG_CONFIG_HOME: join(home, 'config') }), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'), XDG_STATE_HOME: join(home, '.state'), XDG_RUNTIME_DIR: join(home, 'runtime'), LOCALAPPDATA: join(home, 'AppData/Local'), APPDATA: join(home, 'AppData/Roaming') })"));
   assert(source.includes("if (daemonHostedManager || options['dead-updater'] === 'true' || options['other-home-auth'] === 'true') Object.assign(env, { COTAL_HOME: join(home, '.cotal'), XDG_CONFIG_HOME: join(home, '.config') })"));
   assert(source.includes('const deadline = Date.now() + 60000;'));
   assert(source.includes('JSON.stringify(observed)'));
@@ -373,10 +399,11 @@ test('eligibility rejects status arriving after deadline even when it claims aut
   assert.equal(report.schedulerEligibility.observations.at(-1).observedAt, 101);
 });
 
-function productCheckout() {
+function productCheckout(t) {
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'source-root-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   git('init', '--quiet');
   writeFileSync(join(root, '.gitignore'), 'dist/\nnative-build/\n');
@@ -391,8 +418,8 @@ test('source-root defaults to the matrix tree only when omitted', () => {
   assert.throws(() => baseline.resolveCandidateSourceRoot(''), /explicit source root/);
 });
 
-test('source-root accepts a clean actual Git root and ignored build outputs without switching branches', () => {
-  const { root, git } = productCheckout();
+test('source-root accepts a clean actual Git root and ignored build outputs without switching branches', t => {
+  const { root, git } = productCheckout(t);
   const branch = git('symbolic-ref', 'HEAD');
   for (const name of ['dist', 'native-build']) {
     mkdirSync(join(root, name));
@@ -404,9 +431,9 @@ test('source-root accepts a clean actual Git root and ignored build outputs with
   assert.throws(() => baseline.resolveCandidateSourceRoot(join(root, 'dist')), /actual Git root/);
 });
 
-test('source-root refuses tracked staged or unstaged changes before version rewriting', () => {
+test('source-root refuses tracked staged or unstaged changes before version rewriting', t => {
   for (const staged of [false, true]) {
-    const { root, git } = productCheckout();
+    const { root, git } = productCheckout(t);
     writeFileSync(join(root, 'package.json'), '{"version":"dirty"}\n');
     if (staged) git('add', 'package.json');
     assert.throws(() => baseline.resolveCandidateSourceRoot(root), /tracked tree must be clean/);
@@ -414,8 +441,8 @@ test('source-root refuses tracked staged or unstaged changes before version rewr
   }
 });
 
-test('source-root CLI rejects a dirty product before invoking pack or rewriting manifests', () => {
-  const { root } = productCheckout();
+test('source-root CLI rejects a dirty product before invoking pack or rewriting manifests', t => {
+  const { root } = productCheckout(t);
   const original = '{"version":"dirty"}\n';
   writeFileSync(join(root, 'package.json'), original);
   assert.throws(() => execFileSync(process.execPath, [
@@ -429,16 +456,18 @@ test('source-root CLI rejects a dirty product before invoking pack or rewriting 
   assert.equal(readFileSync(join(root, 'package.json'), 'utf8'), original);
 });
 
-test('source-root refuses non-repositories and untracked product inputs', () => {
-  const { root } = productCheckout();
+test('source-root refuses non-repositories and untracked product inputs', t => {
+  const { root } = productCheckout(t);
   writeFileSync(join(root, 'untracked.mjs'), 'export {};');
   assert.throws(() => baseline.resolveCandidateSourceRoot(root), /tree must be clean/);
   const outside = mkdtempSync(join(tmpdir(), 'not-git-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
   assert.throws(() => baseline.resolveCandidateSourceRoot(outside));
 });
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { create } from 'tar';
 import { parse as parseYaml } from 'yaml';
 
@@ -476,10 +505,11 @@ test('only optional shell completion section becomes exact advisory', () => {
   assert(!requiresManualStep(completionAdvisory(text.split('\nRun `cotal update')[0]).required));
 });
 
-test('candidate installer binds exact bytes and source to packed closure', () => {
+test('candidate installer binds exact bytes and source to packed closure', t => {
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'installer-proof-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const script = join(root, 'installer.sh'), source = 'a'.repeat(40), bytes = '#!/bin/sh\nexit 0\n';
   writeFileSync(script, bytes);
   writeFileSync(join(root, 'manifest.json'), JSON.stringify({ source }));
@@ -560,7 +590,7 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
     if (done.has(name)) return;
     const job = workflow.jobs[name];
     assert(job, `unknown dependency ${name}`);
-    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 53 : 6), `${name} exceeds its matrix bound`);
+    if (job.strategy) assert(job.strategy['max-parallel'] <= (name === 'release-cells' ? 56 : 6), `${name} exceeds its matrix bound`);
     if (!['priority', 'scheduler-proof', 'installer-proof', 'transition-native', 'mac-controls-proof', 'windows-baseline', 'next-release-macos', 'windows-job-facts', 'select'].includes(name)) assert(job.needs, `${name} bypasses priority ordering`);
     visiting.add(name);
     for (const dependency of [job.needs ?? []].flat()) visit(dependency);
@@ -571,10 +601,11 @@ test('workflow bounds diagnostics and cancels only the replaced head of a pull r
 });
 
 
-test('candidate overlay serves packed closure, stock metadata and read-only policy', async () => {
+test('candidate overlay serves packed closure, stock metadata and read-only policy', async t => {
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'registry-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const names = JSON.parse(readFileSync(new URL('../.changeset/config.json', import.meta.url))).fixed.flat();
   const packages = [];
   for (const [i, name] of names.entries()) {
@@ -642,6 +673,7 @@ for (const scenario of [
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'registry-body-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const packages = [];
   for (const [i, name] of JSON.parse(readFileSync(new URL('../.changeset/config.json', import.meta.url))).fixed.flat().entries()) {
     const dir = join(root, String(i));
@@ -692,8 +724,9 @@ for (const scenario of [
   } finally { await overlay.close(); }
 });
 
-test('candidate registry configuration removes only unchanged owned bytes and preserves prior account settings', () => {
+test('candidate registry configuration removes only unchanged owned bytes and preserves prior account settings', t => {
   const home = mkdtempSync(join(tmpdir(), 'npmrc-test-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = join(home, '.npmrc');
   const restoreAbsent = baseline.configureCandidateRegistry(home, 'http://127.0.0.1:1');
   restoreAbsent();
@@ -706,6 +739,7 @@ test('candidate registry configuration removes only unchanged owned bytes and pr
   assert.throws(restore, /changed during cell/);
   assert.equal(readFileSync(file, 'utf8'), 'foreign change');
   const other = mkdtempSync(join(tmpdir(), 'npmrc-link-'));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
   symlinkSync(file, join(other, '.npmrc'));
   assert.throws(() => baseline.configureCandidateRegistry(other, 'http://127.0.0.1:3'), /regular file/);
 });
@@ -721,8 +755,9 @@ test('Windows policy registry exposes newer metadata but can never supply an ins
   } finally { assert((await overlay.close()).length >= 3); }
 });
 
-test('real product cache refresh requires success checkedAt older than one day, not merely two hours', async () => {
+test('real product cache refresh requires success checkedAt older than one day, not merely two hours', async t => {
   const root = mkdtempSync(join(tmpdir(), 'windows-tick-cache-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, 'home'), cotal = join(home, '.cotal');
   mkdirSync(cotal, { recursive: true, mode: 0o700 });
   const overlay = await baseline.policyRegistry('0.164.7');
@@ -751,11 +786,12 @@ test('Windows baseline admission cannot run native code on persistent or non-Win
   await assert.rejects(baseline.matrixCell({ source: '0.164.6', layout: 'npm', state: 'daemon', method: 'scheduler', 'windows-policy-baseline': 'true' }), /requires hosted published/);
 });
 
-test('published installer override requires explicit source/hash and cannot enter candidate tiers', async () => {
+test('published installer override requires explicit source/hash and cannot enter candidate tiers', async t => {
   const { verifyPublishedInstaller } = await import('./automatic-update-platform-baseline.mjs');
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'published-script-proof-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const script = join(root, 'install.sh'), source = 'b'.repeat(40), bytes = '#!/bin/sh\nexit 0\n';
   writeFileSync(script, bytes);
   const options = { 'published-installer': script, 'installer-source': source, 'installer-sha256': createHash('sha256').update(bytes).digest('hex'), layout: 'installer', method: 'installer' };
@@ -830,20 +866,22 @@ test('Mac admission gate records late arm64 unrun before any installation', asyn
   assert.equal(outputWritten, false);
 });
 
-test('summary skips a JSON file that holds no object', async () => {
+test('summary skips a JSON file that holds no object', async t => {
   const { summarize } = await import('./automatic-update-platform-baseline.mjs');
   const root = mkdtempSync(join(tmpdir(), 'null-summary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'cell.json'), JSON.stringify({ id: 'cell', tier: 'published', result: 'passed', target: '0.164.5' }));
   writeFileSync(join(root, 'state.json'), 'null');
   assert.deepEqual(summarize(root).counts, { passed: 1 });
 });
 
-test('summary preserves unrun runner receipts separately from product verdicts and does not count matched known refusals as unexpected failures', async () => {
+test('summary preserves unrun runner receipts separately from product verdicts and does not count matched known refusals as unexpected failures', async t => {
   const { summarize } = await import('./automatic-update-platform-baseline.mjs');
   const { knownRefusals } = await import('./upgrade-matrix-refusals.mjs');
   const parent = tmpdir();
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   const root = mkdtempSync(join(parent, 'admission-summary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   writeFileSync(join(root, 'runner-admission.json'), JSON.stringify({ run: 1, head: 'a'.repeat(40), runner: 'macos-15', ageMs: 900001, result: 'unrun', reason: 'late arm64' }));
   const alone = summarize(root);
   assert.deepEqual(alone.counts, {});
@@ -977,4 +1015,74 @@ test('composition cleanup is the callback returning, not the sentence a cell rep
   }
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: undefined, returned: false }), true);
   assert.equal(baseline.compositionCleanupConfirmed({ compositionCleanup: true, returned: false, sentence: outcomes[0] }), false);
+});
+
+test('a skipped cell exits zero only with a reason, is named first in the rendered summary, and is not an unexpected failure', async t => {
+  const { summarize, cellExitCode } = await import('./automatic-update-platform-baseline.mjs');
+  const reason = 'drive root D:\\ owned by S-1-5-32-544; refusal case not applicable';
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: true } }), 0);
+  for (const skipReason of [undefined, '', '  ']) assert.equal(cellExitCode({ result: 'skipped', skipReason, cleanupSafety: { passed: true } }), 1);
+  assert.equal(cellExitCode({ result: 'skipped', skipReason: reason, cleanupSafety: { passed: false } }), 1);
+  const root = mkdtempSync(join(tmpdir(), 'skip-summary-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'ran.json'), JSON.stringify({ id: 'ran', tier: 'published', result: 'passed', target: '0.197.0' }));
+  writeFileSync(join(root, 'skipped.json'), JSON.stringify({ id: 'win32-skipped', tier: 'published', result: 'skipped', skipReason: reason, target: '0.197.0', cleanupSafety: { passed: true } }));
+  const summary = summarize(root);
+  assert.deepEqual(summary.counts, { passed: 1, skipped: 1 });
+  assert.equal(summary.unexpectedFailures, 0);
+  const lines = readFileSync(join(root, 'summary.md'), 'utf8').split('\n');
+  assert.equal(lines[0], '1 of 2 cells skipped:');
+  assert.equal(lines[1], 'SKIPPED win32-skipped: ' + reason);
+  assert.ok(lines.some(line => line.includes('win32-skipped') && line.includes(reason)));
+});
+
+test('every Windows npm cell records the prefix leftovers after its update without grading them', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const start = driver.indexOf("if (process.platform === 'win32' && layout === 'npm') {");
+  const block = driver.slice(start, driver.indexOf('report.sourceInventoryAfterAction', start));
+  assert.ok(start > driver.indexOf("await observeExtensions('extension root after update')"), 'read after the update');
+  assert.match(block, /report\.windowsPrefixLeftovers = prefixLeftovers\(prefix\)/);
+  assert.match(block, /catch \(error\) \{ report\.windowsPrefixLeftovers = \{ unreadable: error\.message \}/);
+  assert.ok(!block.includes('check('), 'an observation, never an assertion');
+});
+
+test('the rollback cell wiring in the driver uses only names the driver declares or imports', async () => {
+  const ts = (await import('typescript')).default;
+  const files = ['automatic-update-platform-baseline.mjs', 'windows-rollback-cell.mjs'].map(name => fileURLToPath(new URL(`./${name}`, import.meta.url)));
+  const program = ts.createProgram(files, { allowJs: true, checkJs: true, noEmit: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, target: ts.ScriptTarget.ES2022, skipLibCheck: true, types: ['node'] });
+  // 2304, 2552 and 2551 are an undeclared name, which `node --check` accepts and a Windows run reports as a ReferenceError.
+  const undeclared = ts.getPreEmitDiagnostics(program).filter(d => [2304, 2551, 2552].includes(d.code) && files.includes(d.file?.fileName))
+    .map(d => `${d.file.fileName.split('/').pop()}:${d.file.getLineAndCharacterOfPosition(d.start).line + 1} ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+  assert.deepEqual(undeclared, []);
+});
+
+test('the sampler the driver starts for the rollback cell takes a tick against the real recovery reader', async () => {
+  const { startMappingSampler, recoveryRecord } = await import('./windows-rollback-cell.mjs');
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const call = /rollbackSampler = startMappingSampler\(prefix, undefined, (\(\) => [^;]+)\);/.exec(driver);
+  assert.ok(call, 'the driver starts the sampler with a phase reader');
+  const home = mkdtempSync(join(tmpdir(), 'sampler-driver-'));
+  try {
+    writeFileSync(join(home, 'update-recovery.json'), JSON.stringify({ v: 1, phase: 'restoring' }));
+    // Evaluate the driver's own phase expression, with the names the driver has in scope at that line.
+    const phase = new Function('recoveryRecord', 'cotalHome', `return (${call[1]});`)(recoveryRecord, home);
+    assert.equal(phase(), 'restoring');
+    const sampler = startMappingSampler(home, async () => { await new Promise(done => setTimeout(done, 5)); return []; }, phase);
+    await new Promise(done => setTimeout(done, 40));
+    const { restoreWindow, failures } = await sampler.stop();
+    assert.ok(restoreWindow.from, 'the tick read the recovery record and saw the restore');
+    assert.deepEqual(failures, []);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('the ACL rollback mode makes its folder before the update call and never reads the drive root', () => {
+  const driver = readFileSync(new URL('./automatic-update-platform-baseline.mjs', import.meta.url), 'utf8');
+  const make = driver.indexOf('report.windowsRollback.forced = forceUnsafeRetentionFolder(config)');
+  const call = driver.indexOf("await cotal('upgrade under test'", make);
+  assert.ok(make > 0 && call > make, 'the folder is made before the update call');
+  assert.ok(driver.includes("if (windowsRollbackAcl) report.windowsRollback = {};\n    else if (windowsRollback) {"), 'the drive root is read only outside ACL mode');
+  assert.ok(driver.includes("['true', 'acl'].includes(options['windows-rollback'])"), 'the option accepts only true or acl');
+  assert.ok(driver.includes("(!windowsRollback || windowsRollbackAcl)"), 'the ACL cell uses the profile placement, so the runner drive cannot refuse first');
+  const workflowText = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
+  assert.ok(workflowText.includes("args.push('--windows-rollback', 'acl')"), 'the workflow passes acl for the ACL cell');
 });

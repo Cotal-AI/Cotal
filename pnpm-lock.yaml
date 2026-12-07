@@ -138,6 +138,9 @@ importers:
       '@cotal-ai/workspace':
         specifier: workspace:*
         version: link:../packages/workspace
+      '@lydell/node-pty':
+        specifier: 1.2.0-beta.12
+        version: 1.2.0-beta.12
       jose:
         specifier: ^6.2.3
         version: 6.2.3
@@ -709,6 +712,9 @@ importers:
       '@cotal-ai/auth':
         specifier: workspace:*
         version: link:../auth
+      '@cotal-ai/reference-direct-store':
+        specifier: workspace:*
+        version: link:../../packages/reference-direct-store
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
@@ -759,6 +765,9 @@ importers:
         specifier: 3.4.0
         version: 3.4.0
     devDependencies:
+      '@cotal-ai/reference-direct-store':
+        specifier: workspace:*
+        version: link:../../packages/reference-direct-store
       '@cotal-ai/smoke-kit':
         specifier: workspace:*
         version: link:../../packages/smoke-kit
@@ -1142,6 +1151,12 @@ importers:
       esbuild:
         specifier: ^0.28.1
         version: 0.28.1
+
+  packages/reference-direct-store:
+    devDependencies:
+      '@cotal-ai/core':
+        specifier: workspace:*
+        version: link:../core
 
   packages/seat:
     dependencies:

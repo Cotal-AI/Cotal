@@ -30,11 +30,8 @@
  *      offers it, and the apply sends the service 1 real `connectors-repair`.
  *      That repair refuses from a source checkout, so the step fails once and is answered failed (not
  *      waiting, so it is never retried by itself), no space is started and B's records are untouched;
- *  R9  a real `stale-registration` step: A's space refused with the stale-cleanup reason gives A one step
- *      that asks `remove-old-registration`, while B's space with the same reason is in no step of A's.
- *      An apply without the consent is refused needs-consent and runs nothing; with it the service runs
- *      `manager-repair-cleanup` for A's space only. With no cleanup record there is nothing to remove, so
- *      it removes nothing, and B's record is byte for byte unchanged;
+ *  R9  missing local hosting intent and a saved stale-cleanup refusal do not withdraw a space
+ *      the account still wants. Repair offers no cleanup and preserves both accounts' records;
  *  R10 another account's agent host does not hold the repair back: after A's plan offers the connectors step, B's
  *      agent host is started on this computer and is live (it arms its own retry). A's apply runs the service's
  *      real connector repair anyway (seeding allowed from this checkout, in this fixture only): 1 apply, no
@@ -60,7 +57,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
@@ -184,7 +181,7 @@ const keepLog = () => { if (existsSync(daemonLog)) seenLines.push(...readFileSyn
 const childEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: process.env.PATH, COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 let daemon: ChildProcess | undefined;
 const serve = async (extra: Record<string, string> = {}) => {
-  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: { ...childEnv, ...extra }, cwd: root, stdio: "ignore" });
+  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: smokeTelemetryEnv({ ...childEnv, ...extra }), cwd: root, stdio: "ignore" });
   for (let i = 0; ; i++) {
     try { if ((await queryDaemon({ paths })).ok) break; } catch { /* starting */ }
     assert.ok(i < 2400, "the service answers");
@@ -403,40 +400,31 @@ try {
     assert.notEqual(applied.steps?.find(item => item.step === "spaces")?.changed, true, "no space was started after it");
     assert.deepEqual({ other: recordOf("other"), third: recordOf("third") }, before, "B's records are byte for byte unchanged");
   });
-  await cell("R9 a real stale-registration step runs for the account's own space only, and only with its consent", async () => {
+  await cell("R9 Repair leaves a wanted space with no local hosting intent alone", async () => {
     const STALE = "Manager cleanup identity differs from its recorded instance";
     await stopService();
     saveCustody();
-    // A disconnect the space refused: no hosting intent, so the service keeps the record and starts nothing.
-    // `team-second` loses its intent too, and its refusal is a plain one, not a failed first start the account
-    // still wants (which Repair offers to start again), so the plan's only fix for A is the stale registration.
+    // Both accounts still want these spaces. A missing local intent and a saved refusal do not prove Remove.
     for (const space of ["team", "team-second", "other"]) rmSync(join(machineHome, "daemon", spaceSegment(space), "manager-host.json"), { force: true });
     for (const space of ["team", "other"]) record(space, STALE);
     record("team-second", "a fixture refusal");
+    const before = { team: recordOf("team"), other: recordOf("other") };
     await serve();
-    await until(() => accounts.a.gets > 0, "a poll");
     const planned = await ask("a", { request: "plan" });
-    const stale = planned.steps?.filter(item => item.step === "stale-registration") ?? [];
-    assert.equal(stale.length, 1, `1 stale-registration step, A's (${JSON.stringify(planned.steps)})`);
-    assert.equal(stale[0]!.space, "sp_team", "for A's space, by its id");
-    assert.equal(stale[0]!.consent, "remove-old-registration", "it asks first");
-    assert.equal(planned.steps?.filter(item => item.outcome === "fix").map(item => item.step).join(), "stale-registration", "it is A's only fix");
-    const before = recordOf("other");
-    let ran = applies();
+    assert.equal(planned.state, "planned");
+    const observed = await queryDaemon({ paths });
+    assert.ok(observed.ok);
+    assert.equal(observed.result.account?.spaces?.find(row => row.space === "team")?.desired, true);
+    assert.equal(observed.result.managers?.find(row => row.space === "team")?.hostingIntent, false);
+    assert.deepEqual(planned.steps?.filter(item => item.step === "stale-registration"), []);
+    const ran = applies();
     const cleanups = refusedOps("manager-repair-cleanup");
-    const unasked = await ask("a", { request: "apply", digest: planned.digest, consent: [] });
-    assert.equal(unasked.reason, "needs-consent", "without the consent it is refused");
-    assert.equal(applies() - ran, 0, "and nothing runs");
-    ran = applies();
     const applied = await ask("a", { request: "apply", digest: planned.digest, consent: ["remove-old-registration"] });
-    const row = applied.steps?.find(item => item.step === "stale-registration");
-    console.log(`  R9 observed: answered ${applied.state}, stale-registration ${row?.changed ? "changed" : row?.failed ? "failed" : "not run"}, ${applies() - ran} apply, ${refusedOps("manager-repair-cleanup") - cleanups} refusal(s)`);
-    assert.equal(applies() - ran, 1, "1 apply ran");
-    assert.equal(row?.changed, true, "the service ran manager-repair-cleanup for A's space");
-    assert.equal(row?.space, "sp_team");
-    assert.equal(refusedOps("manager-repair-cleanup") - cleanups, 0, "the service refused nothing");
-    assert.equal(recordOf("other"), before, "B's stale space is byte for byte unchanged");
-    assert.match(recordOf("team"), new RegExp(STALE), "with no cleanup record there was nothing to remove: A's record is kept");
+    assert.equal(applied.state, "applied");
+    assert.equal(applies() - ran, 1);
+    assert.ok(applied.steps?.every(item => item.step !== "stale-registration" && !item.changed && !item.failed));
+    assert.equal(refusedOps("manager-repair-cleanup") - cleanups, 0);
+    assert.deepEqual({ team: recordOf("team"), other: recordOf("other") }, before);
   });
   const seedFile = (name: string) => join(config, "cotal", "seed", name);
   await cell("R10 another account's live agent host does not hold the account's connector repair back: it runs and succeeds", async () => {
@@ -447,7 +435,7 @@ try {
     // so once started it stops on the same failure and arms its own retry: a live agent host of another account.
     intend("other", false); intend("third", false); userAuthSpace("other", origins.b);
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -486,7 +474,7 @@ try {
     for (const space of ["other", "third"]) record(space, "before the apply");
     const before = { other: recordOf("other"), third: recordOf("third") };
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -521,7 +509,7 @@ try {
     rmSync(unitPath, { force: true }); rmSync(join(paths.state, "service-unit.json"), { force: true });
     intend("team", true); userAuthSpace("team"); intend("other", false);
     const cli = (args: string[], env: NodeJS.ProcessEnv, cwd = root) => {
-      const r = spawnSync(process.execPath, [cliEntry, ...args], { env, cwd, encoding: "utf8", timeout: 600_000 });
+      const r = spawnSync(process.execPath, [cliEntry, ...args], { env: smokeTelemetryEnv(env), cwd, encoding: "utf8", timeout: 600_000 });
       let doc: { result?: Record<string, unknown> } | undefined; try { doc = JSON.parse(r.stdout); } catch { doc = undefined; }
       return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, doc };
     };
@@ -535,6 +523,7 @@ try {
     const stack = join(root, "stack"), stackHome = join(root, "stack-home"), reports = join(root, "seat-reports"), src = join(root, "seat-connector");
     for (const dir of [stack, stackHome, reports, join(src, "dist")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stackEnv = { ...childEnv, COTAL_HOME: stackHome, PATH: `${dirname(process.execPath)}:/usr/bin:/bin:${process.env.HOME}/.local/bin`, NO_COLOR: "1" };
+    const stackAnchor = recordSmokeSandbox({ root: stack, cotalHome: stackHome, xdgConfigHome: config });
     writeFileSync(join(src, "package.json"), JSON.stringify({ name: "repair-seat-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
     writeFileSync(join(src, "dist/seat.mjs"), "import {readFileSync,writeFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';const me=fileURLToPath(import.meta.url);setInterval(()=>{let ok;try{readFileSync(me);ok=true}catch{ok=false}writeFileSync(process.env.SEAT_REPORT,JSON.stringify({entry:me,ok,t:Date.now()}))},300);process.on('SIGTERM',()=>process.exit(0));");
     writeFileSync(join(src, "dist/index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';const SEAT=fileURLToPath(new URL('./seat.mjs',import.meta.url));registry.register({kind:'connector',name:'repair-seat',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[SEAT],env:{PATH:process.env.PATH,HOME:process.env.HOME,SEAT_REPORT:${JSON.stringify(reports)}+'/'+o.name+'.json'}})});`);
@@ -599,7 +588,9 @@ try {
       assert.equal(report()?.ok, true, "the seat still reads its own files");
       assert.ok(managerPid && managerAfter === managerPid, "the Manager kept running");
     } finally {
-      cli(["down", "--yes", "--json"], stackEnv, stack);
+      const down = ["down", "--yes", "--json"];
+      assertSmokeSandboxDown(stackAnchor, down, { cwd: stack, env: stackEnv });
+      cli(down, stackEnv, stack);
     }
   });
   else console.log("SKIP R12: set COTAL_REPAIR_REAL_INSTALLED to an installed cotal-ai root (a source checkout keeps one connector copy)");

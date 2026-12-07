@@ -163,6 +163,16 @@ function recordConfirmedLaunchFailure(reply: ManagerReply): void {
     recordTelemetryFailure("failed", "OPERATION_FAILED", "the manager confirmed the launch failed");
 }
 
+async function resolveLaunchingSeat(flags: Parameters<typeof resolveSeatControlTarget>[0], on: string | undefined) {
+  let seat: Awaited<ReturnType<typeof resolveSeatControlTarget>>;
+  try { seat = await resolveSeatControlTarget({ ...flags, space: flags.space ?? process.env.COTAL_SPACE }, on); }
+  catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "the launching seat's own credential could not be verified; no operator identity was substituted"); }
+  if (!seat) throw new CommandFailure("refused", "UNSUPPORTED", "the managed seat cannot act as itself through this CLI; missing/mismatched caller context and user-auth self impersonation do not fall back to the operator", {
+    remedy: "nothing was launched; a managed seat launches its own agents with its `cotal_spawn` tool, which acts as the seat in the seat's own space",
+  });
+  return seat;
+}
+
 /** Shared managed launch. The manager resolves its persona and returns real readiness before
  *  any view opens. Detach changes terminal attachment, not the launch or caller authority. */
 export async function launchManagedPersona(
@@ -209,14 +219,7 @@ export async function launchManagedPersona(
       }
     }
   }
-  let seat: Awaited<ReturnType<typeof resolveSeatControlTarget>>;
-  if (seatIntent) {
-    try { seat = await resolveSeatControlTarget({ ...flags, space: flags.space ?? process.env.COTAL_SPACE }, on); }
-    catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "the launching seat's own credential could not be verified; no operator identity was substituted"); }
-    if (!seat) throw new CommandFailure("refused", "UNSUPPORTED", "the managed seat cannot act as itself through this CLI; missing/mismatched caller context and user-auth self impersonation do not fall back to the operator", {
-      remedy: "nothing was launched; a managed seat launches its own agents with its `cotal_spawn` tool, which acts as the seat in the seat's own space",
-    });
-  }
+  const seat = seatIntent ? await resolveLaunchingSeat(flags, on) : undefined;
   const t = seat ?? await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
   recordOperationSpace(t.space);
   let policy: typeof t.policy;

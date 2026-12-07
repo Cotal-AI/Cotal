@@ -8,16 +8,17 @@ import type { HostedAgents } from "./protocol.js";
 import { daemonManagerIntentFile, matchesManagerInvocation, readManagerWithdrawal, withdrawalFile, writeManagerWithdrawal, type ManagerInvocation } from "./manager-withdrawal.js";
 import { managerCleanupFile } from "./manager-cleanup.js";
 import { removeServiceRecords } from "./service-records.js";
+import { supportsIndependentManagers } from "./manager-host-platform.js";
 
-async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>): Promise<T[]> {
-  if (process.platform !== "linux") return [];
+async function withUnits<T>(paths: DaemonPaths, daemonHome: string | undefined, use: (space: string, unit: NonNullable<Awaited<ReturnType<typeof findManagerUnit>>>) => Promise<T>, reap = false): Promise<T[]> {
+  if (!supportsIndependentManagers) return [];
   const home = daemonHome ?? homeCotalDir();
   const dir = join(home, "daemon");
   if (!lstatSync(dir, { throwIfNoEntry: false })) return [];
   const rows = await Promise.all(readdirSync(dir, { withFileTypes: true }).map(async entry => {
     const space = entry.isDirectory() ? spaceFromSegment(entry.name) : undefined;
     if (!space) return [];
-    const unit = await findManagerUnit(home, space, paths, false);
+    const unit = await findManagerUnit(home, space, paths, reap);
     if (!unit) return [];
     try { await unit.verifyNative(); return [await use(space, unit)]; }
     finally { unit.release(); }
@@ -38,7 +39,7 @@ export function offlineManagerInventory(paths: DaemonPaths, home: string) {
 }
 
 export async function stopIndependentManagers(paths: DaemonPaths, home?: string): Promise<void> {
-  await withUnits(paths, home, async (_space, unit) => unit.stopUnit());
+  await withUnits(paths, home, async (_space, unit) => unit.stopUnit(), process.platform !== "linux");
 }
 
 export async function stopIndependentManager(paths: DaemonPaths, home: string, space: string, local: boolean, expected: ManagerInvocation): Promise<void> {

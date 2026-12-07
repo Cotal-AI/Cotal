@@ -22,7 +22,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { delimiter, dirname, join, sep } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, findMesh, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
+import { acquireMaintenanceLock, beginMaintenanceCut, canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, MANAGER_PIDFILE, recordMesh, releaseMaintenanceLock, renderReport, WEB_PIDFILE, writeMaintenanceResumeDocument } from "@cotal-ai/workspace";
 import { statusView } from "../src/commands/status.js";
 import { restoreNextStep } from "../src/lib/restore.js";
 import { displayCmd } from "../src/lib/self-exec.js";
@@ -83,6 +83,14 @@ function sandbox() {
     return { status: r.status, stdout, stderr: r.stderr ?? "", envelope };
   };
   return { home, run };
+}
+
+/** Record the synthetic broker in the same private registry the child reads. */
+function recordStoreBroker(home: string, server: string): void {
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = join(home, ".cotal-home");
+  try { recordMesh({ space: "main", server, root: home, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
 }
 const shown = (r: { status: number | null; stdout: string; stderr: string }) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
 const strip = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
@@ -244,6 +252,20 @@ if (!brokerDisplayOnly) {
     unreadable.stdout.includes(`pidfile unreadable · cannot read ${webPid}: EISDIR`), shown(unreadable));
   check("the component row names the unreadable web pidfile",
     component(unreadable, "web").includes(`pidfile unreadable: cannot read ${webPid}: EISDIR`), component(unreadable, "web"));
+}
+if (!brokerDisplayOnly) for (const [component, template] of [["manager", MANAGER_PIDFILE], ["delivery", DELIVERY_PIDFILE]] as const) {
+  const { home, run } = sandbox(), space = "runtime-record";
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  const registered = run(["space", "add", space, "--root", home, "--mode", "open", "--server", server, "--force", "--json"]);
+  const args = ["status", "--space", space];
+  const before = run([...args, "--json"]);
+  check(`${component} scope control: missing record permits a complete inventory`, registered.status === 0 && before.status === 0 && before.envelope?.completeness === "complete", shown(before));
+  const path = canonicalLocalProcessPath(template, { root: home, space });
+  mkdirSync(path);
+  const json = run([...args, "--json"]), report = json.envelope;
+  check(`unreadable ${component} record leaves the folder runtime inventory partial`, json.status === 4 && report?.completeness === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.folder.processes === null && report.warnings.some(w => w.code === "FOLDER_RUNTIME_UNREADABLE" && w.message.includes(path)), shown(json));
+  const health = run([...args, "--components"]);
+  check(`component health still refuses the unreadable ${component} record`, health.status === 3 && new RegExp(`^\\s*${component}\\s+refused`, "m").test(health.stdout) && statSync(path).isDirectory(), shown(health));
 }
 if (!pidfileOnly) {
 let brokerDisplayCases = 0;
@@ -713,9 +735,11 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
 // ── a store write failure the running local broker logged is shown with its cause and file ───────
 {
   const { home, run } = sandbox();
-  const server = ["--server", `nats://127.0.0.1:${await freePort()}`];
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const server = ["--server", address];
+  recordStoreBroker(home, address);
   const none = run(["status", ...server, "--json"]);
-  check("control: with no broker recorded here, the store is not checked", none.envelope?.result?.store?.state === "not-checked", shown(none));
+  check("control: a recorded address without a running broker record has an unchecked store", none.status === 0 && none.envelope?.result?.store?.state === "not-checked", shown(none));
   // A legacy root's broker: its pidfile names a live process, and its log holds an earlier broker's
   // error, one logged before this broker's start under the same process ID, then this broker's own.
   const pid = process.pid, stamp = "2026/10/23 19:38:44.773287";
@@ -733,6 +757,10 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failed = run(["status", ...server, "--json"]);
   const store = failed.envelope?.result?.store;
   check("status --json names this broker's store write failure with its time, cause and file", store?.state === "write-failed" && store.at === "2026/10/23 19:38:44" && store.cause === "no space left on device" && store.path === "/store/msgs/1.blk", shown(failed));
+  const alternate = `nats://127.0.0.1:${await freePort()}`;
+  const other = run(["status", "--space", "main", "--server", alternate, "--json"]);
+  check("an explicit alternate broker does not inherit the recorded broker's store failure",
+    other.status === 0 && other.envelope?.result?.selected.server === alternate && other.envelope.result.store === undefined, shown(other));
   const plain = run(["status", ...server, "--plain"]);
   check("the report shows a Store row and leads Next with down, after freeing space on the disk for a full one", /Store: +write failed at 2026\/10\/23 19:38:44: no space left on device - \/store\/msgs\/1\.blk/.test(plain.stdout) && /cotal down +First free space on the disk that holds \S+; then /.test(plain.stdout) && plain.stdout.includes(`then \`${displayCmd()} up\` starts the broker again with the history it kept`), plain.stdout);
   // The repair follows the cause: a permission is given back, not disk space freed.
@@ -746,13 +774,17 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const limited = run(["status", ...server, "--json"]).envelope?.result?.store;
   check("the native stream-write error preserves the issuance path and leaves JetStream enabled", limited?.state === "write-failed" && limited.cause === "write .cotal/nats/jetstream/A/streams/KV_cotal_issued_s/msgs/1.blk: file too large" && limited.jetStreamDisabled === false, limited);
   appendFileSync(log, `[1] ${stamp} [WRN] Filesystem permission denied while writing msg, disabling JetStream: open /foreign: permission denied\n`);
-  check("another broker's native warning cannot replace the owned broker's observation", run(["status", ...server, "--json"]).envelope?.result?.store?.cause === limited?.cause);
+  const afterForeign = run(["status", ...server, "--json"]).envelope?.result?.store;
+  check("another broker's native warning cannot replace the owned broker's observation",
+    limited?.state === "write-failed" && afterForeign?.state === "write-failed" && afterForeign.cause === limited.cause, afterForeign);
 }
 
 // ── damage the running local broker found in a stored file is shown in its own words ────────────
 {
   const { home, run } = sandbox();
-  const server = ["--server", `nats://127.0.0.1:${await freePort()}`];
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const server = ["--server", address];
+  recordStoreBroker(home, address);
   const pid = process.pid, stamp = "2026/10/25 01:24:11.149803";
   writeFileSync(join(home, ".cotal", "nats.pid"), `${pid}\n`, { mode: 0o600 });
   const log = join(home, ".cotal", "nats.log");
