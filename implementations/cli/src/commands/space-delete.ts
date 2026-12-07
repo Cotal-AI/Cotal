@@ -4,7 +4,7 @@ import { JetStreamApiCodes, JetStreamApiError, jetstreamManager, type JetStreamM
 import { PermissionViolationError, type NatsConnection } from "@nats-io/transport-node";
 import { canPrompt } from "./meshes-wizard.js";
 import {
-  dialerFor, endpointNameOf, isJetStreamMissing, isOptionalSpaceDeletionStream, liveKvEntries, mintCreds,
+  dialerFor, displayLabelStream, endpointNameOf, isJetStreamMissing, isOptionalSpaceDeletionStream, liveKvEntries, mintCreds,
   mintLifecycleUid, newIdentity, observeBrokerConnectionIdentity, presenceBucket, readPluginMaintenanceState, recordsBucket,
   spaceDeletionStreams, spacePluginStreams, standaloneConnectOpts, token, validateSpaceAuth,
   type ParsedArgs, type Presence, type SpaceAuth,
@@ -264,8 +264,10 @@ async function readSpaceDeletion(name: string, entry = resolveSpaceDeletionEntry
         const observed = await (isOptionalSpaceDeletionStream(name, stream) && transferManager ? transferManager : jsm).streams.info(stream);
         streams.push({ name: stream, kind, state: "present", messages: observed.state.messages });
       } catch (error) {
-        if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound))
+        if (!isJetStreamMissing(error, JetStreamApiCodes.StreamNotFound)) {
+          if (stream === displayLabelStream(name)) throw new CommandFailure("failed", "OPERATION_FAILED", `could not read display label stream ${codeSpan(stream)}; absence and impact were not inferred`, { target, cause: error });
           throw pluginDeletionFailure(error, name, [stream], "inspect") ?? error;
+        }
         streams.push({ name: stream, kind, state: "absent", messages: null });
       }
     }
@@ -367,7 +369,10 @@ async function applySpaceDeletion(observed: DeletionObservation, progress: Delet
     const nowTransfers: string[] = [];
     for await (const stream of jsm.streams.names()) if (isOptionalSpaceDeletionStream(result.space, stream)) nowTransfers.push(stream);
     if (nowTransfers.length !== transfers.length || nowTransfers.some((stream) => !transfers.includes(stream))) {
+      const label = displayLabelStream(result.space);
+      const changed = [...nowTransfers.filter((stream) => !transfers.includes(stream)), ...transfers.filter((stream) => !nowTransfers.includes(stream))];
       const pluginTargets = [...nowTransfers, ...transfers].some((stream) => spacePluginStreams(result.space).includes(stream));
+      if (changed.includes(label)) throw new CommandFailure("refused", "CONFLICT", `the display label stream ${codeSpan(label)} ${nowTransfers.includes(label) ? "appeared" : "disappeared"} since the impact read; no delete request was submitted`, { target });
       throw new CommandFailure("refused", "CONFLICT", pluginTargets ? "the optional native stream target set changed; no delete request was submitted" : "the native transfer-stream target set changed; no delete request was submitted", { target });
     }
     if (auth) await assertPluginDeletionState(entry, result.space, auth, result.serverId);
