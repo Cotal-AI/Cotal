@@ -128,6 +128,15 @@ check("step: a response with no usage record is not a report", claudeStep(undefi
     [published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed, { harness: second }])), published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed]))]);
 }
 
+// classic: a sidechain entry is a subagent's response, so the run that holds one reports no block
+{
+  const r1 = block("a1", "msg_1", "claude-sonnet-5-5", usage(10, 100, 0, 40), [text("one")]);
+  const child = block("c1", "msg_c", "claude-sonnet-5-5", usage(30, 0, 0, 90), [text("child")], { isSidechain: true });
+  const r2 = block("a2", "msg_2", "claude-sonnet-5-5", usage(3, 100, 0, 9), [text("two")]);
+  check("classic: a run that holds a sidechain entry reports no block, whichever tool started the subagent", drive([prompt("p1"), r1, child, r2]).mapper.runMeta("run-1") === undefined);
+  check("classic: a sidechain entry in a run that is already over does not change the next run", drive([prompt("p1"), r1, prompt("p2"), r2]).mapper.runMeta("run-2") !== undefined);
+}
+
 // classic: a compaction inside a run is a model call the transcript records no tokens for, so the run reports none
 {
   const summary = { type: "user", uuid: "c1", timestamp: TS, isCompactSummary: true, message: { content: "the conversation so far" } } as ClaudeEntry;
@@ -223,6 +232,6 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   check("seat: a turn whose child frames carry a parent tool use reports no block", cotalOf(delegated) === undefined, delegated);
 }
 
-const EXPECTED = 40;
+const EXPECTED = 42;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
