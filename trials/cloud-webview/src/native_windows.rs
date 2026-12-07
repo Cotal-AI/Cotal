@@ -75,7 +75,38 @@ pub fn attach(view: &WebView) -> TrialResult {
             })), &mut token)?;
         }
     }
+    if std::env::var_os("TRIAL_MENU").is_some() {
+        unsafe {
+            native.cast::<ICoreWebView2_11>()?.add_ContextMenuRequested(
+                &ContextMenuRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args { emit("context-menu", menu_items(&args.MenuItems()?)?); }
+                    Ok(())
+                })), &mut token)?;
+        }
+    }
     Ok(())
+}
+
+fn menu_items(items: &ICoreWebView2ContextMenuItemCollection) -> windows::core::Result<serde_json::Value> {
+    let mut count = 0;
+    unsafe { items.Count(&mut count)?; }
+    let mut entries = Vec::new();
+    for index in 0..count {
+        unsafe {
+            let item = items.GetValueAtIndex(index)?;
+            let mut kind = Default::default();
+            let mut enabled = Default::default();
+            item.Kind(&mut kind)?;
+            item.IsEnabled(&mut enabled)?;
+            let children = if kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SUBMENU {
+                menu_items(&item.Children()?)?
+            } else { json!([]) };
+            let separator = kind == COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_SEPARATOR;
+            entries.push(json!({"label":text(|out| item.Label(out)).ok(),"name":text(|out| item.Name(out)).ok(),
+                "enabled":enabled.as_bool(),"separator":separator,"children":children}));
+        }
+    }
+    Ok(json!(entries))
 }
 
 fn screen_capture(native: &ICoreWebView2) -> windows::core::Result<()> {

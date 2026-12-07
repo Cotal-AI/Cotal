@@ -1,6 +1,6 @@
 use crate::{emit, TrialResult};
 use serde_json::json;
-use webkit2gtk::{SettingsExt, URIResponseExt, WebContextExt, WebResourceExt, WebViewExt};
+use webkit2gtk::{ContextMenuExt, ContextMenuItemExt, SettingsExt, URIResponseExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 
 pub fn attach(view: &WebView) -> TrialResult {
@@ -22,7 +22,24 @@ pub fn attach(view: &WebView) -> TrialResult {
         view.connect_enter_fullscreen(|_| { emit("native-fullscreen", json!("enter-fullscreen")); false });
         view.connect_leave_fullscreen(|_| { emit("native-fullscreen", json!("leave-fullscreen")); false });
     }
+    if std::env::var_os("TRIAL_MENU").is_some() {
+        view.connect_context_menu(|_, menu, _, _| {
+            emit("context-menu", menu_items(menu));
+            false
+        });
+    }
     Ok(())
+}
+
+fn menu_items(menu: &webkit2gtk::ContextMenu) -> serde_json::Value {
+    use webkit2gtk::gio::prelude::ActionExt;
+    json!(menu.items().into_iter().map(|item| {
+        let action = item.gaction();
+        json!({"name": format!("{:?}", item.stock_action()),
+            "action": action.as_ref().map(|a| a.name().to_string()),
+            "enabled": action.is_none_or(|a| a.is_enabled()), "separator": item.is_separator(),
+            "children": item.submenu().map(|menu| menu_items(&menu)).unwrap_or_else(|| json!([]))})
+    }).collect::<Vec<_>>())
 }
 
 pub fn fullscreen(view: &WebView, enabled: bool) -> TrialResult {

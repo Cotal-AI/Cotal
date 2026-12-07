@@ -30,7 +30,7 @@ def cases(origin, other):
     }
 
 
-def episode(app, requests, reset, script, click_button=None, extra=None):
+def episode(app, requests, reset, script, click_button=None, extra=None, completion=False):
     app.page('site', 'globals', app.cmd('load ' + reset))
     boundary = len(requests)
     mark = app.drain()
@@ -40,9 +40,30 @@ def episode(app, requests, reset, script, click_button=None, extra=None):
         click_button(app)
     if extra:
         extra()
-    time.sleep(0.8)
+    outcome = {}
+    if completion:
+        outcome['navigationCompletion'] = wait_completion(app, mark, '/unreachable', 30)
+    else:
+        time.sleep(0.8)
     app.drain()
-    return {'events': app.events[mark:], 'requests': requests[boundary:]}
+    return {'events': app.events[mark:], 'requests': requests[boundary:]} | outcome
+
+
+def wait_completion(app, mark, path, seconds):
+    def starting(data):
+        return (data.get('signal') == 'NavigationStarting' and data.get('scope') == 'main'
+                and data.get('url', '').endswith(path))
+
+    try:
+        start = app.wait('native-load', starting, mark, seconds=2)
+    except RuntimeError as error:
+        return {'observed': False, 'reason': str(error), 'phase': 'matching NavigationStarting'}
+    try:
+        completed = app.wait('native-load', lambda data: data.get('signal') == 'NavigationCompleted'
+                             and data.get('scope') == 'main' and data.get('id') == start['id'], mark, seconds=seconds)
+        return {'observed': True, 'event': completed}
+    except RuntimeError as error:
+        return {'observed': False, 'reason': str(error), 'navigationId': start['id'], 'waitSeconds': seconds}
 
 
 def address(app, requests, reset, script, target):
@@ -81,7 +102,7 @@ def handoff(app, requests, reset, record, steps):
         record(steps, label, 'Move or request the fixture address and match the native top-level address', observe, app)
 
 
-def run(app, origin, other, requests, items, record, click_button, page_reports):
+def run(app, origin, other, requests, items, record, click_button, page_reports, os_name):
     reset = origin + '/'
     for item, done in [('5', 'Fixture navigation forms'), ('6', 'Cancel main and cross-origin frame requests'),
                        ('7', 'Observe top-level URL notifications'), ('8', 'Compare unsuccessful loads'),
@@ -109,7 +130,7 @@ def run(app, origin, other, requests, items, record, click_button, page_reports)
         port = unreachable.getsockname()[1]
         for label, target in [('unreachable', f'http://127.0.0.1:{port}/unreachable'), ('500', '/status-500'), ('cancel', '/cancel-error')]:
             record(items['8']['observed'], label, f'Navigate to {target}',
-                   lambda: episode(app, requests, reset, location(target)), app)
+                   lambda: episode(app, requests, reset, location(target), completion=os_name == 'windows' and label == 'unreachable'), app)
     for label, script, button in [('scriptOpen', 'window.trialOpen()', None), ('clickedOpen', None, 'open'),
                                   ('blankLink', None, 'blank'), ('close', 'window.trialClose()', None)]:
         click = (lambda a: click_button(a, button)) if button else None

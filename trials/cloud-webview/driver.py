@@ -383,7 +383,7 @@ def run(root, result):
             reports = items['loadPageBeacons'] = []
             with serving(requests, page_reports=reports) as (origin, _), serving(requests) as (other, _), App(root, root / f'loads-{mode}') as app:
                 app.start(mode, origin + '/')
-                loads.run(app, origin, other, requests, items, record, click_button, reports)
+                loads.run(app, origin, other, requests, items, record, click_button, reports, OS)
                 return {'events': app.events, 'process': {'name': EXE.name, 'id': app.child.pid}}
         record(items, 'loads', 'Run navigation and ended-address fixtures', observe_loads)
         write_results(result)
@@ -402,6 +402,15 @@ def run(root, result):
 
             storage.run(root, mode, items, App, record, OS)
         record(items, 'storage', 'Run persistence, secure-cookie and user-agent fixtures', observe_storage)
+        write_results(result)
+        def observe_menus():
+            import menus
+
+            item = items['19'] = {'done': 'Observe default engine right-click commands and activation', 'observed': {}}
+            requests = []
+            with serving(requests) as (origin, _):
+                menus.run(root, mode, origin, requests, item, App, record, capture, click_point, input_at, OS)
+        record(items, 'menus', 'Run native context menu fixtures', observe_menus)
         write_results(result)
 
 

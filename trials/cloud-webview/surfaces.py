@@ -2,6 +2,8 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from loads import wait_completion
+
 
 def missing(reason):
     return {'status': 'not measurable here', 'reason': reason}
@@ -52,7 +54,10 @@ def run(root, mode, origin, items, App, record, capture, click, input_at, os_nam
 
     for action in ('camera', 'microphone', 'display', 'location', 'notifications', 'clipboard'):
         for scope in ('page', 'frame'):
-            episode('10', f'{action}-{scope}', action, scope)
+            if action in ('camera', 'microphone'):
+                items['10']['observed'][f'{action}-{scope}'] = missing('no device on this runner')
+            else:
+                episode('10', f'{action}-{scope}', action, scope)
     episode('11', 'enabled', 'fullscreen', setting=None if os_name == 'windows' else 'on')
     if os_name == 'windows':
         items['11']['observed']['disabled'] = missing('WebView2 exposes fullscreen state but no element fullscreen switch')
@@ -87,12 +92,14 @@ def trigger(app, origin, mode, label, action, scope, setting, direct, capture, c
     if action == 'preview':
         app.cmd('preview')
     target = direct or f'/surface?action={action}' + ('&frame=1' if scope == 'frame' else '')
+    click_mark = app.drain()
     if direct:
         app.send('load ' + origin + target)
     else:
         mark = app.cmd('load ' + origin + target)
         app.wait('site', lambda d: d['event'] == 'surface-ready' and d['scope'] == scope, mark)
         x, y = coordinates(app)
+        click_mark = app.drain()
         click(app, x, y, 3 if action in ('menu', 'preview') else 1)
         if action == 'shortcut':
             if os_name == 'linux':
@@ -107,8 +114,19 @@ def trigger(app, origin, mode, label, action, scope, setting, direct, capture, c
                                             mark, seconds=1.5)
     except RuntimeError as error:
         result['localWhileOpen'] = {'localClickReport': None, 'reason': str(error)}
+    result['localStripRespondedBeforeDismissal'] = result['localWhileOpen'].get('trusted') is True
     input_at('press', 'Escape' if os_name == 'linux' else 'esc')
     time.sleep(0.5)
+    if action in ('print', 'menu', 'shortcut', 'file', 'alert', 'confirm', 'prompt', 'beforeunload', 'pdf', 'basic-auth', 'preview'):
+        after = app.drain()
+        click(app, box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, geometry=geometry)
+        try:
+            result['localAfterDismissalAttempt'] = app.wait('local', lambda d: d.get('event') == 'click' and d.get('trusted'),
+                                                             after, seconds=1.5)
+        except RuntimeError as error:
+            result['localAfterDismissalAttempt'] = {'localClickReport': None, 'reason': str(error)}
+    if os_name == 'windows' and action == 'attachment':
+        result['navigationCompletion'] = wait_completion(app, click_mark, '/attachment', 30)
     app.drain()
     result['pageReports'] = [e['data'] for e in app.events if e['kind'] == 'site' and e['data'].get('action') == action]
     result['permissionEvents'] = [e['data'] for e in app.events if e['kind'] == 'permission']

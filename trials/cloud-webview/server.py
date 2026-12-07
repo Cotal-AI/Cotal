@@ -17,6 +17,8 @@ ASSETS = {
     '/surface.js': ('surface.js', 'text/javascript'),
     '/store.js': ('store.js', 'text/javascript'),
     '/ua-worker.js': ('ua-worker.js', 'text/javascript'),
+    '/menu': ('menu.html', 'text/html'),
+    '/menu.js': ('menu.js', 'text/javascript'),
 }
 
 
@@ -65,6 +67,8 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply(b'Authentication required', status=401, WWW_Authenticate='Basic realm="Fixture"')
         elif path == '/document.pdf':
             self.reply(fixture_pdf(), 'application/pdf')
+        elif path == '/menu-image':
+            self.reply(b'<svg xmlns="http://www.w3.org/2000/svg" width="150" height="50"><rect width="150" height="50" fill="teal"/></svg>', 'image/svg+xml')
         elif path in ('/asset', '/attachment'):
             headers = {'Content_Disposition': 'attachment; filename="fixture.txt"'} if path == '/attachment' else {}
             self.reply(b'Fixture download', 'text/plain', **headers)

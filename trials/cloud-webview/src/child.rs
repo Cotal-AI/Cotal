@@ -74,6 +74,9 @@ fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
     let builder = if surfaces {
         use wry::WebViewBuilderExtWindows;
         builder.with_browser_accelerator_keys(false).with_default_context_menus(false)
+    } else if std::env::var_os("TRIAL_MENU").is_some() {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_default_context_menus(true)
     } else { builder };
     #[cfg(target_os = "macos")]
     let builder = crate::native::configure(builder);

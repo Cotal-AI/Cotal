@@ -4,6 +4,7 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-lib=framework=Security");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         cc::Build::new().file("src/native_mac.m").flag("-fobjc-arc").compile("trial_native");
     }
     tauri_build::build();

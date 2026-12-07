@@ -1,10 +1,13 @@
 import datetime
 import ipaddress
+import json
 import shutil
 import ssl
 import stat
+import subprocess
 import time
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 from server import serving
 
@@ -23,6 +26,52 @@ def open_fixture(app, mode, url, ua=False):
 
 def permissions(path):
     return oct(stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+
+
+def store_access(profile, identifier, os_name):
+    if os_name == 'macos':
+        root = Path.home() / 'Library/WebKit/invalid.trial.cloud-webview/WebsiteDataStore'
+        store = next((p for p in root.glob('*') if p.name.lower() == str(UUID(bytes=identifier.encode()))), None)
+        if store is None:
+            return missing('named store folder not found in the app WebKit store root')
+        return {'folder': posix_access(store), 'cookies': posix_access(store / 'Cookies/Cookies.binarycookies')}
+    profiles = list(profile.glob('**/Network/Cookies'))
+    if not profiles:
+        profiles = list(profile.glob('**/Default/Cookies'))
+    if len(profiles) != 1:
+        return {'folder': windows_access(profile), 'cookies': missing(f'expected one engine cookie file, found {len(profiles)}')}
+    return {'folder': windows_access(profile), 'cookies': windows_access(profiles[0])}
+
+
+def posix_access(path):
+    if not path.exists():
+        return missing('expected store entry was not present when sampled')
+    mode = stat.S_IMODE(path.stat().st_mode)
+    acl = subprocess.run(['/bin/ls', '-lde', str(path)], capture_output=True, text=True, timeout=5)
+    count = sum(line.lstrip()[:1].isdigit() for line in acl.stdout.splitlines()[1:])
+    return {'mode': oct(mode), 'aclEntries': count if acl.returncode == 0 else None,
+            'ownerOnly': not (mode & 0o077) if acl.returncode == 0 and not count else None}
+
+
+def windows_access(path):
+    if not path.exists():
+        return missing('expected store entry was not present when sampled')
+    script = r'''$ErrorActionPreference = 'Stop'
+    $acl = Get-Acl -LiteralPath $env:TRIAL_ACL_PATH
+    $type = [System.Security.Principal.SecurityIdentifier]
+    $owner = $acl.GetOwner($type).Value
+    $entries = @($acl.GetAccessRules($true, $true, $type) | ForEach-Object {
+        $sid = $_.IdentityReference.Value
+        $principal = switch ($sid) { $owner {'owner'; break} 'S-1-5-18' {'SYSTEM'; break} 'S-1-5-32-544' {'Administrators'; break} default {'other'} }
+        @{principal=$principal; rights=$_.FileSystemRights.ToString(); type=$_.AccessControlType.ToString(); inherited=$_.IsInherited}
+    })
+    @{entries=$entries; ownerOnly=(@($entries | Where-Object {$_.principal -ne 'owner' -and $_.type -eq 'Allow'}).Count -eq 0)} | ConvertTo-Json -Compress -Depth 4'''
+    import os
+    completed = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                               env=dict(os.environ, TRIAL_ACL_PATH=str(path)), capture_output=True, text=True, timeout=8)
+    if completed.returncode:
+        return missing(f'Get-Acl exited with code {completed.returncode}')
+    return json.loads(completed.stdout)
 
 
 def delete_profile(profile):
@@ -59,6 +108,9 @@ def persistent(root, mode, origin, item, os_name, App, record, custom=False):
         if os_name == 'linux':
             record(steps, 'modes', 'Read permission bits before deletion',
                    lambda: {'folder': permissions(profile), 'cookies': permissions(profile / 'cookies')})
+        else:
+            record(steps, 'access', 'Read folder and cookie-file access before deletion',
+                   lambda: store_access(profile, environment['TRIAL_STORE'], os_name))
         record(steps, 'drop', 'Drop the child while keeping the main process alive',
                lambda: {'discardEvent': app.wait('discarded', after=app.cmd('drop'))}, app)
         if os_name == 'macos':

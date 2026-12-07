@@ -1,5 +1,6 @@
 #import <WebKit/WebKit.h>
 #import <Security/Security.h>
+#import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 
 extern void trial_emit(const char *kind, const char *data);
@@ -16,6 +17,16 @@ static void failed(NSString *signal, NSError *error) {
         @"domain": error.domain, @"code": @(error.code) });
 }
 static char observerKey;
+
+static NSArray *menuEntries(NSMenu *menu) {
+    NSMutableArray *entries = [NSMutableArray array];
+    for (NSMenuItem *item in menu.itemArray) {
+        [entries addObject:@{ @"label": item.title, @"name": value(item.identifier),
+            @"separator": @(item.separatorItem), @"enabled": @(item.enabled),
+            @"children": item.submenu ? menuEntries(item.submenu) : @[] }];
+    }
+    return entries;
+}
 
 @interface TrialObserver : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, weak) id<WKNavigationDelegate> original;
@@ -114,6 +125,16 @@ void trial_attach(WKWebView *view) {
     report("source-hook", @{ @"signal": @"URL KVO" });
     view.navigationDelegate = observer;
     view.UIDelegate = observer;
+    if (NSProcessInfo.processInfo.environment[@"TRIAL_MENU"]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:NSMenuDidBeginTrackingNotification object:nil queue:nil
+            usingBlock:^(NSNotification *notification) {
+                if ([notification.object isKindOfClass:NSMenu.class] && notification.object != NSApp.mainMenu) {
+                    NSData *data = [NSJSONSerialization dataWithJSONObject:menuEntries(notification.object) options:0 error:NULL];
+                    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                    if (json) trial_emit("context-menu", json.UTF8String);
+                }
+            }];
+    }
 }
 
 void trial_fullscreen(WKWebView *view, int enabled) {
