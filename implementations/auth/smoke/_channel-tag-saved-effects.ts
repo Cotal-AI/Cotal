@@ -53,11 +53,13 @@ async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount)
   const controls = [policyClose(reader), { kind: "close" as const, profile: "old", lineage: "old-1", placement: "native", generation: "g1", rights: [reader] }];
   const trace: Parameters<typeof pathAuthority>[0] = [];
   const gate6 = pathAuthority(trace, { profiles: [profile] });
-  const { f } = await effectFixture(broker, account, { privateSave: true, rules: [rule("01", { tags: [], except: ["team:eng"] })],
-    grants: [grant("owner", ownerRead)], profiles: [profile], guarantee: emptyGuarantee, extraEvidence: { gate6 } });
+  const { f } = await effectFixture(broker, account, { privateSave: true, workerOwner: bob.id,
+    rules: [rule("01", { author: bob, tags: [], except: ["team:eng"] })],
+    grants: [grant("owner", ownerRead), grant("outside-owner", fact(bob))], profiles: [profile], guarantee: emptyGuarantee, extraEvidence: { gate6 } });
   try {
     await assertSaved(f, { ...noEffects, controls, losses: [reader], native: [{ profile: "old", lineage: "old-1", placement: "native",
-      generation: "g1", accepted: "unproved", coverage: [], outside: null, priorShare: null, bound: null, replacement: "deferred", accounting: "deferred" }] }, "pending", "pending");
+      generation: "g1", accepted: "unproved", coverage: [], outside: null, priorShare: null, bound: null, replacement: "deferred",
+      accounting: { kind: "owed", before: [reader], after: [] } }] }, "pending", "pending");
     assert.deepEqual(trace.filter(([step]) => step === "acquire").map(([, control]) => control), controls);
     assert.equal(trace.some(([step]) => step === "retire"), false);
   } finally { await f.close(); }

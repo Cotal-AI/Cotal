@@ -821,6 +821,68 @@ async function saveRetention(broker: HostedAuthFixture, account: HostedAuthAccou
   } finally { await f.close(); }
 }
 
+async function saveRelease(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f } = await effectFixture(broker, account, neutralSave);
+  try {
+    const original = await f.register(person, "7");
+    const before = await f.read(), basis = await pin(f);
+    f.beforeHandoff(() => { f.placementAuthority.witness.refuseReads = true; });
+    const result = await decide(f, original, basis);
+    assert.deepEqual(result, { kind: "unresolved", application: { kind: "silent" } });
+    const after = await f.read();
+    assert.equal(after.position, before.position + 2);
+    const terminal = after.head.registrations[original.key]?.terminal;
+    assert(terminal?.kind === "stored");
+    const [marker, selected] = await retained(f, before.position + 1);
+    assert(marker && selected);
+    assert.equal(marker.header?.get(eventHeader)?.split(":").at(-1), createHash("sha256").update(selected.data).digest("hex"));
+    await assert.rejects(() => f.call(person, "observe", "unproved", operationId, "7"), /checkpoint cannot prove current history/);
+    f.placementAuthority.witness.refuseReads = false;
+    assert.deepEqual(await f.call(person, "observe", "proved", operationId, "7"), { kind: "reply", reply: { v: 1, id: "proved", ok: true,
+      data: { mutation: "stored", enforcement: "not-required", replacement: "not-required" } } });
+    assert.deepEqual(await f.read(), after);
+  } finally { await f.close(); }
+}
+
+async function malformedSave(broker: HostedAuthFixture, account: HostedAuthAccount, corruption: "body" | "predecessor" | "lineage") {
+  const { f } = await effectFixture(broker, account, neutralSave);
+  try {
+    assert(policyModule);
+    const original = await f.register(person, "7");
+    const before = await f.read(), basis = await pin(f);
+    const nc = f.writer.nc, request = nc.request;
+    let attempted = false;
+    nc.request = async function(subject, data, options) {
+      const header = options?.headers;
+      if (subject !== f.subject || !header?.get(eventHeader)?.startsWith("save:")) return request.call(this, subject, data, options);
+      attempted = true;
+      if (corruption === "predecessor") header.set("Nats-Expected-Last-Msg-Id", `${f.openOptions.incarnation}:${randomUUID()}`);
+      if (corruption === "lineage") header.set("Nats-Msg-Id", `${randomUUID()}:${randomUUID()}`);
+      if (corruption === "body") {
+        assert(data instanceof Uint8Array);
+        const body = Buffer.from(data).toString();
+        const changed = body.replace('"auditSeq":1', '"auditSeq":2');
+        assert.notEqual(changed, body);
+        return request.call(this, subject, Buffer.from(changed), options);
+      }
+      return request.call(this, subject, data, options);
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved",
+      application: corruption === "predecessor" ? reply(original.transportId, "U") : { kind: "silent" } }); }
+    finally { nc.request = request; }
+    assert(attempted);
+    const after = await f.read();
+    if (corruption === "predecessor") {
+      assert.deepEqual(after, { ...before, position: before.position + 1 });
+    } else {
+      assert.equal(after.position, before.position + 2);
+      await assert.rejects(() => policyModule!.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector }), /invalid retained history transition/);
+    }
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed");
+    assert.deepEqual(await f.read(), after);
+  } finally { await f.close(); }
+}
+
 async function main() {
   const suite = createSuite();
   const broker = await startHostedAuthFixture("tagrequestjoin", 1);
@@ -857,12 +919,16 @@ async function main() {
       ["J12 a gapped Save read refuses before establishing exclusion", () => saveSuccessor(broker, account, true)],
       ["J13 a quiet Save remains unresolved beyond dedup until independent drain proof", () => quietSave(broker, account)],
       ["J16 a later Save retains the exact legacy takeover audit and original receipt", () => saveRetention(broker, account)],
+      ["A landed Save waits for a verified C10 release cut", () => saveRelease(broker, account)],
+      ["J12 wrong terminal digest, predecessor or lineage cannot prove Save", async () => {
+        for (const corruption of ["body", "predecessor", "lineage"] as const) await malformedSave(broker, account, corruption);
+      }],
       ...savedEffectCells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 25 behavior cells plus this count check", suite.passed() + suite.failed() === 25);
+    suite.check("cell count: 27 behavior cells plus this count check", suite.passed() + suite.failed() === 27);
   } finally {
     await broker.close();
     suite.finish();

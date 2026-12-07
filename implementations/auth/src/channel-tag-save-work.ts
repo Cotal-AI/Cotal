@@ -26,6 +26,7 @@ export function buildTagSaveWork(analysis: TagEffectAnalysis, controls: TagContr
       const input = proofs.get(coordinates(profile.id, placement));
       if (analysis.classification.kind !== "withdrawal-only" && (!saved || !input || (saved.fit === null) !== (input.replacement === null))) return undefined;
       const kept = new Set([...profile.held, ...profile.gained].map(tagFactKey));
+      const pathFacts = new Set(path.rows.map(({ fact }) => tagFactKey(fact)));
       const due = input?.replacement?.due;
       const previousDue = profile.lineage === null ? undefined : deadlines.get(profile.lineage);
       const replacement = saved?.fit && input?.replacement ? {
@@ -33,11 +34,14 @@ export function buildTagSaveWork(analysis: TagEffectAnalysis, controls: TagContr
         digest: createHash("sha256").update(JSON.stringify(input.replacement.candidate)).digest("hex"),
         signed: saved.fit.signed, transports: saved.fit.transports,
       } : profile.lost.length && !saved ? "deferred" as const : null;
+      const before = profile.outsideBefore.filter(fact => pathFacts.has(tagFactKey(fact)));
+      const after = profile.outsideAfter.filter(fact => pathFacts.has(tagFactKey(fact)));
+      const owed = !saved && (replacement === "deferred" || JSON.stringify(before) !== JSON.stringify(after));
       native.push({ profile: profile.id, placement, generation, lineage: profile.lineage,
         accepted: profile.acceptedBlock === undefined ? "unproved" : profile.acceptedBlock,
         coverage: path.rows.filter(({ fact }) => kept.has(tagFactKey(fact))).map(({ subject }) => subject),
         outside: saved?.outside ?? null, priorShare: saved?.priorShare ?? null, bound: saved?.bound ?? null, replacement,
-        accounting: replacement === "deferred" ? "deferred" : null });
+        accounting: owed ? { kind: "owed", before, after } : null });
     }
   }
   const member = charge(assurance.window, assurance.principalUnits ?? 0);

@@ -16,7 +16,7 @@ export type SavedTagNative = { profile: string; lineage: string | null; placemen
   accepted: TagAcceptedBlock | null | "unproved"; coverage: string[]; outside: number | null; priorShare: number | null;
   bound: { signed: number; transport: number; outside: number } | null;
   replacement: { due: number | "connect"; digest: string; signed: number; transports: number[] } | "deferred" | null;
-  accounting: "deferred" | null };
+  accounting: { kind: "owed"; before: TagFact[]; after: TagFact[] } | null };
 export type TagSaveWork = { gains: TagFact[]; losses: TagFact[]; controls: TagControl[]; native: SavedTagNative[];
   charges: { member: SavedTagCharge | null; outside: SavedTagCharge | null } };
 export type TagSave = { savedRevision: string; assignment: AssignmentRecord;
@@ -133,7 +133,10 @@ function validNative(path: SavedTagNative) {
     || !Array.isArray(path.coverage) || path.coverage.length > 256 || !path.coverage.every(isChannelTagName)
     || new Set(path.coverage).size !== path.coverage.length) return false;
   const { accepted, replacement, bound, outside, priorShare } = path;
-  if (path.accounting !== (replacement === "deferred" ? "deferred" : null)) return false;
+  const { accounting } = path;
+  if (accounting !== null && (!closedFields(accounting, "kind", "before", "after") || accounting.kind !== "owed"
+    || !Array.isArray(accounting.before) || !Array.isArray(accounting.after) || !validFacts(accounting.before) || !validFacts(accounting.after))) return false;
+  if ((replacement === "deferred" && accounting === null) || (bound !== null && accounting !== null)) return false;
   if (accepted === "unproved" ? replacement !== "deferred" : accepted !== null && (!closedFields(accepted, "lineage", "profile", "bytes")
     || accepted.profile !== path.profile || accepted.lineage !== path.lineage || !readConcreteTagPermissions(accepted.bytes))) return false;
   if (bound === null) return outside === null && priorShare === null && (replacement === "deferred" || replacement === null);
