@@ -52,6 +52,37 @@ test("Updated requires target service, readable agents and ready Manager invento
   assert.equal(appliedUpdateSummary({ ...receipt, phase: "failed", reason: "Permission denied" }, "0.164.8", ready), "Cotal 0.164.9 couldn't finish installing.");
 });
 
+test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
+  const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: true, reason: "Setup code 20: 1 agent(s) are running. Stop them and choose Retry." };
+  assert.equal(appliedUpdateSummary(receipt, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because an agent still uses files it replaces. Nothing changed. Choose Restart to update after that agent finishes.");
+});
+
+test("a pending retained handover names continuity while the target service is away", () => {
+  const receipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, continuity: { state: "pending", before: {} } } as unknown as AppUpdateReceipt;
+  assert.equal(appliedUpdateSummary(receipt, "0.164.9", undefined), "Restarting the background service… Your agents keep running.");
+});
+
+test("code 23 readiness and continuity loss are distinct outcomes", () => {
+  const base = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "installed", reopen: true, code: 23 } as const;
+  const receipt = (outcome: string, state: string, lost: unknown[] = []) => ({ ...base, outcome, continuity: { state, lost } }) as unknown as AppUpdateReceipt;
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", undefined), "Restarting the background service…");
+  for (const [lost, expected] of [
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but writer stopped while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but writer was restarted while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "restarted" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) were restarted while it was installing."],
+    [[{ kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but 2 agents (writer, reviewer) stopped or were restarted while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing."],
+    [[{ kind: "manager", name: "team", space: "team", now: "absent" }, { kind: "agent", name: "writer", space: "team", now: "absent" }], "Cotal 0.164.9 is installed, but the agent host for team stopped while it was installing, and writer stopped with it."],
+    [[{ kind: "manager", name: "team", space: "team", now: "restarted" }, { kind: "agent", name: "writer", space: "team", now: "absent" }, { kind: "agent", name: "reviewer", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: the agent host for team, writer, reviewer."],
+    [[{ kind: "agent", name: "writer", space: "other", now: "absent" }, { kind: "manager", name: "team", space: "team", now: "restarted" }], "Cotal 0.164.9 is installed, but these stopped or were restarted while it was installing: writer, the agent host for team."],
+  ] as const) {
+    assert.equal(appliedUpdateSummary(receipt("updated-with-loss", "lost", [...lost]), "0.164.9", undefined), expected);
+  }
+  const targetReady = { state: "ready", version: "0.164.9", managers: [], agents: [] };
+  assert.equal(appliedUpdateSummary(receipt("started-unconfirmed", "unconfirmed"), "0.164.9", targetReady), "Updated to Cotal 0.164.9.");
+});
+
 test("a program still running from the installation is named as the thing to close, with one Try again", () => {
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: false, reason: "Setup code 24: Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running again." };
   assert.equal(updateStillClosing(receipt), true);

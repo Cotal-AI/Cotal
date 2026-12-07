@@ -19,6 +19,29 @@ export interface AppUpdateReceipt {
   phase: "installing" | "installed" | "failed";
   reopen: boolean;
   reason?: string;
+  code?: number;
+  outcome?: string;
+  blocking?: readonly { kind: string; name: string; space: string }[];
+  continuity?: { state: "pending" | "preserved" | "unconfirmed" | "lost"; before?: unknown; lost?: readonly { kind: "agent" | "manager"; name: string; space: string; now: "absent" | "restarted" }[]; serviceStoppedAt?: number; serviceReadyAt?: number };
+}
+
+export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
+  if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
+  const lost = receipt.continuity.lost ?? [];
+  const agents = lost.filter(item => item.kind === "agent");
+  const managers = lost.filter(item => item.kind === "manager");
+  const prefix = `Cotal ${receipt.target} is installed, but `;
+  if (managers.length === 1 && agents.every(item => item.space === managers[0]!.space && item.now === "absent")) {
+    const manager = managers[0]!;
+    const tail = agents.length === 1 ? `, and ${agents[0]!.name} stopped with it` : agents.length > 1 ? `, and ${agents.length} agents (${agents.map(item => item.name).join(", ")}) stopped with it` : "";
+    return `${prefix}the agent host for ${manager.space} ${manager.now === "restarted" ? "was restarted" : "stopped"} while it was installing${tail}.`;
+  }
+  if (managers.length) return `${prefix}these stopped or were restarted while it was installing: ${lost.map(item => item.kind === "manager" ? `the agent host for ${item.space}` : item.name).join(", ")}.`;
+  if (agents.length === 1) return `${prefix}${agents[0]!.name} ${agents[0]!.now === "restarted" ? "was restarted" : "stopped"} while it was installing.`;
+  if (agents.length > 1) {
+    const states = new Set(agents.map(item => item.now));
+    return `${prefix}${agents.length} agents (${agents.map(item => item.name).join(", ")}) ${states.size > 1 ? "stopped or were restarted" : states.has("restarted") ? "were restarted" : "stopped"} while it was installing.`;
+  }
 }
 
 /** Setup found a program from this installation still running that it neither started nor may end, such
@@ -63,15 +86,23 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
 }
 
 /** Installed app bytes alone do not prove that the service has activated the target. */
-export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined): string | undefined {
+export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
   if (updateStoppedPartway(receipt)) return `Cotal ${receipt.target} stopped partway through installing, so its background service is off. Choose Install again to finish.`;
-  if (receipt.phase === "failed" && /^Setup code 20: \d+ agent\(s\) are running/.test(receipt.reason ?? "")) return `Cotal ${receipt.target} wasn't installed because agents are still running.`;
+  if (receipt.phase === "failed" && (receipt.code === 20 || receipt.code === undefined && /^Setup code 20:/.test(receipt.reason ?? ""))) {
+    if (receipt.outcome === "agents-unreadable") return "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.";
+    const names = receipt.blocking?.filter(item => item.kind === "agent").map(item => item.name) ?? [];
+    if (names.length === 1) return `${names[0]} still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.`;
+    if (names.length > 1) return `${names.length} agents (${names.join(", ")}) still use files that this update replaces, so the update installs when they finish. Nothing is stopped.`;
+    return `Cotal ${receipt.target} wasn't installed because an agent still uses files it replaces. Nothing changed. ${automatic === true ? "Cotal installs it when that agent finishes." : "Choose Restart to update after that agent finishes."}`;
+  }
   if (receipt.phase === "failed") return `Cotal ${receipt.target} couldn't finish installing.`;
   if (receipt.phase === "installing") return `Installing Cotal ${receipt.target}…`;
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
+  const loss = continuityLoss(receipt);
+  if (loss) return loss;
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
 
@@ -84,11 +115,13 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
 
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed") return;
+  if (continuityLoss(receipt)) return;
   const generation = status?.generation as { waiting?: string; reason?: string } | undefined;
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
   if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
   if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
-  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: "Restarting the background service…" };
+  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? "Restarting the background service… Your agents keep running." : "Restarting the background service…" };
+  if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
   const rows = (account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces).filter(row => row.desired && row.observed !== "removed on this computer");
   const managers = (Array.isArray(status.managers) ? status.managers : []).filter(manager => manager?.hostingIntent !== false);

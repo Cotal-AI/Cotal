@@ -12,6 +12,14 @@ pub struct Receipt {
     #[serde(default)]
     pub relaunch_pending: bool,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<serde_json::Value>,
 }
 fn unique() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -82,18 +90,29 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     let code = result["code"].as_i64().unwrap_or(-1);
     let outcome = result["outcome"].as_str().unwrap_or("");
     let message = result["message"].as_str().unwrap_or("Setup did not complete.").trim();
+    receipt.code = Some(code);
+    receipt.outcome = Some(outcome.to_string());
+    receipt.blocking = result.get("blocking").filter(|value| value.is_array()).cloned();
+    if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
+        receipt.continuity = Some(continuity.clone());
+    }
     if outcome == "updated" && code == 0 && app_version == receipt.target {
         receipt.phase = "installed".into();
         receipt.reason = None;
         return (receipt, None);
     }
-    if outcome == "started-unconfirmed" && code == 23 && app_version == receipt.target {
+    if matches!(outcome, "started-unconfirmed" | "updated-with-loss") && code == 23 && app_version == receipt.target {
         let reason = format!("Setup code 23: {message}");
         receipt.phase = "installed".into();
-        receipt.reason = None;
-        return (receipt, Some(reason));
+        receipt.reason = if outcome == "started-unconfirmed" { Some(message.to_string()) } else { None };
+        return (receipt, if outcome == "updated-with-loss" { None } else { Some(reason) });
     }
-    let reason = format!("Setup code {code}: {message}");
+    let reason = if code == 20 {
+        if outcome == "agents-unreadable" { "This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.".into() }
+        else if result["activeAgents"].as_u64() == Some(1) { "1 agent is running from this installation.".into() }
+        else if let Some(count) = result["activeAgents"].as_u64() { format!("{count} agents are running from this installation.") }
+        else { "An agent is running from this installation.".into() }
+    } else { format!("Setup code {code}: {message}") };
     receipt.phase = "failed".into();
     if !stopped_partway(&receipt) || code == 25 { receipt.reason = Some(reason.clone()); }
     (receipt, Some(reason))
@@ -112,14 +131,12 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     }
     let rows = frame["result"]["agents"].as_array().ok_or("The background service agent inventory is unavailable.")?;
     let mut names = Vec::new();
-    let mut all_running = true;
     for row in rows {
         if row["state"].as_str() != Some("read") {
-            return Ok(Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents.".into()));
+            return Ok(Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.".into()));
         }
         let agents = row["agents"].as_array().ok_or("The background service agent list is invalid.")?;
         for agent in agents {
-            if agent["state"].as_str() != Some("running") { all_running = false; }
             let name = agent["name"].as_str().unwrap_or("").trim();
             names.push(if name.is_empty() { "(unnamed)".to_string() } else { name.to_string() });
         }
@@ -127,8 +144,11 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     if names.is_empty() {
         Ok(None)
     } else {
-        let state = if all_running { "running" } else { "held" };
-        Ok(Some(format!("{} agent(s) are {state} ({}). Automatic update will wait until they finish. You can also update from Settings.", names.len(), names.join(", "))))
+        Ok(Some(if names.len() == 1 {
+            format!("{} still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.", names[0])
+        } else {
+            format!("{} agents ({}) still use files that this update replaces, so the update installs when they finish. Nothing is stopped.", names.len(), names.join(", "))
+        }))
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
@@ -152,7 +172,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cotal-result-{}", unique()));
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
-        let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None };
+        let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None };
         write(&path, &receipt).unwrap();
         assert_eq!(take_session(&path).unwrap().unwrap().target, "0.164.9");
         assert!(take_session(&path).unwrap().is_none());
@@ -167,14 +187,14 @@ mod tests {
         let root = std::env::temp_dir().join(format!("cotal-result-{}", unique()));
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
-        let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()) };
+        let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()), code: None, outcome: None, blocking: None, continuity: None };
         write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(!path.exists());
         receipt.phase = "installed".into(); write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(path.exists());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn windows_setup_result_reconciles_installed_and_refused_receipts() {
-        let base = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None };
+        let base = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installing".into(), reopen: false, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None };
         let updated = serde_json::json!({"schema":1,"outcome":"updated","code":0,"message":"Cotal 0.164.9 is installed and its background service is running.","toVersion":"0.164.9"});
         let (installed, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&updated)));
         assert_eq!(installed.phase, "installed");
@@ -183,14 +203,23 @@ mod tests {
         let unconfirmed = serde_json::json!({"schema":1,"outcome":"started-unconfirmed","code":23,"message":"Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status.","toVersion":"0.164.9"});
         let (code23, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&unconfirmed)));
         assert_eq!(code23.phase, "installed");
-        assert!(code23.reason.is_none());
+        assert_eq!(code23.outcome.as_deref(), Some("started-unconfirmed"));
+        assert_eq!(code23.reason.as_deref(), Some("Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
         assert_eq!(reason.as_deref(), Some("Setup code 23: Cotal 0.164.9 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status."));
-        let occupied = serde_json::json!({"schema":1,"outcome":"refused","code":20,"message":"1 agent(s) are running. Stop them and choose Retry.","toVersion":"0.164.9"});
+        let loss = serde_json::json!({"schema":1,"outcome":"updated-with-loss","code":23,"toVersion":"0.164.9","continuity":{"state":"lost","lost":[{"kind":"agent","name":"writer","space":"team","now":"absent"}]}});
+        let (lost, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(Some(&loss)));
+        assert_eq!(lost.phase, "installed");
+        assert_eq!(lost.outcome.as_deref(), Some("updated-with-loss"));
+        assert_eq!(lost.continuity.as_ref().unwrap()["state"], "lost");
+        assert!(reason.is_none());
+        let occupied = serde_json::json!({"schema":1,"outcome":"refused","code":20,"activeAgents":1,"message":"1 agent(s) are running. Stop them and choose Retry.","toVersion":"0.164.9"});
         let (refused, reason) = reconcile_setup(base.clone(), "0.164.8", Ok(Some(&occupied)));
         assert_eq!(refused.phase, "failed");
         assert!(refused.relaunch_pending);
         assert!(!refused.reopen);
-        assert_eq!(reason.as_deref(), Some("Setup code 20: 1 agent(s) are running. Stop them and choose Retry."));
+        assert_eq!(refused.code, Some(20));
+        assert_eq!(refused.outcome.as_deref(), Some("refused"));
+        assert_eq!(reason.as_deref(), Some("1 agent is running from this installation."));
         assert_eq!(refused.reason, reason);
         let (missing_on_target, reason) = reconcile_setup(base.clone(), "0.164.9", Ok(None));
         assert_eq!(missing_on_target.phase, "failed");
@@ -227,10 +256,10 @@ mod tests {
         let idle = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[]}]}});
         assert_eq!(active_agents_reason(&idle).unwrap(), None);
         let exited_still_held = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"held_seat","state":"exited"}]}]}});
-        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("1 agent(s) are held (held_seat). Automatic update will wait until they finish. You can also update from Settings."));
+        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("held_seat still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
         let busy = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"upgrade_fixture","state":"running"}]}]}});
-        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("1 agent(s) are running (upgrade_fixture). Automatic update will wait until they finish. You can also update from Settings."));
+        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
         let unreadable = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"unreadable"}]}});
-        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("Automatic update is waiting because running agents could not be verified. Update from Settings or stop running agents."));
+        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped."));
     }
 }
