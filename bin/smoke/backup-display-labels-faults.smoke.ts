@@ -272,19 +272,19 @@ async function capturesNameTheLabelStream(): Promise<void> {
 const tearSpace = "tear_label";
 const tearLabel = displayLabelStream(tearSpace);
 
-async function tearFixture(name: string, verbs: string[]): Promise<NatsConnection> {
+async function tearFixture(name: string, verbs: string[], streams: string[] = [tearLabel], extra: string[] = []): Promise<NatsConnection> {
   const auth = (await getSpaceAuth(workspaceSecretStore(root), tearSpace))!;
   return (await signedConnector(auth, name, {
-    pub: { allow: ["$JS.API.INFO", ...verbs.map((verb) => `$JS.API.STREAM.${verb}.${tearLabel}`)] },
+    pub: { allow: ["$JS.API.INFO", ...extra, ...streams.flatMap((stream) => verbs.map((verb) => `$JS.API.STREAM.${verb}.${stream}`))] },
     sub: { allow: [`_INBOX_${name}.>`] },
   }))(server);
 }
 
-async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: number; run: () => Promise<void> } }, args: string[]) {
+async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: number; run: () => Promise<void> }; beforeInfo?: { stream: string; nth: number; run: () => Promise<void> } }, args: string[]) {
   const space = tearSpace;
   const entry = findMesh(space)!;
   const sockets = new Set<Socket>();
-  let listings = 0;
+  let listings = 0, infos = 0, deletes = 0;
   const relay = createServer((client) => {
     const upstream = tcpConnect(Number(new URL(entry.server).port), "127.0.0.1");
     for (const socket of [client, upstream]) {
@@ -296,9 +296,12 @@ async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: n
     client.on("data", (chunk: Buffer) => {
       const text = chunk.toString("latin1");
       if (fault.kill && text.includes(fault.kill)) { client.destroy(); upstream.destroy(); return; }
-      if (fault.beforeNames && text.includes("$JS.API.STREAM.NAMES ") && ++listings === fault.beforeNames.nth) {
+      if (text.includes("$JS.API.STREAM.DELETE.")) deletes++;
+      const held = fault.beforeNames && text.includes("$JS.API.STREAM.NAMES ") && ++listings === fault.beforeNames.nth ? fault.beforeNames.run
+        : fault.beforeInfo && text.includes(`$JS.API.STREAM.INFO.${fault.beforeInfo.stream} `) && ++infos === fault.beforeInfo.nth ? fault.beforeInfo.run : undefined;
+      if (held) {
         client.pause();
-        void fault.beforeNames.run().then(() => { upstream.write(chunk); client.resume(); });
+        void held().then(() => { upstream.write(chunk); client.resume(); });
         return;
       }
       upstream.write(chunk);
@@ -314,7 +317,7 @@ async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: n
     });
     const fixture = await tearFixture("label_teardown_probe", ["INFO"]);
     const present = await jetstreamManager(fixture).then((probe) => probe.streams.info(tearLabel)).then(() => true, () => false).finally(() => fixture.close());
-    return { result, listings, present, error: (JSON.parse(result.stdout || "{}") as { error?: { code?: string; message?: string } }).error };
+    return { result, listings, infos, deletes, present, error: (JSON.parse(result.stdout || "{}") as { error?: { code?: string; message?: string } }).error };
   } finally {
     try { recordMesh(entry); } finally {
       for (const socket of sockets) socket.destroy();
@@ -353,6 +356,51 @@ async function teardownNamesTheLabelStream(): Promise<void> {
   assert.equal(cells, 3);
 }
 
+const OLD_REFRESH = "the native streams or presence identities changed since the reviewed impact; no delete request was submitted";
+const OLD_INFO = "a stream changed since the fresh impact read; no delete request was submitted";
+const LABEL_CHANGED = new RegExp(`^the display label stream .${tearLabel}. (appeared|disappeared) since the impact read; no delete request was submitted$`);
+const transferBucketName = `cotal_xfer_${tearSpace}_x1`;
+const transferName = `OBJ_${transferBucketName}`;
+
+/** The two refusals of a space delete that compare the reviewed read with a later one, each reached by
+ *  changing a stream at a chosen request: the label stream's change names it, another stream's keeps its words. */
+async function teardownLateChangesNameTheLabelStream(): Promise<void> {
+  must("space", "create", tearSpace, "--root", root, "--json");
+  must("up", "--server", server, "--no-manager", "--json");
+  must("service", "stop", "stack-delivery", "--space", tearSpace, "--yes", "--json");
+  const admin = await tearFixture("label_late_admin", ["CREATE", "INFO", "DELETE"], [tearLabel, transferName], ["$JS.API.STREAM.NAMES"]);
+  const manager = await jetstreamManager(admin);
+  const names = async () => { const listed: string[] = []; for await (const stream of manager.streams.names()) listed.push(stream); return listed.sort(); };
+  const addLabel = async () => { await manager.streams.add(displayLabelStreamConfig(tearSpace) as StreamConfig); };
+  const dropLabel = async () => { await manager.streams.delete(tearLabel); };
+  const addTransfer = async () => { await manager.streams.add({ name: transferName, subjects: [`$O.${transferBucketName}.C.>`, `$O.${transferBucketName}.M.>`] } as StreamConfig); };
+  const dropTransfer = async () => { await manager.streams.delete(transferName); };
+  const check = async (title: string, fault: Parameters<typeof deleteThroughRelay>[0], expected: { words: string | null; gained?: string; lost?: string }) => {
+    const before = await names();
+    const run = await deleteThroughRelay(fault, ["--yes"]);
+    const after = await names();
+    const message = run.error?.message ?? "";
+    console.log(`  ${title}: ${run.result.status} ${run.error?.code} ${message}; ${after.length} streams`);
+    assert.ok(fault.beforeNames ? run.listings >= fault.beforeNames.nth : run.infos >= fault.beforeInfo!.nth, `${title}: the change landed at the chosen request`);
+    assert.equal(run.error?.code, "CONFLICT", title);
+    assert.equal(run.deletes, 0, `${title}: no delete request was sent`);
+    assert.deepEqual(after, [...before.filter((stream) => stream !== expected.lost), ...(expected.gained ? [expected.gained] : [])].sort(), `${title}: every other stream is still present`);
+    assert.ok(after.length >= 14, `${title}: the space's streams are present (${after.length})`);
+    if (expected.words === null) assert.match(message, LABEL_CHANGED, `${title}: the refusal names the label stream`);
+    else assert.equal(message, expected.words, `${title}: another stream's change keeps its words`);
+    pass(title);
+  };
+  try {
+    await check("a label stream that appears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: addLabel } }, { words: null, gained: tearLabel });
+    await check("a label stream that disappears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: dropLabel } }, { words: null, lost: tearLabel });
+    await check("another stream that appears between the reviewed read and the refresh keeps the refresh's words", { beforeNames: { nth: 2, run: addTransfer } }, { words: OLD_REFRESH, gained: transferName });
+    await addLabel();
+    await check("a label stream that disappears between the listing and its info is refused by its name", { beforeInfo: { stream: tearLabel, nth: 3, run: dropLabel } }, { words: null, lost: tearLabel });
+    await check("another stream that disappears between the listing and its info keeps the info check's words", { beforeInfo: { stream: transferName, nth: 3, run: dropTransfer } }, { words: OLD_INFO, lost: transferName });
+  } finally { await admin.close(); }
+  assert.equal(cells, 5);
+}
+
 try {
   mkdirSync(configDir, { recursive: true });
   const modes: Record<string, () => Promise<void>> = {
@@ -362,6 +410,7 @@ try {
     "--unpersisted-seal-only": sealThatDidNotPersist,
     "--capture-named-only": capturesNameTheLabelStream,
     "--teardown-named-only": teardownNamesTheLabelStream,
+    "--teardown-late-only": teardownLateChangesNameTheLabelStream,
   };
   const selected = Object.keys(modes).filter((flag) => process.argv.includes(flag));
   assert.equal(selected.length, 1, `name exactly one of ${Object.keys(modes).join(" ")}`);
