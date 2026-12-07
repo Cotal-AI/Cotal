@@ -134,6 +134,7 @@ When `daemon serve` refuses an occupied endpoint or a held lifetime lock, the ev
 When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
 If a `login` device code expires before approval, the event reports `AUTH_REQUIRED`. An explicit device approval denial reports `PERMISSION_DENIED`. Both use fixed diagnostics; the provider URL, approval details and stack stay local.
 If the provider refuses to start device authorization, the `login` event reports `OPERATION_FAILED` with fixed text. The provider URL, response details and stack stay local.
+When a space's user-auth service refuses a credential exchange, the event keeps the refusal code with a fixed diagnostic. The service's reason, which can name the owner and the whole grant row, and the stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 Cancelling a guided prompt with Ctrl-C or Esc exits 130. The command event records `a guided prompt was cancelled` at `regular` level without sending prompt content or a stack.

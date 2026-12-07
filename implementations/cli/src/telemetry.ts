@@ -8,6 +8,7 @@ import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cot
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
+  credentialRefusalMessage,
   effectiveTelemetry,
   extensionProvides,
   homeCotalDir,
@@ -108,6 +109,9 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
   // Credential-file refusals name the local file, even after a command restates the connection error.
   if (flags.includes("--creds") && (isConnectRefusal(error) || isCommandFailure(error)) && error.target !== null &&
       typeof error.target === "object" && "path" in error.target && typeof error.target.path === "string") return { message: null, stack: null };
+  // The user-auth service's refusal of a credential exchange can name the owner and print the whole grant row.
+  if (isConnectRefusal(error) && credentialRefusalMessage(error.cause) !== undefined)
+    return { message: "the user-auth service refused the credential exchange", stack: null };
   // The connection error includes the stopped project's local restart instructions in its text.
   if (isConnectRefusal(error) && isWorkspaceTargetError(error.cause) && error.cause.code === "not-started") return { message: null, stack: null };
   // An ambiguous target lists every candidate space by name and root, bare or inside a connection error.
