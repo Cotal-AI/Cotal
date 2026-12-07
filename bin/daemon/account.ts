@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager";
+import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
