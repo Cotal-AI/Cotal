@@ -6577,13 +6577,25 @@ emitter MUST remove `usage` from every closing event that is not a `RUN_FINISHED
 connector MUST leave out a field it cannot report correctly for the run and MUST NOT publish zero for
 one it does not know, and a run reports only when every model step that began has reported, never as a
 lower bound. A run that reports nothing carries no `usage`, and an object with no member is not
-published. A value of `model` is first cut at its last `/`, which drops provider, project, account and
-organisation parts of a path or an ARN, before any other test, so `provider/arn:local` is judged as
-`arn:local`. Nothing after the cut, or a value that then begins `arn:`, names no model. A value that begins `ft:` keeps `ft:` and its base model only. What is left is 1 to 128
-characters of `A-Z a-z 0-9 . _ : @ + -` with at most one `:` and no run of 12 or more digits, and a
-value that fails is left out with the counts kept. The emitter MUST apply this to every closing event
-it writes and MUST NOT halt on it, and a count is a finite number that is not negative, so a member that
-is not one is dropped. A reader MUST treat `usage` as display data and MUST NOT require
+published. The emitter MUST apply the following rule to `model` on every closing event it writes and MUST NOT
+halt on it, and a value that fails is left out with the counts kept. A value that is not a string, is
+empty or is longer than 128 characters names no model. The value is then cut after its last `/`, which
+drops provider, project, account and organisation parts, before any other test, so `provider/arn:local`
+is judged as `arn:local`, and nothing after the cut names no model. A character outside `a-z 0-9 . - @ :`
+names no model, and upper case is not folded. At most one suffix is split off: `@` and exactly 8 digits,
+or `:` and one tail token. An optional cloud prefix is split off next, a region (`us.`, `eu.`, `apac.`
+or `global.`) and then a vendor (`anthropic.`, `amazon.`, `meta.`, `mistral.`, `cohere.`, `deepseek.` or
+`openai.`). What remains is split on `-` into 1 to 8 tokens, none empty. The first is a family name
+from the family list, optionally followed directly by a version, and `o` counts only with a version. Each
+later token is a word from the word list or a version token: an optional letter from the letter list,
+1 to 8 digits with optional `.digits` groups, and up to two letters. A value that passes is emitted
+as the text after the cut, unchanged. The family list, the word list, the letter list and these steps are
+written in one module of the reference implementation, `usage-model.ts` in `@cotal-ai/connector-core`,
+and this paragraph refers to it so that it does not change with each model release. The rule
+recognises names and does not prove the provider, so a deployment named like a public model is
+published under that name, a family followed by a bare number of up to 8 digits is published, and a
+name the lists do not know means the counts without a model until a release adds it. A count is a
+finite number that is not negative, and a member that is not one is dropped. A reader MUST treat `usage` as display data and MUST NOT require
 it: a connector that does not report it, and a version that predates it, publish a closing event
 without it.
 
@@ -9305,7 +9317,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
-| 2026-12-07 | **A run the app ended reports what it spent (§13.19), additive.** A connector MAY add `cotal.usage` to the `RUN_FINISHED` that closes a run the app itself ended: input, cache read and write, output and reasoning tokens, a cost in US dollars, and the `model`, for the run's own model calls, never a session total and never a subagent's. A failed, interrupted or connector-closed run reports nothing, and the emitter removes `usage` from every other closing event. A `model` is cut at its last `/`, an `ft:` value keeps its base, and what is left is 1 to 128 characters with at most one `:` and no run of 12 digits, else it is left out with the counts kept. A reader treats the block as display data. No subject, cluster or digest changes. |
+| 2026-12-07 | **A run the app ended reports what it spent (§13.19), additive.** A connector MAY add `cotal.usage` to the `RUN_FINISHED` that closes a run the app itself ended: input, cache read and write, output and reasoning tokens, a cost in US dollars, and the `model`, for the run's own model calls, never a session total and never a subagent's. A failed, interrupted or connector-closed run reports nothing, and the emitter removes `usage` from every other closing event. A `model` is published only when the closed rule in that section accepts it, which recognises names of public model families and not the provider, and otherwise it is left out with the counts kept. A reader treats the block as display data. No subject, cluster or digest changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
