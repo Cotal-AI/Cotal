@@ -14,6 +14,10 @@ export function nativeStub(scenario) {
     state.applyHold = false;
     state.appReceipt = { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused" };
   }
+  if (state.fixedDateNow) {
+    state.fixedDateNow = Date.now();
+    Date.now = () => state.fixedDateNow;
+  }
   if (state.trackOwnerTimer) {
     const schedule = window.setTimeout;
     window.setTimeout = function (callback, delay, ...args) {
@@ -2089,6 +2093,62 @@ export const scenarios = [
     const tail = preference === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running.";
     assert.equal(await page.locator("#settings-update-summary").textContent(), `Cotal 0.161.0 wasn't installed because ${cause} using files it replaces. Nothing changed. ${tail}`);
   } }))),
+  ...[
+    { name: "windows-update-retries-when-last-agent-ends" },
+    { name: "windows-update-defers-early-retry-while-visible", visible: true },
+    { name: "windows-update-retries-once-when-inventory-flaps", flap: true },
+    { name: "windows-update-does-not-retry-on-unreadable-inventory", unreadable: true },
+    { name: "windows-update-code-21-keeps-the-retry-deadline", code: 21 },
+  ].map(({ name, visible, flap, unreadable, code = 20 }) => ({ name, state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: true, startedHidden: !visible, fixedDateNow: true,
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code, outcome: "refused" },
+    appUpdate: { phase: "ready", version: "0.161.0" }, recordApplyVersion: true,
+    agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }],
+  }, expect: async page => {
+    const agent = page.locator("#agent-list .agent-row").filter({ hasText: "writer-1" });
+    await agent.waitFor();
+    await page.waitForFunction(() => typeof window.__pushStatus === "function" && !document.querySelector(".app").classList.contains("loading"));
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), [], "no automatic retry while the blocking agent runs");
+    await page.evaluate(({ visible, unreadable }) => {
+      if (visible) window.__renderState.fixedDateNow += 30_000;
+      window.__renderState.agents[0].agents = [];
+      if (unreadable) window.__renderState.agents.push({ space: "research", state: "unreadable" });
+      window.__pushStatus();
+    }, { visible, unreadable });
+    await agent.waitFor({ state: "detached" });
+    if (unreadable) await page.locator("#agents-unavailable").waitFor();
+    const applies = () => page.evaluate(() => window.__renderState.appApplies ?? []);
+    if (visible || unreadable || code === 21) {
+      assert.deepEqual(await applies(), [], "no early automatic apply");
+      if (visible) {
+        // The regular automatic request is still due at the original deadline. The
+        // native stub records it; a real visible window would turn it away.
+        await page.evaluate(() => {
+          window.__renderState.fixedDateNow += 570_000;
+          window.__pushStatus();
+        });
+        await page.waitForFunction(() => window.__renderState.appApplies?.length === 1, null, { timeout: 5000 });
+        assert.deepEqual(await applies(), [{ explicit: false, version: "0.161.0" }], "the visible frame did not move the ordinary deadline");
+      }
+      return;
+    }
+    await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length > 0, null, { timeout: 5000 }).catch(() => {
+      assert.fail("the first empty inventory frame should retry the refused update without waiting for the automatic deadline");
+    });
+    if (flap) {
+      await page.evaluate(agent => {
+        window.__renderState.agents[0].agents = [agent];
+        window.__pushStatus();
+      }, auditAgents[0].agents[0]);
+      await agent.waitFor();
+      await page.evaluate(() => {
+        window.__renderState.agents[0].agents = [];
+        window.__pushStatus();
+      });
+      await agent.waitFor({ state: "detached" });
+    }
+    assert.deepEqual(await applies(), [{ explicit: false, version: "0.161.0" }]);
+  } })),
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
