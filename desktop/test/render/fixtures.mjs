@@ -1686,13 +1686,26 @@ export const scenarios = [
     appUpdate: { phase: "available", version: "0.161.0", reason },
     ...(receipt ? { appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason, ...(code ? { code } : {}) } } : {}),
     ...(code === 25 ? { finishedStoppedUpdate: "0.161.0", statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } : {}),
-  }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
+  }, act: async page => {
+    if (name === "unreadable") {
+      assert.equal(await page.locator("#applied-update").textContent(), failedInstallerSentence);
+      assert.equal(await page.locator("#applied-update-retry").textContent(), "Try again");
+    }
+    await page.click("#view-settings");
+  }, expect: async page => {
     const summary = await page.locator("#settings-update-summary").textContent();
-    const expected = code === 25 ? "Cotal 0.161.0 stopped partway through installing, so its background service is off. Choose Install again to finish." : receipt ? failedInstallerSentence : "Version 0.161.0 is available.";
+    const expected = code === 25 ? "Cotal 0.161.0 stopped partway through installing, so its background service is off. Choose Install again to finish." : receipt ? failedInstallerSentence : "Version 0.161.0 is available. Download update, or close the window to update automatically.";
     assert.equal(summary, expected);
     const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
     assert.doesNotMatch(await row.innerText(), /Setup code|node\.exe|5724|invalid JSON|did not report a result|agents are running from this installation/);
-    assert.ok(await page.locator("details").filter({ hasText: reason }).count(), "installer text is available under Details");
+    assert.equal((await page.locator("details").filter({ hasText: reason }).count()) > 0, Boolean(receipt), "installer details belong to a held receipt only");
+    if (name === "unreadable") {
+      const retry = page.locator("#restart-update");
+      assert.equal(await retry.textContent(), "Try again");
+      const before = await page.evaluate(() => window.__renderState.appApplies?.length ?? 0);
+      await retry.click();
+      await page.waitForFunction(count => (window.__renderState.appApplies?.length ?? 0) === count + 1, before);
+    }
   } })),
   { name: "settings-installer-details-restart", state: {
     installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
