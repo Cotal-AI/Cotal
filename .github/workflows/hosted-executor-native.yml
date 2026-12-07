@@ -1,5 +1,7 @@
 name: Hosted executor native Linux
 on:
+  push:
+    branches: ["verify/hosted-executor-native-boot"]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -27,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
@@ -35,7 +37,7 @@ jobs:
           node-version: 24
       - name: Build private fixture releases
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -46,17 +48,17 @@ jobs:
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/fixture/releases" --workspace-source
           find "$RUNNER_TEMP/fixture/releases" -mindepth 1 -maxdepth 1 -type d \( -name 'hoisted-fix2-*' -o -name 'scoped-*' \) -exec rm -r -- {} +
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: inputs.stock_target_sha != ''
+        if: (inputs.stock_target_sha || '') != ''
         with:
-          ref: ${{ inputs.stock_target_sha }}
+          ref: ${{ (inputs.stock_target_sha || '') }}
           path: stock-target
           persist-credentials: false
       - name: Build unchanged stock target for the startup control
-        if: inputs.stock_target_sha != ''
+        if: (inputs.stock_target_sha || '') != ''
         working-directory: stock-target
         env:
-          STOCK_TARGET_SHA: ${{ inputs.stock_target_sha }}
-          CELL: ${{ inputs.cell }}
+          STOCK_TARGET_SHA: ${{ (inputs.stock_target_sha || '') }}
+          CELL: ${{ inputs.cell || 'boot-claude' }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -69,10 +71,10 @@ jobs:
           rm -r -- "$RUNNER_TEMP/stock-releases"
       - name: Run cell under real user systemd
         env:
-          CELL: ${{ inputs.cell }}
+          CELL: ${{ inputs.cell || 'boot-claude' }}
           HOSTED_EXECUTOR_LOCK_OWNER: hosted-executor-native
           HOSTED_EXECUTOR_KEEP_CELL: '1'
-          STOCK_TARGET_SHA: ${{ inputs.stock_target_sha }}
+          STOCK_TARGET_SHA: ${{ (inputs.stock_target_sha || '') }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -119,5 +121,5 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: hosted-executor-${{ inputs.cell }}
+          name: hosted-executor-${{ inputs.cell || 'boot-claude' }}
           path: ${{ runner.temp }}/native-cell/
