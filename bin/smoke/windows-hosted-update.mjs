@@ -232,8 +232,8 @@ const settingsOwnerRun = async mode => {
 // How an installation on an Administrators-owned settings folder gets a fixed build, from published 0.198.0 and with no agent and
 // no fixture seat. The checkout's build is served by the fixture registry as the newest release, so the fixed code is what the
 // route installs. Each dispatch runs ONE route, because the routes change the same machine: update-self runs `cotal update --self`;
-// automatic makes one automatic update due and watches the service; reinstall runs the global install a person would run and then
-// `ext seed --repair`. Every step records its exit code, the first error line, the installed version afterwards and the owners
+// automatic makes one automatic update due and watches the service; reinstall runs the global install of the first fixed build a
+// person would run, then `ext seed --repair` and `status`, then a later update to the second fixed build. Every step records its exit code, the first error line, the installed version afterwards and the owners
 // of the settings folders. It asserts nothing and ends without an error.
 const installedRelease = () => { try { return JSON.parse(readFileSync(join(runtime, 'package.json'), 'utf8')).version; } catch (error) { return `unreadable: ${error.code ?? error.message}`; } };
 const releaseStep = async (name, args) => {
@@ -329,13 +329,16 @@ const releasePathRun = async mode => {
   const rows = [];
   if (mode === 'update-self') rows.push(await releaseStep('update --self', ['update', '--self', '--plain']));
   if (mode === 'reinstall') {
-    const install = { step: `npm install -g cotal-ai@${registry.after}`, versionBefore: installedRelease() };
-    try { await fixtureNpm(['install', '-g', `cotal-ai@${registry.after}`], settings); install.exit = 0; }
+    const install = { step: `npm install -g cotal-ai@${registry.before}`, versionBefore: installedRelease() };
+    try { await fixtureNpm(['install', '-g', `cotal-ai@${registry.before}`], settings); install.exit = 0; }
     catch (error) { install.exit = error.code ?? null; install.error = scrub(String(error.stderr ?? error.message)).slice(0, 600); }
     install.versionAfter = installedRelease(); install.ownersAfter = roots();
     rows.push(install);
     rows.push(await releaseStep('ext seed --repair', ['ext', 'seed', '--repair']));
     rows.push(await releaseStep('status', ['status', '--plain']));
+    // The registry's newest release is the later fixed build, so this is the update a person runs after the reinstall, from the
+    // fixed version, on the same Administrators-owned settings folder.
+    rows.push(await releaseStep('a later update from the fixed version', ['update', '--self', '--plain']));
   }
   if (mode === 'automatic') {
     const automatic = { step: 'one automatic update attempt', versionBefore: installedRelease(), stamps: [] };
