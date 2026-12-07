@@ -116,5 +116,6 @@ test("the applied-update line says what Home says for a started-unconfirmed rece
   const record = withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!;
   assert.equal(appliedUpdateSummary(record, "0.198.0", undefined), NOT_CONFIRMED);
   assert.equal(appliedUpdateSummary(windowsUnconfirmed, "0.198.0", undefined), NOT_CONFIRMED);
-  assert.equal(appliedUpdateSummary(record, "0.198.0", { state: "ready", version: "0.198.0", agents: [], managers: [] }), "Updated to Cotal 0.198.0.");
+  const ready = { state: "ready", version: "0.198.0", agents: [], managers: [{ state: "answering", instanceId: "fixture", connectors: [{ state: "available" }] }] };
+  assert.equal(appliedUpdateSummary(record, "0.198.0", ready), "Updated to Cotal 0.198.0.", "the record clears when the service answers on the target");
 });
