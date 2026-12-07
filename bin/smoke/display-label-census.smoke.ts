@@ -32,13 +32,14 @@ import { infrastructureMaintenancePermissions } from "../../implementations/cli/
 import { pickFreePort } from "../../packages/core/smoke/_free-port.js";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
 import { PROFILE_MINTS, SWEEP_PRINCIPAL, SWEEP_SPACE } from "../../packages/core/smoke/_profile-permissions.js";
+import { mintCensusCells } from "./_mint-census-cells.js";
 
 /** The profiles the shared table covers. A profile added to the lifetime table fails the second cell until it is in the table. */
 const EXPECTED_PROFILES = 50;
 /** One mint per profile, two for remote-manager (supervisor and executor), and the six scoped logins of this stream. */
 const EXPECTED_MINTS = 57;
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 10;
+const EXPECTED_CELLS = 26;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
@@ -235,6 +236,9 @@ try {
     } finally { await nc.close(); }
   }
   cell(`the same three verdicts for provisioner and teardown minted by the shipped mintCreds (${viaMint} verdicts, ${viaMintLeaks} allowed)`, viaMint === 6 && viaMintLeaks === 0, { viaMint, viaMintLeaks });
+
+  console.log("C2. where a restore or backup scoped login can come from: the shipped source and the shipped doors");
+  await mintCensusCells(cell, auth, L);
 
   console.log("D. an open space has no fence and is outside the census");
   const openDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
