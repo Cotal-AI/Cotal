@@ -9,9 +9,10 @@
  * Run: pnpm smoke:agui-run-usage
  */
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Part } from "@cotal-ai/core";
 import { createSuite, memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import { AGUI_EVENT_TYPE, AGUI_PROTOCOL, applyAguiEgressPolicy, frozenBodyEgressVerdict, markAppEnded, runError, runFinished, runStarted, type AguiEvent, type AguiFrame, type CotalMeta } from "../src/agui.js";
@@ -160,6 +161,20 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   const dir0 = new URL("./fixtures/published-0.198.0/", import.meta.url);
   const sha = createHash("sha256").update(readFileSync(new URL("agui.js", dir0))).digest("hex");
   check("published reader: the vendored file is the one the note records, so an edit to it turns this red", sha === "b271cc9e776bb876c4d381abd167a942534c5b3076c3da8cc2a6fec631e7ac63", sha);
+  // The four constants the frozen reader takes from core (frame kind, event types, isAguiFramePart, toolViewDefect)
+  // come from this workspace's BUILT core. These are the sha256 of the three files that carry them, taken from
+  // `package/dist/` of the published @cotal-ai/core@0.198.0 tarball (integrity in fixtures/published-0.198.0/README.md).
+  const coreDist = dirname(fileURLToPath(import.meta.resolve("@cotal-ai/core")));
+  const released: Record<string, string> = {
+    "agui-kind.js": "f7833bf907a0619bf7af37811dede91d76b368503869ac3eccfb30f6bf05d3af",
+    "tool-view.js": "67c7188207d897ea2ae5512a2ae796371bfaae3e573b8576eb2a2bbf29badf40",
+    "canonical-json.js": "6c003824c6ccb7cee5b808d52800be3f356b93622409d9d3e42023b4d24dffb1",
+  };
+  for (const [file, expected] of Object.entries(released)) {
+    const actual = createHash("sha256").update(readFileSync(join(coreDist, file))).digest("hex");
+    check(`published reader: the frozen reader still runs on 0.198.0's own core module ${file}`, actual === expected,
+      `the frozen 0.198.0 reader no longer runs on 0.198.0's own modules: this workspace's built core ${file} is ${actual}, not the release's ${expected}. Decide whether to vendor the release's core modules after all, or to drop this cell with the reader.`);
+  }
   type Old = {
     AguiBrackets: new () => { accept(e: unknown): void; readonly runId?: string };
     parseAguiFrame(part: unknown): { events: unknown[] };
