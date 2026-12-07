@@ -188,6 +188,56 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The exact durable field list accepted by the v0.198.0 reader.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct PreviousReceipt {
+        schema: u8,
+        from: String,
+        target: String,
+        phase: String,
+        reopen: bool,
+        #[serde(default)]
+        relaunch_pending: bool,
+        reason: Option<String>,
+    }
+
+    #[test]
+    fn enriched_session_receipt_writes_only_fields_the_previous_app_accepts() {
+        let root = std::env::temp_dir().join(format!("cotal-receipt-compat-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("desktop-apply.json");
+        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "failed".into(), reopen: true, relaunch_pending: true, reason: Some("refused".into()), code: Some(20), outcome: Some("refused".into()), blocking: Some(serde_json::json!([])), continuity: Some(serde_json::json!({"state":"pending"})), handover_until: Some(123) };
+        write(&path, &receipt).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let previous: PreviousReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(previous).unwrap(), serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+        let session = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(session["code"], 20);
+        assert_eq!(session["outcome"], "refused");
+        assert_eq!(session["continuity"]["state"], "pending");
+        assert_eq!(session["handoverUntil"], 123);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_repersisted_interrupted_setup_keeps_install_again_recovery_on_reload() {
+        let root = std::env::temp_dir().join(format!("cotal-receipt-recovery-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("desktop-apply.json");
+        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "installing".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        let setup = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway.","toVersion":"0.199.0"});
+        let (reconciled, _) = reconcile_setup(receipt, "0.198.0", Ok(Some(&setup)));
+        assert!(stopped_partway(&reconciled));
+        write(&path, &reconciled).unwrap();
+        let previous: PreviousReceipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(previous.phase, "failed");
+        let restored = take_session(&path).unwrap().unwrap();
+        assert!(stopped_partway(&restored), "the restored reason selects Install again");
+        assert_eq!(restored.reason, reconciled.reason);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn the_handover_deadline_is_the_result_time_plus_the_constant_and_never_later_than_that_from_now() {
         let now = 1_800_000_000_000;
