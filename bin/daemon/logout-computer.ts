@@ -36,6 +36,7 @@ import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
 import { recordLogoutCleanup } from "./logout-cleanup.js";
 import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
+import { registerDaemonConversationSignOut } from "./conversation-sign-out.js";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { installedGenerationVersion } from "./generation.js";
 import { otherRuntimeRefusal } from "./guidance.js";
@@ -1094,6 +1095,7 @@ async function finalizeDaemonIdpSignOut(opts: {
 }): Promise<DaemonLogoutOutcome> {
   const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
   try {
+    if (!local) registerDaemonConversationSignOut();
     const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, onConversationCleanup: opts.onConversationCleanup }));
     if ("localLogin" in result) account.signedIn();
     else if (result.localLoginCleared) {

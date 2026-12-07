@@ -20,6 +20,10 @@
       "types": "./dist/commands/app-identity.d.ts",
       "import": "./dist/commands/app-identity.js"
     },
+    "./app-user-identity": {
+      "types": "./dist/lib/app-user-identity.d.ts",
+      "import": "./dist/lib/app-user-identity.js"
+    },
     "./default-persona": {
       "types": "./dist/lib/default-persona.d.ts",
       "import": "./dist/lib/default-persona.js"
