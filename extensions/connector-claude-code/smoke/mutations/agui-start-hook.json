@@ -36,7 +36,7 @@
     {
       "name": "H3 discard a turn terminal that arrived before SessionStart",
       "file": "extensions/connector-claude-code/src/hooks.ts",
-      "find": "    if (deferredClose) {\n      holder.closeRun(deferredClose.timestamp, deferredClose.error);\n      deferredClose = undefined;\n    }",
+      "find": "    if (deferredClose) {\n      holder.closeRun(deferredClose.timestamp, deferredClose.error, deferredClose.appEnded);\n      deferredClose = undefined;\n    }",
       "replace": "    if (deferredClose) {\n      deferredClose = undefined;\n    }",
       "expectRed": "fail:and that close is RUN_ERROR, not RUN_FINISHED",
       "note": "The source still publishes both turns, but the next prompt closes the failed first run as RUN_FINISHED. The terminal's class, not merely non-empty output, is the assertion."

@@ -122,6 +122,7 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("model: a version suffix with one : is kept", usageModel("us.anthropic.claude-sonnet-4-20250514-v1:0") === "us.anthropic.claude-sonnet-4-20250514-v1:0" && usageModel("qwen2.5-coder:32b") === "qwen2.5-coder:32b");
   check("model: two : in a value that is not ft: is omitted", usageModel("a:b:c") === undefined && usageModel("vendor/model:one:two") === undefined);
   check("model: nothing after the last / is no model", usageModel("anthropic/") === undefined && usageModel("/") === undefined);
+  check("model: the cut at the last / comes before every other test, so a provider prefix on arn:local does not hide it", usageModel("amazon-bedrock/arn:local") === undefined && usageModel("cliproxy/arn:aws:iam::123456789012:root") === undefined);
   check("model: an arn: value with no / has no resource name and is omitted", usageModel("arn:local") === undefined && usageModel("arn:aws:iam::123456789012:root") === undefined && usageModel("arn:") === undefined);
   check("model: only a value of 12 digits is omitted, as is one holding a run of 12", usageModel("123456789012") === undefined && usageModel("m-123456789012") === undefined && usageModel("m-12345678901") === "m-12345678901");
   check("model: 128 characters pass and 129 are omitted, never truncated", usageModel("m".repeat(128)) === "m".repeat(128) && usageModel("m".repeat(129)) === undefined && usageModel("m".repeat(200)) === undefined);
@@ -143,6 +144,14 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("model: a block whose only member was an unfit model is no block", !("cotal" in (empty as object)), empty);
   const [kept] = applyAguiEgressPolicy([finished({ tsSource: "arrival", usage: { model: "x y" } })]);
   check("model: an unfit-only block leaves the event's other cotal members", same((kept as { cotal?: unknown }).cotal, { tsSource: "arrival" }), kept);
+  const [undef] = applyAguiEgressPolicy([finished({ usage: { inputTokens: undefined, outputTokens: undefined } as never })]);
+  check("usage: a block whose members are all undefined is no block, not an empty object", !("cotal" in (undef as object)), undef);
+  const [mixed] = applyAguiEgressPolicy([finished({ usage: { inputTokens: "5", outputTokens: 3, cacheReadTokens: -1, costUsd: Number.NaN, model: "claude-x", secret: "x" } as never })]);
+  check("usage: only finite non-negative numbers and a fit model survive, and an unknown member is dropped", same((mixed as { cotal?: unknown }).cotal, { usage: { outputTokens: 3, model: "claude-x" } }), mixed);
+  const [stray] = applyAguiEgressPolicy([markAppEnded(runFinished({ threadId: "t", runId: "r", timestamp: 1 }))]);
+  check("usage: a finish marked appEnded with no usage loses only the mark", !("cotal" in (stray as object)), stray);
+  const [onStart] = applyAguiEgressPolicy([{ ...runStarted({ threadId: "t", runId: "r", timestamp: 1 }), cotal: { appEnded: true, usage: { inputTokens: 1 } } } as AguiEvent]);
+  check("usage: an event that is not a RUN_FINISHED loses usage and the mark, whatever it was handed", !("cotal" in (onStart as object)), onStart);
   const [unmarked] = applyAguiEgressPolicy([finished({ usage: { inputTokens: 1 } }, false)]);
   check("usage: a finish the app did not end loses its usage at egress", !("cotal" in (unmarked as object)), unmarked);
   const [errored] = applyAguiEgressPolicy([markAppEnded(runError({ message: "x", timestamp: 1, cotal: { usage: { inputTokens: 1 } } })) as never]);
@@ -153,6 +162,9 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   const verdict = (cotal: unknown, type?: string) => frozenBodyEgressVerdict([frozen(cotal, type)]);
   check("model: a frozen frame carrying an unfit model is refused on replay", verdict({ usage: { inputTokens: 1, model: "arn:aws:bedrock:us-east-1:123456789012:inference-profile/x" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "m-123456789012" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a b" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: 7 } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a/b" } }) === "usage-model");
   check("usage: a frozen frame carrying an appEnded mark, an empty block or usage on a RUN_ERROR is refused on replay", verdict({ appEnded: true }) === "usage-model" && verdict({ usage: {} }) === "usage-model" && verdict({ usage: { inputTokens: 1 } }, "RUN_ERROR") === "usage-model");
+  const startFrame = (cotal: unknown) => ({ kind: "ag-ui.frame", protocol: AGUI_PROTOCOL, threadId: "t", runId: "r", epoch: "e", seq: 0, events: [{ type: "RUN_STARTED", threadId: "t", runId: "r", cotal }] }) as unknown as Part;
+  check("usage: a frozen frame carrying usage on an event that is not a RUN_FINISHED is refused on replay", frozenBodyEgressVerdict([startFrame({ usage: { inputTokens: 1 } })]) === "usage-model");
+  check("usage: a frozen frame whose usage holds a non-numeric count or an unknown member is refused on replay", verdict({ usage: { inputTokens: "5" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, secret: "x" } }) === "usage-model" && verdict({ usage: { inputTokens: -1 } }) === "usage-model" && verdict({ usage: "x" }) === "usage-model");
   check("model: a frozen frame carrying a clean model, or none, replays clean", verdict({ usage: { inputTokens: 1, model: "claude-x" } }) === "clean" && verdict({ usage: { inputTokens: 1 } }) === "clean" && verdict(undefined) === "clean");
 }
 

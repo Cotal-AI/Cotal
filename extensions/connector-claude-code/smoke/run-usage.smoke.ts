@@ -85,6 +85,8 @@ check("step: a response with no usage record is not a report", claudeStep(undefi
   const delegating = drive([prompt("p1"), block("a1", "msg_1", "claude-a", usage(10, 100, 0, 40), [tool("Agent")]), toolResult, block("a2", "msg_2", "claude-a", usage(3, 100, 0, 9), [text("done")])]);
   check("classic: a run that called the Agent tool reports no block, even when its last response answered", delegating.mapper.runMeta("run-1") === undefined);
   check("classic: the Task tool delegates too", drive([prompt("p1"), block("a1", "msg_1", "claude-a", usage(10, 100, 0, 40), [tool("Task")]), block("a2", "msg_2", "claude-a", usage(3, 100, 0, 9), [text("done")])]).mapper.runMeta("run-1") === undefined);
+  const rolled = drive([prompt("p1"), block("a1", "msg_1", "claude-a", usage(4, 96, 0, 12), [text("hi")]), prompt("p2")]);
+  check("classic: when the next prompt closes a run, the mapper forgets that run's ledger entry", rolled.mapper.runMeta("run-1") === undefined, rolled.mapper.runMeta("run-1"));
   const [nextPrompt] = drive([prompt("p1"), block("a1", "msg_1", "claude-a", usage(4, 96, 0, 12), [text("hi")]), prompt("p2")]).closes;
   check("classic: the finish the mapper writes when the next prompt arrives carries no usage, because the app did not end that run", cotalOf(nextPrompt) === undefined, nextPrompt);
   let n = 0;
@@ -142,6 +144,11 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   const synthetic = runTurn([answer("m1", "claude-x"), answer("m2", "<synthetic>")], "success", result(usage(3, 0, 0, 5)));
   check("structured: a trailing synthetic response does not replace the turn's model", (cotalOf(synthetic) as { usage?: { model?: string } })?.usage?.model === "claude-x", synthetic);
   const arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0";
+  const flood = (n: number): Record<string, unknown>[] => Array.from({ length: n }, () => ({ type: "stream_event", event: { type: "ping" } }));
+  const lateModel = runTurn([answer("m1", "claude-x"), ...flood(16_400), answer("m2", "claude-y")], "success", result(usage(3, 0, 0, 5)));
+  check("structured: a turn that passed the frame limit reports no block, since its model may be stale and a late delegation missed", cotalOf(lateModel) === undefined, lateModel);
+  const underLimit = runTurn([answer("m1", "claude-x"), ...flood(100)], "success", result(usage(3, 0, 0, 5)));
+  check("structured: a turn under the limit still reports", (cotalOf(underLimit) as { usage?: { model?: string } })?.usage?.model === "claude-x", underLimit);
   const bedrock = runTurn([answer("m1", arn)], "success", result(usage(3, 0, 0, 5)));
   check("structured: a Bedrock ARN model reaches the block as its resource name, no account id", (cotalOf(bedrock) as { usage?: { model?: string } })?.usage?.model === "us.anthropic.claude-x-v1:0" && !JSON.stringify(bedrock).includes("123456789012"), bedrock);
 }
@@ -176,6 +183,6 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   check("seat: a turn whose child frames carry a parent tool use reports no block", cotalOf(delegated) === undefined, delegated);
 }
 
-const EXPECTED = 31;
+const EXPECTED = 34;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();

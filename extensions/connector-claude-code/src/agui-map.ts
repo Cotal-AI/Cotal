@@ -490,6 +490,13 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
   ];
 }
 
+/** The run a prompt rolls over from, forgotten by the ledger: a run closed by the next prompt, and not by
+ *  the app, reports nothing. */
+function rolledOver(state: RunState): string | null {
+  if (state.open !== null) state.ledger.forget(state.open);
+  return state.open;
+}
+
 /** `unit` as mapped, after the entry's response is noted in the ledger of the run it belongs to. */
 function noted<U extends { runId: string } | null>(state: RunState, entry: ClaudeEntry, unit: U): U {
   const runId = unit?.runId ?? state.open;
@@ -620,7 +627,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       }
       const { turnSource } = opening;
 
-      const prior = state.open;
+      const prior = rolledOver(state);
       const runId = opts.mintRunId();
       state.open = runId;
       opener = entry.promptId ? { runId, promptId: entry.promptId } : undefined;

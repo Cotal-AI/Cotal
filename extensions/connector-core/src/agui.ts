@@ -111,8 +111,10 @@ export interface CotalMeta {
   /** The harness's stop reason, on the event that carries one. */
   stopReason?: string;
   /**
-   * Model usage for the whole run, on the event that closes it (`RUN_FINISHED` or `RUN_ERROR`).
-   * The union has no step events, so the run terminal is the only boundary every connector shares.
+   * Model usage for the whole run, on the `RUN_FINISHED` that closes a run the app itself ended and on
+   * no other event: the egress policy removes it from a `RUN_ERROR`, an interrupted run and a close the
+   * connector made on its own. The union has no step events, so the run terminal is the only boundary
+   * every connector shares.
    *
    * Set only by a connector whose harness reports the numbers, and a count the harness does not
    * report is omitted rather than zeroed, so a reader can tell "none" from "unknown". The cache and
@@ -1360,36 +1362,56 @@ function withoutCotalKeys(e: AguiEvent, ...drop: (keyof CotalMeta)[]): AguiEvent
   return (Object.keys(rest).length > 0 ? { ...event, cotal: rest } : event) as AguiEvent;
 }
 
+/** The count members of `cotal.usage`, in the order they are written. */
+const USAGE_COUNTS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens", "costUsd"] as const;
+
+/** A count the block may carry: a finite number that is not negative. */
+const isCount = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+/** The usage block as it may leave: its known counts that are finite non-negative numbers, and its `model`
+ *  when {@link usageModel} accepts it. Anything else in it is dropped, and a block left with no member is
+ *  `undefined`. */
+function checkedUsage(usage: object): CotalMeta["usage"] | undefined {
+  const given = usage as Record<string, unknown>;
+  const out: Record<string, number | string> = {};
+  for (const key of USAGE_COUNTS) if (isCount(given[key])) out[key] = given[key] as number;
+  const model = usageModel(given.model);
+  if (model !== undefined) out.model = model;
+  return Object.keys(out).length > 0 ? (out as CotalMeta["usage"]) : undefined;
+}
+
 /**
  * The event as it may leave. `cotal.usage` rides only on a `RUN_FINISHED` the connector marked
- * `appEnded`; anywhere else it is removed, whatever flag another type of event was handed. On that event an unfit `model` is reduced by
- * {@link usageModel} or left out with the counts kept, and a block left with no member is no block.
- * The `appEnded` mark itself is removed from every event: it is never published.
+ * `appEnded`; anywhere else it is removed, whatever flag another type of event was handed. On that event
+ * the block is rebuilt by {@link checkedUsage}, so an unfit `model` is reduced or left out with the counts
+ * kept, a member that is not a count is dropped, and a block left with no member is no block. The
+ * `appEnded` mark itself is removed from every event: it is never published.
  */
 function withCheckedUsage(e: AguiEvent): AguiEvent {
   const cotal = (e as WithCotal<AguiEvent>).cotal;
   if (cotal === undefined) return e;
   const usage = cotal.usage;
-  if (usage === undefined || cotal.appEnded !== true || e.type !== AGUI_EVENT_TYPE.RUN_FINISHED || typeof usage !== "object" || usage === null) return withoutCotalKeys(e, "appEnded", "usage");
-  const { model, ...counts } = usage;
-  const checked = usageModel(model);
-  const next = checked === undefined ? counts : { ...counts, model: checked };
   const bare = withoutCotalKeys(e, "appEnded", "usage");
-  if (Object.keys(next).length === 0) return bare;
-  const held = (bare as WithCotal<AguiEvent>).cotal;
-  return { ...bare, cotal: { ...held, usage: next } } as AguiEvent;
+  if (usage === undefined || cotal.appEnded !== true || e.type !== AGUI_EVENT_TYPE.RUN_FINISHED || typeof usage !== "object" || usage === null) return bare;
+  const next = checkedUsage(usage);
+  if (next === undefined) return bare;
+  return { ...bare, cotal: { ...(bare as WithCotal<AguiEvent>).cotal, usage: next } } as AguiEvent;
 }
 
 /** Whether an event carries `cotal.usage` the emitter would not have written: a `cotal.appEnded` mark,
- *  which is never published, usage on a `RUN_ERROR`, an empty block, or an unfit `model`. */
+ *  which is never published, usage on an event that is not a `RUN_FINISHED`, or a block that
+ *  {@link checkedUsage} would rebuild into something else (an unfit `model`, a member that is not a count,
+ *  an unknown member, or no member at all). */
 function hasUnfitUsage(e: AguiEvent): boolean {
   const cotal = (e as WithCotal<AguiEvent>).cotal;
   if (cotal === undefined || cotal === null || typeof cotal !== "object") return false;
   if ("appEnded" in cotal) return true;
   const usage = cotal.usage;
   if (usage === undefined) return false;
-  if (e.type === AGUI_EVENT_TYPE.RUN_ERROR || usage === null || typeof usage !== "object" || Object.keys(usage).length === 0) return true;
-  return "model" in usage && usageModel(usage.model) !== usage.model;
+  if (e.type !== AGUI_EVENT_TYPE.RUN_FINISHED || usage === null || typeof usage !== "object") return true;
+  const given = usage as Record<string, unknown>;
+  const rebuilt = checkedUsage(usage);
+  return rebuilt === undefined || Object.keys(given).length !== Object.keys(rebuilt).length || Object.entries(rebuilt).some(([k, v]) => given[k] !== v);
 }
 
 /** An event with no `cotal.view`, and with no `cotal` at all when the view was all it held. */

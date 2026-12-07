@@ -106,7 +106,8 @@ export class StructuredRunEvents {
     return cotal ? { cotal } : {};
   }
 
-  /** A subagent ran in this turn, so the result frame's counts may not be the run's own calls alone. */
+  /** A subagent ran in this turn, or frames past the limit were not read, so the result frame's counts may
+   *  not be the run's own calls alone and its last model may be stale: the turn reports no usage. */
   delegated(): void {
     this.hasDelegated = true;
   }
@@ -127,7 +128,11 @@ export class StructuredRunEvents {
   }
 
   frame(frame: Record<string, unknown>, reasoning: boolean): void {
-    if (!this.open || ++this.count > RUN_EVENTS_MAX) return;
+    if (!this.open) return;
+    if (++this.count > RUN_EVENTS_MAX) {
+      this.hasDelegated = true;
+      return;
+    }
     if (frame.parent_tool_use_id != null) return;
     const now = Date.now();
     if (frame.type === "stream_event") this.partial(record(frame.event), now, reasoning);

@@ -38,8 +38,8 @@
     {
       "name": "T-ATTEMPT-EXTRA the extra-property verdict is silently swallowed in attempt() so AguiEmitter.start republishes a frozen body with extra properties",
       "file": "extensions/connector-core/src/agui-emitter.ts",
-      "find": "      throw this.halt(\n        \"egress-extra-property\",",
-      "replace": "      void this.halt(\n        \"egress-extra-property\",",
+      "find": "    if (egress === \"extra-property\") throw this.extraPropertyHalt(o.body, o.retry);",
+      "replace": "    if (egress === \"extra-property\") void this.extraPropertyHalt(o.body, o.retry);",
       "expectRed": "recover:AguiEmitter.start halts with egress-extra-property for frozen sibling-property body",
       "cell": "recover:AguiEmitter.start halts with egress-extra-property for frozen sibling-property body",
       "afterRestore": "pnpm --filter @cotal-ai/connector-core... build"
