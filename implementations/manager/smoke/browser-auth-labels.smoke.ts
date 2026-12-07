@@ -23,7 +23,7 @@ import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./br
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
 import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
-import { nodeLabelReplies, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
+import { nodeLabelReplies, overlappingLabelCluster, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -42,7 +42,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 50);
+assert.equal(suite.passed() + suite.failed(), 52);
 suite.finish();
 
 function browserExecutable() {
@@ -77,7 +77,11 @@ function close(server: Server): Promise<void> {
 async function buildPage() {
   // Keep the validators for both builds available to the page. Only the cluster document is stale.
   const old = buildClusterArtifacts({ ...document, revision: 1, commands: document.commands.filter(row => row.name === "retire-lifecycle") });
-  const stale = generateBrowserContracts([{ ...source, document: old.document, clusterDigest: old.closureDigest }]);
+  const overlap = overlappingLabelCluster(authClusterArtifacts());
+  const stale = generateBrowserContracts([
+    { ...source, document: old.document, clusterDigest: old.closureDigest },
+    { ...source, label: "fixture", document: overlap.document, clusterDigest: overlap.closureDigest },
+  ]);
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("./browser-auth-labels.page.mjs", import.meta.url))],
     bundle: true, format: "esm", platform: "browser", target: "es2022", write: false, metafile: true,
@@ -112,7 +116,7 @@ type BrowserResult = Observation & ReviewResult & {
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
-  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[] };
+  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; scoped?: (Observation & { names?: string[]; capability?: string })[] };
 };
 
 async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string;
@@ -392,6 +396,12 @@ function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"],
       older.outcome === "not-executed" && /update the auth service/i.test(older.message ?? "") &&
       seen.filter(name => name === "older:describe").length >= 2 && !seen.some(name => name.startsWith("older:label-")), older);
   }
+  const [partial, overlap] = browser?.scoped ?? [];
+  suite.check("browser open names a visible command missing from its registered cluster", partial?.thrown === true &&
+    partial.code === "failed-precondition" && partial.outcome === "not-executed" &&
+    !!partial.message?.includes("label-absent") && partial.message.includes(closureDigest), partial);
+  suite.check("each browser cluster keeps its own visible commands", overlap?.capability === "tags" &&
+    JSON.stringify(overlap.names) === JSON.stringify(["label-list", "retire-lifecycle"]), overlap);
 }
 
 async function gradeRetirement(result: BrowserResult, fixture: Retirement) {

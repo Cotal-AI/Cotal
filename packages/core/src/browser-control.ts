@@ -120,11 +120,14 @@ function contractOf(set: BrowserContractSet, closureDigest: string): CompiledCon
  * name. Any cluster or closure the host did not generate refuses the WHOLE surface.
  */
 export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ digest: string; commands: readonly string[] }> }, set: BrowserContractSet): Map<string, ResolvedCommand> {
-  const visible = new Set(descriptor.clusters.flatMap((cl) => cl.commands));
   const surface = new Map<string, ResolvedCommand>();
   for (const cl of descriptor.clusters) {
     const doc = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
     if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
+    const visible = new Set(cl.commands);
+    const absent = cl.commands.find(name => !doc.commands.some(cmd => cmd.name === name));
+    if (absent !== undefined)
+      throw new EpEnvelopeError("failed-precondition", `describe lists command "${absent}" but its registered cluster ${cl.digest} does not declare it (SPEC 13.7)`, undefined, "not-executed");
     for (const cmd of doc.commands) {
       if (!visible.has(cmd.name)) continue;
       surface.set(cmd.name, {

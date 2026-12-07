@@ -71,7 +71,14 @@ async function fixtureReplies(cfg) {
         caller: { ...options.caller, actor: "older_auth" }, contracts: hostContracts });
       return old.invoke("label-list", { channel: cfg.channel });
     })));
-    return { replies, older };
+    const scopedContracts = { clusters: { ...contracts.clusters, ...oldContracts.clusters },
+      validators: { ...contracts.validators, ...oldContracts.validators } };
+    const scoped = await Promise.all(["partial", "overlap"].map(actor => observe(async () => {
+      const handle = await openBrowserEndpointCaller({ nc, space: options.space, endpoint: "auth", instanceId,
+        caller: { ...options.caller, actor }, contracts: scopedContracts });
+      return { names: [...handle.service.commands.keys()].sort(), capability: handle.service.commands.get("label-list")?.capability };
+    })));
+    return { replies, older, scoped };
   } finally { await nc.close(); }
 }
 

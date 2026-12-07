@@ -16,6 +16,11 @@ const caller = { owner: "local", actor: "browser", uid: mintLifecycleUid() };
 const connId = "labels-fixture";
 const enc = new TextEncoder(), dec = new TextDecoder();
 
+export function overlappingLabelCluster(current: ReturnType<typeof authClusterArtifacts>) {
+  return buildClusterArtifacts({ ...current.document, urn: "ai.cotal.fixture", commands: current.document.commands.map(row =>
+    row.name === "label-list" ? { ...row, capability: "fixture.tags" } : row) });
+}
+
 export async function startLabelReplyFixture(channel: string) {
   const [port, wsPort] = await Promise.all([freePort(), freePort()]);
   const server = `nats://127.0.0.1:${port}`;
@@ -52,8 +57,13 @@ export async function startLabelReplyFixture(channel: string) {
 
 function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnType<typeof authClusterArtifacts>, old: typeof current, channel: string, seen: string[]) {
   const instanceId = mintLifecycleUid();
+  const overlap = overlappingLabelCluster(current);
   const describe = ({ document, closureDigest }: typeof current) => ({ public: true, descriptor: { endpoint: "auth", owner: "local",
     clusters: [{ digest: closureDigest, commands: document.commands.map(row => row.name), document }] } });
+  const scoped = (actor: string) => ({ public: false, descriptor: { endpoint: "auth", owner: "local", clusters: [
+    { digest: current.closureDigest, commands: [actor === "partial" ? "label-absent" : "label-list"] },
+    ...(actor === "overlap" ? [{ digest: overlap.closureDigest, commands: ["retire-lifecycle"] }] : []),
+  ] } });
   const row = (name: string) => ({ channel: name, labelVersion: 1, labels: [] });
   const replyData = (command: string, args: { channels?: string[] }) => {
     if (command === "label-add") return { channel: "unrequested", labelVersion: 1, status: "stored" };
@@ -74,7 +84,9 @@ function serveReplies(nc: Awaited<ReturnType<typeof connect>>, current: ReturnTy
       const older = req.caller.actor === "older_auth";
       seen.push(older ? `older:${req.command}` : req.command);
       const subject = epReplySubject(space, { endpoint: "auth", instanceId, epoch: 1, caller: req.caller, nonce: req.nonce });
-      const data = req.command === "describe" ? describe(older ? old : current) : replyData(req.command, args);
+      const { actor } = req.caller;
+      const data = req.command !== "describe" ? replyData(req.command, args)
+        : actor === "partial" || actor === "overlap" ? scoped(actor) : describe(older ? old : current);
       nc.publish(subject, enc.encode(JSON.stringify({ v: 1, id, ok: true, data })));
     },
   });
