@@ -70,6 +70,9 @@ export class OpenCode2DeltaStream {
    *  journal is not open or refused the line. */
   record(value: unknown, anchor: string): boolean {
     if (!this.journal) return false;
+    // Text still waiting in the journal's window belongs at its own step's anchor, as in `event`; the record's
+    // line takes the pending deltas with it, so they are dropped first and the saved element carries them.
+    this.journal.settle();
     this.recordAt = anchor;
     try {
       return this.journal.record(value);
