@@ -580,6 +580,48 @@ try {
     await ep.stop();
   }
 
+  // An endpoint with no "error" listener whose rebuild fails while the membership store is absent must still
+  // re-arm its watch: an emit must not be able to stop the retry from being armed.
+  {
+    const space = await newSpace("noerror");
+    let conn: NatsConnection | undefined;
+    const ep = new CotalEndpoint({
+      space, servers: SERVERS, consume: false, watchPresence: false, registerPresence: false,
+      card: { name: "no-error-listener", kind: "endpoint" }, onConnection: (nc) => { conn = nc; },
+    });
+    ep.on("warning", () => {});
+    let up = false;
+    ep.on("transport", (state) => { up = state.connected; });
+    endpoints.push(ep);
+    await ep.start();
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => { uncaught.push(error); };
+    process.on("uncaughtException", onUncaught);
+    await restartBroker();
+    await until(() => up, 10_000);
+    let rebuildError: string | undefined;
+    await ep.reconnect().catch((e: Error) => { rebuildError = e.message; });
+    await wait(500);
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 20_000);
+    process.off("unhandledRejection", onUnhandled);
+    process.off("uncaughtException", onUncaught);
+    void conn;
+    check("noerror: with no error listener the watch is re-armed after a rebuild that failed with the store absent", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
+    check("noerror: the rebuild itself does not fail because the retry could not be armed", rebuildError === undefined, { rebuildError });
+    check("noerror: nothing was thrown out of the rebuild or left unhandled", unhandled.length === 0 && uncaught.length === 0, { unhandled: unhandled.map(String), uncaught: uncaught.map(String) });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
