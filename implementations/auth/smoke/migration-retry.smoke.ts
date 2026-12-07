@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createServer } from "node:https";

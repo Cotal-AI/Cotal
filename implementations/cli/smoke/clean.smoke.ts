@@ -15,6 +15,7 @@
  * --server and --creds before it reads anything, and that a removal stopped inside the moved-aside
  * store names the folder that holds what is left.
  */
+import "@cotal-ai/smoke-kit";
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
