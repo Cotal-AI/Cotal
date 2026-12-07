@@ -1,16 +1,17 @@
 /** The release archive check reads and downloads the first-party packages with a bounded number of npm processes at once, and
  * stays exactly as strict as when it ran them one batch after another: every package is read, every package's archive is
  * requested through npm with its own digest check, and the failure reported is the first in discovery order. Drives the real
- * checkReleaseArchives with an injected npm; starts no process and reaches no registry. Run: pnpm smoke:update-archive-check
+ * checkReleaseArchives with an injected npm; starts no process and reaches no registry, except the last cells, which put a stand-in
+ * npm that never exits on PATH and run the real runNpmAsync against it. Run: pnpm smoke:update-archive-check
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { updateStep, withUpdateTiming } from "@cotal-ai/workspace";
-import { checkReleaseArchives, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck } from "../src/commands/update-release.js";
-import type { CommandResult } from "../src/commands/update-process.js";
+import { processGroupMembers, updateStep, withUpdateTiming } from "@cotal-ai/workspace";
+import { checkReleaseArchives, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck, waitForReleasePreflight } from "../src/commands/update-release.js";
+import { runNpmAsync, type CommandResult } from "../src/commands/update-process.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
 const VERSION = "9.9.9";
@@ -268,6 +269,104 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
     if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
     rmSync(home, { recursive: true, force: true });
   }
+}
+
+// An npm process of the check that never exits. The stand-in npm below answers nothing and exits only when the cell releases it, so the check
+// can end only through a limit of its own. It runs through the real runNpmAsync, in the process group the real gate makes. The cells race the
+// check against a bound of their own, report what they saw, and always release the stand-in and stop its group, so a failing cell leaves no
+// process behind. The limit the check is given is `archiveCallLimitMs`, which the check does not read yet.
+if (process.platform === "win32") {
+  console.log("  - skipped: hung npm cells (POSIX process groups)");
+} else {
+  const BOUND_MS = 6000;
+  const hangRoot = mkdtempSync(join(tmpdir(), "update-archive-hang-"));
+  const stubBin = join(hangRoot, "bin");
+  mkdirSync(stubBin, { recursive: true, mode: 0o700 });
+  symlinkSync(process.execPath, join(stubBin, "node"));
+  writeFileSync(join(stubBin, "npm"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const cp = require("node:child_process");
+const dir = process.env.SMOKE_HANG_DIR;
+let pgid = null;
+if (process.platform === "linux") {
+  const stat = fs.readFileSync("/proc/self/stat", "utf8");
+  pgid = Number(stat.slice(stat.lastIndexOf(")") + 2).trim().split(" ")[2]);
+} else {
+  const out = cp.spawnSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" });
+  if (out.status === 0) pgid = Number(out.stdout.trim());
+}
+fs.writeFileSync(dir + "/hung-" + process.pid, JSON.stringify({ pid: process.pid, pgid, args: process.argv.slice(2) }));
+while (!fs.existsSync(dir + "/release")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+process.stderr.write("npm error released by the test\\n");
+process.exit(1);
+`, { mode: 0o755 });
+
+  interface Hung { readonly pid: number; readonly pgid: number | null }
+  /** The stand-in npm processes that have started, from the record each writes. A record still being written is not counted yet. */
+  const hungChildren = (dir: string): Hung[] => readdirSync(dir).filter(name => name.startsWith("hung-")).flatMap(name => {
+    try { return [JSON.parse(readFileSync(join(dir, name), "utf8")) as Hung]; } catch { return []; }
+  });
+  const aliveIn = (children: readonly Hung[]): number => children.flatMap(child => child.pgid ? processGroupMembers(child.pgid) : []).length;
+  const waitFor = async (test: () => boolean, ms: number): Promise<boolean> => {
+    for (const end = Date.now() + ms; !test() && Date.now() < end;) await sleep(20);
+    return test();
+  };
+  /** Run a scenario with the stand-in npm first on PATH, then release it and stop whatever group is left, so nothing outlives the cell. */
+  const withHungNpm = async <T extends { pending: Promise<unknown> }>(name: string, scenario: (dir: string) => Promise<T>): Promise<T> => {
+    const dir = mkdtempSync(join(hangRoot, `${name}-`));
+    const saved = { PATH: process.env.PATH, SMOKE_HANG_DIR: process.env.SMOKE_HANG_DIR };
+    process.env.PATH = `${stubBin}${delimiter}${saved.PATH ?? ""}`;
+    process.env.SMOKE_HANG_DIR = dir;
+    let result: T | undefined;
+    try { result = await scenario(dir); }
+    finally {
+      writeFileSync(join(dir, "release"), "1");
+      for (const child of hungChildren(dir)) { try { if (child.pgid) process.kill(-child.pgid, "SIGKILL"); } catch { /* the group is already gone */ } }
+      await result?.pending.catch(() => undefined);
+      for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    }
+    return result!;
+  };
+  const outcomeOf = (work: Promise<unknown>) => work.then(() => ({ settled: "passed" as const }), (error: Error) => ({ settled: "refused" as const, error }));
+  const within = async <T>(work: Promise<T>): Promise<T | "hung"> => Promise.race([work, sleep(BOUND_MS).then(() => "hung" as const)]);
+
+  // The target's check reads cotal-ai and its npm never exits. The check is given a limit of 1.5 s on each npm call.
+  const alone = await withHungNpm("alone", async dir => {
+    const rt = { npmAsync: runNpmAsync, archiveCallLimitMs: 1500 } as unknown as UpdateRuntime;
+    const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
+    const first = await within(pending);
+    const children = hungChildren(dir);
+    return { first, children: children.length, alive: aliveIn(children), pending };
+  });
+  // The previous release's check has a child that never exits, and the target's preflight refuses. The check is given no short limit, so only
+  // abandoning it can end it; the update waits for it with settle() on every path out (update.ts, the finally after the preflight).
+  const abandoned = await withHungNpm("abandoned", async dir => {
+    const hungRt = { npmAsync: runNpmAsync } as unknown as UpdateRuntime;
+    const targetRun = fake({ view: async name => name === "cotal-ai" ? failed("target refusal") : undefined });
+    const targetRt = { ...targetRun.rt, out: () => {} } as UpdateRuntime;
+    const recovery = startRecoveryArchiveCheck("8.8.8", hungRt);
+    const started = await waitFor(() => hungChildren(dir).length > 0, BOUND_MS);
+    let refused: Error | undefined;
+    try { await waitForReleasePreflight(VERSION, "8.8.8", targetRt, () => true); } catch (error) { refused = error as Error; }
+    const pending = recovery.settle();
+    const settled = await within(pending);
+    const children = hungChildren(dir);
+    return { started, refused, settled, children: children.length, alive: aliveIn(children), pending };
+  });
+
+  try {
+    console.log(`  hung npm, target's check: ${alone.first === "hung" ? `still running after ${BOUND_MS} ms` : alone.first.settled}; npm processes alive: ${alone.alive}`);
+    console.log(`  hung npm, target refused: ${abandoned.settled === "hung" ? `settle() still waiting after ${BOUND_MS} ms` : "settle() returned"}; npm processes alive: ${abandoned.alive}`);
+    check("hung npm: the stand-in npm was started by the check", alone.children >= 1 && abandoned.started, { alone: alone.children, abandoned: abandoned.started });
+    check(`hung npm: a check whose npm never exits ends within ${BOUND_MS} ms, and ends refused, not passed`, alone.first !== "hung" && alone.first.settled === "refused", alone.first === "hung" ? "hung" : alone.first.settled);
+    const refusal = alone.first !== "hung" && alone.first.settled === "refused" ? alone.first.error : undefined;
+    check("hung npm: the refusal names the package that was being read", refusal?.message.includes("cotal-ai@9.9.9") === true, refusal?.message);
+    check("hung npm: the refusal is not a wait for the release or a registry outage, which would be retried or deferred", refusal !== undefined && !(refusal instanceof ReleaseNotAvailable) && refusal.constructor.name !== "RegistryUnavailable", refusal?.constructor.name);
+    check("hung npm: no npm process is left running when the check refuses", alone.alive === 0, alone.alive);
+    check("hung npm, target refused: the previous release's check had a child that never exited", abandoned.refused instanceof Error, abandoned.refused?.message);
+    check(`hung npm, target refused: settle() returns within ${BOUND_MS} ms, so the update is not held by a check nobody wants`, abandoned.settled !== "hung", "settle() did not return");
+    check("hung npm, target refused: no npm process is left running once settle() has returned", abandoned.alive === 0, abandoned.alive);
+  } finally { rmSync(hangRoot, { recursive: true, force: true }); }
 }
 
 console.log(`\n${passed} passed, 0 failed`);
