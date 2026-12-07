@@ -46,6 +46,7 @@ export interface ChannelTagEntryStore {
   read(): Promise<RegistrationSnapshot | undefined>;
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
   readonly preparedTerminals?: true;
+  epochProved?(): boolean;
   recover?(abandoned: Recovery): Promise<"reconciled" | "owed">;
 }
 

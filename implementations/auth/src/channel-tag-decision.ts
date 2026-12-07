@@ -5,7 +5,7 @@ import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
 import { ChannelTagStoreUnavailable, pinnedChannelTagAuthority, readChannelTagPolicy, type PinnedChannelTagSpace } from "./channel-tag-policy.js";
 import { acquireTagControls, inspectTagControls, revalidateTagPaths, tagControls } from "./channel-tag-staging.js";
-import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, registrationKey, terminalRefusal,
+import { isAgentId, isPersonId, liveFloor, nonempty, recoverChannelTagEntries, terminalRefusal,
   type AbandonedAppend, type ChannelTagEntryStore, type RegistrationHead, type RegistrationSnapshot, type Standing } from "./channel-tag-store.js";
 import { boundedTagReference, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
@@ -38,11 +38,7 @@ type CreatorProof = NonNullable<ReturnType<typeof firstCreatorProof>>;
 /** The first creator selects under the same ordered authority that bound the pin. */
 export async function decideChannelTagWrite(original: Registered, pinned: PinnedChannelTagSpace): Promise<Cut & { application: EntryResult }> {
   const proof = firstCreatorProof(original);
-  if (!proof?.row.writer || !isDeepStrictEqual(proof.request.requester, original.requester) || proof.request.transportId !== original.transportId
-    || proof.row.attempt !== original.attempt || !isDeepStrictEqual(proof.row.writer, original.writer)
-    || original.key !== registrationKey(proof.row.writer, proof.row.operationId)) {
-    throw new Error("ChannelTagFirstCreatorUnproved: the coordinate must come from this acknowledged entry");
-  }
+  if (!proof) throw new Error("ChannelTagFirstCreatorUnproved: the coordinate must come from this acknowledged entry");
   const bound = pinnedChannelTagAuthority(pinned);
   if (!bound || bound.store !== proof.store || bound.store !== proof.authority.store) {
     throw new Error("ChannelTagBasisUnproved: pin and entry must belong to the same broker store binding");
@@ -69,6 +65,10 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
         ...(cut.chosen.phase === "continuity" ? { silentAtCut: true as const } : {}),
         observeTerminal: (observed) => { terminal = observed; },
       });
+    if (bound.store.epochProved?.() === false) {
+      relinquish(cut.basis);
+      return { kind: "unresolved", application };
+    }
     if (!terminal) {
       if (cut.result === "landed" && cut.chosen.phase !== "failed-target" && application.kind === "silent") {
         terminal = cut.chosen;

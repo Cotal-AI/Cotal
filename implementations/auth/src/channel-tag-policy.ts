@@ -40,6 +40,13 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
   const snapshots = new WeakMap<RegistrationSnapshot, RequestLogHistory>();
   const store: ChannelTagEntryStore = {
     preparedTerminals: true,
+    epochProved() {
+      try { logTime(bound); return true; }
+      catch (error) {
+        if (error instanceof ChannelTagStoreUnavailable) return false;
+        throw error;
+      }
+    },
     async read() {
       const history = await readRequestLog(bound);
       const snapshot = history.snapshot!;

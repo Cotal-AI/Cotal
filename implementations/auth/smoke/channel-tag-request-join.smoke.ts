@@ -4,7 +4,7 @@ import { cpSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { enterChannelTagWrite } from "../src/channel-tag-entry.js";
+import { continueOriginalChannelTagEntry, enterChannelTagWrite } from "../src/channel-tag-entry.js";
 import { decide, fixture, memberKey, openConnection, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assignment, effectFixture, rule } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
@@ -213,6 +213,39 @@ async function exactBinding(broker: HostedAuthFixture, account: HostedAuthAccoun
   } finally { await f.close(); }
 }
 
+async function releaseAtEpochChange(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account);
+  try {
+    const original = await f.register(person, previousRevision);
+    const before = await f.read();
+    const basis = await pin(f);
+    f.beforeHandoff(() => f.placementAuthority.advanceEpoch());
+    assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } });
+    const terminal = { kind: "stop", phase: "projected", reason: "S", revision, ceiling: "cap-2", at: before.head.now,
+      predecessor: before.position + 1 };
+    assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, registrations: {
+      [original.key]: { ...before.head.registrations[original.key], terminal },
+    } } });
+  } finally { await f.close(); }
+}
+
+async function copiedHandoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const abandoned = await fixture(broker, account);
+  try {
+    const original = await abandoned.register();
+    const basis = await pin(abandoned);
+    abandoned.loseOwner();
+    assert.deepEqual(await decide(abandoned, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
+    assert.equal(await recoverChannelTagEntries(abandoned.authority.store, abandoned.abandoned[0]!), "reconciled");
+    const settled = await abandoned.read();
+    assert.deepEqual(await continueOriginalChannelTagEntry(abandoned.authority, { ...original }), { kind: "silent" });
+    original.transportId = "substituted-transport";
+    assert.deepEqual(await continueOriginalChannelTagEntry(abandoned.authority, original), { kind: "silent" });
+    assert.deepEqual(await abandoned.call(person, "observe", "bound-abort"), reply("bound-abort", "A"));
+    assert.deepEqual(await abandoned.read(), settled);
+  } finally { await abandoned.close(); }
+}
+
 async function typedReplay(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const f = await fixture(broker, account);
   try {
@@ -238,8 +271,8 @@ async function typedReplay(broker: HostedAuthFixture, account: HostedAuthAccount
 }
 
 async function collisionAndReserve(broker: HostedAuthFixture, account: HostedAuthAccount, sameKey: boolean, bytes: boolean) {
-  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 4096,
-    ...(bytes ? { maxRetainedBytes: 31000 } : { maxRetainedMessages: 7 }) });
+  const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192,
+    ...(bytes ? { maxRetainedBytes: 49000 } : { maxRetainedMessages: 7 }) });
   try {
     assert(policyModule && f.pinnedStore);
     const other = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
@@ -330,8 +363,8 @@ async function collisionAndRevision(broker: HostedAuthFixture, account: HostedAu
 }
 
 async function recoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 31000 }]) {
-    const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 4096, ...limit });
+  for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
+    const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
     try {
       const original = await f.register();
       const before = await f.read();
@@ -514,7 +547,10 @@ try {
     }],
     ["J06 native CAS collision is distinct from exact-decimal policy staleness", () => collisionAndRevision(broker, account)],
     ["J07 same-R rebinding and an untyped copy are refused", () => typedReplay(broker, account)],
-    ["J08 a copied coordinate and a new interval cannot use an original bound result", () => exactBinding(broker, account)],
+    ["J08 a copied coordinate and a new interval cannot use an original bound result", async () => {
+      await exactBinding(broker, account);
+      await copiedHandoff(broker, account);
+    }],
     ["J09 native contenders compete for one retained-count or retained-byte reservation", async () => {
       for (const bytes of [false, true]) for (const sameKey of [false, true]) await collisionAndReserve(broker, account, sameKey, bytes);
     }],
@@ -522,6 +558,7 @@ try {
     ["J14 missing proof, stale epoch and restored possible suffix fail closed", async () => {
       await missingProof(broker, account);
       await restoredCheckpoint();
+      await releaseAtEpochChange(broker, account);
     }],
     ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
     ["joined preparation still refuses at the named Save seam", () => saveRefusal(broker, account)],

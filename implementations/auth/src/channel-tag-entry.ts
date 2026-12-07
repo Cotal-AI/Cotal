@@ -22,7 +22,11 @@ export type EntryResult = { kind: "silent" } | { kind: "reply"; reply: EndpointR
 const firstCreators = new WeakMap<Registered, { authority: EntryAuthority; store: ChannelTagEntryStore; row: Registration; predecessor: number; request: Scope }>();
 
 export function firstCreatorProof(original: Registered) {
-  return firstCreators.get(original);
+  const proof = firstCreators.get(original);
+  if (!proof?.row.writer || original.attempt !== proof.row.attempt || !isDeepStrictEqual(original.writer, proof.row.writer)
+    || original.key !== registrationKey(proof.row.writer, proof.row.operationId)
+    || original.transportId !== proof.request.transportId || !isDeepStrictEqual(original.requester, proof.request.requester)) return undefined;
+  return proof;
 }
 
 /** All evidence providers belong to the trusted, account-bound composition. The raw request only
@@ -283,6 +287,10 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
     | TerminalHandoff,
 ): Promise<EntryResult> {
   const phase = { phase: "original", writer: original.writer } as const;
+  if (authority.store.preparedTerminals) {
+    const proof = firstCreatorProof(original);
+    if (proof?.authority !== authority || proof.store !== authority.store) return silent;
+  }
   if (cut === "silent") return handoff(authority, original, { phase: "silent-original" }, () => silent);
   if (cut === "unresolved") return handoff(authority, original, phase, () => "U");
   const pending = typeof cut === "object" ? cut : undefined;
@@ -300,7 +308,11 @@ export async function continueOriginalChannelTagEntry(authority: EntryAuthority,
       || terminal && terminal !== "unknown" && terminal.phase === "failed-target")
       && typeof boundInput(row, original.writer, row.operationId) !== "string" ? "F" : "U";
     if (selected === "F" && terminal && terminal !== "unknown") pending?.observeTerminal(terminal);
-    return handoff(authority, original, phase, () => selected);
+    return handoff(authority, original, phase, current => {
+      if (!authority.store.preparedTerminals) return selected;
+      const currentRow = creatorRow(authority, original, current);
+      return row && currentRow && isDeepStrictEqual(row, currentRow) ? selected : "U";
+    });
   }
   const verifyCreator = cut === "expired" || cut === "prior" || pending !== undefined;
   return handoff(authority, original, phase, (snapshot) => {
