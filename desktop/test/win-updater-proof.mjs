@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -145,6 +145,44 @@ const readSetupResult = () => {
   return JSON.parse(readFileSync(file, 'utf8'));
 };
 
+async function observeConfigOwner(label) {
+  try {
+    // Resolve the ordinary app configuration location using the same environment allowlist
+    // and the shipped runtime's globalConfigDir when the installed package is present.
+    let config = env.XDG_CONFIG_HOME?.trim() ? join(env.XDG_CONFIG_HOME.trim(), 'cotal') : join(env.APPDATA, 'Cotal');
+    if (existsSync(cli)) {
+      const script = `import { globalConfigDir } from '@cotal-ai/core'; process.stdout.write(globalConfigDir());`;
+      config = (await run(node, ['--input-type=module', '-e', script], { cwd: runtime })).trim();
+    }
+    const profile = resolve(env.USERPROFILE);
+    const paths = [config, join(config, 'seed'), join(config, 'extensions')];
+    for (let parent = dirname(config); ; parent = dirname(parent)) {
+      const rel = relative(profile, parent);
+      if (isAbsolute(rel) || rel.startsWith('..')) break;
+      paths.push(parent);
+      if (!rel || parent === dirname(parent)) break;
+    }
+    const script = `
+      $ErrorActionPreference='Stop'
+      $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+      $rows=@()
+      foreach($path in ($env:COTAL_PROOF_PATHS|ConvertFrom-Json)) {
+        if(!(Test-Path -LiteralPath $path)){ $rows+=@{path=$path;exists=$false}; continue }
+        try {
+          $acl=Get-Acl -LiteralPath $path
+          $owner=$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+          $access=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|ForEach-Object {@{sid=$_.IdentityReference.Value;rights=[string]$_.FileSystemRights;type=[string]$_.AccessControlType;inherited=$_.IsInherited}})
+          $rows+=@{path=$path;exists=$true;owner=$owner;access=$access}
+        } catch { $rows+=@{path=$path;exists=$true;error=$_.Exception.Message} }
+      }
+      @{accountSid=$sid;folders=$rows}|ConvertTo-Json -Depth 6 -Compress
+    `;
+    const result = JSON.parse(await run(ps, ['-NoProfile', '-NonInteractive', '-Command', script], { env: { ...env, COTAL_PROOF_PATHS: JSON.stringify(paths) } }));
+    for (const folder of result.folders) folder.path = relative(profile, folder.path);
+    record(`configuration owner ${label}`, { ...result, config: relative(profile, config) });
+  } catch (error) { record(`configuration owner ${label} unavailable`, error.message); }
+}
+
 let fixture, seat, manager;
 let seatStarted = false;
 let serviceInstalled = false;
@@ -225,6 +263,7 @@ async function proveResumeService() {
 }
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
+  await observeConfigOwner('before install');
   await run(join(root, 'N-setup.exe'), ['/S']);
   appInstalled = true;
   assert.equal(installed(), '0.164.8');
@@ -237,6 +276,7 @@ proof: try {
   assert.equal(initial.error?.code, 'TARGET_UNAVAILABLE', 'Default native service must be absent');
   assert.equal(initial.error?.cause?.code, 'NOT_RUNNING', 'Default native service must be absent');
   const installation = await call('daemon', 'install');
+  record('configuration observation setup-class service install result', installation);
   assert.equal(installation.ok, true, JSON.stringify(installation));
   serviceInstalled = true;
   const before = await until('installed Windows service N', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.state === 'ready');
@@ -247,6 +287,7 @@ proof: try {
     return (await run(node, ['--input-type=module', '-e', script])).trim();
   };
   record('service N kernel lifetime', { pid: before.result.pid, birth: await processBirth(before.result.pid) });
+  await observeConfigOwner('after service start');
   if (resumeServiceProof) {
     await proveResumeService();
     break proof;
@@ -274,6 +315,7 @@ proof: try {
     } finally { socket.destroy(); }
   `;
   const managerReply = JSON.parse(await run(node, ['--input-type=module', '-e', startManagerScript]));
+  record('configuration observation Manager start result', managerReply);
   assert.ok(managerReply.ok && managerReply.result?.state === 'answering', JSON.stringify(managerReply));
   manager = managerReply.result;
   await until('fixture Manager ready on service N', () => call('daemon', 'status'), reply => reply.ok && reply.result.version === '0.164.8' && reply.result.managers?.some(item => item.space === fixture.space && item.state === 'answering' && item.connectors?.some(connector => connector.state === 'available')));
@@ -377,6 +419,7 @@ proof: try {
   await ui('click', 'check-updates');
   await until('valid N1 manifest after controls', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
   const started = await seat.spawn(manager.instanceId);
+  record('configuration observation agent start result', started.spawnResult);
   seatStarted = true;
   const seatBirth = await processBirth(started.pid);
   assert.ok(seatBirth, 'Actual PTY child birth must be readable');
@@ -569,6 +612,11 @@ proof: try {
   writeFileSync(join(out, 'failure.json'), JSON.stringify(failure, null, 2));
   throw error;
 } finally {
+  await observeConfigOwner('at end');
+  try {
+    const logs = [join(setupHome, 'helper.log'), join(installDir, 'daemon', 'daemon.log'), join(installDir, 'daemon', 'daemon.previous.log')];
+    record('configuration retention refusal line counts', logs.map(path => ({ file: relative(env.USERPROFILE, path), exists: existsSync(path), count: existsSync(path) ? readFileSync(path, 'utf8').split(/\r?\n/).filter(line => line.includes('connector retention path is not private')).length : 0 })));
+  } catch (error) { record('configuration retention refusal line counts unavailable', error.message); }
   for (const file of ['helper.log', 'service-update.json', 'result.json', 'message.txt']) {
     const path = join(setupHome, file);
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
