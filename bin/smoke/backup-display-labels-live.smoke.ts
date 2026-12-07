@@ -393,6 +393,10 @@ try {
   } else if (process.argv.includes("--old-intent-only")) {
     await recoverOldCommitIntent(legacySource());
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--unreadable-label-only")) {
+    const captureOnly = process.argv.includes("--capture");
+    await unreadableLabelStore(legacySource(), captureOnly);
+    assert.equal(cells, captureOnly ? 2 : 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -540,6 +544,40 @@ async function recoverOldCommitIntent(absent: string): Promise<void> {
   assert.deepEqual(readMaintenanceJournal(root), older);
   assert.equal(existsSync(labelDir), false);
   pass("bare up refuses pre-label restore commit intent before opening a listener");
+}
+
+async function unreadableLabelStore(absent: string, captureOnly: boolean): Promise<void> {
+  must("up", "--detach");
+  await seed("full");
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const relative = join("jetstream", "$G", "streams", name, "meta.sum");
+  const metadata = join(ready.source.path, relative);
+  const valid = readFileSync(metadata);
+  const invalid = Buffer.from(valid);
+  invalid[0] = invalid[0] === 48 ? 49 : 48;
+  writeFileSync(metadata, invalid);
+  if (captureOnly) {
+    refuseCreate("unreadable label metadata", new RegExp(`${name}.*could not be read`));
+    assert.deepEqual(readFileSync(metadata), invalid);
+    return;
+  }
+  // A later-created copy of an earlier absent cut avoids the unrelated newer-cut warning.
+  const manifest = manifestAt(absent);
+  manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
+  writeFileSync(join(absent, "manifest.json"), JSON.stringify(manifest));
+  await assertSealed([], restore(absent, true), "empty");
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active" && active.restore.previousSource);
+  assert.notEqual(active.launch.previousCutNewer, true);
+  const candidate = active.restore.previousSource.identity.path;
+  const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
+  assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the unreadable previous label store without --discard-history`);
+  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.deepEqual(readFileSync(join(candidate, relative)), invalid);
+  pass("cleanup retains an unreadable label store without explicit consent");
+  retireRestore();
 }
 
 async function sealMetadataFailure(full: string): Promise<void> {

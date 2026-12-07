@@ -9,6 +9,7 @@ import type { AttemptOwnedPath, MaintenanceAuthMode, ProcessOwner, RolledBackRun
 import type { BackupStreamRecord } from "./backup-artifact.js";
 import { connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 import { restoredPluginState } from "./restore-streams.js";
+import { hasDisplayLabelFiles } from "./display-label-store.js";
 
 /** The most runs a restore's launch lists; it counts the rest. */
 const MAX_LISTED_RUNS = 50;
@@ -155,7 +156,7 @@ async function previousStoreHasNoUniqueState(broker: IsolatedBroker, space: stri
 }
 
 /** Absence or a verified initial, empty label stream is the only result that waives consent. */
-async function previousLabelsEmpty(broker: IsolatedBroker, space: string): Promise<boolean> {
+async function previousLabelsEmpty(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<boolean> {
   const name = displayLabelStream(space);
   const login = await broker.addLogin({ profile: "restore", scope: { operation: "validate", stream: name } });
   const nc = await connectIsolatedBroker(broker, login);
@@ -165,7 +166,7 @@ async function previousLabelsEmpty(broker: IsolatedBroker, space: string): Promi
     validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
     const observed = validateBackupStreamState({ ...state });
     return observed.last_seq === 0 && !observed.lost && !observed.consumer_count;
-  } catch (error) { return isStreamNotFound(error); }
+  } catch (error) { return !labelFiles && isStreamNotFound(error); }
   finally { await nc.close(); }
 }
 
@@ -200,6 +201,11 @@ export async function inspectPreviousStore(options: {
   options.record({ ownedPaths: [{ label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
   let broker: IsolatedBroker | undefined;
   try {
+    let labelFiles: boolean | undefined;
+    if (options.labelsOmitted) {
+      try { labelFiles = hasDisplayLabelFiles(clone.path, options.auth ? options.auth.account.pub : "$G", displayLabelStream(options.space)); }
+      catch { /* An incomplete inspection cannot waive consent. */ }
+    }
     broker = await startIsolatedBroker({
       root: options.root,
       storeDir: clone.path,
@@ -212,7 +218,7 @@ export async function inspectPreviousStore(options: {
       attemptId: options.attemptId,
     });
     options.record({ owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
-    const labelsEmpty = options.labelsOmitted ? await previousLabelsEmpty(broker, options.space) : undefined;
+    const labelsEmpty = labelFiles !== undefined && await previousLabelsEmpty(broker, options.space, labelFiles);
     if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty };
     if (options.mode !== "open") await restoredPluginState(broker, options.space);
     const runs = await readRunJournals(broker, options.space);

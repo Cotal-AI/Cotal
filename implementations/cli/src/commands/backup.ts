@@ -57,6 +57,7 @@ import { assertControllerBrokerConfig } from "../lib/controller-restore.js";
 import { refuseControllerCut } from "../lib/stack-journal.js";
 import { authorityFingerprint } from "../lib/maintenance-files.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "../lib/isolated-broker.js";
+import { hasDisplayLabelFiles } from "../lib/display-label-store.js";
 import { cotalRoot } from "../lib/paths.js";
 import { heldClaim, movedFolderRefusal, preservedSourceState, restoreNextStep } from "../lib/restore.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -201,7 +202,7 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
 }
 
-async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean): Promise<{
+async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean, labelFiles: boolean): Promise<{
   held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
   displayLabels: "absent" | "snapshot" | "omitted";
@@ -235,6 +236,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
   const labelStream = displayLabelStream(space);
   const present = inventory.full.includes(labelStream);
+  if (present !== labelFiles) throw new Error(`${labelStream}: display label store could not be read consistently from the stopped copy`);
   const displayLabels = selected === "registry" ? "omitted" : present ? "snapshot" : "absent";
   let displayLabelCutAt: string | null | undefined;
   if (present) {
@@ -786,6 +788,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     recordMaintenanceClaimResources(lock, { ownedPaths: [
       { label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() },
     ] });
+    const labelFiles = hasDisplayLabelFiles(clone.path, auth ? auth.account.pub : "$G", displayLabelStream(space));
     broker = await startIsolatedBroker({
       root,
       storeDir: clone.path,
@@ -810,7 +813,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     lock = undefined as never;
 
     const { nc: inspect, pluginChannels } = await inspectionConnection(broker, ready.space, selected, ready.mode === "open");
-    const { held, checkpoints, displayLabels, displayLabelCutAt } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels).finally(() => drainAndClose(inspect).catch(() => {}));
+    const { held, checkpoints, displayLabels, displayLabelCutAt } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels, labelFiles).finally(() => drainAndClose(inspect).catch(() => {}));
     if (process.env.COTAL_SMOKE_FAIL_BACKUP_STAGE === "initiation")
       throw new Error("smoke-injected failure at snapshot initiation");
     const files: BackupFileRecord[] = [];
