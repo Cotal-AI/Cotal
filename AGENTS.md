@@ -297,9 +297,9 @@ credentials ([access](docs/embedding-service-access.mdx)), and caller grants
 Restore quarantine (`quarantine-restored`, `admission-open`) is declared but has no handler yet:
 `handle` in `implementations/auth/src/service-host-ops.ts` answers `unsupported`.
 
-Cotal Cloud, the hosted product, is one such embedder. It builds its plugin install on the
-published packages and never patches them. So a gap is closed here, as a released change, and these
-surfaces are a contract (in `implementations/auth/src/` unless the path is given):
+Embedders build their plugin install on the published packages and never patch them. So a gap is
+closed here, as a released change, and these surfaces are a contract (in
+`implementations/auth/src/` unless the path is given):
 
 - Host operations and typed answers: `ServiceHostInputs`, `ServiceHostResult`, `SERVICE_HOST_REASONS`
   and `SERVICE_OPERATION_REFUSALS` in `service-host-contract.ts`.
