@@ -29,7 +29,7 @@ on:
         options: [manual, automatic, renewal-control]
         default: manual
       release_path:
-        description: How an installation on an Administrators-owned settings folder gets this build, from published 0.198.0 (source must be 0.198.0, verdict defer). One route per run.
+        description: How an installation on an Administrators-owned settings folder gets this build, from published 0.198.0 (source must be 0.198.0, verdict defer). One route per run. With source fixture only automatic applies, and the baseline product check is skipped.
         type: choice
         options: [none, update-self, automatic, reinstall]
         default: none
@@ -72,7 +72,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Confirm baseline product source
-        if: env.VERDICT == 'defer' && env.SOURCE == 'fixture'
+        if: env.VERDICT == 'defer' && env.SOURCE == 'fixture' && (inputs.release_path || 'none') == 'none'
         shell: bash
         run: |
           git diff --exit-code 40dbfb0ba699042b838f954a70e50bb8bf3c8a2e HEAD -- . \

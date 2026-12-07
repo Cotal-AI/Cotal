@@ -30,7 +30,10 @@ const settingsState = process.env.PROOF_SETTINGS_STATE && process.env.PROOF_SETT
 assert.ok(!settingsState || ['set-then-admin', 'legacy-set'].includes(settingsState) && releasePath, 'a settings state applies to a release path run');
 const legacySet = settingsState === 'legacy-set';
 assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath && !legacySet || published === '0.195.0' && legacySet));
-assert.ok(!releasePath || (legacySet ? published === '0.195.0' : published === '0.198.0'), 'a release path run starts from published 0.198.0, or from 0.195.0 for legacy-set');
+// The fixture source runs this checkout's build as the installed release, so only the automatic route applies to it: the service runs
+// the update with the code under test, which is the point of that run.
+const fixtureRoute = published === undefined && releasePath === 'automatic' && !settingsState;
+assert.ok(!releasePath || fixtureRoute || (legacySet ? published === '0.195.0' : published === '0.198.0'), 'a release path run starts from published 0.198.0, from 0.195.0 for legacy-set, or is the automatic route on the fixture source');
 const meshRecord = process.env.PROOF_MESH_RECORD === 'none' ? 'none' : 'keep';
 assert.ok(meshRecord === 'keep' || releasePath, 'dropping the mesh record applies to a release path run');
 const scratch = mkdtempSync(join(process.env.LOCALAPPDATA, 'cu-'));
@@ -338,6 +341,10 @@ const afterAttempt = () => {
     } catch (error) { return { unreadable: error.code ?? error.message }; }
   };
   record.attempt = plain(join(machineHome, 'update-attempt.json'));
+  try {
+    const refusal = JSON.parse(readFileSync(join(machineHome, 'update-attempt.json'), 'utf8')).refusal;
+    if (refusal !== undefined) record.attempt.refusal = { step: placeholders(String(refusal.step)).slice(0, 100), detail: placeholders(String(refusal.detail)).slice(0, 500) };
+  } catch { /* the plain read above already says why the record cannot be read */ }
   record.updaterExit = /exited with (\S+?);/.exec(String(record.attempt.result ?? ''))?.[1] ?? null;
   const receipt = plain(join(machineHome, 'update-windows.json'));
   record.receipt = Object.fromEntries(Object.entries(receipt).filter(([key]) => ['failures', 'revoked', 'done', 'drained', 'unreadable'].includes(key)));
@@ -409,6 +416,13 @@ const releasePathRun = async mode => {
     }
     automatic.attemptLog = attemptLog();
     automatic.versionAfter = installedRelease(); automatic.ownersAfter = roots();
+    // Where the Manager continuity check refused the attempt, as the log says, the record names that step and its reason and does
+    // not say agents are running. Checked only for the fixture source, whose build carries the change; published 0.198.0 still says agents.
+    const refused = (automatic.afterAttempt?.log?.last ?? []).some(line => /running manager continuity check/.test(line));
+    const attempt = automatic.afterAttempt?.attempt ?? {};
+    automatic.recordNamesRefusal = refused ? { deferredNamesStep: /^running manager continuity check refused: /.test(String(attempt.deferred ?? '')), refusalStep: attempt.refusal?.step ?? null,
+      saysAgents: /agents/i.test(String(attempt.deferred ?? '')) || /agents/i.test(String(attempt.result ?? '')) } : 'the log shows no continuity refusal, so nothing to check';
+    if (fixtureRoute && refused && !(automatic.recordNamesRefusal.deferredNamesStep && automatic.recordNamesRefusal.refusalStep === 'running-manager-continuity-check' && !automatic.recordNamesRefusal.saysAgents)) process.exitCode = 1;
     rows.push(automatic);
   }
   note('releasePathResult', { mode, rows });
