@@ -992,8 +992,7 @@ export function restoreLeftOut(record: LeftOutRecord): string | undefined {
   const theirs = accounts.length ? `streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}` : undefined;
   const restored = record.launch?.restoredStreams;
   const runs = Array.isArray(restored) && restored.includes(wfjStreamName(record.space));
-  const labels = record.restore.previousSource && record.launch?.displayLabelCut !== undefined &&
-    !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space))) && record.launch.previousLabelsEmpty !== true;
+  const labels = record.restore.previousSource && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true;
   const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
     : restoreReplacedNewerCut(record) ? (runs ? "newer space state" : "workflow runs and newer space state")
     : runs ? undefined : "workflow runs";
@@ -1030,7 +1029,12 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
-  if (leftOut.includes("possible display label history")) why.push("did not restore display labels and the previous store was not proved empty of them");
+  if (leftOut.includes("possible display label history")) {
+    const restored = record.launch?.restoredStreams;
+    if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
+      return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), "the previous store was not proved to have no additional display label history"].join(" and ");
+    why.push("did not restore display labels and the previous store was not proved empty of them");
+  }
   return `this restore's artifact ${why.join(" and ")}`;
 }
 

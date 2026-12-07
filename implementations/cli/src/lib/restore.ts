@@ -1019,10 +1019,9 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     }
     await broker.stop();
     broker = undefined;
-    const labelsOmitted = !wanted.includes(displayLabelStream(journal.space));
-    const previousStore = (restoredRuns || labelsOmitted) ? (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path : undefined;
+    const previousStore = (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path;
     const previous = previousStore
-      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, labelsOmitted, compareNewer: Boolean(restoredRuns), deadline, record: recordResources })
+      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer: Boolean(restoredRuns), deadline, record: recordResources })
       : undefined;
     const rolledBack = previous && restoredRuns ? rolledBackRuns(previous.runs, restoredRuns) : undefined;
 
@@ -1059,7 +1058,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       restoreOnly: flags["restore-only"] ?? artifact.manifest.selection,
       restoredStreams: [...wanted],
       displayLabelCut: artifactDisplayLabelCut(artifact.manifest, onlyRegistry),
-      ...(sourceExists ? { previousLabelsEmpty: !labelsOmitted || previous?.labelsEmpty === true } : {}),
+      ...(sourceExists ? { previousLabelsEmpty: previous?.labelsEmpty === true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),
       // On a newer cut, only a proof that no backed-up state is unique to it clears the warning.
       ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true } : {}),

@@ -397,6 +397,9 @@ try {
     const captureOnly = process.argv.includes("--capture");
     await unreadableLabelStore(legacySource(), captureOnly);
     assert.equal(cells, captureOnly ? 2 : 1);
+  } else if (process.argv.includes("--older-label-cut-only")) {
+    await fallbackWithNewerLabels();
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -428,6 +431,41 @@ try {
   run("down", "--yes");
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+}
+
+async function fallbackWithNewerLabels(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  await seed("full");
+  stop();
+  const first = backup("first-cut");
+  const cut = manifestAt(first).sourceCutAt!;
+  must("up", "--detach");
+  const extra = Buffer.from('{"version":4,"labels":["newer"]}');
+  await broker(async (nc) => assert.equal((await jetstream(nc).publish(subject, extra)).seq, 4));
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const artifact = manifestAt(first);
+  artifact.displayLabelCutAt = cut;
+  artifact.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
+  writeFileSync(join(first, "manifest.json"), JSON.stringify(artifact));
+  assert.equal(restore(first, false), cut);
+  await assertSealed(bodies, cut);
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active" && active.restore.previousSource);
+  assert.notEqual(active.launch.previousCutNewer, true);
+  const previous = active.restore.previousSource.identity.path;
+  const blocks = join(previous, "jetstream", "$G", "streams", name, "msgs");
+  const contents = () => readdirSync(blocks).filter((file) => file.endsWith(".blk")).map((file) => readFileSync(join(blocks, file)));
+  const before = contents();
+  assert.ok(before.some((block) => block.includes(extra)));
+  const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
+  assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the only newer label row without --discard-history`);
+  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
+  assert.deepEqual(contents(), before);
+  await assertSealed(bodies, cut);
+  pass("a later archive of an older label cut cannot waive consent to remove the newer previous rows");
 }
 
 async function openSpaceArtifacts(): Promise<{ full: string; registry: string; empty: string; absent: string }> {

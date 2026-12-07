@@ -191,21 +191,18 @@ export async function inspectPreviousStore(options: {
   auth?: SpaceAuth;
   restoredDefault: string | undefined;
   recordedStreams: readonly BackupStreamRecord[];
-  labelsOmitted?: boolean;
   compareNewer?: boolean;
   deadline: Date;
   record: (input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) => void;
-}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty?: boolean }> {
+}): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty: boolean }> {
   options.record({ ownedPaths: [{ label: "clone", path: join(ensurePrivateAttemptsDir(options.root).path, `${options.attemptId}-clone`) }] });
   const clone = createAttemptClone(options.root, options.previousStore, options.attemptId);
   options.record({ ownedPaths: [{ label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
   let broker: IsolatedBroker | undefined;
   try {
     let labelFiles: boolean | undefined;
-    if (options.labelsOmitted) {
-      try { labelFiles = hasDisplayLabelFiles(clone.path, options.auth ? options.auth.account.pub : "$G", displayLabelStream(options.space)); }
-      catch { /* An incomplete inspection cannot waive consent. */ }
-    }
+    try { labelFiles = hasDisplayLabelFiles(clone.path, options.auth ? options.auth.account.pub : "$G", displayLabelStream(options.space)); }
+    catch { /* An incomplete inspection cannot waive consent. */ }
     broker = await startIsolatedBroker({
       root: options.root,
       storeDir: clone.path,
