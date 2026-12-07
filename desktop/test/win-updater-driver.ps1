@@ -23,6 +23,7 @@ public static class WinUpdaterNative {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder text, int count);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder text, int count);
   [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
@@ -192,7 +193,7 @@ function Press-Element($root, $element, [string]$id) {
 
 switch ($Operation) {
   'describe' {
-    @{ pid = $appPid; visible = $visible; path = $owner.path; commandLine = $owner.commandLine; birth = $owner.birth; hwnd = $hwnd } | ConvertTo-Json -Compress
+    @{ pid = $appPid; visible = $visible; foreground = ([WinUpdaterNative]::GetForegroundWindow().ToInt64() -eq $hwnd -and $visible); path = $owner.path; commandLine = $owner.commandLine; birth = $owner.birth; hwnd = $hwnd } | ConvertTo-Json -Compress
   }
   'text' {
     if (!$visible) { throw 'Cotal window is not visible for text read' }
