@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, fstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { DEFAULT_SERVER, openPrivateAppend, writePrivateRecord } from "@cotal-ai/core";
@@ -212,6 +213,60 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
  *  or refuse by it. Only this listing of what may hold custody counts it, as the Linux census does by hand. */
 const hostedManagerVerb = (word: string): boolean => word === "__machine-manager";
 
+const CUSTODIAN_START = "manager-custodian-start-win32.js";
+const LAUNCHER_PREFIX = "Object.defineProperty(globalThis, Symbol.for('cotal.execution.identity'), {value:Object.freeze(";
+
+/** Which installation the Manager launcher at `file` loaded, from what the daemon wrote into it. The launcher is read as text and never
+ *  run. It counts only when it sits in `<home>/daemon/mr/<24 hex>`, is named `manager-<24 hex>.mjs` with the first 24 hex of the sha256 of
+ *  its own text (as the daemon names it), and its frozen identity names a CLI entry. Anything else proves nothing. */
+function launcherScope(file: string, entry: string | undefined): "local" | "foreign" | "unknown" {
+  const name = /^manager-([0-9a-f]{24})\.mjs$/.exec(basename(file))?.[1];
+  const folder = dirname(file);
+  if (!name || entry === undefined || !/^[0-9a-f]{24}$/.test(basename(folder)) || basename(dirname(folder)) !== "mr") return "unknown";
+  try {
+    const text = readFileSync(file, "utf8");
+    if (createHash("sha256").update(text).digest("hex").slice(0, 24) !== name || !text.startsWith(LAUNCHER_PREFIX)) return "unknown";
+    const end = text.indexOf(")});\n", LAUNCHER_PREFIX.length);
+    if (end < 0) return "unknown";
+    const logical = (JSON.parse(text.slice(LAUNCHER_PREFIX.length, end)) as { logicalEntry?: unknown } | null)?.logicalEntry;
+    if (typeof logical !== "string" || !isAbsolute(logical)) return "unknown";
+    const resolved = realpathSync(logical);
+    return resolved === entry ? "local" : isCliEntry(resolved) ? "foreign" : "unknown";
+  } catch { return "unknown"; }
+}
+
+/** The installation a Windows Manager command line belongs to. The service hosts a Manager from a launcher in its runtime store, not
+ *  from `cotal.js`, so when no word is a CLI entry the launcher's own identity decides. */
+function windowsInstallScope(pid: number, words: readonly string[], entry: string | undefined): "local" | "foreign" | "unknown" {
+  const plain = supervisorInstallScope(pid, 0, words, entry);
+  if (plain !== "unknown") return plain;
+  let foreign = false;
+  for (const word of words) {
+    if (!isAbsolute(word)) continue;
+    const scope = launcherScope(word, entry);
+    if (scope === "local") return "local";
+    if (scope === "foreign") foreign = true;
+  }
+  return foreign ? "foreign" : "unknown";
+}
+
+/** The installation a custodian start script belongs to: the script beside this installation's entry, or one in a retained runtime
+ *  whose launchers name it. A custodian runs before its Manager exists and its command line names no space. */
+function custodianScope(script: string, entry: string | undefined): "local" | "foreign" | "unknown" {
+  let resolved: string;
+  try { resolved = realpathSync(script); } catch { return "unknown"; }
+  if (entry !== undefined && resolved === join(dirname(entry), "daemon", CUSTODIAN_START)) return "local";
+  const retained = join(dirname(resolved), "..", "..", "..");
+  let launchers: string[] = [];
+  try { launchers = readdirSync(retained).filter(name => /^manager-[0-9a-f]{24}\.mjs$/.test(name)).map(name => join(retained, name)); } catch { /* not a retained runtime */ }
+  const scopes = launchers.map(file => launcherScope(file, entry));
+  if (scopes.includes("local")) return "local";
+  if (scopes.includes("foreign")) return "foreign";
+  // A retained runtime with no launcher to read is not proof of anything; only a plain installation's own script says it is another one.
+  if (basename(dirname(retained)) === "mr") return "unknown";
+  return isCliEntry(join(dirname(resolved), "..", "cotal.js")) ? "foreign" : "unknown";
+}
+
 function windowsSupervisorMayServe(space: string, installedEntry?: string): boolean {
   const shell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
@@ -237,12 +292,18 @@ function windowsSupervisorMayServe(space: string, installedEntry?: string): bool
       return false;
     }
     const argv = [...command.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(match => match[1] ?? match[2]!);
-    const subcommand = argv.findIndex(word => commandIsCotalSupervisor(word) || hostedManagerVerb(word));
+    const subcommand = argv.findIndex(word => commandIsCotalSupervisor(word) || hostedManagerVerb(word) || (isAbsolute(word) && basename(word) === CUSTODIAN_START));
     if (subcommand < 1) return false;
+    if (basename(argv[subcommand]!) === CUSTODIAN_START) {
+      const owner = custodianScope(argv[subcommand]!, entry);
+      if (owner === "foreign") return false;
+      if (owner === "unknown") throw new Error(`local Manager continuity cannot be established: Windows process ${pid} starts a Manager and has no proven CLI entry. Inspect it and stop it through its original host before retrying.`);
+      return true;
+    }
     const named = argv.slice(subcommand + 1).flatMap((word, index) => word === "--space" ? [argv[subcommand + index + 2]] :
       word.startsWith("--space=") ? [word.slice("--space=".length)] : []);
     if (named.length > 0 && named.every(value => value && value !== space)) return false;
-    const scope = supervisorInstallScope(pid, 0, argv.slice(0, subcommand), entry);
+    const scope = windowsInstallScope(pid, argv.slice(0, subcommand), entry);
     if (scope === "foreign") return false;
     if (scope === "unknown") throw new Error(`local Manager continuity cannot be established: Windows process ${pid} has no proven CLI entry. Inspect it and stop it through its original host before retrying.`);
     return true;
