@@ -395,8 +395,15 @@ try {
     const { full, registry, empty, absent } = await openSpaceArtifacts();
     await populatedRestoreScenarios(full, absent);
     await emptyRestoreScenarios(registry, full, empty, absent);
+  } else if (process.argv.includes("--consent-only")) {
+    const { full, absent } = await openSpaceArtifacts();
+    restore(full, false);
+    retireRestore();
+    stop();
+    await assertSealed([], restore(legacyArtifact(absent, 3), true), "empty");
+    assertLabelCleanupConsent();
   } else if (process.argv.includes("--legacy-only")) {
-    await adaptedLegacyScenarios(await legacySource(), [1, 2, 3]);
+    await adaptedLegacyScenarios(legacySource(), [1, 2, 3]);
   } else if (process.argv.includes("--inventory-only")) {
     await inventoryScenarios();
   } else {
@@ -478,6 +485,29 @@ async function openSpaceScenarios(): Promise<void> {
   await missingSourceJson(registry);
 }
 
+function assertLabelCleanupConsent(): void {
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  const previous = active.restore.previousSource?.identity.path;
+  assert.ok(previous);
+  const before = lstatSync(previous, { bigint: true });
+  assert.equal(active.launch.previousLabelsEmpty, false);
+  const cleanup = ["backup", "cleanup-fallback", active.restore.attemptId];
+  const preview = must(...cleanup, "--dry-run", "--plain");
+  assert.match(preview, /possible display label history/);
+  const refused = run(...cleanup, "--yes", "--json");
+  assert.equal(refused.status, 1, refused.stdout + refused.stderr);
+  const { outcome, error } = JSON.parse(refused.stdout);
+  assert.equal(outcome, "refused");
+  assert.equal(error.code, "USAGE_INVALID");
+  assert.match(error.message, /--discard-history/);
+  assert.match(error.message, /possible display label history/);
+  assert.deepEqual(readMaintenanceJournal(root), active);
+  const after = lstatSync(previous, { bigint: true });
+  assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);
+  pass("legacy full restore warns about possible label history and preserves the old store unless cleanup receives --discard-history");
+}
+
 async function populatedRestoreScenarios(full: string, absent: string): Promise<void> {
   const cut = restore(full, false);
   await assertSealed(bodies, cut);
@@ -489,13 +519,7 @@ async function populatedRestoreScenarios(full: string, absent: string): Promise<
   const legacyCut = restore(legacyWithoutLabels, true);
   await assertSealed([], legacyCut, "empty");
   pass("adapted-legacy-v3 restore matches the v3 inventory and starts with an empty sealed label stream");
-  const old = readMaintenanceJournal(root);
-  assert.ok(old?.state === "active");
-  const discard = run("backup", "cleanup-fallback", old.restore.attemptId, "--yes", "--plain");
-  assert.notEqual(discard.status, 0);
-  assert.match(discard.stdout + discard.stderr, /possible display label history/);
-  assert.ok(old.restore.previousSource && existsSync(old.restore.previousSource.identity.path));
-  pass("legacy full restore requires consent to delete a fallback with omitted labels");
+  assertLabelCleanupConsent();
   retireRestore();
   stop();
   assert.equal(restore(full, false), cut);
@@ -584,7 +608,7 @@ async function receiptScenarios(): Promise<void> {
   }
 }
 
-async function legacySource(): Promise<string> {
+function legacySource(): string {
   must("up", "--detach", "--open", "--server", server, "--space", space);
   must("channel", "set", "team.ops", "--desc", "settings survive", "--space", space);
   stop();
