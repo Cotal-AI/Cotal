@@ -1,0 +1,127 @@
+/** `cotal channel remove --purge --creds <channel-purger file>` on a static space with no Auth service: the built command against a real broker.
+ * A space with no display label store purges as before; a space with one, or a file that cannot look for one, is refused before anything is removed.
+ * Needs nats-server on PATH. Run: pnpm smoke:channel-purge-static-creds (after pnpm build). */
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import { encodeUser, fmtCreds } from "@nats-io/jwt";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { chatStream, chatSubject, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
+  mintCreds, mintLifecycleUid, newIdentity, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
+  standaloneConnectOpts, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
+import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+
+const run = promisify(execFile);
+const suite = createSuite();
+const temp = mkdtempSync(join(tmpdir(), "cotal-static-purger-"));
+const space = `static-purger-${process.pid}`, channel = "static.purge";
+const bin = join(import.meta.dirname, "../../../bin/dist/cotal.js");
+const home = join(temp, "home"), project = join(temp, "project");
+for (const path of [home, project, join(home, "xdg")]) mkdirSync(path, { recursive: true, mode: 0o700 });
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
+  HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
+const enc = (text: string) => new TextEncoder().encode(text);
+const labelStream = displayLabelStream(space);
+
+async function handCreds(auth: SpaceAuth, perms: object): Promise<string> {
+  const id = newIdentity();
+  const jwt = await encodeUser("hand-made", fromPublic(id.id), fromPublic(auth.account.pub), perms,
+    { signer: fromSeed(enc(auth.account.signingSeed!)) });
+  return new TextDecoder().decode(fmtCreds(jwt, fromSeed(enc(id.seed))));
+}
+
+async function purger(auth: SpaceAuth, withLabelInfo: boolean): Promise<string> {
+  if (withLabelInfo) return mintCreds(auth, newIdentity(), "channel-purger");
+  const id = newIdentity();
+  const perms = permissionsFor("channel-purger", space, { owner: DEV_OWNER, actor: id.id, connId: id.id }, {}) as { pub: { allow: string[] } };
+  perms.pub.allow = perms.pub.allow.filter(row => row !== `$JS.API.STREAM.INFO.${labelStream}`);
+  const jwt = await encodeUser("channel-purger", fromPublic(id.id), fromPublic(auth.account.pub), perms, { signer: fromSeed(enc(auth.account.signingSeed!)) });
+  return new TextDecoder().decode(fmtCreds(jwt, fromSeed(enc(id.seed))));
+}
+
+const auth = await createSpaceAuth(space);
+const port = await freePort(), server = `nats://127.0.0.1:${port}`;
+const config = join(temp, `${SMOKE_BROKER_TOKEN}.conf`);
+writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(temp, SMOKE_BROKER_TOKEN), transport: { kind: "plaintext" } }), { mode: 0o600 });
+const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
+const release = teardownOnSignal(broker);
+try {
+  await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 100, delayMs: 100 });
+  await setupSpaceStreams({ space, servers: server, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  const owner = `u_${"a".repeat(26)}`;
+  const connect = async (creds: string) => dialerFor(server)({ servers: server, reconnect: false, ...standaloneConnectOpts({ tls: false, creds }) });
+  const inspector = await connect(await handCreds(auth, { pub: { allow: [">"] }, sub: { allow: [">"] } }));
+  const jsm = await jetstreamManager(inspector);
+  const seed = async () => {
+    await seedChannelRegistry({ space, servers: server, creds: await mintCreds(auth, newIdentity(), "channel-writer"),
+      file: { channels: { [channel]: { description: "Static purge fixture" } } } });
+    const poster = await connect(await mintCreds(auth, newIdentity(), "agent", { principal: { owner, actor: "poster" }, lifecycleUid: mintLifecycleUid(), allowPublish: [channel] }));
+    try { await poster.request(chatSubject(space, owner, "poster", channel), enc("{}"), { timeout: 3000 }); }
+    finally { await poster.close(); }
+  };
+  const state = async () => {
+    const names = await jsm.streams.names().next();
+    const store = names.includes(labelStream) ? (await jsm.streams.info(labelStream)).state : undefined;
+    const registry = await readChannelRegistry({ servers: server, space, creds: await mintCreds(auth, newIdentity(), "operator") });
+    return { retained: (await jsm.streams.info(chatStream(space))).state.messages, saved: registry.channels?.[channel] !== undefined,
+      store: store && { messages: store.messages, lastSeq: store.last_seq } };
+  };
+  const purge = async (creds: string) => {
+    const file = join(temp, `purger-${Math.random().toString(36).slice(2)}.creds`);
+    writeFileSync(file, creds, { mode: 0o600 });
+    return run(process.execPath, [bin, "channel", "remove", channel, "--purge", "--yes", "--plain", "--creds", file, "--server", server, "--space", space],
+      { cwd: project, env, timeout: 60_000 }).then(r => ({ code: 0, out: r.stdout + r.stderr }), (error: { code?: number; stdout?: string; stderr?: string }) => {
+      if (typeof error.code !== "number") throw error;
+      return { code: error.code, out: `${error.stdout ?? ""}${error.stderr ?? ""}` };
+    });
+  };
+  const cannotCheck = "This credential cannot check the display label store. Mint a new channel-purger credential. Nothing was removed.";
+  const storeExists = "This space has a display label store, so the purge must be run with the space's signing material. Nothing was removed.";
+
+  await seed();
+  const old = await purge(await purger(auth, false));
+  const afterOld = await state();
+  suite.check("a file minted before the label stream row is refused by name before anything is removed", old.code === 2 && old.out.includes(cannotCheck) &&
+    afterOld.retained === 1 && afterOld.saved && afterOld.store === undefined, { old, afterOld });
+
+  const plain = await purge(await purger(auth, true));
+  const afterPlain = await state();
+  suite.check("a space with no display label store purges as before and says it has none", plain.code === 0 &&
+    /History:\s+1 retained messages purged/.test(plain.out) && /Metadata:\s+removed/.test(plain.out) &&
+    plain.out.includes("Display labels: none to clear (this space has no display label store).") &&
+    afterPlain.retained === 0 && !afterPlain.saved && afterPlain.store === undefined, { plain, afterPlain });
+
+  await seed();
+  await openDisplayLabelBucket(inspector, space, true);
+  const before = await state();
+  const refused = await purge(await purger(auth, true));
+  const afterRefused = await state();
+  suite.check("a space with a display label store refuses the purge by name and removes nothing", refused.code === 2 && refused.out.includes(storeExists) &&
+    before.store !== undefined && JSON.stringify(afterRefused) === JSON.stringify(before) && afterRefused.retained === 1 && afterRefused.saved, { refused, before, afterRefused });
+
+  const creds = await mintCreds(auth, newIdentity(), "channel-purger");
+  const nc = await connect(creds);
+  try {
+    const bucket = displayLabelBucket(space);
+    const request = (subject: string, body?: Uint8Array) => nc.request(subject, body, { timeout: 2000 }).then(() => "answered", (error: unknown) => isPublishPermissionDenied(error) ? "denied" : String(error));
+    const answers = {
+      info: await request(`$JS.API.STREAM.INFO.${labelStream}`),
+      get: await request(`$JS.API.STREAM.MSG.GET.${labelStream}`, enc(JSON.stringify({ last_by_subj: `$KV.${bucket}.channel.${channel}` }))),
+      purge: await request(`$JS.API.STREAM.PURGE.${labelStream}`),
+      publish: await jetstream(nc).publish(`$KV.${bucket}.channel.${channel}`, enc("{}"), { expect: { lastSubjectSequence: 0 } }).then(() => "answered", (error: unknown) => isPublishPermissionDenied(error) ? "denied" : String(error)),
+    };
+    suite.check("the channel-purger credential can read stream info of the label stream and nothing else on it", JSON.stringify(answers) ===
+      JSON.stringify({ info: "answered", get: "denied", purge: "denied", publish: "denied" }) && JSON.stringify(await state()) === JSON.stringify(before), { answers });
+  } finally { await nc.close(); }
+  await inspector.close();
+  assert.equal(suite.passed() + suite.failed(), 4);
+} finally {
+  await killAndAwaitExit(broker); release();
+  rmSync(temp, { recursive: true, force: true });
+}
+suite.finish();

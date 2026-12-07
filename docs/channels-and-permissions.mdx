@@ -43,7 +43,7 @@ or terminal session with the `tags` permission and channel read access. Started 
 chats cannot use these commands in this release. Display label records do not expire. Recreating an unpurged channel under the
 same name shows its saved labels. `cotal channel remove --purge` clears its display labels.
 On a user-auth mesh, the Auth service checks the caller's live `admin` grant and clears the labels
-before history or metadata is removed and again after both are gone. The channel-purger credential has no label-store permissions.
+before history or metadata is removed and again after both are gone. The channel-purger credential has no permission to read or write labels. It can only check whether the space has a display label store, so a credentials file minted by an earlier release must be minted again before it can purge. On a space with no Auth service, `cotal channel remove --purge --creds <file>` purges when that check finds no display label store and refuses before removing anything when the space has one.
 A purge can finish an incomplete removal or clear labels kept by plain removal. After a restore,
 a saved label set blocks the purge. A channel with no saved labels can still be purged.
 The read-only state of a restored space is recorded in the label store itself. Core teardown with the space's trust material removes its display label store. `cotal space delete`

@@ -4,7 +4,7 @@ import * as prompts from "../lib/prompts.js";
 import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
-  ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
+  ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreRefused, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
   channelBucket, isConcreteChannel, isPublishPermissionDenied, mintCreds, newIdentity,
   readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
@@ -188,6 +188,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
     }
     if (error instanceof ChannelLabelStoreUnavailable)
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
+    if (error instanceof ChannelLabelStoreRefused)
+      throw new CommandFailure("refused", error.reason === "cannot-check" ? "PERMISSION_DENIED" : "UNSUPPORTED", error.message, { target });
     if (error instanceof ChannelLabelCleanupUnconfirmed) {
       const { channel, purged, removed, cause } = error;
       const changed = [{ kind: "channel-history", channel, purged }, ...(removed ? [{ kind: "channel-registry", channel, removed }] : [])];
@@ -228,7 +230,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   writeResult(presentation, { command: "channel", target, result, noOp: unchanged }, (r) => ({ sections: [
     { title: action !== "remove" ? action === "defaults" ? unchanged ? "Channel defaults unchanged" : "Channel defaults saved" : unchanged ? `Channel unchanged · #${name}` : `Channel saved · #${name}` : removed ? `Channel removed · #${name}` : unchanged ? `Nothing removed · #${name}` : displayLabels === "checked" ? `Display label cleanup confirmed · #${name}` : `Channel history purged · #${name}`, blocks: [
       { kind: "fields", rows: [["Space", r.space], ...(action === "remove" ? [["Metadata", removed ? "removed" : "no saved entry"], ["History", r.purged === null ? "kept" : `${r.purged} retained messages purged`]] as [string, string][] : Object.entries(r.patch!).map(savedRow))] },
-      ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${r.displayLabels === "not-present" ? "none to clear" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : r.displayLabels}.`] }] : []),
+      ...(r.displayLabels ? [{ kind: "lines" as const, lines: [`Display labels: ${r.displayLabels === "not-present" ? "none to clear (this space has no display label store)" : r.displayLabels === "restored-empty" ? "none (restored store is read-only)" : r.displayLabels}.`] }] : []),
       { kind: "lines", lines: [{ text: action !== "remove" ? unchanged ? `${action === "defaults" ? "The space defaults already hold" : `#${name} already holds`} every value given, so nothing was written.` : "Metadata does not grant read or post access. Replay controls backfill, not confidentiality." : unchanged ? `${connection.space} has no saved entry for #${name}, so nothing changed.` : "This does not stop members or revoke access. Future posts can create new retained history.", tone: "hint" }] },
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ch${scope}`, description: "See saved channel metadata" }, { command: `${name ? channelHistoryCommand(name) : "cotal history <channel>"}${scope}`, description: "Read retained messages within your grant" }] }] },

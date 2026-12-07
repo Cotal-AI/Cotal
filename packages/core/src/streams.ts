@@ -24,6 +24,7 @@ import {
   chatStream,
   chatSubject,
   chatWildcard,
+  displayLabelStream,
   assertValidChannel,
   isConcreteChannel,
   dmStream,
@@ -1103,6 +1104,24 @@ export class ChannelLabelStoreUnavailable extends Error {
   }
 }
 
+/** A supplied credentials file with no signing material cannot clear a display label store, so the purge was refused. */
+export class ChannelLabelStoreRefused extends Error {
+  constructor(readonly reason: "store-exists" | "cannot-check", message: string, cause?: unknown) {
+    super(`${message} Nothing was removed.`, { cause });
+  }
+}
+
+async function requireNoLabelStore(jsm: JetStreamManager, space: string): Promise<"absent"> {
+  const exists = await jsm.streams.info(displayLabelStream(space)).then(() => true, (error: unknown) => {
+    if (isStreamNotFound(error)) return false;
+    if (isPublishPermissionDenied(error))
+      throw new ChannelLabelStoreRefused("cannot-check", "This credential cannot check the display label store. Mint a new channel-purger credential.", error);
+    throw new ChannelLabelStoreUnavailable(error);
+  });
+  if (exists) throw new ChannelLabelStoreRefused("store-exists", "This space has a display label store, so the purge must be run with the space's signing material.");
+  return "absent";
+}
+
 /** Delete one channel and its content: purge every retained message on the channel (across
  *  all senders, via the `*` sender slot) from the chat stream, then drop the channel's
  *  registry config so it stops surfacing as an empty channel. Needs PURGE rights and the
@@ -1150,6 +1169,7 @@ export async function clearChannel(opts: {
     const labelConn = staticLabels ?? nc;
     const labels = opts.bearer !== undefined && userConnId !== undefined
       ? await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer }, userConnId)
+      : opts.creds !== undefined && !opts.staticLabelCreds ? await requireNoLabelStore(jsm, opts.space)
       : await preflightDisplayLabelPurge(labelConn, opts.space, opts.channel).catch(error => {
           if (!(error instanceof EpEnvelopeError)) throw new ChannelLabelStoreUnavailable(error);
           throw new ChannelLabelPurgeError("not-executed", error.code, error.message, error);
