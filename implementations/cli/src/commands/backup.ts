@@ -59,7 +59,7 @@ import { assertControllerBrokerConfig } from "../lib/controller-restore.js";
 import { refuseControllerCut } from "../lib/stack-journal.js";
 import { authorityFingerprint } from "../lib/maintenance-files.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "../lib/isolated-broker.js";
-import { hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
+import { assertNoLostLabels, hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
 import { cotalRoot } from "../lib/paths.js";
 import { heldClaim, movedFolderRefusal, preservedSourceState, restoreNextStep } from "../lib/restore.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -245,6 +245,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     if (!info.config || !info.state) throw new Error(`${labelStream}: broker did not return stream config and state`);
     validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
     const state = validateBackupStreamState(info.state);
+    await assertNoLostLabels(nc, space, OPERATION_TIMEOUT_MS);
     await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
     if (info.config.sealed === true && info.config.description === DISPLAY_LABEL_RESTORE_EMPTY && state.messages !== 0)
       throw new Error(`${labelStream}: the stream says its history started empty at restore but holds ${state.messages} stored label rows`);

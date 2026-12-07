@@ -10,7 +10,7 @@ import type { AttemptOwnedPath, MaintenanceAuthMode, ProcessOwner, RolledBackRun
 import type { BackupStreamRecord } from "./backup-artifact.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 import { restoredPluginState } from "./restore-streams.js";
-import { hasDisplayLabelFiles } from "./display-label-store.js";
+import { assertNoLostLabels, hasDisplayLabelFiles } from "./display-label-store.js";
 
 /** The most runs a restore's launch lists; it counts the rest. */
 const MAX_LISTED_RUNS = 50;
@@ -167,7 +167,8 @@ async function previousLabelsEmpty(broker: IsolatedBroker, space: string, labelF
     const { config, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
     const observed = validateBackupStreamState({ ...state });
-    return observed.last_seq === 0 && !observed.lost && !observed.consumer_count;
+    await assertNoLostLabels(nc, space, 10_000);
+    return observed.last_seq === 0 && !observed.consumer_count;
   } catch (error) { return !labelFiles && isStreamNotFound(error) ? true : undefined; }
   finally { await nc?.close(); }
 }

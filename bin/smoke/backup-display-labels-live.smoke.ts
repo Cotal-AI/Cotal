@@ -537,6 +537,8 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--noncanonical-cut-only"], 2],
   [["--unreadable-label-only"], 1],
   [["--unreadable-label-only", "--capture"], 2],
+  [["--lost-label-only"], 1],
+  [["--lost-label-only", "--capture"], 2],
   [["--older-label-cut-only"], 1],
   [["--invalid-label-subject-only"], 2],
   [["--disaster-receipt-only"], 2],
@@ -592,6 +594,10 @@ try {
   } else if (process.argv.includes("--unreadable-label-only")) {
     const captureOnly = process.argv.includes("--capture");
     await unreadableLabelStore(legacySource(), captureOnly);
+    assert.equal(cells, captureOnly ? 2 : 1);
+  } else if (process.argv.includes("--lost-label-only")) {
+    const captureOnly = process.argv.includes("--capture");
+    await lostLabelStore(legacySource(), captureOnly);
     assert.equal(cells, captureOnly ? 2 : 1);
   } else if (process.argv.includes("--older-label-cut-only")) {
     await fallbackWithNewerLabels();
@@ -1162,6 +1168,74 @@ async function unreadableLabelStore(absent: string, captureOnly: boolean): Promi
   assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
   assert.deepEqual(readFileSync(join(candidate, relative)), invalid);
   pass("cleanup retains an unreadable label store without explicit consent");
+  retireRestore();
+}
+
+/** What a broker of this version reports for the label stream of a stopped store copy, read as the CLI
+ *  reads it (plain STREAM.INFO) and with the deleted details the broker keeps its loss record beside. */
+async function labelStateOnCopy(source: string): Promise<{ plain: Record<string, unknown>; detailed: Record<string, unknown> }> {
+  const url = `nats://127.0.0.1:${await freePort()}`;
+  const store = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+  cpSync(source, store, { recursive: true });
+  const child = spawn("nats-server", ["-js", "-sd", store, "-p", new URL(url).port, "-a", "127.0.0.1"], { stdio: "ignore" });
+  const release = teardownOnSignal(child, store);
+  let nc: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    await awaitBrokerReady(() => isReachable(url), { servers: url, attempts: 50, delayMs: 100 });
+    nc = await connect({ servers: url, reconnect: false });
+    const info = async (request: object) => (JSON.parse((await nc!.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify(request), { timeout: 10_000 })).string()) as { state: Record<string, unknown> }).state;
+    return { plain: await info({}), detailed: await info({ deleted_details: true }) };
+  } finally {
+    await nc?.close();
+    await killAndAwaitExit(child);
+    release();
+    rmSync(store, { recursive: true, force: true });
+  }
+}
+
+/** A label store whose stream has three message blocks and lost its second one while stopped. */
+async function labelStoreWithoutBlock(): Promise<void> {
+  must("up", "--detach");
+  await broker(async (nc, manager) => {
+    await manager.streams.add(displayLabelStreamConfig(space));
+    const body = Buffer.alloc(15_000, 120);
+    for (let row = 0; row < 1_300; row++) await jetstream(nc).publish(subject, body);
+  });
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const rows = join(ready.source.path, "jetstream", "$G", "streams", name, "msgs");
+  const blocks = readdirSync(rows).filter((file) => file.endsWith(".blk")).sort((a, b) => parseInt(a) - parseInt(b));
+  assert.ok(blocks.length >= 3, `the fixture needs several message blocks, found ${blocks.join(",")}`);
+  rmSync(join(rows, blocks[1]!));
+  console.log(`  stream files before start: ${readdirSync(rows).join(" ")}`);
+  const { plain, detailed } = await labelStateOnCopy(ready.source.path);
+  const shown = ({ messages, first_seq, last_seq, lost, num_deleted }: Record<string, unknown>) => {
+    const loss = lost as { msgs?: number[]; bytes?: number } | undefined;
+    return JSON.stringify({ messages, first_seq, last_seq, num_deleted, lost: loss === undefined ? "absent" : { messages: loss.msgs?.length, first: loss.msgs?.[0], bytes: loss.bytes } });
+  };
+  console.log(`  plain INFO state: ${shown(plain)}`);
+  console.log(`  detailed INFO state: ${shown(detailed)}`);
+}
+
+async function lostLabelStore(absent: string, captureOnly: boolean): Promise<void> {
+  await labelStoreWithoutBlock();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  if (captureOnly) {
+    refuseCreate("label stream with lost messages", new RegExp(`${name}: the broker reports lost messages`));
+    return;
+  }
+  const manifest = manifestAt(absent);
+  manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
+  writeFileSync(join(absent, "manifest.json"), JSON.stringify(manifest));
+  const report = JSON.parse(must("backup", "restore", absent, "--json"));
+  assert.equal(report.outcome, "ok");
+  assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
+  const cleanup = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
+  assert.notEqual(cleanup.status, 0);
+  assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
+  pass("a previous label stream that reports lost messages is named as not inspectable and kept");
   retireRestore();
 }
 
