@@ -1164,7 +1164,6 @@ async function emptyRestoreScenarios(registry: string, full: string, empty: stri
 async function inventoryScenarios(): Promise<void> {
   must("up", "--detach", "--open", "--server", server, "--space", space);
   stop();
-  const absent = backup("absent");
   must("up", "--detach");
   await seed("full");
   stop();
