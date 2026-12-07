@@ -54,6 +54,7 @@ import {
   textMessageStart,
   textMessageContent,
   textMessageEnd,
+  toolResultMarker,
   type AguiEvent,
   type AguiFrame,
   RUN_ERROR_EGRESS_MESSAGE,
@@ -718,6 +719,30 @@ try {
           (last?.encodedSize ?? Infinity) <= CEILING,
         { err: closed.err?.message, ev, encodedSize: last?.encodedSize },
       );
+    }
+  });
+  // ── WHAT RIDES AHEAD OF THE TERMINAL PASSES THE EGRESS POLICY, so a caller cannot freeze an unstripped frame ──
+  await block("WHAT RIDES AHEAD OF THE TERMINAL PASSES THE EGRESS POLICY", async () => {
+    // A `cotal.view` is what the policy drops from every event bound for the event channel, and what the
+    // frozen-body check refuses on it: an event carrying one that was not stripped freezes and halts the epoch.
+    const dirty = (id: string) => ({ ...toolResultMarker({ toolCallId: id, isError: false, timestamp: 5 }), cotal: { view: { kind: "execute", title: "SYNTHETIC-VIEW-TITLE" } } }) as unknown as AguiEvent;
+    {
+      const { src, walPath, wal, source } = await fresh("before-policy");
+      const ep = new FakeEndpoint();
+      const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+      await em.pump();
+      append(src, { open: "run-p" });
+      ep.answers = [{ seq: 21, duplicate: false }];
+      await em.pump();
+      ep.answers = [{ seq: 22, duplicate: false }, { seq: 23, duplicate: false }];
+      const closed = await attempt(() => em.closeRun({ timestamp: 99, before: [dirty("t1")] }));
+      const last = ep.publishes[ep.publishes.length - 1];
+      const wire = JSON.stringify(last ? frameOf(last).events : []);
+      c("close:an-event-ahead-of-the-terminal-is-stripped-by-the-policy-and-the-epoch-goes-on",
+        closed.err === undefined && closed.value === "run-p" && !wire.includes("SYNTHETIC-VIEW-TITLE") && wire.includes("RUN_FINISHED"),
+        { err: closed.err?.message, value: closed.value, wire });
+      const reopened = await reopen(walPath);
+      c("close:...and_what_was_frozen_on_disk_is_stripped_too", !JSON.stringify(reopened.pending ?? {}).includes("SYNTHETIC-VIEW-TITLE"));
     }
   });
 } finally {
