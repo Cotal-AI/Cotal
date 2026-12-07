@@ -273,7 +273,7 @@ impl DesktopRequest {
         matches!(self, Self::StatusWatch {})
     }
 
-    #[cfg(feature = "desktop")]
+    #[cfg(any(test, feature = "desktop"))]
     pub(crate) fn is_ownership_observation(&self) -> bool {
         matches!(self, Self::About { ownership: Some(true) })
     }

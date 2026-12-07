@@ -15,6 +15,12 @@ pub struct Activity(Arc<Mutex<State>>);
 pub struct Request(Activity);
 pub struct Replacement(Activity);
 
+#[cfg(any(test, feature = "desktop"))]
+pub(crate) fn request_activity(activity: &Activity, request: &crate::DesktopRequest) -> Result<Option<Request>, String> {
+    let guard = activity.request()?;
+    Ok((!request.is_watch() && !request.is_ownership_observation()).then_some(guard))
+}
+
 impl Activity {
     pub fn request(&self) -> Result<Request, String> {
         let mut state = self.0.lock().map_err(|_| "App activity is unavailable.")?;
@@ -66,6 +72,24 @@ impl Drop for Replacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DesktopRequest;
+
+    #[test]
+    fn ownership_observation_does_not_count_as_an_app_operation() {
+        let activity = Activity::default();
+        let observation = serde_json::from_str::<DesktopRequest>(r#"{"op":"about","ownership":true}"#).unwrap();
+        let in_flight = request_activity(&activity, &observation).unwrap();
+        let _replacement = activity.replace().unwrap();
+        assert!(activity.drained().unwrap());
+        assert!(in_flight.is_none());
+        assert_eq!(serde_json::to_value(DesktopRequest::Status {}).unwrap(), serde_json::json!({"op":"status"}));
+        let ordinary_about = serde_json::from_str::<DesktopRequest>(r#"{"op":"about"}"#).unwrap();
+        assert!(!ordinary_about.is_ownership_observation());
+        for op in ["status", "status-watch", "install"] {
+            assert!(serde_json::from_value::<DesktopRequest>(serde_json::json!({"op":op,"ownership":true})).is_err());
+        }
+    }
+
     #[test]
     fn admission_blocks_new_work_and_drains_existing_requests() {
         let activity = Activity::default();
