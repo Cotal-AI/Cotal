@@ -52,10 +52,10 @@ fn geometry(window: &WebviewWindow) -> TrialResult {
 
 fn inventory(window: &WebviewWindow) -> TrialResult {
     let mut windows: Vec<_> = window.webview_windows().into_keys().collect();
-    let mut views: Vec<_> = window.webviews().into_keys().collect();
     windows.sort();
-    views.sort();
-    emit("inventory", json!({"webviewWindows":windows,"webviews":views,"mainVisible":window.is_visible()?}));
+    emit("inventory", json!({"webviewWindows":windows,
+        "webviews":{"status":"not measurable here","reason":"unavailable without the unstable feature"},
+        "mainVisible":window.is_visible()?}));
     Ok(())
 }
 

@@ -22,7 +22,7 @@ Items 24–26 use the same local-only HTTPS fixture and a neutral `__Host-fixtur
 
 ## Follow-up result fields
 
-27. **Stable Tauri child discard:** Item 4 records ten Windows direct make/drop/resize/focus cycles. The trial manifest omits Tauri's `unstable` feature; the local screen uses the stable `WebviewWindow` API.
+27. **Stable Tauri child discard:** Item 4 records ten Windows direct make/drop/resize/focus cycles. The trial manifest omits Tauri's `unstable` feature; the local screen uses the stable `WebviewWindow` API. Item 2 still records `Manager::webview_windows()` and main-window visibility. The separate `webviews` field says “unavailable without the unstable feature” because Tauri 2.12.5 gates `Manager::webviews()`. The trial uses stable `Manager::get_webview_window()` for tray reopen in place of `Manager::get_window()`. No other trial call requires `unstable`.
 28. **HttpOnly native read:** Item 25 records whether Wry returned the Secure HttpOnly fixture cookie and elapsed milliseconds, including the call after the load callback returns.
 29. **`localhost` Secure cookie:** Item 25 `secureControl` reports whether the fixture server received its Secure HttpOnly cookie on a second HTTPS `localhost` request. Both native calls also use `localhost`.
 30. **Ordinary disk control:** Item 26 `ordinaryControl` records the same writes and scans after discard and after quit, with a different marker and a dedicated persistent profile.
