@@ -40,6 +40,9 @@ const until = async (pred: () => boolean, budgetMs: number): Promise<boolean> =>
 /** What the transport reconnect can meet with a wide margin. The idle-heartbeat path takes about 60 s. */
 const BOUND_S = 15;
 const GIVE_UP_MS = 90_000;
+/** How long the second restart leaves the space without its membership bucket after the broker is reachable. */
+const LATE_BOOT_MS = 4_000;
+const LATE_GIVE_UP_MS = 30_000;
 
 const PORT = await pickFreePort();
 const MON = await pickFreePort();
@@ -124,6 +127,22 @@ try {
   const consumers = await consumerCount();
   check("the re-armed watch holds one broker consumer and the closed one holds none", consumers === 1, consumers);
   check("a watch closed before the restart delivers nothing after it", closed.length === closedAtStop, { closedAtStop, now: closed.length });
+
+  // The memory-backed bucket does not exist after a restart until the space boot creates it again, which can
+  // be seconds after the transport is back. The watch must still resume once the bucket is there.
+  await killAndAwaitExit(broker, "SIGTERM");
+  await wait(1_500);
+  const lateRestartedAt = Date.now();
+  broker = startBroker();
+  if (!(await reachable())) throw new Error("the restarted broker never came up");
+  await wait(LATE_BOOT_MS);
+  await setupSpaceStreams({ servers: SERVERS, space, creds: provisioner });
+  const bootDoneAt = Date.now();
+  const lateDelivered = await until(() => deliveries.some((d) => d.at >= lateRestartedAt), LATE_GIVE_UP_MS);
+  const lateFirst = deliveries.find((d) => d.at >= lateRestartedAt);
+  const lateSeconds = lateFirst ? Number((Math.max(0, lateFirst.at - bootDoneAt) / 1000).toFixed(1)) : undefined;
+  console.log(`  first watch delivery after a space boot ${LATE_BOOT_MS / 1000} s behind the restart: ${lateSeconds === undefined ? `none in ${LATE_GIVE_UP_MS / 1000} s` : `${lateSeconds} s after the boot finished`} (bound ${BOUND_S} s)`);
+  check(`when the space boot runs after the transport is back, the first watch delivery arrives within ${BOUND_S} s of the boot`, lateDelivered && lateSeconds !== undefined && lateSeconds <= BOUND_S, { lateSeconds });
 
   console.log(`\nMEMBERSHIP-WATCH-BROKER-RESTART SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
