@@ -389,6 +389,43 @@ try {
     await ep.stop();
   }
 
+  // Two broker restarts, the second landing while the re-arm made after the first still retires the old
+  // consumer: the replacement made before the second restart is gone with it and must be checked again.
+  {
+    const space = await newSpace("tworestarts");
+    const stream = `KV_${membershipBucket(space)}`;
+    const hold = { on: false, held: 0, release: () => {} };
+    const gate = new Promise<void>((resolve) => { hold.release = resolve; });
+    const { ep, transportUp } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (hold.on && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) { hold.held++; await gate; }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    hold.on = true;
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const heldFirst = await until(() => hold.held > 0, 15_000);
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    await until(() => transportUp(), 15_000);
+    await wait(500);
+    hold.on = false;
+    hold.release();
+    const key = memberKey();
+    await wait(1_500);
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 15_000);
+    check("tworestarts: the first re-arm was holding the old consumer's delete when the second restart came", heldFirst, hold.held);
+    check("tworestarts: the watch is checked again after the second restart and delivers a later change within 15 s", seen, { rows: rows.length });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
