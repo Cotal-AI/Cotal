@@ -120,6 +120,7 @@ import { extensionNames, preflightRuntime } from "../ext-loader.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { metadataPositionals } from "../lib/command-path.js";
 import {
+  assertRestoreLabelRecovery,
   isManagerCommittedRestore,
   markPreparedRestoreDegraded,
   heldRestoreAttempt,
@@ -694,6 +695,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       const journal = readMaintenanceJournal(root);
       // A recorded maintenance attempt is recovered on its own terms, with no startup notice.
       if (journal) await releaseStartupNotice();
+      assertRestoreLabelRecovery(root, journal);
       if (journal?.state === "restore-ready") {
         // Ordinary up NEVER rolls back an in-progress restore: a live attempt's target may still be
         // written by its isolated broker. Refuse with the exact recovery recourse instead.

@@ -139,6 +139,16 @@ export interface PreparedRestore {
 
 type RecoverableRestoreRecord = CommitIntentRecord | RestoreManagerCommittedRecord | RestoreActiveRecord | RestoreDegradedRecord;
 
+export function assertRestoreLabelRecovery(root: string, journal: ReturnType<typeof readMaintenanceJournal>): void {
+  if (!journal || !("restore" in journal) || !("launch" in journal) || journal.launch.displayLabelCut !== undefined) return;
+  const attemptId = journal.restore.attemptId;
+  throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
+    `restore attempt ${attemptId} did not record a seal for ${displayLabelStream(journal.space)}; nothing was started`, {
+      target: { root, attemptId, space: journal.space },
+      remedy: "finish recovery and retire the restore with the same Cotal version that started it, then upgrade and restore a backup with this version",
+    });
+}
+
 function launchString(launch: Readonly<Record<string, JsonValue>>, key: string): string {
   const value = launch[key];
   if (typeof value !== "string" || !value) throw new Error(`restore launch record is missing ${key}`);

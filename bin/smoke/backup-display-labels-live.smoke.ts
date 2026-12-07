@@ -35,10 +35,10 @@ staleCas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
-function invoke(args: string[], fault?: string, cwd = root, anchor = sandbox) {
+function invoke(args: string[], fault?: string, cwd = root, anchor = sandbox, preload?: string) {
   const options = { cwd, env: fault ? { ...env, COTAL_SMOKE_FAIL_RESTORE_STREAM: fault } : env, encoding: "utf8" as const, timeout: 90_000 };
   assertSmokeSandboxDown(anchor, args, options);
-  return spawnSync(process.execPath, [join(worktree, "bin/dist/cotal.js"), ...args], options);
+  return spawnSync(process.execPath, [...(preload ? ["--require", preload] : []), join(worktree, "bin/dist/cotal.js"), ...args], options);
 }
 
 const run = (...args: string[]) => invoke(args);
@@ -390,6 +390,9 @@ try {
     stop();
     await sealMetadataFailure(backup("full"));
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--old-intent-only")) {
+    await recoverOldCommitIntent(legacySource());
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -490,6 +493,53 @@ async function openSpaceScenarios(): Promise<void> {
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
   await missingSourceJson(registry);
+}
+
+async function recoverOldCommitIntent(absent: string): Promise<void> {
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const preload = join(root, "stop-at-commit.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') {
+        process.kill(process.pid, 'SIGTERM');
+      }
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const interrupted = invoke(["up", "--restore", legacyArtifact(absent, 3), "--detach"], undefined, root, sandbox, preload);
+  assert.equal(interrupted.status, 143, interrupted.stdout + interrupted.stderr);
+  const intent = readMaintenanceJournal(root);
+  assert.ok(intent?.state === "commit-intent" && !intent.listenerProof);
+  const labelDir = join(intent.restore.target.path, "jetstream", "$G", "streams", name);
+  assert.ok(existsSync(labelDir));
+  // Match a pre-label commit intent and its native target: the field and the label stream did not exist.
+  rmSync(labelDir, { recursive: true });
+  const launch = { ...intent.launch };
+  delete launch.displayLabelCut;
+  delete launch.previousLabelsEmpty;
+  writeFileSync(journalPath, JSON.stringify({ ...intent, launch }));
+  const older = readMaintenanceJournal(root);
+  assert.ok(older?.state === "commit-intent");
+  assert.equal(await isReachable(server), false);
+  const recovered = run("up");
+  if (recovered.status === 0) {
+    assert.equal(readMaintenanceJournal(root)?.state, "active");
+    await broker(async (_, manager) => {
+      await assert.rejects(() => manager.streams.info(name), refusedByBroker(/stream not found/i));
+      assert.equal((await manager.streams.info(`KV_cotal_channels_${space}`)).state.messages, 2);
+    });
+    assert.fail(`${name}: bare up activated a pre-label restore intent without a sealed store`);
+  }
+  const report = recovered.stdout + recovered.stderr;
+  assert.match(report, new RegExp(`${name}.*${older.restore.attemptId}|${older.restore.attemptId}.*${name}`));
+  assert.match(report, /same Cotal version/i);
+  assert.equal(await isReachable(server), false);
+  assert.deepEqual(readMaintenanceJournal(root), older);
+  assert.equal(existsSync(labelDir), false);
+  pass("bare up refuses pre-label restore commit intent before opening a listener");
 }
 
 async function sealMetadataFailure(full: string): Promise<void> {
