@@ -488,8 +488,11 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   the `model` of the last step. OpenCode's own input leaves out the cache and its output leaves out
   reasoning, so the connector adds them back: the cache counts are parts of `inputTokens` and reasoning
   is a part of `outputTokens`. The numbers are for that run's own model calls, never the session's
-  total, and never a subagent's: a `task` or `subagent` call runs in a child session with its own
-  messages, which this connector does not read, so a run that called one has no `usage`. A failed turn,
+  total, and never a subagent's: a `task` or `subagent` call, or any child session whose parent is this
+  session (`session.created` carries a `parentID`), runs with its own messages, which this connector does
+  not read, so a run in which one appeared has no `usage`. A child session announced by no event is not
+  detected. A run that contained a compaction has no `usage`: OpenCode's `compaction` message holds a
+  summary and no counts, and whether the call is billed elsewhere is not determinable. A failed turn,
   an interrupted one, and a run the connector closed itself report nothing. `costUsd` is left out when
   OpenCode priced no step, because OpenCode writes zero for a model it has no price for, so a model that
   really costs nothing reports no cost either. A run reports when it is complete and is left out when it

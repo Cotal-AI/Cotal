@@ -1203,12 +1203,18 @@ as. A structured seat reports for a turn whose `result` frame is a success, from
 failed run (`StopFailure`, or an error `result`), an interrupted one, and a run the connector closed on
 its own, such as at the next prompt or at shutdown, report nothing. There is no `costUsd`: Claude Code
 reports a cost only as a running total for the session, which cannot be cut into runs. The counts are the
-main loop's own calls. A run in which the main loop called the `Task` or `Agent` tool, or a structured
-turn in which a frame carried a parent tool use, has no `usage`, because the subagent's responses are in a
-file or frames of their own. Nor does a run for which Claude Code recorded no counts, or whose last
+main loop's own calls. A run in which the main loop called the `Task` or `Agent` tool, a run whose transcript holds a
+sidechain entry, or a structured turn in which a frame carried a parent tool use, has no `usage`, because
+the subagent's responses are in a file or frames of their own. A subagent that leaves none of those signs
+in the main transcript is not detected. A run that contained a compaction has no `usage` either: the
+transcript records no tokens for the compaction call (619 compactions in three transcripts have no
+assistant entry between the boundary and the summary), and whether Claude Code bills it elsewhere is not
+determinable. Nor does a run for which Claude Code recorded no counts, or whose last
 response was recorded with none. A run reports when it is complete and is left out when it is not, and the
 numbers are never a lower bound. A transcript entry is the only sign of a response, so a `Stop` hook
-reports only when the last recorded response ended the turn: one that still ends in a tool call, because
+reports only when the last recorded response ended the turn, and a response that followed it (an owner's
+steer, the feedback of a blocked `Stop` hook, or text of the next response already streaming) is read
+before the run reports, so a run never reports the earlier response's counts alone: one that still ends in a tool call, because
 the final response has not reached the transcript within the hook's wait, has no `usage`. A figure is left
 out when only some of a run's responses report it, so a run in which only some responses used extended
 thinking has no `reasoningTokens`. The usage of a response written as several entries is the same on
