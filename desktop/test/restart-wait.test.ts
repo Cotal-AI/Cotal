@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { restartWaitProgress, withServiceRecord, type AppUpdateReceipt } from "../src/app-update";
+import { appliedUpdateSummary, restartWaitProgress, withServiceRecord, type AppUpdateReceipt } from "../src/app-update";
 
 const installed: AppUpdateReceipt = { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: false };
 
@@ -83,4 +83,38 @@ test("the updater's record is put on the receipt only for the same target and an
   const failed: AppUpdateReceipt = { ...installed, phase: "failed" };
   assert.equal(withServiceRecord(failed, record), failed);
   assert.equal(restartWaitProgress(withServiceRecord(installed, record), undefined, undefined)?.text, NOT_CONFIRMED);
+});
+
+// A receipt that carries continuity is not a different kind of wait: only a fact from the updater makes the restart failed.
+const KEPT = "Restarting the background service… Your agents keep running.";
+const KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
+const pending = { ...installed, continuity: { state: "pending" as const } };
+const windowsUnconfirmed = { ...installed, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" as const } } as AppUpdateReceipt;
+
+test("a retained-agents wait says its own slow line after 30 s, with no failure", () => {
+  assert.equal(restartWaitProgress(pending, undefined, 29_000)?.text, KEPT);
+  const slow = restartWaitProgress(pending, undefined, 31_000);
+  assert.equal(slow?.text, KEPT_SLOWLY);
+  assert.notEqual(slow?.failed, true);
+  assert.notEqual(restartWaitProgress(pending, undefined, 120_000)?.failed, true);
+});
+
+test("the second sentence is only where the ordinary line already says it", () => {
+  assert.equal(restartWaitProgress(installed, undefined, 31_000)?.text, "Restarting the background service is taking longer than usual.");
+  assert.doesNotMatch(restartWaitProgress({ ...installed, continuity: { state: "unconfirmed" } } as AppUpdateReceipt, undefined, 31_000)?.text ?? "", /Your agents keep running/);
+});
+
+test("a real Windows code 23 receipt with the service away is the not-confirmed state at once, with no wait", () => {
+  for (const waited of [undefined, 0, 31_000]) {
+    const shown = restartWaitProgress(windowsUnconfirmed, undefined, waited);
+    assert.equal(shown?.failed, true);
+    assert.equal(shown?.text, NOT_CONFIRMED);
+  }
+});
+
+test("the applied-update line says what Home says for a started-unconfirmed receipt, never the ordinary restarting line", () => {
+  const record = withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!;
+  assert.equal(appliedUpdateSummary(record, "0.198.0", undefined), NOT_CONFIRMED);
+  assert.equal(appliedUpdateSummary(windowsUnconfirmed, "0.198.0", undefined), NOT_CONFIRMED);
+  assert.equal(appliedUpdateSummary(record, "0.198.0", { state: "ready", version: "0.198.0", agents: [], managers: [] }), "Updated to Cotal 0.198.0.");
 });
