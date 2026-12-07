@@ -82,6 +82,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
         return { kind: "unresolved", application };
       }
     }
+    if (terminal.kind === "stored" && !(application.kind === "reply" && application.reply.ok)) return { kind: "unresolved", application };
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
     if (terminal.kind === "stored") return { kind: "stored", terminal, application };
     return terminal.kind === "unchanged" ? { kind: "unchanged", terminal, application }

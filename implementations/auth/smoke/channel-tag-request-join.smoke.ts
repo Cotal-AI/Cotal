@@ -12,6 +12,7 @@ import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture 
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { runSaveProcess } from "./_channel-tag-save-process.js";
 import { eventHeader, retained, savedRequestCells } from "./_channel-tag-saved-request.js";
+import { joinedDefectCells } from "./_channel-tag-joined-defects.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -512,11 +513,12 @@ async function main() {
       }],
       ["J15 two independent connections cannot provision an already claimed space", () => firstUse(broker, account)],
       ...savedRequestCells(broker, account),
+      ...joinedDefectCells(broker, account),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 28 behavior cells plus this count check", suite.passed() + suite.failed() === 28);
+    suite.check("cell count: 29 behavior cells plus this count check", suite.passed() + suite.failed() === 29);
   } finally {
     await broker.close();
     suite.finish();
