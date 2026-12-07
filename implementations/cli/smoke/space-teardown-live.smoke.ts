@@ -85,7 +85,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { canonicalBackupStreamConfig, deliveryBucket, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity, pluginChannelStream, pluginFanoutDurableConfig, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, standaloneConnectOpts } from "@cotal-ai/core";
+import { canonicalBackupStreamConfig, deliveryBucket, displayLabelStream, displayLabelStreamConfig, isStreamNotFound, mintCreds, mintLifecycleUid, newIdentity, pluginChannelStream, pluginFanoutDurableConfig, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, standaloneConnectOpts } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox, type SmokeSandboxAnchor } from "@cotal-ai/smoke-kit";
 import { openSigned } from "../../../packages/core/smoke/_snapshot-ack.js";
 import { pluginChannelSubject } from "../../../packages/core/src/plugin-channel-route.js";
@@ -191,13 +191,15 @@ async function deleteWithPluginHistory(root: string, space: string): Promise<Run
   const decoy = `${space}_decoy`;
   const spaces = [space, decoy];
   const names = spaces.map(pluginChannelStream);
+  const labels = spaces.map(displayLabelStream);
   const actor = newIdentity().id;
   const subjects = spaces.map((name) => pluginChannelSubject(name, actor, actor, `${PLUGIN_CHANNEL_ROOT}.fixture.post`));
   const nc = await openSigned(server, auth, "space_delete_fixture", {
     pub: { allow: ["$JS.API.INFO", ...subjects, ...names.flatMap((name) => [
       `$JS.API.STREAM.CREATE.${name}`, `$JS.API.STREAM.INFO.${name}`, `$JS.API.STREAM.MSG.GET.${name}`,
       `$JS.API.CONSUMER.CREATE.${name}.>`, `$JS.API.CONSUMER.INFO.${name}.${PLUGIN_FANOUT_DURABLE}`,
-    ]), `$JS.API.STREAM.DELETE.${names[1]}`] },
+    ]), ...labels.flatMap((name) => ["CREATE", "INFO", "UPDATE"].map((verb) => `$JS.API.STREAM.${verb}.${name}`)),
+    ...[names[1], labels[1]].map((name) => `$JS.API.STREAM.DELETE.${name}`)] },
     sub: { allow: ["_INBOX_space_delete_fixture.>"] },
   });
   try {
@@ -206,15 +208,21 @@ async function deleteWithPluginHistory(root: string, space: string): Promise<Run
       await manager.streams.add(canonicalBackupStreamConfig(name, names[index]));
       await manager.consumers.add(names[index], pluginFanoutDurableConfig(name));
       await jetstream(nc).publish(subjects[index], new Uint8Array([42 + index]));
+      const config = displayLabelStreamConfig(name);
+      await manager.streams.add(config);
+      const sealed = { ...config, sealed: true };
+      await manager.streams.update(config.name, sealed);
     }
     const preview = cli(home, "space", "delete", space, "--dry-run", "--json");
     const streams = preview.env?.result?.streams as { name: string; messages: number }[] | undefined;
     check("authenticated plugin teardown preview names the exact history and omits the decoy", preview.status === 0 && streams !== undefined && streams.some((entry) => entry.name === names[0] && entry.messages === 1) && !streams.some((entry) => entry.name === names[1]), shown(preview));
+    check("teardown preview includes the exact sealed label bucket and omits the decoy", streams?.some((entry) => entry.name === labels[0] && entry.messages === 0) === true && !streams.some((entry) => entry.name === labels[1]));
     await checkPluginInspectionDisconnect(space, names[0], manager);
     const deleted = cli(home, "space", "delete", space, "--yes");
     const gone = await manager.streams.info(names[0]).then(() => false, isStreamNotFound);
     const durableGone = await manager.consumers.info(names[0], PLUGIN_FANOUT_DURABLE).then(() => false, isStreamNotFound);
     check("authenticated plugin teardown removes the exact stream and its fan-out", deleted.status === 0 && gone && durableGone, shown(deleted));
+    check("authenticated teardown removed only the selected sealed label bucket", await manager.streams.info(labels[0]).then(() => false, isStreamNotFound) && (await manager.streams.info(labels[1])).config.sealed === true);
     const kept = await manager.streams.getMessage(names[1], { last_by_subj: subjects[1] });
     const durable = await manager.consumers.info(names[1], PLUGIN_FANOUT_DURABLE);
     check("authenticated plugin teardown leaves the decoy post and fan-out intact", kept?.data[0] === 43 && durable.num_pending === 1);
@@ -222,7 +230,10 @@ async function deleteWithPluginHistory(root: string, space: string): Promise<Run
     check("repeated authenticated plugin teardown succeeds after records deletion", repeated.status === 0, shown(repeated));
     return deleted;
   } finally {
-    try { await (await jetstreamManager(nc)).streams.delete(names[1]).catch((error: unknown) => { if (!isStreamNotFound(error)) throw error; }); }
+    try {
+      const manager = await jetstreamManager(nc);
+      for (const stream of [names[1], labels[1]]) await manager.streams.delete(stream).catch((error: unknown) => { if (!isStreamNotFound(error)) throw error; });
+    }
     finally { await nc.close(); }
   }
 }
