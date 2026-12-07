@@ -495,8 +495,14 @@ process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
 function proveOrdinaryClaude(before) {
   const calls = readFileSync(join(work, 'claude-calls.log'), 'utf8').trim().split('\n').map(JSON.parse);
   const writes = calls.filter(call => call.family === 'mcp' && call.group === 'add');
-  assert.equal(writes.length, 1, 'boot attempts Claude wake registration once');
-  assert.equal(writes[0].parent, before.manager.pid, 'boot Claude wake registration runs from the front');
+  assert.equal(writes[0]?.parent, before.manager.pid, 'boot Claude wake registration runs from the front');
+  if (refuseClaude) {
+    // The daemon makes internal status probes too, so CLI status counts cannot bound these retries.
+    for (const retry of writes.slice(1)) assert.equal(retry.parent, before.manager.executor.pid, 'late Claude wake retries run in the executor');
+  } else {
+    // Successful wake registration makes Claude available before late retries are eligible.
+    assert.equal(writes.length, 1, 'boot attempts Claude wake registration once');
+  }
   assert.equal(existsSync(join(work, 'claude-wake.json')), !refuseClaude);
   console.log(cell, 'ORDINARY CLAUDE BOOT', JSON.stringify({front: before.manager.pid, registrations: writes.length, refused: refuseClaude}));
 }
