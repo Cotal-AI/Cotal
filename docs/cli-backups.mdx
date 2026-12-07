@@ -214,6 +214,8 @@ only copy of what it left out. In that case, `--dry-run` warns with
 `HISTORY_ONLY_IN_PREVIOUS_STORE` and names what it left out, with those accounts in `otherAccounts`, and the cleanup refuses
 `USAGE_INVALID` (exit 1) and deletes nothing unless `--discard-history` is given.
 That refusal names the flag and does not print the command help.
+If a restore leaves display labels out and cannot prove that the retained store has no label
+history, the review names possible display label history and cleanup requires `--discard-history`.
 The age difference alone does not require consent if restore verifies that the newer cut held no
 additional backed-up state.
 Both review full paths and default to Cancel. Scripts need `--yes`; `--dry-run` reads the plan
@@ -394,6 +396,14 @@ snapshot of an empty store. If the backup did not record the label cut, the rece
 archive or selection that holds no label snapshot, the receipt instead says that label history starts
 empty and that the store is read-only. In JSON, `displayLabels.history` is `snapshot` or `empty`,
 `readOnly` is `true`, and `cut` is `null` when there is no recorded label cut to show.
+Before opening the normal listener, restore seals the stream in the broker. The seal and the
+stream description survive a restart and cleanup of the restore journal. The description records
+one of these three outcomes:
+
+- `Cotal restored display labels; read-only; cut <timestamp>` for a snapshot with a recorded cut.
+- `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
+- `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
+
 A restored label is the value in the restored space, and cannot create a channel or grant access.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.
