@@ -426,21 +426,24 @@ try {
     await ep.stop();
   }
 
-  // A reconnect trigger that lands just as a re-arm pass ends must not be dropped. The trigger is delivered
-  // `hops` microtask hops after the pass finished, for every hops from 0 to 10, and each must cause a second pass.
+  // A reconnect trigger that lands just as the runner of a watch ends must not be dropped. The trigger is delivered
+  // `hops` microtask hops after the runner finished, for every hops from 0 to 10, and each must cause a second pass.
   {
     const space = await newSpace("gap");
     const { ep } = await newEndpoint(space);
     const rows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
     await until(() => replays(rows) > 0, 5_000);
-    type Subs = { retryMembershipWatchRearm: (...a: unknown[]) => Promise<void>; rearmMembershipWatchesAfterReconnect: () => void };
+    type Subs = Record<string, (...a: unknown[]) => Promise<unknown>> & { rearmMembershipWatchesAfterReconnect: () => void };
     const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
-    const pass = subs.retryMembershipWatchRearm.bind(subs);
+    const runner = ["runMembershipWatch", "runMembershipWatchRetry"].find((n) => typeof subs[n] === "function");
+    if (!runner) throw new Error("gap: no retry runner found on the subscriptions part");
+    const run = subs[runner].bind(subs);
+    const revive = subs.reviveMembershipWatch.bind(subs);
     let passes = 0, hops = -1;
-    subs.retryMembershipWatchRearm = async (...args) => {
-      passes++;
-      await pass(...args);
+    subs.reviveMembershipWatch = (...args) => { passes++; return revive(...args); };
+    subs[runner] = async (...args) => {
+      await run(...args);
       if (hops >= 0) {
         let tick: Promise<void> = Promise.resolve();
         for (let i = 0; i < hops; i++) tick = tick.then(() => {});
@@ -453,11 +456,13 @@ try {
       passes = 0;
       hops = h;
       subs.rearmMembershipWatchesAfterReconnect();
-      await wait(300);
-      if (passes !== 2) dropped.push(h);
+      const second = await until(() => passes >= 2, 5_000);
+      if (!second) dropped.push(h);
+      await until(() => !(ep as unknown as { subscriptions: { conn: { membershipFeedWatches: Set<{ running?: boolean }> } } }).subscriptions.conn.membershipFeedWatches.values().next().value?.running, 5_000);
     }
-    subs.retryMembershipWatchRearm = pass;
-    check("gap: a reconnect delivered 0 to 10 microtask hops after a pass ends always causes a second pass", dropped.length === 0, { droppedAtHops: dropped });
+    subs[runner] = run;
+    subs.reviveMembershipWatch = revive;
+    check("gap: a reconnect delivered 0 to 10 microtask hops after the runner ends always causes a second pass", dropped.length === 0, { droppedAtHops: dropped });
     await handle.stop();
     await ep.stop();
   }

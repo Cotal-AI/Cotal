@@ -154,7 +154,7 @@ try {
   if (!(await reachable())) throw new Error("the restarted broker never came up");
   await until(() => transportUp, 10_000);
   await wait(300);
-  const notRearmed = () => warnings.filter((w) => w.includes("not re-armed")).length;
+  const notRearmed = () => warnings.filter((w) => w.includes("not fully re-armed")).length;
   const reportedAfterFirst = notRearmed();
   check("while the bucket is missing each live watch reports its failed re-arm once and keeps its consumer",
     reportedAfterFirst === 2 && liveIntent.consumer === consumerBefore && liveIntent.iter !== undefined, { warnings, kept: liveIntent.consumer === consumerBefore });
