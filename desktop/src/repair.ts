@@ -153,6 +153,16 @@ export function consents(plan: RepairPlanView): NonNullable<RepairStepView["cons
   return [...new Set(plan.steps.flatMap(step => step.outcome === "fix" && step.consent ? [step.consent] : []))];
 }
 
+export type RepairHandover = { target: string; until: number };
+
+/** The two Repair requests. While an installed update may still be handing the service over, both carry the same fact. */
+export function repairPlanRequest(space: string | undefined, handover: RepairHandover | undefined): Request {
+  return { op: "repair-plan", ...(space ? { space } : {}), ...(handover ? { handover } : {}) };
+}
+export function repairApplyRequest(digest: string, consent: string[], space: string | undefined, handover: RepairHandover | undefined): Request {
+  return { op: "repair-apply", digest, consent, ...(space ? { space } : {}), ...(handover ? { handover } : {}) };
+}
+
 export function renderRepair(root: HTMLElement, plan: RepairPlanView, retried = false): void {
   root.querySelector("#repair-title")!.textContent = "Repair this computer";
   root.querySelector<HTMLElement>("#repair-cancel")!.hidden = false;
