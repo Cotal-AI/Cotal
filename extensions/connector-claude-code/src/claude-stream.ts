@@ -15,9 +15,10 @@ import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import {
   DeltaJournal, JsonlFileSource, StreamedParts, textMessageContent, textMessageEnd, textMessageStart,
-  type AguiEvent, type CotalMeta, type DurableSource, type Merged, type OrderedSource, type SourceRead,
+  type AguiEvent, type CompactionAttempts, type CompactionRecord, type CotalMeta, type DurableSource, type Merged, type OrderedSource, type SourceRead,
 } from "@cotal-ai/connector-core";
 import type { ClaudeEntry } from "./agui-map.js";
+import type { ModCompaction } from "./command-frames.js";
 
 /** The journal key of the `n`-th main-thread text message, from 1, of the prompt `promptId`. The
  *  prefix keeps it apart from the `<uuid>#<i>` id a message mapped without streaming gets. */
@@ -130,9 +131,14 @@ export interface ClaudeStreamState {
 
 /** A journal line under the open run: the parts it streams, and the end of the parts it abandons.
  *  With no run open, a line maps to nothing and opens no part. */
-export function mapStreamLine(s: ClaudeStreamState, open: string | null, line: Exclude<Merged<ClaudeEntry>, { harness: unknown }>): { runId: string; events: AguiEvent[] } | null {
+export function mapStreamLine(
+  s: ClaudeStreamState, open: string | null, line: Exclude<Merged<ClaudeEntry>, { harness: unknown }>, attempts: CompactionAttempts,
+): { runId: string; events: AguiEvent[] } | null {
   if (open === null) return null;
-  const events = [...line.deltas.flatMap((d) => s.parts.delta(d, line.timestamp)), ...s.parts.end(line.ends ?? [], line.timestamp)];
+  const events = [
+    ...line.deltas.flatMap((d) => s.parts.delta(d, line.timestamp)), ...s.parts.end(line.ends ?? [], line.timestamp),
+    ...attempts.markers(line.records ?? []),
+  ];
   return events.length === 0 ? null : { runId: open, events };
 }
 
@@ -166,10 +172,14 @@ export interface ClaudeTextDelta {
 }
 
 /** The delta journal of the transcript the plane adopted. The text the mod relays goes in, and a
- *  turn's end abandons the streams no saved entry closed. */
+ *  turn's end abandons the streams no saved entry closed. The compaction edges the mod relays go in
+ *  too; the mapper owns which attempts are open, and this keeps only the ends it could not write. */
 export class StreamJournal {
   private current?: { transcript: OrderedTranscript; journal: DeltaJournal; journalPath: string; keys: Set<string> };
   private closed = false;
+  private readonly lostEnds = new Set<string>();
+  /** Attempts the mod started whose end the journal has not seen. */
+  private readonly heard = new Set<string>();
 
   constructor(private readonly opts: {
     /** The thread's journal path, in its WAL directory. */
@@ -204,6 +214,40 @@ export class StreamJournal {
       c.keys.add(d.key);
       c.journal.append({ key: d.key, kind: "text", text: d.text });
     }
+  }
+
+  /** Journal one edge of a compaction the mod relayed, at the transcript's end now. An end the journal
+   *  refuses is remembered, so the mapper does not end that attempt as `skipped`. */
+  compaction(edge: ModCompaction): void {
+    const c = this.current;
+    if (!c || this.closed || !existsSync(c.transcript.path)) return;
+    const record: CompactionRecord = { type: "compaction", ...edge, at: Date.now() };
+    let written = false;
+    try {
+      written = c.journal.record(record);
+    } catch (e) {
+      warn(`a compaction edge could not be journaled: ${(e as Error).message}`);
+    }
+    if (written && edge.phase === "started") this.heard.add(edge.attemptId);
+    if (edge.phase !== "started") this.heard.delete(edge.attemptId);
+    if (!written && edge.phase !== "started") this.lostEnds.add(edge.attemptId);
+  }
+
+  /** The mod's reader was replaced or went away, or the mod said it could not deliver an edge: every attempt
+   *  still open lost its feed, so no end is made up for it. An end the app reports for it later is still
+   *  published as reported. Said once for each. */
+  feedLost(): void {
+    for (const attemptId of this.heard) {
+      if (this.lostEnds.has(attemptId)) continue;
+      this.lostEnds.add(attemptId);
+      warn(`the compaction ${attemptId} lost its feed from Claude Code (the command mod's reader reconnected or could not deliver); no end will be made up for it`);
+    }
+    this.heard.clear();
+  }
+
+  /** Whether the journal refused the end of this attempt, so how it ended is not known. */
+  lost(attemptId: string): boolean {
+    return this.lostEnds.has(attemptId);
   }
 
   /** End the streams of the turn that no saved entry closed. */

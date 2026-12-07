@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { principalKey } from "@cotal-ai/core";
 import {
   AguiEmitter, EventWal, FileSubjectFrontier, JsonlFileSource, StreamedParts, ensureEventWalDir, isCotalPayloadExcludedTool,
-  resolveEventsStateRoot, runError, runFinished, runStarted, toolCallArgs, toolCallEnd, toolCallResult,
+  compactionMarker, resolveEventsStateRoot, runError, runFinished, runStarted, toolCallArgs, toolCallEnd, toolCallResult,
   toolCallStart, toolResultMarker, type AguiEvent, type AgentConfig, type MeshAgent,
 } from "@cotal-ai/connector-core";
 import { record } from "./structured-transport.js";
@@ -79,6 +79,8 @@ export class StructuredRunEvents {
   private count = 0;
   private textBytes = 0;
   private open = false;
+  private attempt?: string;
+  private attempts = 0;
 
   constructor(private readonly threadId: string, private readonly runId: string, private readonly append: (events: AguiEvent[]) => void) {}
 
@@ -93,6 +95,7 @@ export class StructuredRunEvents {
     this.open = false;
     const timestamp = Date.now();
     this.append(this.parts.endAll(timestamp));
+    this.skipOpenCompaction(timestamp);
     if (outcome === "failed") {
       this.append([runError({ timestamp, message: "Claude Code did not complete the turn." })]);
     } else {
@@ -103,12 +106,43 @@ export class StructuredRunEvents {
   }
 
   frame(frame: Record<string, unknown>, reasoning: boolean): void {
-    if (!this.open || ++this.count > RUN_EVENTS_MAX) return;
+    if (!this.open) return;
     if (frame.parent_tool_use_id != null) return;
     const now = Date.now();
+    // A compaction edge is counted for no budget: its end must not be dropped, since a started is only ended by it.
+    if (frame.type === "system" && frame.subtype === "status") return this.compaction(frame, now);
+    if (++this.count > RUN_EVENTS_MAX) return;
     if (frame.type === "stream_event") this.partial(record(frame.event), now, reasoning);
     else if (frame.type === "assistant") this.saved(record(frame.message), now, reasoning);
     else if (frame.type === "user" && frame.isReplay !== true) this.toolResults(record(frame.message), now);
+  }
+
+  /**
+   * An automatic compaction inside the turn. `status: "compacting"` starts it and is sent again as the
+   * summary streams, so only the first one opens an attempt. A status that carries `compact_result`
+   * ends it. The frame's progress count, error text and boundary are never read, and it names no
+   * trigger, so the marker carries no reason. A turn that closes with an attempt open ends it as
+   * `skipped`: the app reported no result, so the conversation is not known to have changed.
+   */
+  private compaction(frame: Record<string, unknown>, timestamp: number): void {
+    if (frame.status === "compacting") {
+      if (this.attempt !== undefined) return;
+      this.attempt = `${this.runId}:c${++this.attempts}`;
+      this.append([compactionMarker({ attemptId: this.attempt, phase: "started", timestamp })]);
+      return;
+    }
+    const result = frame.compact_result;
+    if (result !== "success" && result !== "failed") return;
+    const attemptId = this.attempt ?? `${this.runId}:c${++this.attempts}`;
+    this.attempt = undefined;
+    this.append([compactionMarker({ attemptId, phase: result === "success" ? "completed" : "failed", timestamp })]);
+  }
+
+  private skipOpenCompaction(timestamp: number): void {
+    if (this.attempt === undefined) return;
+    const attemptId = this.attempt;
+    this.attempt = undefined;
+    this.append([compactionMarker({ attemptId, phase: "skipped", timestamp })]);
   }
 
   private partial(event: Record<string, unknown> | undefined, now: number, reasoning: boolean): void {

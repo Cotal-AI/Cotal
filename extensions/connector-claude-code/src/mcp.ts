@@ -44,7 +44,7 @@ import { createAppHost } from "./app-host.js";
 import { readCliRecord } from "./cli-record.js";
 import { openWakeFeed } from "./wake-feed.js";
 import { openCommandFeed, type CommandFeed } from "./command-feed.js";
-import type { ModDelta } from "./command-frames.js";
+import type { ModCompaction, ModDelta } from "./command-frames.js";
 import { claudeCommands, commandTurns } from "./commands.js";
 import { TURN_IMAGES_ENV } from "./turn-images.js";
 import { endHost, recordHost } from "./once-exit.js";
@@ -370,7 +370,7 @@ async function startSession(
     );
   };
   setClose(close);
-  await commands.open(opts.claudePid, plane && ((list) => plane.deltas(list)));
+  await commands.open(opts.claudePid, plane && { deltas: (list) => plane.deltas(list), compaction: (edge) => plane.compaction(edge), lost: () => plane.feedLost() });
   controlServer = startControlServer(
     agent,
     control,
@@ -455,11 +455,11 @@ function sessionCommands(env: NodeJS.ProcessEnv, claude: Pick<ClaudeHooks, "inte
       },
     }),
     /** Serve the command socket of the Claude Code process `claudePid`, and, given a sink, ask its
-     *  mod to relay the reply text the session streams. */
-    async open(claudePid: number | undefined, deltas?: (list: ModDelta[]) => void): Promise<void> {
+     *  mod to relay the reply text the session streams and the compactions it runs. */
+    async open(claudePid: number | undefined, sinks?: { deltas(list: ModDelta[]): void; compaction(edge: ModCompaction): void; lost(): void }): Promise<void> {
       if (claudePid === undefined) return;
       feed = await openCommandFeed(claudePid, { warn });
-      if (deltas) feed.stream(deltas);
+      if (sinks) feed.stream(sinks.deltas, sinks.compaction, sinks.lost);
     },
     close: (): void => feed?.close(),
     /** The command mod's report of the session, or undefined when no mod answers within 5 s. */

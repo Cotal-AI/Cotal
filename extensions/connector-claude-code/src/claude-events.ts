@@ -8,6 +8,7 @@ import {
 import { createClaudeMapper, type ClaudeEntry, type ClaudeMapper } from "./agui-map.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
 import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal, type ClaudeTextDelta } from "./claude-stream.js";
+import type { ModCompaction } from "./command-frames.js";
 
 /** The session's AG-UI emitter holder, over the transcript merged with the delta journal. Before it
  *  closes a turn's run, it ends the streams of the turn no saved entry closed, so their end is read
@@ -29,6 +30,10 @@ export interface ClaudeEventPlane {
   openTurn(): { threadId: string; runId: string; promptId: string } | undefined;
   /** Journal reply text the mod relayed. Dropped until the plane has adopted its transcript. */
   deltas(list: readonly ClaudeTextDelta[]): void;
+  /** Journal one edge of a compaction the mod relayed. Dropped until the plane has adopted its transcript. */
+  compaction(edge: ModCompaction): void;
+  /** The mod's reader was replaced or went away: the compactions open lose their feed. */
+  feedLost(): void;
   stop(): void;
 }
 
@@ -79,6 +84,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     const unmeasured = new Set<string>();
     thread = threadId;
     mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream,
+      lostCompactionEnd: (attemptId) => journal.lost(attemptId),
       onUnmeasured: (what) => {
         if (unmeasured.has(what)) return;
         unmeasured.add(what);
@@ -98,6 +104,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       return new DeltaMergedSource(s.transcript, s.journalPath).end();
     },
     onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+    endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
     waitLive,
   });
   events.endStreams = () => journal.endStreams();
@@ -108,6 +115,8 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       return turn && thread !== undefined ? { threadId: thread, ...turn } : undefined;
     },
     deltas: (list) => journal.deltas(list),
+    compaction: (edge) => journal.compaction(edge),
+    feedLost: () => journal.feedLost(),
     stop: () => stop.abort(),
   };
 }

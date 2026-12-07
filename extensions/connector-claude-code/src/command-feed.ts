@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import {
-  MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModDelta, type ModHello, type StreamRequest,
+  MAX_LINE_BYTES, MAX_REQUEST_BYTES, parseModFrame, type CommandAsk, type CommandRequest, type ModAnswer, type ModCompaction, type ModDelta, type ModHello, type StreamRequest,
 } from "./command-frames.js";
 
 /** The oldest Claude Code with the mod API the command mod uses. */
@@ -131,8 +131,10 @@ export interface CommandFeed {
   watch(listener: () => void): () => void;
   /** Ask each reader this feed accepts, now and later, to relay the reply text the session streams,
    *  and hand each batch to `sink`. Only a `deltas` answer under the id sent to the current reader
-   *  reaches it. */
-  stream(sink: (deltas: ModDelta[]) => void): void;
+   *  reaches it. `compaction` gets the compaction edges the mod answers under the same id. `lost` is told
+   *  each time the reader the stream was asked of is replaced or goes away: what that reader had still to
+   *  say is not heard. */
+  stream(sink: (deltas: ModDelta[]) => void, compaction?: (edge: ModCompaction) => void, lost?: () => void): void;
   /** Close every connection and remove the socket file. */
   close(): void;
 }
@@ -145,6 +147,8 @@ class CommandSocket implements CommandFeed {
   private readonly connections = new Set<Socket>();
   private readonly listeners = new Set<() => void>();
   private sink?: (deltas: ModDelta[]) => void;
+  private compaction?: (edge: ModCompaction) => void;
+  private lost?: () => void;
   /** The id of the stream request the current reader was sent. */
   private streamId?: string;
 
@@ -171,8 +175,10 @@ class CommandSocket implements CommandFeed {
     return () => void this.listeners.delete(listener);
   };
 
-  readonly stream = (sink: (deltas: ModDelta[]) => void): void => {
+  readonly stream = (sink: (deltas: ModDelta[]) => void, compaction?: (edge: ModCompaction) => void, lost?: () => void): void => {
     this.sink = sink;
+    this.compaction = compaction;
+    this.lost = lost;
     this.askStream();
   };
 
@@ -201,6 +207,7 @@ class CommandSocket implements CommandFeed {
   private disconnected(s: Socket): void {
     this.connections.delete(s);
     if (this.reader.state !== "ready" || this.reader.socket !== s) return;
+    this.heardNoMore();
     this.setReader({ state: "absent" });
     this.rejectAll("the command mod's reader disconnected before it answered");
   }
@@ -208,6 +215,7 @@ class CommandSocket implements CommandFeed {
   /** The latest hello decides: it replaces the reader before it, accepted or not. */
   private hello(s: Socket, frame: ModHello): void {
     if (this.reader.state === "ready") {
+      this.heardNoMore();
       this.reader.socket.destroy();
       this.rejectAll("a new command reader replaced the one this request was sent to");
     }
@@ -222,6 +230,15 @@ class CommandSocket implements CommandFeed {
     this.askStream();
   }
 
+  private heardNoMore(): void {
+    if (this.streamId === undefined) return;
+    try {
+      this.lost?.();
+    } catch (e) {
+      this.warn(`command socket: the loss of a reader was not recorded: ${(e as Error).message}`);
+    }
+  }
+
   private askStream(): void {
     if (!this.sink || this.reader.state !== "ready") return;
     const frame: StreamRequest = { id: requestId(), op: "stream" };
@@ -231,13 +248,19 @@ class CommandSocket implements CommandFeed {
 
   /** An answer connection carries one answer; the server resolves its request and says `ok`. */
   private answer(s: Socket, frame: ModAnswer): void {
-    if (frame.op === "deltas") {
-      if (frame.id !== this.streamId) return this.drop(s, "reply text under a stream this server did not ask the current reader for");
+    if (frame.op === "deltas" || frame.op === "compaction") {
+      if (frame.id !== this.streamId) return this.drop(s, `${frame.op === "deltas" ? "reply text" : "a compaction edge"} under a stream this server did not ask the current reader for`);
       try {
-        this.sink?.(frame.deltas);
+        if (frame.op === "deltas") this.sink?.(frame.deltas);
+        else this.compaction?.({ attemptId: frame.attemptId, phase: frame.phase, ...(frame.reason ? { reason: frame.reason } : {}) });
       } catch (e) {
-        this.warn(`command socket: streamed reply text was not journaled: ${(e as Error).message}`);
+        this.warn(`command socket: ${frame.op === "deltas" ? "streamed reply text" : "a compaction edge"} was not journaled: ${(e as Error).message}`);
       }
+      return void s.end("ok\n");
+    }
+    if (frame.op === "lost") {
+      if (frame.id !== this.streamId) return this.drop(s, "a lost-feed notice under a stream this server did not ask the current reader for");
+      this.heardNoMore();
       return void s.end("ok\n");
     }
     const waiting = this.pending.get(frame.id);
