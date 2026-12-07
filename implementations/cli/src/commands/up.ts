@@ -82,18 +82,15 @@ import {
   recordOperationWarning,
   NATS_PIDFILE,
   terminalWidth,
-  type ErrorCode,
-  type Outcome,
 } from "@cotal-ai/workspace";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
 import { resolveAuthProvider } from "../lib/auth-proc.js";
 import { c, hang, stderrLine } from "../ui.js";
-import { recordTelemetryFailure } from "../telemetry.js";
 import { admitAndRestoreSeatCheckpoints } from "../lib/seat-resume.js";
 import { NATS_DEFAULT_MAX_PAYLOAD, natsServerLabel, resolveNatsServer, unreadVersion } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { channelsReads, loadChannelsFile, readChannelsFile, readDefaultChannelsFile } from "../lib/channel-seed.js";
-import { controllerManifestRemedy, detachedNext, renderDetachedSummary } from "../lib/up-report.js";
+import { controllerManifestRemedy, detachedNext, exitRecorded, recordDegraded, renderDetachedSummary } from "../lib/up-report.js";
 import { seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
 import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
@@ -506,19 +503,6 @@ function unfinishedPreservedStop(root: string, space: string): CommandFailure {
 
 function retainedStartupPresentationRefusal(target: { root: string; space?: string }, remedy: string): CommandFailure {
   return new CommandFailure("refused", "UNSUPPORTED", "this startup uses the retained native launcher, which has no structured or plain receipt; nothing was started", { target, remedy });
-}
-
-/** Exit 1 after a printed refusal or failure, as these paths always have, and first give telemetry
- *  the typed outcome and a fixed message. Without it the event read as an error with no code. */
-function exitRecorded(outcome: Outcome, code: ErrorCode, diagnostic: string): never {
-  recordTelemetryFailure(outcome, code, diagnostic);
-  process.exit(1);
-}
-
-/** The mesh runs but this `up` did not deliver all of it: exit 1, recorded as partial. */
-function recordDegraded(diagnostic: string): void {
-  recordTelemetryFailure("partial", "OPERATION_PARTIAL", diagnostic);
-  process.exitCode = 1;
 }
 
 async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: MaintenanceLock, onAdopt?: () => void, freshTeamBoot = false, restoreSink?: RestoreOutput, tlsEndpoint?: string): Promise<void> {
