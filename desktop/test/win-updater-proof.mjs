@@ -707,7 +707,11 @@ proof: try {
 
   // Hop 1 (0.164.8 -> 0.164.9): hidden automatic apply preserves hidden tray state across relaunch.
   await ui('close');
-  await until('Hop 1 N1 installed on disk', async () => installed(), version => version === '0.164.9');
+  // Verification-only: the first automatic attempt can fail on the five-second service status read, and the page
+  // tries again ten minutes later. Wait past that retry and record how long the install took after the window closed.
+  const hop1Closed = Date.now();
+  await until('Hop 1 N1 installed on disk', async () => installed(), version => version === '0.164.9', 780_000);
+  record('Hop 1 install after the window closed', { seconds: Math.round((Date.now() - hop1Closed) / 1000) });
   const hop1Setup = await until('Hop 1 setup result updated to 0.164.9', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'updated' && value.code === 0);
   assert.equal(hop1Setup.fromVersion, '0.164.8');
   const hop1HiddenApp = await until('Hop 1 relaunched 0.164.9 app stays hidden in tray', () => ui('describe'), value => value.pid !== postOccupiedApp.pid && value.birth !== postOccupiedApp.birth && value.visible === false);
