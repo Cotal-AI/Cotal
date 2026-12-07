@@ -303,7 +303,10 @@ When a restore retains the previous store, it also checks display label history 
 which takes time and disk space. If the check cannot inspect that store, the restore usually continues, the
 receipt and cleanup preview say so, and deleting the previous store requires `--discard-history`. They
 keep every other reason the restore left history out, name the store once, and say that it may hold the
-only copy. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
+only copy. When the check found rows and the restore brought no label history back, they say that the
+store holds the only copy, and a cleanup with `--discard-history` reports `historyDiscarded: true`. Without
+a proof that the labels were there, that cleanup leaves `historyDiscarded` out of the JSON and warns with
+`DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED`. A previous label stream whose broker reports lost messages cannot be inspected. If the restore
 journal cannot be read, or does not hold the restore after it was activated, the receipt warns with
 `PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN` and leaves `previousStore` out of the JSON instead of
 reporting `null`. A registry restore still says that display label history starts empty. If the receipt

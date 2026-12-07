@@ -990,33 +990,36 @@ export function restoreOtherAccounts(record: LeftOutRecord): string[] {
  *  Any restore left out the streams of the other accounts in that store ({@link restoreOtherAccounts}).
  *  Undefined when it left out nothing. */
 export function restoreLeftOut(record: LeftOutRecord): string | undefined {
-  const { sure, maybe } = restoreLeftOutParts(record);
-  return maybe ? [sure, "possible display label history"].filter(Boolean).join(" and ") : sure;
+  const { sure, maybe, known } = restoreLeftOutParts(record);
+  return maybe ? [sure, known ? "display label history" : "possible display label history"].filter(Boolean).join(" and ") : sure;
 }
 
 /** {@link restoreLeftOut} in two parts: `sure` is what the journal records the restore left out, and
- *  `maybe` says the previous store may also hold display label history that was not proved absent. */
-export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | undefined; maybe: boolean } {
+ *  `maybe` says the previous store may also hold display label history that was not proved absent, and `known`
+ *  that an inspection found rows there while the restore brought no label history back. */
+export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | undefined; maybe: boolean; known: boolean } {
   const accounts = restoreOtherAccounts(record);
   const theirs = accounts.length ? `streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}` : undefined;
   const restored = record.launch?.restoredStreams;
   const runs = Array.isArray(restored) && restored.includes(wfjStreamName(record.space));
   const maybe = Boolean(record.restore.previousSource) && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true && record.launch.beganInEarlierRelease !== true;
+  const known = maybe && record.launch?.previousLabelsEmpty === false && record.launch.previousLabelsUnreadable !== true && !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space)));
   const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
     : restoreReplacedNewerCut(record) ? (runs ? "newer space state" : "workflow runs and newer space state")
     : runs ? undefined : "workflow runs";
-  return { sure: history && theirs ? `${history} and the ${theirs}` : history ?? theirs, maybe };
+  return { sure: history && theirs ? `${history} and the ${theirs}` : history ?? theirs, maybe, known };
 }
 
 /** What the store a restore set aside does with what the restore left out, as a clause that follows
  *  "the previous store": it holds (or, for a deletion, removes) the only copy of what the journal records,
- *  and only MAY hold the only copy of display label history, which no inspection proved. `what` replaces
+ *  and only MAY hold the only copy of display label history, unless an inspection found rows there. `what` replaces
  *  the recorded words when a sentence before has named them, `tail` follows them, and `unreadable` says the
  *  labels could not be inspected. */
-export function restoreOnlyCopyClause(parts: { sure: string | undefined; maybe: boolean }, verb: "hold" | "remove", { what, tail = "", unreadable = false }: { what?: string; tail?: string; unreadable?: boolean } = {}): string {
+export function restoreOnlyCopyClause(parts: { sure: string | undefined; maybe: boolean; known: boolean }, verb: "hold" | "remove", { what, tail = "", unreadable = false }: { what?: string; tail?: string; unreadable?: boolean } = {}): string {
   return [
     ...(parts.sure ? [`${verb === "hold" ? "holds" : "removes"} the only copy of ${what ?? `the ${parts.sure}`}${tail}`] : []),
-    ...(parts.maybe ? [`${unreadable ? "could not be inspected for display label history and " : ""}may ${verb} the only copy of any display label history`] : []),
+    ...(parts.known ? [`${verb === "hold" ? "holds" : "removes"} the only copy of the display label history`]
+      : parts.maybe ? [`${unreadable ? "could not be inspected for display label history and " : ""}may ${verb} the only copy of any display label history`] : []),
   ].join(", and ");
 }
 
@@ -1050,12 +1053,13 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}${uninspected ? " and the previous store could not be inspected for display label history" : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
-  if (leftOut.includes("possible display label history")) {
+  const parts = restoreLeftOutParts(record);
+  if (parts.maybe) {
     const restored = record.launch?.restoredStreams;
     const label = uninspected ? "the previous store could not be inspected for display label history" : "the previous store was not proved to have no additional display label history";
     if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
       return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), label].join(" and ");
-    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : "did not restore display labels and the previous store was not proved empty of them");
+    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : parts.known ? "did not restore display labels and the previous store holds display label rows" : "did not restore display labels and the previous store was not proved empty of them");
   }
   return `this restore's artifact ${why.join(" and ")}`;
 }

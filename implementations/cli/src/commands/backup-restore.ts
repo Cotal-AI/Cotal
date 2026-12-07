@@ -85,7 +85,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
       ...(historyWarning ? [historyWarning] : []),
       ...(data.seatResume === "requested" ? [{ code: "AGENT_READINESS_NOT_CHECKED", target: { space: result.space }, message: "Retained seats were offered to the manager's resume; whether each one joined is not checked." }] : []),
       ...(leftOutLines.length ? [{ code: mainCode ?? "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
-      ...(labelHistoryLeftOut && mainCode ? [{ code: "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, previousStore }, message: `Display label history in the previous store at ${previousStore} was not restored; that store ${onlyCopy?.previousLabelsUnreadable ? "could not be inspected and " : ""}may hold the only copy of it.` }] : []),
+      ...(labelHistoryLeftOut && mainCode ? [{ code: "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, previousStore }, message: `Display label history in the previous store at ${previousStore} was not restored; that store ${onlyCopy?.previousLabelsUnreadable ? "could not be inspected and " : ""}${onlyCopy?.parts.known ? "holds" : "may hold"} the only copy of it.` }] : []),
     ],
   }, (row): Report => ({ sections: [
     { title: "Backup restored", blocks: [

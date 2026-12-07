@@ -160,7 +160,7 @@ export function restoredBrokerRuns(root: string, attempt: string, pid: number, m
  *  out, cleanup deletes that store only with `--discard-history`. */
 function retireRestore(attempt: string, parts: ReturnType<typeof restoreLeftOutParts> | undefined): string {
   return parts && (parts.sure || parts.maybe)
-    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? ["any display label history, of which the previous store may hold the only copy"] : [])].join(", and ")} (deletion requires --discard-history)`
+    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? [`any display label history, of which the previous store ${parts.known ? "holds" : "may hold"} the only copy`] : [])].join(", and ")} (deletion requires --discard-history)`
     : `\`cotal backup cleanup-fallback ${attempt} --yes\``;
 }
 

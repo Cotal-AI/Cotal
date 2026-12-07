@@ -112,7 +112,7 @@ const warningsOf = (output: string) => (JSON.parse(output) as { warnings?: Warni
 const codesOf = (output: string) => warningsOf(output).map(({ code }) => code);
 
 /** A restore whose label stream cannot be read in the store it replaces, or that finds the same rows it brings back. */
-type Previous = "uninspectable" | "identical";
+type Previous = "uninspectable" | "identical" | "rows";
 
 async function restoreOver(previous: Previous, flags: string[], format: "--json" | "--plain", skew = 1_000): Promise<{ output: string; attempt: string; store: string }> {
   const absent = absentArtifact();
@@ -252,6 +252,39 @@ async function mainCodes(flag: string): Promise<void> {
   assert.deepEqual(codes, expected, `${flag}: the codes of the restore`);
   pass(`the warning codes of a restore (${flag.slice(2)}) are ${expected.join(", ")}`);
   retire();
+  stop();
+}
+
+/** A restore that brought no label history back over a store whose label stream was inspected and holds rows:
+ *  the journal records that the rows are there, so every sentence says the store holds the only copy. */
+async function knownHolds(registry: boolean): Promise<void> {
+  const restored = await restoreOver(registry ? "identical" : "rows", registry ? ["--only", "registry"] : [], "--json");
+  const known = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
+  const failures: string[] = [];
+  const say = (place: string, output: string) => {
+    console.log(`  · ${place}: ${output.replace(/\s+/g, " ").slice(0, 900)}`);
+    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || !known.test(output.replace(/\s+/g, " "))) failures.push(place);
+  };
+  const receipt = warningsOf(restored.output).find(({ target }) => target?.previousStore === restored.store);
+  assert.ok(receipt, restored.output);
+  say("receipt (--json)", receipt.message);
+  const preview = invoke(["backup", "cleanup-fallback", restored.attempt, "--dry-run", "--plain"]);
+  say("cleanup preview", text(preview));
+  const refused = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--json"]);
+  assert.notEqual(refused.status, 0);
+  say("cleanup refusal", text(refused));
+  const clean = invoke(["clean", "restore-fallback", "--attempt", restored.attempt, "--force"]);
+  assert.notEqual(clean.status, 0, text(clean));
+  say("clean restore-fallback refusal", text(clean));
+  say("status next step", text(invoke(["status", "--space", space])));
+  const discarded = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--discard-history", "--json"]);
+  assert.equal(discarded.status, 0, text(discarded));
+  const done = JSON.parse(discarded.stdout) as { result: { historyDiscarded?: boolean }; warnings?: Warning[] };
+  console.log(`  · --discard-history --json: historyDiscarded ${JSON.stringify(done.result.historyDiscarded)}, warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
+  if (done.result.historyDiscarded !== true) failures.push("historyDiscarded is not true");
+  if ((done.warnings ?? []).length) failures.push(`warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
+  assert.deepEqual(failures, [], "these say may, or leave out what the journal records");
+  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the store holds the only copy in every sentence`);
   stop();
 }
 
@@ -460,6 +493,7 @@ try {
   else if (mode("--receipt-reader-only")) { await receiptReader(mode("--dropped-stream") ? "dropped-stream" : mode("--state-on-empty") ? "state-on-empty" : "noncanonical"); assert.equal(cells, 1); }
   else if (mode("--words-lists-only")) { await wordsAndLists(mode("--earlier-release") ? "earlier-release" : "invalid-cut"); assert.equal(cells, 1); }
   else if (Object.keys(MAIN_CODES).some(mode) && mode("--main-codes-only")) { await mainCodes(Object.keys(MAIN_CODES).find(mode)!); assert.equal(cells, 1); }
+  else if (mode("--known-only")) { await knownHolds(mode("--registry")); assert.equal(cells, 1); }
   else throw new Error("name one focused mode");
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
