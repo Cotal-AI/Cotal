@@ -638,6 +638,7 @@ interface RestoreOnlyCopy {
   otherAccounts: string[];
   rolledBack: ReturnType<typeof restoreRolledBackRuns>;
   previousStore?: string;
+  previousLabelsUnreadable: boolean;
 }
 
 /** The history evidence recorded for this attempt, including what remains only in the fallback. */
@@ -647,7 +648,7 @@ export function restoreHistory(root: string, attemptId: string): { onlyCopy?: Re
     if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) return {};
     const leftOut = restoreLeftOut(journal);
     const previousStore = journal.restore.previousSource?.identity.path;
-    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore } : undefined;
+    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore, previousLabelsUnreadable: "launch" in journal && journal.launch.previousLabelsUnreadable === true } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
     return { onlyCopy, emptyNote, previousStore };
   } catch { return {}; }
@@ -680,8 +681,9 @@ export function leftOutNotes(attemptId: string, selection: string, onlyCopy: Res
   const cleanup = codeSpan(`${cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : ""}${cmd} backup cleanup-fallback ${attemptId}`);
   const kept = onlyCopy.previousStore ? `The previous store at ${onlyCopy.previousStore} holds the only copy of ${selection === "registry" && !accounts.length ? "them" : `the ${onlyCopy.leftOut}`}. ${cleanup} deletes it only with --discard-history.` : undefined;
   const other = accounts.length ? [`The store this restore replaced also held streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}, which this backup does not hold, so they are not restored.`] : [];
-  if (selection !== "registry") return [...(onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...(kept ? [kept] : [])];
-  return ["A registry-only restore brings back channel settings only, so chat and DM history and workflow runs start empty.", ...other, kept ?? "No previous store was retained."];
+  const unreadable = onlyCopy.previousLabelsUnreadable ? [`The previous store at ${onlyCopy.previousStore} could not be inspected for display label history.`] : [];
+  if (selection !== "registry") return [...(onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...unreadable, ...(kept ? [kept] : [])];
+  return ["A registry-only restore brings back channel settings only, so chat and DM history and workflow runs start empty.", ...other, ...unreadable, kept ?? "No previous store was retained."];
 }
 
 /** The restore attempt the root's journal holds, with the step that moves it on, so a failure can
@@ -1067,6 +1069,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       restoredStreams: [...wanted],
       displayLabelCut: artifactDisplayLabelCut(artifact.manifest, onlyRegistry),
       ...(sourceExists ? { previousLabelsEmpty: previous?.labelsEmpty === true } : {}),
+      ...(previousStore && previous?.labelsEmpty === undefined ? { previousLabelsUnreadable: true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),
       // On a newer cut, only a proof that no backed-up state is unique to it clears the warning.
       ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true } : {}),

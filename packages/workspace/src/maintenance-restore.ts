@@ -1026,6 +1026,8 @@ export function restoreRolledBackRuns(record: LeftOutRecord): { readonly runs: r
 export function restoreLeftOutReason(record: LeftOutRecord): string | undefined {
   const leftOut = restoreLeftOut(record);
   if (!leftOut) return undefined;
+  if (record.launch?.previousLabelsUnreadable === true && record.restore.previousSource)
+    return `the previous store at ${record.restore.previousSource.identity.path} could not be inspected for display label history`;
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];

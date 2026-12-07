@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
@@ -409,6 +409,9 @@ try {
   } else if (process.argv.includes("--damaged-receipt-only")) {
     await damagedReceipt(legacySource());
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--damaged-previous-only")) {
+    await damagedPreviousStore(legacySource(), process.argv.includes("--fail-previous-clone"));
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -474,6 +477,40 @@ async function damagedReceipt(path: string): Promise<void> {
   assert.equal(report.result.displayLabels, undefined);
   assert.match(report.warnings.find(({ code }: { code: string }) => code === "DISPLAY_LABEL_RECEIPT_UNAVAILABLE")?.message ?? "", /display label receipt.*invalid display label cut/i);
   pass("a damaged post-activation label receipt warns without failing the completed restore");
+}
+
+async function damagedPreviousStore(absent: string, failClone: boolean): Promise<void> {
+  const path = legacyArtifact(absent, 3);
+  must("up", "--detach");
+  await seed("full");
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const manifest = manifestAt(path);
+  manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
+  writeFileSync(join(path, "manifest.json"), JSON.stringify(manifest));
+  const relative = join("jetstream", "$G", "streams", name, "meta.sum");
+  const metadata = join(ready.source.path, relative);
+  const invalid = readFileSync(metadata);
+  invalid[0] = invalid[0] === 48 ? 49 : 48;
+  writeFileSync(metadata, invalid);
+  if (failClone) symlinkSync("meta.sum", join(ready.source.path, "jetstream", "$G", "streams", name, "unreadable-link"));
+  const report = JSON.parse(must("backup", "restore", path, "--store-dir", join(root, "restored"), "--json"));
+  assert.equal(report.outcome, "ok");
+  assert.equal(report.result.previousStore, ready.source.path);
+  await assertSealed([], null, "empty");
+  assert.match(must("channel", "show", "team.ops", "--space", space, "--plain"), /settings survive/);
+  const attempt = report.result.attemptId;
+  const preview = must("backup", "cleanup-fallback", attempt, "--dry-run", "--json");
+  const blocked = run("backup", "cleanup-fallback", attempt, "--yes", "--json");
+  assert.notEqual(blocked.status, 0);
+  assert.match(blocked.stdout + blocked.stderr, /possible display label history/);
+  assert.deepEqual(readFileSync(metadata), invalid);
+  assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
+  assert.match(preview, /the previous store.*could not be inspected/i);
+  retireRestore();
+  assert.equal(existsSync(ready.source.path), false);
+  pass(`adapted v3 restore retains a previous store with ${failClone ? "an uncopyable label directory" : "unreadable label metadata"} until explicitly discarded`);
 }
 
 async function disasterReceipts(): Promise<void> {
