@@ -2,7 +2,11 @@
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
@@ -379,6 +383,15 @@ await cell("apply refuses with its own code while the hand-over is pending, and 
   assert.equal(guard.handoverRefusal(waiting({ status: undefined })), "HANDOVER_PENDING");
   assert.equal(guard.handoverRefusal({ status: undefined, statusUnknown: false, service: { kind: "this" } }), undefined);
 });
+await cell("pending hand-over supersedes ownership diagnostics in the app plan and refuses apply", () => {
+  const digest = "a".repeat(64);
+  const services: RepairProbe["service"][] = [other("2.3.0"), other("2.5.0"), { kind: "none" }, { kind: "record", digest }, { kind: "source-edit", digest }, { kind: "lifetime", digest }, { kind: "service-removal", digest }, { kind: "service-install", digest }, { kind: "socket-in-use" }, { kind: "unverified" }];
+  for (const service of services) {
+    const probe = waiting({ service });
+    assert.deepEqual(planFrom(probe, VERSION, true).steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }]);
+    assert.equal(guard.handoverRefusal(probe), "HANDOVER_PENDING");
+  }
+});
 await cell("the app's request may carry the hand-over fact on the plan and the apply, and nothing else with it", () => {
   const fact = { target: "2.4.0", until: NOW };
   assert.deepEqual((parseDesktopRequest({ op: "repair-plan", handover: fact }) as { handover?: unknown }).handover, fact);
@@ -389,5 +402,67 @@ await cell("the app's request may carry the hand-over fact on the plan and the a
   }
 });
 
-const CELLS = 25;
+await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expired one", () => {
+  if (process.platform !== "linux") return;
+  const root = mkdtempSync(join(tmpdir(), "repair-handover-"));
+  const home = join(root, "home"), config = join(root, "config"), runtime = join(root, "rt"), native = join(root, "native");
+  const effects = join(root, "effects");
+  const entry = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+  const version = JSON.parse(readFileSync(new URL("../../implementations/cli/package.json", import.meta.url), "utf8")).version;
+  try {
+    for (const dir of [home, config, runtime, native, join(home, "daemon"), join(config, "systemd/user"), join(config, "ai.cotal.desktop")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(effects, "");
+    writeFileSync(join(native, "systemctl"), `#!/bin/sh\nif [ "$*" = '--user show-environment' ]; then echo "XDG_CONFIG_HOME=$XDG_CONFIG_HOME"; exit 0; fi\nprintf '%s\\n' "$*" >> '${effects}'\nexit 1\n`, { mode: 0o700 });
+    const unitPath = join(config, "systemd/user/cotal-daemon.service");
+    const source = `[Service]\nEnvironment=COTAL_DAEMON_NATIVE_SERVICE=1\nExecStart="${process.execPath}" "${entry}" daemon serve\nRestart=always\n`;
+    writeFileSync(unitPath, source, { mode: 0o600 });
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(source).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: `${native}:${process.env.PATH}`, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" };
+    const run = (...args: string[]) => spawnSync(process.execPath, [entry, "daemon", "repair", ...args, "--json"], { env, cwd: root, encoding: "utf8", timeout: 30_000 });
+    const plan = () => { const result = run(); assert.equal(result.status, 0, result.stderr || result.stdout); return JSON.parse(result.stdout).result; };
+    const before = plan();
+    assert.ok(before.steps.some((step: RepairStep) => step.consent === "start-stopped"));
+    const receipt = join(config, "ai.cotal.desktop/desktop-apply.json");
+    writeFileSync(receipt, JSON.stringify({ schema: 1, from: "0.0.1", target: version, phase: "installed", reopen: true, relaunchPending: true, reason: null }), { mode: 0o600 });
+    const applied = run("--apply", before.digest, "--yes");
+    assert.equal(readFileSync(effects, "utf8"), "", "no native service mutation was attempted");
+    assert.notEqual(applied.status, 0);
+    const refusal = JSON.parse(applied.stdout);
+    assert.equal(refusal.error?.code, "LIFECYCLE_BLOCKED", applied.stdout);
+    assert.equal(refusal.error?.cause?.code, "HANDOVER_PENDING", applied.stdout);
+    assert.equal(refusal.error?.message, `${repairModule.HANDOVER_PENDING_WORDS} Nothing was changed.`, applied.stdout);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }]);
+    const consumed = join(config, "ai.cotal.desktop/desktop-handover.json");
+    renameSync(receipt, consumed);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }], "taking the app session receipt does not end the hand-over");
+    const cleanup = join(home, "daemon/sign-out-cleanup");
+    mkdirSync(cleanup, { mode: 0o700 });
+    const item = { idp: "https://example.invalid", sub: "fixture" };
+    const key = createHash("sha256").update(JSON.stringify([item.idp, item.sub])).digest("hex");
+    writeFileSync(join(cleanup, `${key}.json`), JSON.stringify(item), { mode: 0o600 });
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }]);
+    const plain = spawnSync(process.execPath, [entry, "daemon", "repair", "--plain"], { env, cwd: root, encoding: "utf8", timeout: 30_000 });
+    assert.equal(plain.status, 0, plain.stderr || plain.stdout);
+    assert.ok(plain.stdout.includes(PENDING_WORDS));
+    assert.doesNotMatch(plain.stdout, /--apply/);
+    const expired = new Date(Date.now() - 120_000);
+    utimesSync(consumed, expired, expired);
+    assert.ok(plan().steps.some((step: RepairStep) => step.step === "sign-out-cleanup" && step.outcome === "fix"));
+    rmSync(join(cleanup, `${key}.json`));
+    assert.equal(plan().digest, before.digest, "expired hand-over does not prevent ordinary repair");
+    const otherSource = source.replace(entry, join(root, "missing-install/dist/cotal.js"));
+    writeFileSync(unitPath, otherSource);
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(otherSource).digest("hex"), installedAt: new Date().toISOString() }));
+    const now = new Date();
+    utimesSync(consumed, now, now);
+    const takeover = plan();
+    assert.deepEqual(takeover.steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }], "pending hand-over suppresses the takeover offer");
+    const blocked = run("--apply", takeover.digest, "--yes");
+    assert.notEqual(blocked.status, 0);
+    assert.equal(JSON.parse(blocked.stdout).error?.cause?.code, "HANDOVER_PENDING", blocked.stdout);
+    assert.equal(readFileSync(effects, "utf8"), "", "no takeover was attempted");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const CELLS = 27;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
