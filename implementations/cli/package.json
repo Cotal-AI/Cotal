@@ -21,8 +21,8 @@
       "import": "./dist/commands/app-identity.js"
     },
     "./app-user-identity": {
-      "types": "./dist/lib/app-user-identity.d.ts",
-      "import": "./dist/lib/app-user-identity.js"
+      "types": "./dist/lib/conversation-sign-out.d.ts",
+      "import": "./dist/lib/conversation-sign-out.js"
     },
     "./default-persona": {
       "types": "./dist/lib/default-persona.d.ts",
