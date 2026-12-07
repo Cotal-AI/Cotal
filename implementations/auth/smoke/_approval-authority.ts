@@ -17,8 +17,7 @@ import {
   type ConversationSelection, type CotalEndpoint,
 } from "@cotal-ai/core";
 import { recordMesh, type assertUserAuthInfo } from "@cotal-ai/workspace";
-import { grantManagedActor } from "@cotal-ai/auth";
-import { findManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
+import { findManagedActor, grantManagedActor, withManagedGrantTransaction } from "../src/ledger.js";
 
 type Approved = ConversationSelection;
 /** What a person who approves nothing optional approves: a concrete empty selection, never null. */
@@ -30,6 +29,7 @@ export interface LocalIssuer {
   provisioner: CotalEndpoint;
   auth: Parameters<typeof mintCreds>[0];
   servers: string;
+  issueManaged?: (row: FixtureRequest, grant: Parameters<typeof grantManagedActor>[1]) => Promise<unknown[] | undefined>;
 }
 
 export interface FixtureRequest {
@@ -66,7 +66,7 @@ export interface ApprovalAuthority {
    *  `exchange` is the auth service's public exchange URL; `local` issues into a real ledger. */
   addMesh(mesh: {
     space: string; server: string; root: string; owner: string; userAuth: ReturnType<typeof assertUserAuthInfo>; sentinelCreds: string;
-    exchange?: string; local?: LocalIssuer; selection?: boolean; resume?: boolean;
+    exchange?: string; local?: LocalIssuer; selection?: boolean; resume?: boolean; displayLabels?: boolean;
   }): void;
   /** The fixture person's decision in the authority's own page. */
   decide(requestId: string, decision: { approve: Approved } | "deny" | "expire"): void;
@@ -92,7 +92,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
   const key = join(o.home, "authority.key"), caFile = join(o.home, "authority.crt");
   execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
     "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", caFile], { stdio: "ignore" });
-  type Mesh = { owner: string; bundle: Record<string, unknown>; exchange?: string; local?: LocalIssuer };
+  type Mesh = { owner: string; bundle: Record<string, unknown>; exchange?: string; local?: LocalIssuer; displayLabels?: boolean };
   const meshes = new Map<string, Mesh>();
   const requests = new Map<string, FixtureRequest>();
   const refusedNames = new Map<string, { space: string; digest: string }>();
@@ -114,7 +114,6 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
     const prior = o.reuseTerminalNameActor ? [...requests.values()].reverse().find(r => r.space === row.space && r.label === row.label && r.phase === "terminal") : undefined;
     const actor = row.actor ?? prior?.actor ?? `pa_${base32(26)}`;
     const lifecycleUid = row.lifecycleUid ?? mintLifecycleUid(), owner = mesh.owner;
-    Object.assign(row, { actor, lifecycleUid, phase: "live" });
     const grant = contractGrant(owner, actor, row.approved!);
     if (o.openDmAddress && row.dmAddressFenceSequence === undefined) {
       if (!mesh.local) throw new Error("offline address issuance requires a broker provisioner");
@@ -124,13 +123,23 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       const next = { scope: grant.scope, ...(grant.role ? { role: grant.role } : {}),
         allowSubscribe: grant.allowSubscribe, allowPublish: grant.allowPublish, tokenHash: row.tokenHash, lifecycleUid };
       const local = mesh.local;
-      const grantActor = () => grantManagedActor(local.stateDir, { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" } });
-      if (row.dmAddressFenceSequence === undefined) grantActor();
+      const input = { ...next, owner, actor, parent: `${owner}.cli`, label: row.label, custody: { kind: "foreground" as const } };
+      const grantActor = async () => {
+        if (local.issueManaged) return local.issueManaged(row, input);
+        grantManagedActor(local.stateDir, input);
+        return undefined;
+      };
+      if (row.dmAddressFenceSequence === undefined) {
+        const refused = await grantActor();
+        if (refused) return refused;
+      }
+      Object.assign(row, { actor, lifecycleUid, phase: "live" });
       await provisionAgentDurables(local.provisioner, { owner, actor, lifecycleUid },
         { subscribe: [], allowSubscribe: grant.allowSubscribe, ...(grant.role ? { role: grant.role } : {}) });
       if (row.dmAddressFenceSequence !== undefined) {
         await local.provisioner.assertDmAddressInbox(owner, actor, lifecycleUid, row.dmAddressFenceSequence);
-        grantActor();
+        const refused = await grantActor();
+        if (refused) return refused;
       }
     }
     Object.assign(row, { state: "issued", actor, lifecycleUid, phase: "live", material: {
@@ -207,6 +216,7 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
       if (req.method === "POST" && !route[2]) {
         const body = JSON.parse(await read(req)) as { requestId: string; tokenHash: string; label: string; selection?: ConversationSelection };
         counts.posts++;
+        if (mesh.displayLabels === false && body.selection?.capabilities.includes("tags")) return send(400, { error: "unsupported capability" });
         const digest = canonicalJson(body);
         let row = requests.get(body.requestId);
         if (row && (row.digest !== digest || row.space !== at)) return send(409, { error: "requestId reused with a different request" });
@@ -226,7 +236,11 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
         if (row.state === "denied") return send(403, { status: "denied" });
         if (row.state === "expired") return send(410, { status: "expired" });
         let status = 200;
-        if (row.state === "approved") { await issue(row, mesh); status = 201; }
+        if (row.state === "approved") {
+          const refused = await issue(row, mesh);
+          if (refused) return send(409, { error: "selection exceeds your own access", refused });
+          status = 201;
+        }
         return send(status, row.material);
       }
       if (req.method === "DELETE" && route[2]) {
@@ -251,10 +265,11 @@ export async function startApprovalAuthority(o: { home: string; human: string; r
     base, caFile, requests, counts, childRenewals, resumeObservation, retirement, availability,
     addMesh(m) {
       const userAuth = { ...m.userAuth, endpoints: { url: `${base}/s/${m.space}` } };
-      meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, bundle: {
+      meshes.set(m.space, { owner: m.owner, exchange: m.exchange, local: m.local, displayLabels: m.displayLabels, bundle: {
         space: m.space, server: m.server, tlsRequired: false, userAuth, policy: { events: "required" }, sentinelCreds: m.sentinelCreds,
         cloudCapabilities: { conversationIdentity: { version: 1, url: `${base}/api/spaces/${m.space}/conversation-identities` },
           connectionApproval: { version: 1 }, ...(m.selection ? { conversationIdentitySelection: { version: 1 } } : {}),
+          ...(m.displayLabels ? { conversationDisplayLabels: { version: 1 } } : {}),
           ...(m.resume ? { conversationResume: { version: 1 } } : {}) } } });
       recordMesh({ space: m.space, server: m.server, root: m.root, mode: "user", origin: "manual", policy: { events: "required" },
         userAuth: { ...userAuth, remote: true }, ts: new Date().toISOString() });
