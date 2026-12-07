@@ -183,6 +183,48 @@ where
 }
 
 impl DesktopRequest {
+    #[cfg(all(feature = "updater-e2e", any(test, feature = "desktop")))]
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::UpdatePolicy { .. } => "update-policy",
+            Self::UpdateRelease { .. } => "update-release",
+            Self::UpdateLatest {} => "update-latest",
+            Self::UpdateSettings { .. } => "update-settings",
+            Self::About { .. } => "about",
+            Self::CommandLine {} => "command-line",
+            Self::Status {} => "status",
+            Self::StatusWatch {} => "status-watch",
+            Self::Log {} => "log",
+            Self::Install {} => "install",
+            Self::Start {} => "start",
+            Self::Service {} => "service",
+            Self::Restart { .. } => "restart",
+            Self::RemoveService { .. } => "remove-service",
+            Self::Stop { .. } => "stop",
+            Self::Name { .. } => "name",
+            Self::Spaces { .. } => "spaces",
+            Self::Login { .. } => "login",
+            Self::Logout { .. } => "logout",
+            Self::Setup { .. } => "setup",
+            Self::SpaceRecover { .. } => "space-recover",
+            Self::SpaceIntent { .. } => "space-intent",
+            Self::AgentStop { .. } => "agent-stop",
+            Self::AgentTerminal { .. } => "agent-terminal",
+            Self::ConnectCheck { .. } => "connect-check",
+            Self::Register { .. } => "register",
+            Self::RegisterAgain { .. } => "register-again",
+            Self::Connect { .. } => "service-connect",
+            Self::Disconnect { .. } => "service-disconnect",
+            Self::ServiceStatus { .. } => "service-status",
+            Self::ManagerStart { .. } => "manager-start",
+            Self::AgentApps { .. } => "agent-apps",
+            Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::RepairPlan { .. } => "repair-plan",
+            Self::RepairApply { .. } => "repair-apply",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
