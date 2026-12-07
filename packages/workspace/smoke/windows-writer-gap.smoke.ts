@@ -165,4 +165,72 @@ check(windowsWriterGap(chain(file(SELF, [allow(SELF, FULL), unknown()]), ...defa
 }
 check(windowsWriterGap(chain(file(SELF, [allow(SELF, FULL), unknown(CI_OI | INHERIT_ONLY)]), ...defaults()), SELF) === undefined, "W15 an inherit-only unknown access entry does not apply to the entry");
 
+// Guards for an entry that must be this account's own (requireEntryOwner true, a directory). Each refusal here holds today
+// and has to hold after the owner rule for the Cotal config folder is changed. The entry is a private folder: owner,
+// SYSTEM and Administrators with full control, inherited, under a profile and the stock C:\Users and C:\.
+const privateList = (extra: WindowsAce[] = [], flags = CI_OI | INHERITED): WindowsAce[] =>
+  [allow(SYSTEM, FULL, flags), allow(ADMINS, FULL, flags), allow(SELF, FULL, flags), ...extra];
+const own = (owner: string, extra: WindowsAce[] = []) => dir(owner, privateList(extra));
+const folderAbove = [profile, users, root];
+const gapOf = (entry: WindowsSecurity, ...above: WindowsSecurity[]) => windowsWriterGap(chain(entry, ...(above.length ? above : folderAbove)), SELF, true);
+
+// g1: an entry owned by another account's SID.
+check(gapOf(own(OTHER))?.reason === "is owned by another account", "g1 an entry owned by another account is refused");
+// g2: an entry owned by a broad group or a service account.
+for (const [what, owner] of [["Users", USERS], ["Everyone", EVERYONE], ["Network Service", NETWORK_SERVICE]] as const)
+  check(gapOf(own(owner))?.reason === "is owned by another account", `g2 an entry owned by ${what} is refused`);
+// g3: an entry owned by TrustedInstaller. No Cotal folder is ever owned by it, so refusing it on the entry breaks nothing,
+// and it stays allowed on the folders above, where stock C:\ is owned by it (the root fixture above is).
+check(gapOf(own(TRUSTED_INSTALLER))?.reason === "is owned by another account", "g3 an entry owned by TrustedInstaller is refused");
+check(gapOf(own(SELF)) === undefined, "g3 control: the same entry owned by this account has no gap, under a TrustedInstaller-owned C:\\");
+
+// g4: write for another account on the entry is refused whoever owns it. Owned by this account the reason names the right.
+// Owned by Administrators the refusal today comes from the owner test, so those two cells only show the entry is refused;
+// the refusal that must come from the write rule is r3 in the red cells.
+for (const [what, mask] of [["modify", MODIFY], ["add-file", ADD_FILE]] as const) {
+  check(gapOf(own(SELF, [allow(USERS, mask)]))?.reason?.startsWith("lets another account write"), `g4 Users with ${what} on an entry owned by this account is refused for the write`);
+  check(gapOf(own(ADMINS, [allow(USERS, mask)])), `g4 Users with ${what} on an entry owned by Administrators is refused`);
+}
+// g5: delete-child on the entry directory itself, by an untrusted account, is refused. This entry is owned by this account,
+// so the refusal can only come from the delete-child check. The Administrators-owned form of this is r4 in the red cells.
+check(gapOf(own(SELF, [allow(USERS, DELETE_CHILD)]))?.reason === "lets another account delete its contents", "g5 Users with delete-child only on the entry directory is refused for delete-child");
+check(gapOf(own(ADMINS, [allow(USERS, DELETE_CHILD)])), "g5 Users with delete-child only on an entry owned by Administrators is refused");
+// g6: no access list, and an access entry of a type this check does not understand.
+check(gapOf(dir(SELF, null)), "g6 an entry with no access list is refused");
+check(gapOf(own(SELF, [{ sid: "", type: 9, mask: 0, flags: 0 }]))?.reason === "has an access entry this check does not understand", "g6 an unknown access entry on the entry is refused");
+// g7: a reparse point on the entry, and one above it.
+check(gapOf(dir(SELF, privateList(), true))?.reason === "is a link, junction or other reparse point", "g7 an entry that is a reparse point is refused");
+check(gapOf(own(SELF), dir(SELF, privateList(), true), users, root)?.reason === "is a link, junction or other reparse point", "g7 a folder above that is a reparse point is refused");
+// g8: a folder above owned by an untrusted account, or granting one a right that replaces the path.
+check(gapOf(own(SELF), dir(OTHER, privateList()), users, root)?.reason === "is owned by another account", "g8 a folder above owned by another account is refused");
+for (const [what, mask] of [["DELETE", DELETE], ["WRITE_DAC", WRITE_DAC], ["WRITE_OWNER", WRITE_OWNER], ["delete-child", DELETE_CHILD]] as const)
+  check(gapOf(own(SELF), own(SELF, [allow(USERS, mask)]), users, root), `g8 Users with ${what} on a folder above is refused`);
+// g9: a deny for an untrusted account never cancels an allow for it.
+check(gapOf(own(SELF, [deny(USERS, MODIFY), allow(USERS, MODIFY)])), "g9 a deny followed by an allow for Users on the entry is still refused");
+// g11: Windows Server 2025 puts a capability SID on the profile folder with synchronize and execute only (a hosted control run
+// on windows-2025 read it). DELETE for the same SID on a folder above replaces the path, so it is refused.
+const CAPABILITY = "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681";
+check(gapOf(own(SELF), profile, dir(SYSTEM, [allow(SYSTEM, FULL, CI_OI), allow(ADMINS, FULL, CI_OI), allow(SELF, FULL, CI_OI), allow(CAPABILITY, DELETE, CI_OI)]), root)?.path === "ancestor-1",
+  "g11 a capability SID holding DELETE on a folder above is refused at that folder");
+
+// Private FILES (a record, marker, lock or reclaim sentinel) under the same rule. A file entry is checked with requireEntryOwner
+// true and directory false, so delete-child is not part of its rights. The folder holding it is judged above it as before.
+const privateFile = (owner: string, extra: WindowsAce[] = []) => file(owner, privateList(extra, INHERITED));
+const fileGap = (entry: WindowsSecurity) => windowsWriterGap(chain(entry, own(SELF), ...folderAbove), SELF, true);
+// f1: a private file owned by another account, by Users, Everyone or Network Service is refused.
+for (const [what, owner] of [["another account", OTHER], ["Users", USERS], ["Everyone", EVERYONE], ["Network Service", NETWORK_SERVICE]] as const)
+  check(fileGap(privateFile(owner))?.reason === "is owned by another account", `f1 a private file owned by ${what} is refused`);
+// f2: TrustedInstaller never owns a Cotal file.
+check(fileGap(privateFile(TRUSTED_INSTALLER))?.reason === "is owned by another account", "f2 a private file owned by TrustedInstaller is refused");
+// f3: control, and write for another account on a file this account owns is refused for the write.
+check(fileGap(privateFile(SELF)) === undefined, "f3 control: a private file owned by this account has no gap");
+check(fileGap(privateFile(SELF, [allow(USERS, MODIFY)]))?.reason?.startsWith("lets another account write"), "f3 Users with modify on a private file owned by this account is refused for the write");
+// f4: the file's own access list is read: none, or a reparse point, is refused.
+check(fileGap(file(SELF, null)), "f4 a private file with no access list is refused");
+check(fileGap({ ...privateFile(SELF), reparse: true })?.reason === "is a link, junction or other reparse point", "f4 a private file that is a reparse point is refused");
+// Three file gates require a regular, singly linked file BEFORE this rule is asked (connector-retention.ts: the set lock,
+// the copy marker and readRetentionRecord). They read the file's stat, not its descriptor, so they are not in this pure rule.
+// Two have cells where they live, in connector-retention-win32.smoke.ts, which need a real file system: W16 the set lock and
+// W17 a selection record with a second link. The copy marker's file gate has no cell that reaches it.
+
 console.log(`windows-writer-gap: ${checks} checks passed`);
