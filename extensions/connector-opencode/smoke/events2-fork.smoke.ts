@@ -117,16 +117,16 @@ process.exit = ((code?: number) => {
 
 let seq = 0;
 const stamp = () => Date.now();
-/** One complete turn in the shape OpenCode 2.x records it: a prompt, a step that runs a tool, a step that
- *  answers, and the `idle` that closes it. */
-function turn(n: number): OpenCode2Message[] {
+/** One complete turn in the shape OpenCode 2.x records it: a prompt, a step that runs a tool (unless `tool` is
+ *  false), a step that answers, and the `idle` that closes it. */
+function turn(n: number, tool = true): OpenCode2Message[] {
   const t = stamp();
   const user = { id: messageId(), type: "user", time: { created: t }, text: `[user ${n}]` };
   const shell: OpenCode2Message = { id: messageId(), type: "assistant", time: { created: t + 1, streamed: t + 3, completed: t + 4 },
     content: [{ type: "tool", id: `call_${n}`, name: "shell", state: { status: "completed", input: { command: `[input ${n}]` }, content: [{ type: "text", text: `[result ${n}]` }] }, time: { created: t + 2, ran: t + 2, completed: t + 3 } }] };
   const answer: OpenCode2Message = { id: messageId(), type: "assistant", time: { created: t + 5, streamed: t + 7, completed: t + 8 }, content: [{ type: "text", text: `[text ${n}]` }] };
   const idle: OpenCode2Message = { id: messageId(), type: "idle", time: { created: t + 9 }, outcome: "succeeded" };
-  return [user as OpenCode2Message, shell, answer, idle];
+  return tool ? [user as OpenCode2Message, shell, answer, idle] : [user as OpenCode2Message, answer, idle];
 }
 
 /** One live turn as the real server delivers it: durable events for each change to the list, and the text of the
@@ -219,10 +219,11 @@ const THREE_TURNS = [...ONE_TURN, ...ONE_TURN, ...ONE_TURN];
 
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 200 });
-  await seedChannelRegistry({ servers, space: SPACE, file: { defaults: { replay: false }, channels: { "events.local.plain": { replay: true }, "events.local.forked": { replay: true } } } });
+  await seedChannelRegistry({ servers, space: SPACE, file: { defaults: { replay: false }, channels: { "events.local.plain": { replay: true }, "events.local.forked": { replay: true }, "events.local.forkedlong": { replay: true } } } });
   await observer.start();
   const plain = await listen("plain");
   const forked = await listen("forked");
+  const forkedLong = await listen("forkedlong");
 
   const plainSeat = await bootSeat("plain");
   await until(() => lists.has("ses_plain"));
@@ -235,6 +236,16 @@ try {
   await until(() => forked.some((e) => e.type === "RUN_FINISHED"));
   const forkId = String(forked.find((e) => e.type === "RUN_STARTED")?.threadId);
   for (let n = 2; n <= 3; n++) await grow(forkedSeat, forkId, turn(n));
+  await sleep(3_000);
+
+  // The shape a real fork of a longer session has: four turns, one of them with a tool step, 13 records, whose
+  // copies are named <prefix>_1 .. <prefix>_13 and so sort as strings in the order 1, 10, 11, 12, 13, 2, ...
+  const longHistory = [...turn(1, false), ...turn(2), ...turn(3, false), ...turn(4, false)];
+  const longSeat = await bootSeat("forkedlong", { id: "ses_source_long", messages: longHistory });
+  await until(() => forkedLong.filter((e) => e.type === "RUN_FINISHED").length >= 4, 10_000);
+  await sleep(2_000);
+  const longId = String(forkedLong.find((e) => e.type === "RUN_STARTED")?.threadId);
+  for (let n = 5; n <= 6; n++) await grow(longSeat, longId, turn(n));
   await sleep(3_000);
 
   const types = (list: Ev[]) => list.map((e) => e.type);
@@ -262,6 +273,24 @@ try {
   check("text:every TEXT_MESSAGE_START of the forked seat has its TEXT_MESSAGE_END", forked.some((e) => e.type === "TEXT_MESSAGE_START") && open.size === 0, [...open]);
   check("order:the forked seat publishes the same event order as the unforked seat for the same turns",
     JSON.stringify(types(forked)) === JSON.stringify(THREE_TURNS), types(forked));
+  const PLAIN_TURN = ["RUN_STARTED", ...TEXT, "RUN_FINISHED"];
+  const LONG = [...PLAIN_TURN, ...ONE_TURN, ...PLAIN_TURN, ...PLAIN_TURN, ...ONE_TURN, ...ONE_TURN];
+  const textIds = forkedLong.filter((e) => e.type === "TEXT_MESSAGE_START").map((e) => String(e.messageId).replace(/^.*_(\d+)#\d+$/, "$1"));
+  check("fork13:the 13 inherited records are mapped in the source's own order, 1 to 13, not in the order their ids sort as strings",
+    JSON.stringify(textIds.slice(0, 4)) === JSON.stringify(["2", "6", "9", "12"]), { textIds: forkedLong.filter((e) => e.type === "TEXT_MESSAGE_START").map((e) => String(e.messageId).slice(-6)) });
+  const empty = forkedLong.filter((e, i) => e.type === "RUN_STARTED" && forkedLong[i + 1]?.type === "RUN_FINISHED").length;
+  check("fork13:no run of the replay opens and closes with nothing in it", forkedLong.some((e) => e.type === "RUN_STARTED") && empty === 0, { empty });
+  const longStarted = runs(forkedLong);
+  const longOpen = new Set<unknown>();
+  for (const e of forkedLong) {
+    if (e.type === "TEXT_MESSAGE_START") longOpen.add(e.messageId);
+    if (e.type === "TEXT_MESSAGE_END") longOpen.delete(e.messageId);
+  }
+  check("fork13:the four inherited turns and the two live turns each open and close a run of their own, and every text message ends",
+    longStarted.length === 6 && new Set(longStarted).size === 6 && JSON.stringify(closes(forkedLong)) === JSON.stringify(longStarted) && longOpen.size === 0,
+    { started: longStarted.length, closed: closes(forkedLong).length, unended: longOpen.size });
+  check("fork13:the long fork publishes the event order of its four inherited turns and then of the two live turns",
+    JSON.stringify(types(forkedLong)) === JSON.stringify(LONG), types(forkedLong));
 } finally {
   for (const stop of stops) await stop().catch(() => {});
   for (const r of readers) await r.stop().catch(() => {});
@@ -275,7 +304,7 @@ try {
   process.exit = exit;
 }
 
-const EXPECTED = 8;
+const EXPECTED = 12;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
 process.exit();
