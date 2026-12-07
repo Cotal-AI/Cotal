@@ -130,7 +130,7 @@ export function spaceBackupInventory(space: string, pluginChannels = false, disp
 export function validateSpaceBackupInventory(
   space: string,
   actualNames: readonly string[],
-  options: { atRest?: boolean; pluginChannels?: boolean; displayLabels?: boolean } = {},
+  options: { atRest?: boolean; pluginChannels?: boolean } = {},
 ): SpaceBackupInventory {
   const actual = [...actualNames].sort();
   const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
@@ -138,7 +138,7 @@ export function validateSpaceBackupInventory(
   // A resume transfer bucket exists per receiving manager instance, so it is matched by name shape.
   // Its objects are deleted once staged and are not state to restore.
   const transfers = actualNames.filter((name) => isTransferStream(space, name));
-  const inventory = spaceBackupInventory(space, options.pluginChannels, options.displayLabels ?? actual.includes(displayLabelStream(space)), transfers);
+  const inventory = spaceBackupInventory(space, options.pluginChannels, actual.includes(displayLabelStream(space)), transfers);
   const optional = new Set(
     options.atRest ? inventory.excluded.filter((s) => s.class === "transient" || s.class === "derived").map((s) => s.name) : [],
   );
@@ -340,13 +340,17 @@ export const DISPLAY_LABEL_RESTORE_PREFIX = "Cotal restored display labels; read
 export const DISPLAY_LABEL_RESTORE_EMPTY = "Cotal restored display labels; read-only; history started empty at restore";
 export const DISPLAY_LABEL_RESTORE_UNKNOWN_CUT = "Cotal restored display labels; read-only; snapshot cut not recorded";
 
+export function isCanonicalBackupCut(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+}
+
 /** Undefined means unsealed; null means sealed without a recorded snapshot cut. */
 export function restoredDisplayLabelCut(config: Readonly<Record<string, unknown>>): string | null | undefined {
   if (config.sealed !== true) return undefined;
   if (config.description === DISPLAY_LABEL_RESTORE_EMPTY || config.description === DISPLAY_LABEL_RESTORE_UNKNOWN_CUT) return null;
   const cut = typeof config.description === "string" && config.description.startsWith(DISPLAY_LABEL_RESTORE_PREFIX)
     ? config.description.slice(DISPLAY_LABEL_RESTORE_PREFIX.length) : "";
-  if (!Number.isFinite(Date.parse(cut)) || new Date(cut).toISOString() !== cut)
+  if (!isCanonicalBackupCut(cut))
     throw new Error("sealed display label stream has no valid restored cut");
   return cut;
 }
@@ -419,6 +423,13 @@ export function validateCanonicalBackupStreamConfig(
       throw new Error(`${stream} config is not canonical: max_age=${JSON.stringify(actual.max_age)}, max_msgs_per_subject=${JSON.stringify(actual.max_msgs_per_subject)} is not a history limit it may hold`);
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
+  if (stream === displayLabelStream(space)) {
+    // The native INFO schema omits these two disabled options; other canonical fields are sent.
+    const required = Object.keys(expected).filter((key) => key !== "no_ack" && key !== "discard_new_per_subject");
+    if (actual.sealed === true) required.push("allow_msg_ttl");
+    const missing = required.filter((key) => actual[key] === undefined);
+    if (missing.length) throw new Error(`${stream} config is missing ${missing.join(", ")}`);
+  }
   if (opts.allowRestoredDisplayLabels && stream === displayLabelStream(space) && actual.sealed === true) {
     try { restoredDisplayLabelCut(actual); }
     catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }

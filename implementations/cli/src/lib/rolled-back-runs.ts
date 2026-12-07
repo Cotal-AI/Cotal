@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager, type MsgRequest } from "@nats-io/jetstream";
 import {
@@ -7,8 +8,9 @@ import {
 } from "@cotal-ai/core";
 import type { AttemptOwnedPath, MaintenanceAuthMode, ProcessOwner, RolledBackRun } from "@cotal-ai/workspace";
 import type { BackupStreamRecord } from "./backup-artifact.js";
-import { connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
+import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
 import { restoredPluginState } from "./restore-streams.js";
+import { hasDisplayLabelFiles } from "./display-label-store.js";
 
 /** The most runs a restore's launch lists; it counts the rest. */
 const MAX_LISTED_RUNS = 50;
@@ -155,18 +157,19 @@ async function previousStoreHasNoUniqueState(broker: IsolatedBroker, space: stri
 }
 
 /** Absence or a verified initial, empty label stream is the only result that waives consent. */
-async function previousLabelsEmpty(broker: IsolatedBroker, space: string): Promise<boolean> {
+async function previousLabelsEmpty(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<boolean | undefined> {
   const name = displayLabelStream(space);
-  const login = await broker.addLogin({ profile: "restore", scope: { operation: "validate", stream: name } });
-  const nc = await connectIsolatedBroker(broker, login);
+  let nc;
   try {
+    const login = await broker.addLogin({ profile: "restore", scope: { operation: "validate", stream: name } });
+    nc = await connectIsolatedBroker(broker, login);
     const manager = await jetstreamManager(nc, { checkAPI: false });
     const { config, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
     const observed = validateBackupStreamState({ ...state });
     return observed.last_seq === 0 && !observed.lost && !observed.consumer_count;
-  } catch (error) { return isStreamNotFound(error); }
-  finally { await nc.close(); }
+  } catch (error) { return !labelFiles && isStreamNotFound(error) ? true : undefined; }
+  finally { await nc?.close(); }
 }
 
 function hasOnlyManagerRegistration(state: ReturnType<typeof validateBackupStreamState>, space: string): boolean {
@@ -190,17 +193,25 @@ export async function inspectPreviousStore(options: {
   auth?: SpaceAuth;
   restoredDefault: string | undefined;
   recordedStreams: readonly BackupStreamRecord[];
-  labelsOmitted?: boolean;
   compareNewer?: boolean;
   deadline: Date;
   record: (input: { owners?: readonly ProcessOwner[]; ownedPaths?: readonly AttemptOwnedPath[] }) => void;
 }): Promise<{ noUniqueState: boolean; runs: Map<string, RunJournalView>; labelsEmpty?: boolean }> {
-  options.record({ ownedPaths: [{ label: "clone", path: join(ensurePrivateAttemptsDir(options.root).path, `${options.attemptId}-clone`) }] });
-  const clone = createAttemptClone(options.root, options.previousStore, options.attemptId);
+  const clonePath = join(ensurePrivateAttemptsDir(options.root).path, `${options.attemptId}-clone`);
+  options.record({ ownedPaths: [{ label: "clone", path: clonePath }] });
+  let clone;
+  try { clone = createAttemptClone(options.root, options.previousStore, options.attemptId); }
+  catch (error) {
+    if (lstatSync(clonePath, { throwIfNoEntry: false })) throw error;
+    return { noUniqueState: false, runs: new Map() };
+  }
   options.record({ ownedPaths: [{ label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() }] });
   let broker: IsolatedBroker | undefined;
   try {
-    broker = await startIsolatedBroker({
+    let labelFiles: boolean | undefined;
+    try { labelFiles = hasDisplayLabelFiles(clone.path, options.auth ? options.auth.account.pub : "$G", displayLabelStream(options.space)); }
+    catch { /* An incomplete inspection cannot waive consent. */ }
+    try { broker = await startIsolatedBroker({
       root: options.root,
       storeDir: clone.path,
       space: options.space,
@@ -210,13 +221,16 @@ export async function inspectPreviousStore(options: {
       label: "previous",
       initialScope: { profile: "restore", scope: { operation: "journal" } },
       attemptId: options.attemptId,
-    });
+    }); } catch (error) {
+      if (!attemptProcessesGone(options.root)) throw error;
+      return { noUniqueState: false, runs: new Map() };
+    }
     options.record({ owners: [broker.brokerOwner, broker.watchdogOwner], ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })) });
-    const labelsEmpty = options.labelsOmitted ? await previousLabelsEmpty(broker, options.space) : undefined;
+    const labelsEmpty = labelFiles === undefined ? undefined : await previousLabelsEmpty(broker, options.space, labelFiles);
     if (!options.compareNewer) return { noUniqueState: false, runs: new Map(), labelsEmpty };
     if (options.mode !== "open") await restoredPluginState(broker, options.space);
     const runs = await readRunJournals(broker, options.space);
-    return { noUniqueState: runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty };
+    return { noUniqueState: labelsEmpty !== undefined && runs.size === 0 && await previousStoreHasNoUniqueState(broker, options.space, options.restoredDefault, options.recordedStreams), runs, labelsEmpty };
   } finally {
     if (broker) await broker.stop();
     clone.cleanup();

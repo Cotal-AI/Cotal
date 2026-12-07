@@ -57,6 +57,7 @@ import { assertControllerBrokerConfig } from "../lib/controller-restore.js";
 import { refuseControllerCut } from "../lib/stack-journal.js";
 import { authorityFingerprint } from "../lib/maintenance-files.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "../lib/isolated-broker.js";
+import { hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
 import { cotalRoot } from "../lib/paths.js";
 import { heldClaim, movedFolderRefusal, preservedSourceState, restoreNextStep } from "../lib/restore.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -201,7 +202,7 @@ async function inspectionConnection(broker: IsolatedBroker, space: string, selec
   return { nc: await connectIsolatedBroker(broker, login), pluginChannels };
 }
 
-async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean): Promise<{
+async function collectInventory(nc: NatsConnection, space: string, selected: SpaceBackupSelection, mode: MaintenanceReadyRecord["mode"], pluginChannels: boolean, labelFiles: boolean): Promise<{
   held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
   displayLabels: "absent" | "snapshot" | "omitted";
@@ -223,25 +224,26 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const streamNames: string[] = [];
   for (let offset = 0;;) {
     const page = await requestPage<{ streams?: string[] }>("$JS.API.STREAM.NAMES", offset);
-    if (page.offset !== offset || page.streams?.some((name) => typeof name !== "string"))
-      throw new Error("JetStream stream inventory returned an invalid page");
     streamNames.push(...(page.streams ?? []));
-    if (streamNames.length === page.total) break;
-    if (streamNames.length <= offset || streamNames.length > page.total)
-      throw new Error("JetStream stream inventory pagination is incomplete");
-    offset = streamNames.length;
+    const next = page.offset + (page.streams?.length ?? 0);
+    if (next >= page.total) break;
+    if (next <= offset) throw new Error("JetStream stream inventory pagination made no progress");
+    offset = next;
   }
   // The clone is a stopped store on a fresh broker, so the memory-backed presence bucket is gone.
   const inventory = validateSpaceBackupInventory(space, streamNames, { atRest: true, pluginChannels });
   const labelStream = displayLabelStream(space);
   const present = inventory.full.includes(labelStream);
+  if (present !== labelFiles) throw new Error(`${labelStream}: display label store could not be read consistently from the stopped copy`);
   const displayLabels = selected === "registry" ? "omitted" : present ? "snapshot" : "absent";
   let displayLabelCutAt: string | null | undefined;
   if (present) {
     const message = await nc.request(`$JS.API.STREAM.INFO.${labelStream}`, "{}", { timeout: 10_000 });
-    const info = JSON.parse(message.string()) as { config?: Record<string, unknown> };
-    if (!info.config) throw new Error(`${labelStream}: broker did not return stream config`);
+    const info = JSON.parse(message.string()) as { config?: Record<string, unknown>; state?: Record<string, unknown> };
+    if (!info.config || !info.state) throw new Error(`${labelStream}: broker did not return stream config and state`);
     validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
+    const state = validateBackupStreamState(info.state);
+    await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
     if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(info.config);
   }
   const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode, displayLabels }, inventory);
@@ -651,6 +653,7 @@ function backupCreateView(result: BackupCreateResult & { cleanupConfirmed: boole
     { kind: "fields", rows: [["Artifact", result.directory], ["Space", result.space], ["Selection", result.selection], ...(result.trustBound ? [["Restores into", TRUST_BOUND_TEXT] as [string, string]] : []), ["Created", result.createdAt], ["Streams", String(result.streamCount)], ["Files", String(result.fileCount)], ["Original attempt", result.attemptId], ["Source generation", result.sourceGeneration], ["Maintenance cleanup", result.cleanupConfirmed ? "native cleanup completed" : { text: "not confirmed", tone: "waiting" }], ["Restore", { text: "not attempted or proved", tone: "waiting" }]] },
     ...(result.workflowRuns ? [] : [{ kind: "lines" as const, lines: ["Workflow runs are not in this artifact, so a restore from it starts them empty."] }]),
     ...(result.displayLabelNote ? [{ kind: "lines" as const, lines: [result.displayLabelNote] }] : []),
+    ...(result.selection === "full" ? [{ kind: "fields" as const, rows: [["Display labels", result.displayLabels]] as [string, string][] }] : []),
     { kind: "lines", lines: [{ text: "The artifact's completion manifest was published from the native preserved cut. Creation does not prove restoration or future authority continuity. Snapshot bytes, checkpoint contents and credentials remain private and are not printed or uploaded.", tone: "hint" }] },
   ] }] };
 }
@@ -786,6 +789,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     recordMaintenanceClaimResources(lock, { ownedPaths: [
       { label: "clone", path: clone.path, dev: clone.identity.dev.toString(), ino: clone.identity.ino.toString() },
     ] });
+    const labelFiles = hasDisplayLabelFiles(clone.path, auth ? auth.account.pub : "$G", displayLabelStream(space));
     broker = await startIsolatedBroker({
       root,
       storeDir: clone.path,
@@ -810,7 +814,7 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
     lock = undefined as never;
 
     const { nc: inspect, pluginChannels } = await inspectionConnection(broker, ready.space, selected, ready.mode === "open");
-    const { held, checkpoints, displayLabels, displayLabelCutAt } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels).finally(() => drainAndClose(inspect).catch(() => {}));
+    const { held, checkpoints, displayLabels, displayLabelCutAt } = await collectInventory(inspect, ready.space, selected, ready.mode, pluginChannels, labelFiles).finally(() => drainAndClose(inspect).catch(() => {}));
     if (process.env.COTAL_SMOKE_FAIL_BACKUP_STAGE === "initiation")
       throw new Error("smoke-injected failure at snapshot initiation");
     const files: BackupFileRecord[] = [];

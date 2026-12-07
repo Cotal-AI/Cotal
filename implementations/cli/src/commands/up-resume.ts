@@ -109,14 +109,16 @@ import type { RestoreStartupResult } from "./up.js";
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
-  const displayLabels = restoreDisplayLabelReceipt(restored.root, restored.attemptId);
+  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId);
+  if (warning) console.log(c.yellow(warning.message));
   const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
   for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
   const cleanupRoot = invokedRoot && invokedRoot !== canonicalRoot(restored.root) ? restored.root : undefined;
   const cmd = displayCmd();
-  const { onlyCopy, emptyNote } = restoreHistory(restored.root, restored.attemptId);
+  const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(restored.root, restored.attemptId);
+  if (historyWarning) console.log(c.yellow(historyWarning.message));
   if (emptyNote) console.log(c.dim(emptyNote));
   for (const line of leftOutNotes(restored.attemptId, restored.selection, onlyCopy, cleanupRoot, cmd)) console.log(c.yellow(line));
   const journal = readMaintenanceJournal(restored.root);
@@ -503,11 +505,11 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
       restoredStreams: journaledRestoredStreams(restored.launch, space, restored.mode),
       targetPath, runtime: launch.runtime, brokerPid: broker.pid, delivery: has("delivery"), authService: has("auth"), controlPlane: true, manager: true,
     };
-    const displayLabels = restoreDisplayLabelReceipt(root, attemptId);
+    const { displayLabels, warning } = restoreDisplayLabelReceipt(root, attemptId);
     const composition = restoreComposition(space, result.restoredStreams, result.mode, displayLabels !== undefined);
-    const { onlyCopy, emptyNote } = restoreHistory(root, attemptId);
+    const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(root, attemptId);
     if (restoreSink) restoreSink(result);
-    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, ...(displayLabels ? { displayLabels } : {}), retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
+    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, warnings: [...(warning ? [warning] : []), ...(historyWarning ? [historyWarning] : [])], result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, ...(displayLabels ? { displayLabels } : {}), retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
       { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Store", row.targetPath], ["Selection", row.selection], ["Restored", composition.restoredWords], ["Recreated empty", composition.emptyWords]] },
       { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt. Agents that resumed kept their original principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(displayLabels?.notes ?? []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
     ] }] }));

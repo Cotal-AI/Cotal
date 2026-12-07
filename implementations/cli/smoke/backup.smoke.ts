@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSyn
 import { hostname, tmpdir } from "node:os";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import { ArtifactFileFault, artifactStreams, BACKUP_MANIFEST_FORMAT, BACKUP_MANIFEST_FORMAT_V1, BACKUP_MANIFEST_FORMAT_V2, createArtifactWriter, inspectBackupArtifact, stageArtifact } from "../src/lib/backup-artifact.js";
+import { ArtifactFileFault, artifactStreams, BACKUP_MANIFEST_FORMAT, BACKUP_MANIFEST_FORMAT_V1, BACKUP_MANIFEST_FORMAT_V2, createArtifactWriter, inspectBackupArtifact, snapshotFileName, stageArtifact, type BackupManifest } from "../src/lib/backup-artifact.js";
 import { backupRead } from "../src/commands/backup-read.js";
 import { down } from "../src/commands/down.js";
 import { clean } from "../src/commands/clean.js";
@@ -22,6 +22,103 @@ import { DeliverPolicy, type ConsumerInfo } from "@nats-io/jetstream";
 const counted = countedAssert(nodeAssert);
 const assert: typeof nodeAssert = counted.assert;
 const cells = counted.cells;
+
+async function labelArtifact(root: string): Promise<string> {
+  const path = join(root, "label-artifact");
+  const writer = createArtifactWriter(path);
+  const name = "KV_cotal_display_labels_demo";
+  const snapshot = await writer.writeFile(snapshotFileName(name), "snapshot", Uint8Array.of(42), name);
+  const checkpoints = await writer.writeFile("checkpoints.json", "checkpoints", "[]\n");
+  writer.publish({
+    space: "demo", selection: "full", mode: "open", displayLabels: "snapshot",
+    source: { path: join(root, "source"), dev: "1", ino: "2", generation: "00000000-0000-4000-8000-000000000000" },
+    sourceCutAt: "2026-03-05T00:00:00.000Z", displayLabelCutAt: "2026-03-03T00:00:00.000Z",
+    streams: [{ stream: name, snapshot: snapshot.path, config: {}, state: { messages: 0, bytes: 0, first_seq: 0, last_seq: 0, consumer_count: 0 } }],
+    checkpoints: checkpoints.path,
+  }, [snapshot, checkpoints]);
+  return path;
+}
+
+async function checkLabelReadReceipt(root: string): Promise<void> {
+  const path = await labelArtifact(root);
+  const original = readFileSync(join(path, "manifest.json"));
+  const manifest: BackupManifest = JSON.parse(original.toString());
+  let observed = 0;
+  for (const verb of ["inspect", "verify"]) {
+    for (const presentation of ["json", "plain"]) {
+      let output = "";
+      const write = process.stdout.write;
+      process.stdout.write = ((chunk: string) => { output += chunk; return true; }) as typeof write;
+      try { backupRead({ positionals: [verb, path], values: { [presentation]: true }, raw: [] }); }
+      finally { process.stdout.write = write; }
+      if (presentation === "json") {
+        const { result } = JSON.parse(output);
+        assert.equal(result.displayLabels, "snapshot");
+        assert.equal(result.sourceCutAt, manifest.sourceCutAt);
+        assert.equal(result.displayLabelCutAt, manifest.displayLabelCutAt);
+      } else {
+        assert.match(output, /Display labels:\s+snapshot; cut 2026-03-03T00:00:00\.000Z/);
+      }
+      observed++;
+    }
+  }
+  assert.equal(observed, 4);
+  assert.deepEqual(readFileSync(join(path, "manifest.json")), original);
+}
+
+function checkNoncanonicalCuts(root: string): void {
+  const path = join(root, "label-artifact");
+  const file = join(path, "manifest.json");
+  const bytes = readFileSync(file);
+  const accepted: string[] = [];
+  let observed = 0;
+  try {
+    for (const field of ["sourceCutAt", "displayLabelCutAt"] as const) {
+      for (const cut of ["1", "2026", "March 3"]) {
+        const archive = JSON.stringify({ ...JSON.parse(bytes.toString()), [field]: cut });
+        writeFileSync(file, archive);
+        try { inspectBackupArtifact(path, false); accepted.push(`${field}=${cut}`); }
+        catch (error) {
+          assert.ok(error instanceof ArtifactFileFault && error.file === "manifest.json" && error.message.includes(`invalid ${field}`));
+        }
+        assert.equal(readFileSync(file, "utf8"), archive);
+        observed++;
+      }
+    }
+  } finally { writeFileSync(file, bytes); }
+  assert.equal(observed, 6);
+  assert.deepEqual(accepted, []);
+}
+
+function checkLabelManifestNearMisses(root: string): void {
+  const valid = JSON.parse(readFileSync(join(root, "label-artifact", "manifest.json"), "utf8")) as BackupManifest;
+  const label = valid.streams[0]!;
+  const cases: Array<[string, (manifest: BackupManifest) => void, RegExp]> = [
+    ["missing-state", (m) => { delete m.displayLabels; }, /KV_cotal_display_labels_demo.*missing displayLabels/],
+    ["registry-snapshot", (m) => { m.selection = "registry"; }, /KV_cotal_display_labels_demo.*displayLabels/],
+    ["cut-without-snapshot", (m) => { m.displayLabels = "absent"; m.streams = []; m.files = m.files.filter(({ kind }) => kind !== "snapshot"); }, /invalid displayLabelCutAt/],
+    ["bad-cut", (m) => { m.displayLabelCutAt = "not a date"; }, /invalid displayLabelCutAt/],
+    ["v3-stream", (m) => { m.format = "cotal-space-backup/v3"; delete m.displayLabels; delete m.displayLabelCutAt; delete m.sourceCutAt; }, /KV_cotal_display_labels_demo.*not declared/],
+    ["v3-field", (m) => { m.format = "cotal-space-backup/v3"; m.displayLabels = "absent"; delete m.displayLabelCutAt; delete m.sourceCutAt; m.streams = []; m.files = m.files.filter(({ kind }) => kind !== "snapshot"); }, /unknown fields/],
+    ["wrong-kind", (m) => { m.files.find(({ path }) => path === label.snapshot)!.kind = "checkpoints"; }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
+    ["duplicate-stream", (m) => { m.streams.push({ ...label }); }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
+  ];
+  for (const [fixture, change, reason] of cases) {
+    const path = join(root, `labels-${fixture}`);
+    mkdirSync(path, { mode: 0o700 });
+    const manifest = structuredClone(valid);
+    change(manifest);
+    for (const file of manifest.files)
+      writeFileSync(join(path, file.path), readFileSync(join(root, "label-artifact", file.path)), { mode: 0o600 });
+    const bytes = JSON.stringify(manifest);
+    const file = join(path, "manifest.json");
+    writeFileSync(file, bytes, { mode: 0o600 });
+    assert.throws(() => inspectBackupArtifact(path, false), (error: unknown) =>
+      error instanceof ArtifactFileFault && error.file === "manifest.json" && reason.test(error.message), fixture);
+    assert.equal(readFileSync(file, "utf8"), bytes);
+  }
+  assert.equal(cases.length, 8);
+}
 
 function checkUnreadableArtifactFile(directory: string, file: string, stagingParent: string): void {
   const path = join(directory, file);
@@ -167,6 +264,9 @@ for (const mode of ["open", "auth", "user"] as const) {
 
 const root = mkdtempSync(join(tmpdir(), "cotal-backup-cli-"));
 try {
+  await checkLabelReadReceipt(root);
+  checkNoncanonicalCuts(root);
+  checkLabelManifestNearMisses(root);
   const destination = join(root, "artifact");
   const writer = createArtifactWriter(destination);
   const snapshot = await writer.writeFile("stream-a.snap", "snapshot", new Uint8Array([1, 2, 3]), "CHAT_demo");

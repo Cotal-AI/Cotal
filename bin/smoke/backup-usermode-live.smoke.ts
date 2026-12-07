@@ -28,7 +28,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { approveDevice } from "../../implementations/auth/smoke/_device-approval.js";
-import { jetstream, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
 import { headers } from "@nats-io/transport-node";
 import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 
@@ -109,17 +109,20 @@ async function checkLabelFixture(fixture: Awaited<ReturnType<typeof labelFixture
     const message = await manager.streams.getMessage(config.name, { seq: 1 });
     const cas = headers();
     cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "1");
-    const refused = await js.publish(subject, Buffer.from("delayed fixture edit"), { headers: cas }).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
+    const refuses = async (label: string, operation: () => Promise<unknown>, reason = /sealed/i) => {
+      try { await operation(); check(label, false, "broker accepted the request"); }
+      catch (error) { check(label, error instanceof JetStreamApiError && reason.test(error.message), String(error)); }
+    };
+    check("user-mode restore seals the fixture stream", observed.config.sealed === true);
+    await refuses("the sealed stream refuses the held credential's CAS edit", () => js.publish(subject, Buffer.from("delayed fixture edit"), { headers: cas }));
     cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, "0");
-    const createKey = await js.publish(absent, Buffer.from("delayed fixture create"), { headers: cas }).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
-    const purge = await manager.streams.purge(config.name).then(() => false, (err: unknown) => /sealed|purge/i.test(String(err)));
-    const remove = await manager.streams.deleteMessage(config.name, 1).then(() => false, (err: unknown) => /sealed|delete.*not permitted/i.test(String(err)));
+    await refuses("the sealed stream refuses the held credential's CAS create", () => js.publish(absent, Buffer.from("delayed fixture create"), { headers: cas }));
+    await refuses("the sealed stream refuses the held credential's purge", () => manager.streams.purge(config.name));
+    await refuses("the sealed stream refuses the held credential's message delete", () => manager.streams.deleteMessage(config.name, 1));
     const unsealed = { ...config, sealed: false };
-    const update = await manager.streams.update(config.name, unsealed).then(() => false, (err: unknown) => /sealed/i.test(String(err)));
-    const createBucket = await manager.streams.add(config).then(() => false, (err: unknown) => /already|sealed|match/i.test(String(err)));
+    await refuses("the broker refuses to unseal the stream", () => manager.streams.update(config.name, unsealed));
+    await refuses("the broker refuses to create a writable stream over the sealed name", () => manager.streams.add(config), /stream name already in use with a different configuration|sealed/i);
     const readback = await manager.streams.getMessage(config.name, { seq: 1 });
-    check("user-mode restore seals the fixture and refuses edits, creates, purge, delete and unseal with the held credential",
-      observed.config.sealed === true && refused && createKey && purge && remove && update && createBucket);
     check("the restored user-mode label stream preserves the row byte-for-byte after refused writes",
       message?.subject === subject && readback?.subject === subject && Buffer.from(readback.data).toString() === LABEL_BODY &&
       (await manager.streams.info(config.name)).state.messages === 1);
@@ -289,8 +292,11 @@ try {
 
   // ---------- E. restore ----------
   console.log("E) up --restore → active journal, live identity plane, surviving state");
-  await must("restore the user-mode artifact",
+  const receipt = await must("restore the user-mode artifact",
     ["up", "--restore", artifact, "--detach", "--server", SERVER, "--space", SPACE]);
+  const sourceCut = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")).sourceCutAt;
+  check("user-mode receipt gives the stopped label cut and read-only state",
+    typeof sourceCut === "string" && receipt.out.includes(`Restored display labels are read-only (cut: ${sourceCut}).`), receipt.out);
   const active = readJournal();
   check("restore completes to an active journal", active.state === "active", active);
   await checkLabelFixture(heldLabels, true);
@@ -370,7 +376,7 @@ try {
   check("the reverted restore reaches an active journal", readJournal().state === "active", readJournal());
 
   console.log(`\nBACKUP USER-MODE SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
-  if (fail) process.exitCode = 1;
+  if (fail || pass !== 51) process.exitCode = 1;
 } catch (e) {
   fail++;
   console.error("  ✗ scenario threw:", e);
