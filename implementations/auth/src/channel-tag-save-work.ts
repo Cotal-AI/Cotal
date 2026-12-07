@@ -14,7 +14,8 @@ export function buildTagSaveWork(analysis: TagEffectAnalysis, controls: TagContr
   const { gains, losses } = analysis.classification;
   const coordinates = (profile: string, placement: string) => JSON.stringify([profile, placement]);
   const measured = new Map<string, MeasuredNative>(assurance.native.map(path => [coordinates(path.profile, path.placement), path]));
-  const proofs = new Map(guarantee?.native.map(path => [coordinates(path.profile, path.placement), path]));
+  const proofs = new Map(analysis.classification.kind === "withdrawal-only" ? [] : guarantee?.native.map(path => [coordinates(path.profile, path.placement), path]));
+  const deadlines = new Map(analysis.classification.kind === "withdrawal-only" ? [] : guarantee?.service?.outstanding.map(attempt => [attempt.lineage, attempt.due]));
   const native: SavedTagNative[] = [];
   for (const profile of analysis.profiles) {
     if (!profile.affected) continue;
@@ -25,18 +26,24 @@ export function buildTagSaveWork(analysis: TagEffectAnalysis, controls: TagContr
       const input = proofs.get(coordinates(profile.id, placement));
       if (analysis.classification.kind !== "withdrawal-only" && (!saved || !input || (saved.fit === null) !== (input.replacement === null))) return undefined;
       const kept = new Set([...profile.held, ...profile.gained].map(tagFactKey));
+      const due = input?.replacement?.due;
+      const previousDue = profile.lineage === null ? undefined : deadlines.get(profile.lineage);
       const replacement = saved?.fit && input?.replacement ? {
-        due: input.replacement.due, digest: createHash("sha256").update(JSON.stringify(input.replacement.candidate)).digest("hex"),
+        due: typeof due === "number" && previousDue !== undefined ? Math.min(due, previousDue) : input.replacement.due,
+        digest: createHash("sha256").update(JSON.stringify(input.replacement.candidate)).digest("hex"),
         signed: saved.fit.signed, transports: saved.fit.transports,
       } : profile.lost.length && !saved ? "deferred" as const : null;
-      native.push({ profile: profile.id, placement, generation, lineage: profile.lineage, accepted: profile.acceptedBlock ?? null,
+      native.push({ profile: profile.id, placement, generation, lineage: profile.lineage,
+        accepted: profile.acceptedBlock === undefined ? "unproved" : profile.acceptedBlock,
         coverage: path.rows.filter(({ fact }) => kept.has(tagFactKey(fact))).map(({ subject }) => subject),
-        outside: saved?.outside ?? null, priorShare: saved?.priorShare ?? null, bound: saved?.bound ?? null, replacement });
+        outside: saved?.outside ?? null, priorShare: saved?.priorShare ?? null, bound: saved?.bound ?? null, replacement,
+        accounting: replacement === "deferred" ? "deferred" : null });
     }
   }
   const member = charge(assurance.window, assurance.principalUnits ?? 0);
   const outside = charge(assurance.outsideWindow, assurance.outsideUnits ?? 0);
-  return member === undefined || outside === undefined ? undefined : { gains, losses, controls, native, charges: { member, outside } };
+  if (member === undefined || outside === undefined) return undefined;
+  return { gains, losses, controls, native, charges: { member, outside } };
 }
 
 function charge(window: Omit<SavedTagCharge, "units"> | null, units: number): SavedTagCharge | null | undefined {

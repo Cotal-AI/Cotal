@@ -12,11 +12,12 @@ import { continueOriginalChannelTagEntry, enterChannelTagWrite } from "../src/ch
 import { pinnedChannelTagAuthority } from "../src/channel-tag-policy.js";
 import type { RegistrationSnapshot } from "../src/channel-tag-store.js";
 import { decide, fixture, memberKey, openConnection, operationId, person, pin, policyModule, reply, revision, type Fixture } from "./_channel-tag-decision-fixture.js";
-import { assignment, effectFixture } from "./channel-tag-decision-effects.js";
+import { assignment, child, effectFixture } from "./channel-tag-decision-effects.js";
 import { startHostedAuthFixture, type HostedAuthAccount, type HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 import { neutralSave, runSaveProcess, type SaveProcessInput } from "./_channel-tag-save-process.js";
+import { savedEffectCells } from "./_channel-tag-saved-effects.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -767,6 +768,59 @@ async function quietSave(broker: HostedAuthFixture, account: HostedAuthAccount) 
   } finally { await f.close(); }
 }
 
+async function saveRetention(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const object = { kind: "channel", id: "build" } as const;
+  const legacy = assignment(object, "team:eng", child, person.id, 850, true);
+  const { f } = await effectFixture(broker, account, { ...neutralSave, assignments: [legacy], retirement: true, childOwner: person.id });
+  try {
+    assert(policyModule);
+    const first = await f.register(person, "7");
+    const firstBefore = await f.read();
+    const firstResult = await decide(f, first, await pin(f));
+    assert.equal(firstResult.kind, "stored");
+    const firstAfter = await f.read();
+    const terminal = firstAfter.head.registrations[first.key]?.terminal;
+    assert(terminal?.kind === "stored");
+    const firstRow = { v: 1, object, tag: "team:eng", writerOwner: person.id, addedBy: person, addedAt: 850 };
+    const saved = { object, owner: person.id, tag: firstRow.tag, record: JSON.stringify(firstRow) };
+    assert.deepEqual(terminal, { kind: "stored", phase: "projected", at: 1000, predecessor: firstBefore.position + 1,
+      revision: "7", ceiling: "cap-2", savedRevision: "8", assignment: saved,
+      audit: { v: 1, seq: 1, op: "write", writer: person, at: 1000, before: legacy, after: saved },
+      work: { gains: [], losses: [], controls: [], native: [], charges: { member: null, outside: null } },
+    });
+    assert.deepEqual(firstAfter, { position: firstBefore.position + 2, head: { ...firstBefore.head, auditSeq: 1,
+      policy: { ...firstBefore.head.policy as object, revision: "8", assignments: [saved] },
+      registrations: { [first.key]: { ...firstBefore.head.registrations[first.key], terminal } },
+    } });
+    const originalRecord = await f.manager.streams.getMessage(f.stream, { seq: firstAfter.position });
+    assert(originalRecord);
+    // This later ordered fixture rule edit enables a second operation without changing the saved receipt.
+    const tag = "team:ops";
+    await f.editPolicy({ revision: "9", rules: [{ id: "01", record: neutralSave.rules[0].record.replace("team:eng", tag) }] });
+    const nextId = operationId.replace(/1$/, "2");
+    const next = await f.register(person, "9", tag, nextId);
+    const secondBefore = await f.read();
+    const secondResult = await decide(f, next, await pin(f));
+    assert.equal(secondResult.kind, "stored");
+    const after = await f.read();
+    const second = after.head.registrations[next.key]?.terminal;
+    assert(second?.kind === "stored");
+    const secondSaved = { object, owner: person.id, tag, record: JSON.stringify({ ...firstRow, tag, addedAt: 1000 }) };
+    assert.deepEqual(second, { ...terminal, revision: "9", savedRevision: "10", predecessor: secondBefore.position + 1,
+      assignment: secondSaved, audit: { ...terminal.audit, seq: 2, before: null, after: secondSaved } });
+    assert.deepEqual(after, { position: secondBefore.position + 2, head: { ...secondBefore.head, auditSeq: 2,
+      policy: { ...secondBefore.head.policy as object, revision: "10", assignments: [saved, secondSaved] },
+      registrations: { ...secondBefore.head.registrations, [next.key]: { ...secondBefore.head.registrations[next.key], terminal: second } },
+    } });
+    assert.deepEqual((await f.manager.streams.getMessage(f.stream, { seq: firstAfter.position }))?.data, originalRecord.data);
+    const reopened = await policyModule.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+    f.authority.store = reopened;
+    assert.deepEqual(await f.call(person, "observe", "original", operationId, "7"), { kind: "reply", reply: { v: 1, id: "original", ok: true,
+      data: { mutation: "stored", enforcement: "not-required", replacement: "not-required" } } });
+    assert.deepEqual(await f.read(), after);
+  } finally { await f.close(); }
+}
+
 async function main() {
   const suite = createSuite();
   const broker = await startHostedAuthFixture("tagrequestjoin", 1);
@@ -802,11 +856,13 @@ async function main() {
       ["J12 a real Save CAS collision is unresolved; verified competing successor excludes only that CAS", () => saveSuccessor(broker, account, false)],
       ["J12 a gapped Save read refuses before establishing exclusion", () => saveSuccessor(broker, account, true)],
       ["J13 a quiet Save remains unresolved beyond dedup until independent drain proof", () => quietSave(broker, account)],
+      ["J16 a later Save retains the exact legacy takeover audit and original receipt", () => saveRetention(broker, account)],
+      ...savedEffectCells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 17 behavior cells plus this count check", suite.passed() + suite.failed() === 17);
+    suite.check("cell count: 25 behavior cells plus this count check", suite.passed() + suite.failed() === 25);
   } finally {
     await broker.close();
     suite.finish();

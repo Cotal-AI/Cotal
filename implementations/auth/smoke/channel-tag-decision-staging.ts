@@ -61,7 +61,7 @@ type Trace = readonly [string, Control?, Operation?];
 
 // STAND-IN: the fixture models intent, ownership, application, and retirement, with foreign or
 // unexplained closures distinct from this operation's. It exposes no decision outcome.
-function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string; profiles?: readonly TagProfile[];
+export function pathAuthority(trace: Trace[], options: { fail?: string; hidden?: string; changed?: string; profiles?: readonly TagProfile[];
   beforeRetire?: (fence: number) => Promise<void> } = {}) {
   const installed = new Map<string, Operation>();
   let recorded: { operation: Operation; intents: readonly Control[] } | undefined;
@@ -113,7 +113,7 @@ async function assertNoEdit(f: Fixture, before: Awaited<ReturnType<Fixture["read
   assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
 }
 
-const policyClose = (right: Right): Control => ({ kind: "close", profile: null, lineage: null,
+export const policyClose = (right: Right): Control => ({ kind: "close", profile: null, lineage: null,
   placement: "policy-reader", generation: "policy-reader-1", rights: [right] });
 
 async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -181,7 +181,7 @@ export const stagingCells = [
   ["G6 held-only support revalidates without dispatch", heldOnly],
 ] as const;
 
-function mixedInventory() {
+export function mixedInventory() {
   const owner = fact(alice), reader = fact(worker), gain = fact(child), retained = fact(child, "read", "other");
   const profile: TagProfile = { id: "old-ceiling", principal: child, state: "current", lineage: "child-1", placements: ["mediated"],
     ceiling: [gain, retained], accepted: [gain, retained], controlled: true,

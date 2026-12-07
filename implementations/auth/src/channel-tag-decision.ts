@@ -179,6 +179,7 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
     if (earlier === "unresolved" || earlier.kind === "prepared") return { kind: "unresolved", basis: final.basis };
     return appendTerminal(store, final, original.key, earlier, release);
   }
+  if (commit && !isDeepStrictEqual(final.policy, initial.policy)) return { kind: "unresolved", basis: final.basis };
   const paths = revalidateTagPaths(authority, finalCut, ready.analysis, controls);
   const current = authority.generations(finalCut);
   const installedProof = inspectTagControls(authority, operation, controls, finalCut);
