@@ -462,6 +462,14 @@ it touches and, for an edit, a write or a patch, its diff
 ([SPEC 13.19](../SPEC.md#1319-private-tool-results)). `todowrite`, MCP tools and every other tool
 carry none.
 
+On 2.x a compaction that starts while a turn runs is published as `cotal.context.compaction`
+markers inside that turn: `started` when OpenCode reports `session.compaction.started`, then
+`completed` or `failed` with the same attempt id, which is OpenCode's own id for the compaction, and
+the reason `auto` or `manual`. A turn that ends, including one OpenCode interrupts, before OpenCode
+reports a result ends the compaction as `skipped`. A compaction the connector could not record the end
+of gets no end marker. The summary, the native error text and the token
+figures are never published. A compaction between turns publishes nothing, and 1.x publishes none.
+
 A reply also streams. OpenCode 1.x creates a text or reasoning part empty, sends its text as
 `message.part.delta` events and then saves the part whole. OpenCode 2.x sends an element's text as
 `session.text.delta` and `session.reasoning.delta` events and saves it at its step's end. The

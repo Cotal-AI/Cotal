@@ -1061,6 +1061,20 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
 A connector whose harness record does not say whether a call failed leaves `isError` out.
 
+A compaction that Claude Code starts by itself inside a turn is published as `cotal.context.compaction`
+markers in that turn: `started`, then `completed`, `failed` or `skipped` with the same attempt id.
+`skipped` means the compaction ended and the conversation is unchanged, as when a hook vetoes it or
+the turn ends before Claude Code reports a result. Two paths see a compaction: the plugin's
+`session.compact` hook, which publishes only the `auto` trigger because the other triggers cannot
+happen inside a turn and carries the reason `auto`, and the structured seat's `compacting` status
+with its `compact_result`, which names no trigger and so carries no reason. Neither publishes the
+summary, the instructions, the error text or the token counts. A compaction between turns publishes
+nothing. When the command mod's reader reconnects while a compaction is open, when the mod's helper cannot
+deliver an edge, or when the connector cannot record how a compaction ended, the connector does not make up an
+end for that compaction, because `skipped` would claim the conversation is unchanged, and it logs the loss
+once. An end that Claude Code does report for it afterwards is published as reported. Sessions need the
+updated plugin for the hook path.
+
 The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
 `LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
 call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
