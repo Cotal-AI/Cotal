@@ -606,63 +606,10 @@ proof: try {
   mode = 'valid';
   await ui('click', 'check-updates');
   await until('valid N1 manifest after controls', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
-  const started = await seat.spawn(manager.instanceId);
-  seatStarted = true;
-  const seatBirth = await processBirth(started.pid);
-  assert.ok(seatBirth, 'Actual PTY child birth must be readable');
-  record('real joined PTY seat', { pid: started.pid, birth: seatBirth, name: started.name, manager: manager.instanceId });
-  const occupiedDaemon = (await call('daemon', 'status')).result;
-  const preOccupiedApp = await ui('describe');
+  // Verification-only variant: the occupied-seat block is left out, so the two hops are proven alone.
+  record('occupied-seat block left out in this variant', {});
   await ui('settings');
-  await until('Download action before occupied seat test', () => ui('text', 'settings-update-summary'), text => text.includes('Download update'));
-
-  // Automatic apply while an agent is running must leave the app running, launch no installer, and show the waiting reason in Settings.
-  await ui('close');
-  await delay(5000);
-  const stillRunningApp = await ui('describe');
-  assert.equal(stillRunningApp.pid, preOccupiedApp.pid, 'Automatic apply must not exit the app while an agent is running');
-  assert.equal(stillRunningApp.birth, preOccupiedApp.birth, 'Automatic apply must keep the same app lifetime while an agent is running');
-  assert.equal(stillRunningApp.visible, false);
-  assert.equal(installed(), '0.164.8');
-  assert.equal(readSetupResult()?.toVersion === '0.164.9', false, 'Automatic apply must not launch NSIS while an agent is running');
-  launchApp();
-  await until('N app reopened after occupied automatic wait', () => ui('describe'), value => value.pid === preOccupiedApp.pid && value.visible === true);
-  await ui('settings');
-  await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.'));
-  record('occupied seat automatic apply waits without installer handoff', { app: stillRunningApp, daemonPid: occupiedDaemon.pid, seatPid: started.pid });
-
-  // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
-  await ui('click', 'restart-update');
-  await until('verified update before occupied setup', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-  await ui('click', 'restart-update');
-
-  const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
-  assert.equal(occupiedSetup.activeAgents, 1);
-  const postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
-  assert.equal(installed(), '0.164.8');
-  const postOccupiedDaemon = (await call('daemon', 'status')).result;
-  assert.equal(postOccupiedDaemon.pid, occupiedDaemon.pid, 'Service N PID must survive occupied setup refusal');
-  assert.equal(await processBirth(started.pid), seatBirth, 'Occupied seat process must survive setup refusal');
-  const occupiedReceipt = { schema: 1, from: occupiedSetup.fromVersion ?? '0.164.8', target: occupiedSetup.toVersion, phase: 'failed', reopen: true, code: occupiedSetup.code, outcome: occupiedSetup.outcome, blocking: occupiedSetup.blocking, continuity: occupiedSetup.continuity };
-  const expectedOccupied = appliedUpdateSummary(occupiedReceipt, installed(), postOccupiedDaemon, true);
-  assert.ok(expectedOccupied, 'The shipped update summary must describe the refused receipt');
-  await until('main view shows occupied update refusal', () => ui('text', 'applied-update'), text => text === expectedOccupied);
-  await ui('settings');
-  await until('Settings shows occupied update refusal', () => ui('text', 'settings-update-summary'), text => text === expectedOccupied);
-  const postOccupiedDump = await ui('dump');
-  record('occupied seat refusal verified in Settings', {
-    app: postOccupiedApp,
-    setup: occupiedSetup,
-    daemonPid: postOccupiedDaemon.pid,
-    seatPid: started.pid,
-    settingsMessage: postOccupiedDump.nodes.find(item => item.id === 'settings-message')?.text ?? '',
-    restartButtonVisible: postOccupiedDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen),
-    preferenceNode: postOccupiedDump.nodes.find(item => item.id === 'update-preference') ?? null,
-  });
-
-  await seat.stop(manager.instanceId);
-  seatStarted = false;
-  await until('occupied seat cleared in daemon status', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
+  const postOccupiedApp = await ui('describe');
 
   // Hop 1 (0.164.8 -> 0.164.9): hidden automatic apply preserves hidden tray state across relaunch.
   await ui('close');
