@@ -508,6 +508,11 @@ try {
     must("up", "--detach");
     await heldPublishAcrossRestore(full, manifestAt(full).sourceCutAt!);
     assert.equal(cells, 9);
+  } else if (process.argv.includes("--post-seal-only")) {
+    must("up", "--detach", "--open", "--server", server, "--space", space);
+    await seed("full");
+    await postSealFailure();
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--purge-boundary-only")) {
     const { full } = await openSpaceArtifacts();
     const cut = restore(full, false);
@@ -543,9 +548,9 @@ try {
     assert.equal(cells, 5);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 53);
+    assert.equal(cells, 54);
     await trustDrift();
-    assert.equal(cells, 55);
+    assert.equal(cells, 56);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -779,6 +784,8 @@ async function openSpaceArtifacts(): Promise<{ full: string; registry: string; e
 
 async function openSpaceScenarios(): Promise<void> {
   const { full, registry, empty, absent } = await openSpaceArtifacts();
+  must("up", "--detach");
+  await postSealFailure();
   await sealMetadataFailure(full);
   corruptions(full);
   await nativeInventoryFaults(full, absent);
@@ -928,6 +935,34 @@ async function sealMetadataFailure(full: string): Promise<void> {
   });
   stop();
   pass("a seal metadata write failure refuses restore before activation and preserves the source rows");
+}
+
+async function postSealFailure(): Promise<void> {
+  must("history", "limit", "--max-age", "1h", "--yes", "--space", space);
+  stop();
+  const full = backup("age-fault");
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const target = join(root, "rolled-back-after-seal");
+  const stream = `CHAT_${space}`;
+  assert.equal(manifestAt(full).streams.find((entry) => entry.stream === stream)?.config.max_age, 3_600_000_000_000);
+  const result = invoke(["backup", "restore", full, "--store-dir", target, "--json"], `age:${stream}`);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout + result.stderr, new RegExp(`smoke-injected failure applying the recorded age of ${stream}`));
+  const after = readMaintenanceJournal(root);
+  assert.ok(after?.state === "ready");
+  assert.deepEqual(after.source, ready.source);
+  assert.equal(existsSync(target), false);
+  assert.equal(await isReachable(server), false);
+  must("up", "--detach");
+  await broker(async (_, manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, false);
+    assert.equal(state.messages, bodies.length);
+    await assertLabelRows(manager, bodies);
+  });
+  stop();
+  pass("a fault applying age after sealing removes the target and leaves the original label stream writable with all three rows");
 }
 
 function assertLabelCleanupConsent(): void {
