@@ -44,6 +44,11 @@ pub fn attach(view: &WebView) -> TrialResult {
     if std::env::var_os("TRIAL_SURFACES").is_some() {
         view.connect_enter_fullscreen(|_| { emit("native-fullscreen", json!("enter-fullscreen")); false });
         view.connect_leave_fullscreen(|_| { emit("native-fullscreen", json!("leave-fullscreen")); false });
+        view.connect_run_file_chooser(|_, _| { emit("native-surface", json!({"signal":"run-file-chooser"})); false });
+        view.connect_script_dialog(|_, dialog| {
+            emit("native-surface", json!({"signal":"script-dialog","type":format!("{:?}", dialog.dialog_type())}));
+            false
+        });
     }
     if std::env::var_os("TRIAL_MENU").is_some() {
         view.connect_context_menu(|_, menu, _, _| {

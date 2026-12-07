@@ -108,6 +108,11 @@ def trigger(app, origin, mode, label, action, scope, setting, direct, capture, c
                 input_at('hotkey', 'command' if os_name == 'macos' else 'ctrl', 'p')
     result = {'screenshot': capture(f'{mode}-{label}')}
     mark = app.drain()
+    if os_name == 'linux' and action in ('file', 'beforeunload'):
+        expected = 'run-file-chooser' if action == 'file' else 'script-dialog'
+        signal = next((e for e in app.events[click_mark:mark] if e['kind'] == 'native-surface'
+                       and e['data']['signal'] == expected), None)
+        result['nativeSurfaceBeforeLocalClick'] = signal if signal else missing(f'{expected} was not observed before the local click')
     try:
         click(app, box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, geometry=geometry)
         result['localWhileOpen'] = app.wait('local', lambda d: d.get('event') == 'click' and d.get('trusted'),

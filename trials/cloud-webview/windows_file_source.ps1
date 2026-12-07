@@ -11,11 +11,13 @@ $button = New-Object System.Windows.Forms.Button
 $button.Text = 'Drag fixture file'
 $button.Dock = 'Fill'
 $button.Add_MouseDown({
+    [Console]::WriteLine('drag-begin')
     $files = New-Object System.Collections.Specialized.StringCollection
     [void]$files.Add($Fixture)
     $data = New-Object System.Windows.Forms.DataObject
     $data.SetFileDropList($files)
-    [void]$button.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+    $effect = $button.DoDragDrop($data, [System.Windows.Forms.DragDropEffects]::Copy)
+    [Console]::WriteLine("drag-end:$effect")
 })
 $form.Controls.Add($button)
 $form.Add_Shown({ $form.Activate(); [Console]::WriteLine('ready') })

@@ -255,7 +255,10 @@ def x11_drop(app, root):
     fixture = root / 'fixture-drop.txt'
     fixture.write_text('fixture\n', encoding='utf-8')
     g = app.wait('geometry', after=app.cmd('geometry'))
-    source = subprocess.Popen(['/usr/bin/python3', 'x11_file_source.py', str(fixture)])
+    source = subprocess.Popen(['/usr/bin/python3', 'x11_file_source.py', str(fixture)], stdout=subprocess.PIPE, text=True)
+    source_events = []
+    reader = threading.Thread(target=lambda: source_events.extend(line.strip() for line in source.stdout), daemon=True)
+    reader.start()
     try:
         def xdotool(*args):
             return subprocess.check_output(['xdotool', *map(str, args)], text=True, timeout=5).strip()
@@ -264,16 +267,16 @@ def x11_drop(app, root):
         try:
             xdotool('mousemove_relative', '--', 32, 0, 'sleep', 0.2)
             mark = app.drain()
-            xdotool('mousemove', int(g['x'] + 470), int(g['y'] + 150), 'sleep', 0.6)
+            xdotool('mousemove', int(g['x'] + 405), int(g['y'] + 147), 'sleep', 0.25,
+                    'mousemove', int(g['x'] + 470), int(g['y'] + 150), 'sleep', 0.6)
         finally:
             xdotool('mouseup', 1)
-        try:
-            return {'drop': app.wait('site', lambda d: d.get('event') == 'file-drop', mark, seconds=2)}
-        except RuntimeError as error:
-            return {'drop': None, 'reason': str(error)}
+        return drop_evidence(app, mark, source_events)
     finally:
         source.terminate()
         source.wait(timeout=5)
+        reader.join(timeout=1)
+        source.stdout.close()
 
 
 def windows_drop(app, root):
@@ -285,7 +288,11 @@ def windows_drop(app, root):
     source = subprocess.Popen(['powershell.exe', '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass',
                                '-File', 'windows_file_source.ps1', str(fixture)], stdout=subprocess.PIPE, text=True)
     ready = queue.Queue()
-    reader = threading.Thread(target=lambda: ready.put(source.stdout.readline().strip()), daemon=True)
+    source_events = []
+    def read_source():
+        ready.put(source.stdout.readline().strip())
+        source_events.extend(line.strip() for line in source.stdout)
+    reader = threading.Thread(target=read_source, daemon=True)
     reader.start()
     try:
         if ready.get(timeout=8) != 'ready':
@@ -294,14 +301,29 @@ def windows_drop(app, root):
         pyautogui.moveTo(75, 156)
         pyautogui.dragTo(round(g['x'] + 470 * g['scale']), round(g['y'] + 150 * g['scale']),
                          duration=1, button='left')
-        try:
-            return {'drop': app.wait('site', lambda d: d.get('event') == 'file-drop', mark, seconds=2)}
-        except RuntimeError as error:
-            return {'drop': None, 'reason': str(error)}
+        return drop_evidence(app, mark, source_events)
     finally:
         source.terminate()
         source.wait(timeout=5)
+        reader.join(timeout=1)
         source.stdout.close()
+
+
+def drop_evidence(app, mark, source_events):
+    try:
+        drop = app.wait('site', lambda d: d.get('event') == 'file-drop', mark, seconds=2)
+        result = {'drop': drop}
+    except RuntimeError:
+        app.drain()
+        entered = any(e['kind'] == 'site' and e['data'].get('event') == 'file-drag-enter' for e in app.events[mark:])
+        if not source_events:
+            reason = 'native source did not report starting a file drag'
+        elif not entered:
+            reason = 'native source started the drag; child reported no drag-enter or drop'
+        else:
+            reason = 'child reported drag-enter but no drop within 2 seconds of release'
+        result = {'drop': None, 'reason': reason, 'dragEnterObserved': entered}
+    return result | {'sourceEvents': list(source_events)}
 
 
 def shape(app, origin, mode, items, root):

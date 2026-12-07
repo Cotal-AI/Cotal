@@ -37,7 +37,14 @@ document.getElementById('blank').onclick = e => {
   navigator.sendBeacon('/page-report', JSON.stringify({ event: 'blank-click', trusted: e.isTrusted }));
 };
 
-addEventListener('dragover', e => e.preventDefault());
+addEventListener('dragenter', e => {
+  e.preventDefault();
+  report('file-drag-enter', { trusted: e.isTrusted, types: [...e.dataTransfer.types] });
+});
+addEventListener('dragover', e => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'copy';
+});
 addEventListener('drop', e => {
   e.preventDefault();
   report('file-drop', { trusted: e.isTrusted, files: [...e.dataTransfer.files].map(file => ({
