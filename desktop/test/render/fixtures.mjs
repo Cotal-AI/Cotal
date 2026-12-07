@@ -1938,6 +1938,28 @@ export const scenarios = [
     const tail = preference === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running.";
     assert.equal(await page.locator("#settings-update-summary").textContent(), `Cotal 0.161.0 wasn't installed because ${cause} using files it replaces. Nothing changed. ${tail}`);
   } }))),
+  { name: "windows-update-retries-when-last-agent-ends", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: true,
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused", blocking: [{ kind: "agent", name: "writer-1", space: "acme-team" }] },
+    appUpdate: { phase: "ready", version: "0.161.0" }, recordApplyVersion: true,
+    agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }],
+  }, expect: async page => {
+    const agent = page.locator("#agent-list .agent-row").filter({ hasText: "writer-1" });
+    await agent.waitFor();
+    await page.waitForFunction(() => typeof window.__pushStatus === "function" && !document.querySelector(".app").classList.contains("loading"));
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), [], "no automatic retry while the blocking agent runs");
+    await page.evaluate(() => {
+      const now = Date.now();
+      Date.now = () => now;
+      window.__renderState.agents[0].agents = [];
+      window.__pushStatus();
+    });
+    await agent.waitFor({ state: "detached" });
+    await page.waitForFunction(() => (window.__renderState.appApplies ?? []).length > 0, null, { timeout: 5000 }).catch(() => {
+      assert.fail("the first empty inventory frame should retry the refused update without waiting for the automatic deadline");
+    });
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: false, version: "0.161.0" }]);
+  } },
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
