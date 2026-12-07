@@ -87,13 +87,18 @@ export async function prepareDisplayLabelPurge(nc: NatsConnection, space: string
   });
 }
 
+export async function inspectDisplayLabelPurge(store: Store, space: string, channel: string) {
+  const before = await readDisplayLabels(store, space, channel);
+  if (typeof before === "string") throw new Error(`The display label record for #${channel} could not be read.`);
+  if (before.version === Number.MAX_SAFE_INTEGER) throw new Error(`The display label version for #${channel} cannot advance.`);
+  return before;
+}
+
 /** Record an empty generation even if a known channel has never carried labels. */
 export async function clearDisplayLabels(store: Store, space: string, channel: string, existingOnly: boolean): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
-    const before = await readDisplayLabels(store, space, channel);
-    if (typeof before === "string") throw new Error(`display label purge: ${before}`);
+    const before = await inspectDisplayLabelPurge(store, space, channel);
     if (existingOnly && before.revision === 0) return;
-    if (before.version === Number.MAX_SAFE_INTEGER) throw new Error("display label purge: label-version-limit");
     const version = before.version + 1;
     const outcome = await writeDisplayLabels(store, {
       kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [], audit: { operation: "purge" },

@@ -40,7 +40,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     if (!ctx.replyFits?.({ channel, labelVersion: Number.MAX_SAFE_INTEGER, status: "unchanged" }, 16_384))
       throw new EpEnvelopeError("resource-exhausted", "The display label reply would exceed the broker limit.", undefined, "not-executed");
     const result = await labels.execute(caller, { kind: "channel", channel }, { kind: action, tag }, authority);
-    if (result.kind === "refused") throw labelRefusal(result.reason, disposition);
+    if (result.kind === "refused") throw labelRefusal(result.reason, disposition, channel);
     if (result.kind === "unknown")
       throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed; list the channel's labels before trying again.", undefined, "unknown");
     if (result.kind === "conflict")
@@ -58,13 +58,13 @@ function namedAuthorityError(error: unknown, outcome: "executed" | "not-executed
   return new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, outcome);
 }
 
-function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "unknown"): EpEnvelopeError {
+function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "unknown", channel: string): EpEnvelopeError {
   if (["tags-required", "authentication-required", "channel-read-required"].includes(reason))
     return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, outcome);
   if (reason.endsWith("-limit"))
     return new EpEnvelopeError("resource-exhausted", "The channel's display label limit would be exceeded.", [{ kind: "ai.cotal.tags.channel-label-limit" }], outcome);
   if (reason.endsWith("-record") || reason === "foreign-record-kind")
-    return new EpEnvelopeError("failed-precondition", `The display label record could not be read (${reason}).`, undefined, outcome);
+    return new EpEnvelopeError("failed-precondition", `The display label record for #${channel} could not be read.`, undefined, outcome);
   return new EpEnvelopeError("bad-request", `Display labels refused this request (${reason}).`, undefined, outcome);
 }
 

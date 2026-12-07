@@ -12,8 +12,8 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
-import { jetstreamManager } from "@nats-io/jetstream";
-import { chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { jetstream, jetstreamManager, JetStreamApiCodes } from "@nats-io/jetstream";
+import { chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, importNativeSubjectPermissions, invokeCommand, issuedPermitsSubject, isPublishPermissionDenied, mintLifecycleUid, newIdentity, permissionsFor, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -143,6 +143,42 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
   }
 }
 
+async function checkPurgerNamespace(person: Awaited<ReturnType<typeof signUp>>, caller: EpCaller) {
+  const info = loadAuthServiceInfo(dir)!;
+  const exchange = await fetch(`${info.url}/exchange`, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
+    body: JSON.stringify({ idpToken: await idpTokenFor(person), actor: caller.actor, view: "channel-purger" }),
+  });
+  assert.equal(exchange.status, 200);
+  const { token } = await exchange.json() as { token: string };
+  assert.deepEqual(decodeJwt<{ act: { scope: string[] } }>(token).act.scope, ["admin"]);
+  const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
+  const opts = standaloneConnectOpts({ bearer: token, sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
+  try {
+    const bucket = `cotal_display_labels_${space}`;
+    const stream = `KV_${bucket}`;
+    const rowSubject = `$KV.${bucket}.channel.${channel}`;
+    const jsm = await jetstreamManager(nc);
+    const row = await jsm.streams.getMessage(stream, { last_by_subj: rowSubject });
+    suite.check("the admin-only purger can read the stored revision used by purge CAS",
+      row?.json<{ version: number }>().version === 4, row?.seq);
+    // The wrong expectation proves the broker reaches CAS without modifying the row.
+    const wrongRevision = await jetstream(nc).publish(rowSubject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } })
+      .then(() => undefined, (error: unknown) => error);
+    suite.check("the admin-only purger reaches label CAS on a channel outside its read grant",
+      (wrongRevision as { code?: number })?.code === JetStreamApiCodes.StreamWrongLastSequence, wrongRevision);
+    const permissions = importNativeSubjectPermissions(permissionsFor("channel-purger", space,
+      { owner: caller.owner, actor: caller.actor, connId: String(opts.name) }, {}));
+    suite.check("the purger permission snapshot confines its label API to this space",
+      issuedPermitsSubject(permissions.publish, `$JS.API.STREAM.INFO.${stream}`) &&
+      issuedPermitsSubject(permissions.publish, `$JS.API.STREAM.MSG.GET.${stream}`) &&
+      issuedPermitsSubject(permissions.publish, rowSubject) &&
+      !issuedPermitsSubject(permissions.publish, `$JS.API.DIRECT.GET.${stream}.${rowSubject}`) &&
+      !issuedPermitsSubject(permissions.publish, `$KV.${bucket}_other.channel.${channel}`));
+  } finally { await nc.close(); }
+}
+
 async function checkManaged(parent: EpCaller, person: Awaited<ReturnType<typeof connectAs>>) {
   const expected = { channel, labelVersion: 4, labels: ["status:new"] };
   const names = ["negative regression for an unproved managed root", "managed child with parent", "alias-only managed row", "conversation actor", "unparseable managed row"];
@@ -239,9 +275,10 @@ async function checkPartialPurge(caller: EpCaller) {
   const bucket = `cotal_display_labels_${space}`;
   const names = ["purge.partial-plain", "purge.partial-json"];
   const writer = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
-    label: "smoke:label-purge-fixture", grants: id => ({ publish: names.flatMap(name => [
+    label: "smoke:label-purge-fixture", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${chatStream(space)}`,
+      `$JS.API.STREAM.PURGE.${chatStream(space)}`, ...names.flatMap(name => [
       `$KV.${bucket}.channel.${name}`, chatSubject(space, caller.owner, caller.actor, name),
-    ]), subscribe: [`_INBOX_${id}.>`] }) });
+    ])], subscribe: [`_INBOX_${id}.>`] }) });
   try {
     for (const [index, name] of names.entries()) {
       const seed = await cli("channel", "set", name, "--desc", "Partial purge fixture", "--plain");
@@ -252,13 +289,23 @@ async function checkPartialPurge(caller: EpCaller) {
       await writer.nc.request(`$KV.${bucket}.channel.${name}`, bytes, { timeout: 3000 });
       const partial = await cli("channel", "remove", name, "--purge", "--yes", index === 0 ? "--plain" : "--json");
       if (index === 0) {
-        suite.check("plain purge reports partial when display label cleanup is unconfirmed", partial.code === 4 &&
-          /1 messages removed, but display label cleanup was not confirmed/.test(partial.out), partial);
+        const card = await cli("channel", "show", name, "--json");
+        const jsm = await jetstreamManager(writer.nc);
+        const { state } = await jsm.streams.info(chatStream(space), { subjects_filter: history });
+        suite.check("purge refuses a known undecodable label row before removing anything", partial.code === 2 &&
+          partial.out.includes(`The display label record for #${name} could not be read. Nothing was removed.`) &&
+          card.code === 0 && card.out.includes("Partial purge fixture") && state.subjects?.[history] === 1, { partial, card });
       } else {
         const reply = JSON.parse(partial.out.trim());
-        suite.check("JSON purge identifies the confirmed history and unconfirmed label cleanup", partial.code === 4 && reply.outcome === "partial" &&
-          reply.error?.code === "OPERATION_PARTIAL" && /display label cleanup was not confirmed/.test(reply.error?.message) &&
-          reply.changed?.some((change: { kind: string; purged?: number }) => change.kind === "channel-history" && change.purged === 1), partial);
+        suite.check("JSON purge names the unreadable label row and confirms no changes", partial.code === 2 && reply.outcome === "refused" &&
+          reply.error?.code === "DEPENDENCY_UNAVAILABLE" &&
+          reply.error?.message === `The display label record for #${name} could not be read. Nothing was removed.` && !reply.changed?.length, partial);
+        // Establish the state a prior partial purge left before the label store recovered.
+        const jsm = await jetstreamManager(writer.nc);
+        const purged = await jsm.streams.purge(chatStream(space), { filter: history });
+        assert.equal(purged.purged, 1);
+        const removed = await cli("channel", "remove", name, "--yes", "--plain");
+        assert.equal(removed.code, 0, removed.out);
         const subject = `$KV.${bucket}.channel.${name}`;
         await writer.nc.request(subject, new TextEncoder().encode(JSON.stringify({ kind: DISPLAY_LABEL_KIND, v: 1, space,
           channel: name, version: 1, labels: ["triage"], audit: { operation: "add", tag: "triage", principal: { kind: "person", ...caller } } })), { timeout: 3000 });
@@ -336,6 +383,7 @@ try {
   await checkEdits(first, second);
   await checkHistory([a, a, b, b]);
   await checkPrivateNamespace(first.nc);
+  await checkPurgerNamespace(beta, grant(beta, "purge_admin", ["admin"], ["elsewhere"]));
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
   await checkManaged(a, first);
@@ -379,7 +427,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = process.argv[2] ? 98 : 95;
+const expected = process.argv[2] ? 103 : 100;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

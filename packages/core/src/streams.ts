@@ -67,7 +67,7 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
-import { clearDisplayLabels, prepareDisplayLabelPurge } from "./display-label-kv.js";
+import { clearDisplayLabels, inspectDisplayLabelPurge, prepareDisplayLabelPurge } from "./display-label-kv.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -1086,8 +1086,9 @@ export class ChannelLabelCleanupUnconfirmed extends Error {
 
 /** The required label store could not be checked before the purge. */
 export class ChannelLabelStoreUnavailable extends Error {
-  constructor(cause: unknown) {
-    super("The display label store could not be checked. Nothing was removed.", { cause });
+  constructor(cause: unknown, channel?: string) {
+    super(channel === undefined ? "The display label store could not be checked. Nothing was removed."
+      : `The display label record for #${channel} could not be read. Nothing was removed.`, { cause });
   }
 }
 
@@ -1129,6 +1130,8 @@ export async function clearChannel(opts: {
     }
     const labels = opts.bearer === undefined ? undefined : await prepareDisplayLabelPurge(nc, opts.space, true)
       .catch(error => { throw new ChannelLabelStoreUnavailable(error); });
+    if (labels) await inspectDisplayLabelPurge(labels, opts.space, opts.channel)
+      .catch(error => { throw new ChannelLabelStoreUnavailable(error, opts.channel); });
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {

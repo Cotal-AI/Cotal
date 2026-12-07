@@ -74,8 +74,12 @@ async function seed(f: Fixture, caller: EpCaller) {
   try {
     for (const channel of [...hidden, brokenName]) {
       await put(registryKey(channel), {});
-      await put(labelKey(channel), channel === brokenName ? {} : { kind: "channel-display-labels", v: 1, space, channel, version: 1, labels,
-        audit: { operation: "add", tag: labels.at(-1), principal: { kind: "person", ...caller } } });
+      if (channel === brokenName) {
+        await client.nc.request(labelKey(channel), new TextEncoder().encode("{"), { timeout: 3000 });
+      } else {
+        await put(labelKey(channel), { kind: "channel-display-labels", v: 1, space, channel, version: 1, labels,
+          audit: { operation: "add", tag: labels.at(-1), principal: { kind: "person", ...caller } } });
+      }
     }
     await put(phantomSubject, {});
     await put(visibleHistory, {});
@@ -142,6 +146,13 @@ export async function checkDisplayLabelBatch(f: Fixture) {
     const broken = await ask(f, broad, batch, { channels: [channel, brokenName] });
     check("unavailable visible label evidence fails the entire call without a named channel", broken.error?.code === "unavailable" &&
       !broken.error.message.includes(brokenName) && broken.data === undefined, broken);
+    const brokenEdit = await ask(f, broad, "label-add", { channel: brokenName, tag: "triage" });
+    check("an undecodable label record refuses edits to the named channel", brokenEdit.error?.code === "failed-precondition" &&
+      brokenEdit.error.outcome === "not-executed" &&
+      brokenEdit.error.message === `The display label record for #${brokenName} could not be read.`, brokenEdit);
+    const healthy = await ask(f, broad, batch, { channels: [channel] });
+    check("a different batch can still read a healthy channel after a corrupt row refuses",
+      healthy.ok && JSON.stringify(healthy.data) === JSON.stringify({ channels: [single.data] }), healthy);
     const phantomSingle = await ask(f, broad, "label-list", { channel: phantom });
     const phantomBatch = await ask(f, broad, batch, { channels: [phantom] });
     check("stock principal-owner validation rejects phantom retained channel in single and batch", phantomSingle.error?.code === "not-found" &&
