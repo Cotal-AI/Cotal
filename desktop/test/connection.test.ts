@@ -498,6 +498,58 @@ test("a set-up computer that loses its network stays on its screen and never run
   } finally { win.close(); }
 });
 
+test("one space's broker that does not resolve is that space being unreachable, never the Offline word, and Connect stays usable", async () => {
+  const output = await build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } });
+  assert.ok(!Array.isArray(output) && "output" in output);
+  const bundle = output.output.find((file) => file.type === "chunk" && file.isEntry);
+  assert.ok(bundle && "code" in bundle);
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
+  const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
+  const win = dom.window;
+  const doc = win.document as Document;
+  const callbacks = new Map<number, (frame: unknown) => void>();
+  let callback = 0;
+  let pushStatus: ((status: Record<string, unknown>) => void) | undefined;
+  const reason = "broker.example.test did not resolve (ENOTFOUND)";
+  const account = (observed: string) => ({ mode: "account", hostSupport: "supported", spaces: [{ space: "first", desired: true, observed }] });
+  const statusFor = (observed: string) => ({ state: "ready", version: "0.164.15", managers: [{ space: "first", state: "answering", instanceId: "m1", connectors: [{ agent: "claude", state: "available" }], ...(observed === "connected" ? {} : { connection: { state: observed, reason } }) }], account: account(observed) });
+  win.setTimeout = () => 1;
+  win.clearTimeout = () => {};
+  win.isTauri = true;
+  win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  win.__TAURI_INTERNALS__ = {
+    transformCallback: (fn: (frame: unknown) => void) => { callbacks.set(++callback, fn); return callback; },
+    unregisterCallback() {},
+    async invoke(cmd: string, args: { request?: Request; onEvent?: { id: number } } = {}) {
+      if (cmd === "first_paint") return true;
+      if (cmd === "plugin:event|listen" || cmd === "plugin:deep-link|get_current" || cmd === "desktop_presence" || cmd === "set_update_notice" || cmd === "app_update_receipt" || cmd === "app_update_check" || cmd === "app_update_apply" || cmd === "set_connection_state") return cmd === "desktop_presence" ? { loginEnabled: false } : undefined;
+      assert.equal(cmd, "daemon_request");
+      const req = args.request!;
+      if (req.op === "about") return { v: 1, event: "result", ok: true, result: { machine: "test", version: "0.164.15", platform: "darwin", arch: "arm64", memoryBytes: 0 } };
+      if (req.op === "status") return { v: 1, event: "result", ok: true, result: statusFor("connected") };
+      if (req.op === "status-watch") {
+        let index = 0;
+        pushStatus = (next) => callbacks.get(args.onEvent!.id)!({ index: index++, message: { v: 1, event: "status", ok: true, watchMode: "push", result: next } satisfies Frame });
+        pushStatus(statusFor("connected"));
+        return await new Promise<Frame>(() => {});
+      }
+      if (req.op === "spaces") return { v: 1, event: "result", ok: true, result: { signedInProviders: ["https://cloud.cotal.ai/api/auth"], spaces: [{ space: "first", label: "First", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_first" }] } };
+      throw new Error(`Unexpected request ${req.op}`);
+    },
+  };
+  const settle = async () => { for (let i = 0; i < 30; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+  try {
+    win.eval(bundle.code);
+    await settle();
+    pushStatus!(statusFor("unreachable"));
+    await settle();
+    assert.notEqual(doc.getElementById("sidebar-status-word")!.textContent, "Offline", "one space's lookup failure is not a lost network");
+    assert.notEqual(doc.getElementById("connection-title")!.textContent, "No internet connection");
+    assert.equal(doc.getElementById("sidebar-status-word")!.textContent, "Can't connect", "it says that the space cannot be reached");
+    assert.equal((doc.getElementById("connect") as HTMLButtonElement).disabled, false, "Connect stays usable for the computer's other spaces");
+  } finally { win.close(); }
+});
+
 test("another installation's service offers no setup button and no command line", async () => {
   const output = await build({ root: fileURLToPath(new URL("..", import.meta.url)), logLevel: "silent", build: { write: false } });
   assert.ok(!Array.isArray(output) && "output" in output);
