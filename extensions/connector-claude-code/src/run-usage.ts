@@ -50,6 +50,16 @@ export function noteResponse(ledger: RunUsageLedger, runId: string, entry: Respo
   ledger.attach(runId, `${runId}:tail`, { final: !CONTINUES.has(message?.stop_reason ?? null), guard: true });
 }
 
+/**
+ * The run goes on after a response that ended the turn: an owner's steer, the feedback of a blocked
+ * `Stop` hook, or text of the next response already streaming. The next response's transcript entry
+ * is not read yet, so the run is not complete until {@link noteResponse} reads it, and a run that
+ * closes first reports no block instead of the earlier response's counts alone.
+ */
+export function reopenTail(ledger: RunUsageLedger, runId: string): void {
+  ledger.attach(runId, `${runId}:tail`, { final: false, guard: true });
+}
+
 /** Stop reasons after which the model has more to say: a run that ends on one has lost its final
  *  response, and a response with none is still being written. */
 const CONTINUES: ReadonlySet<string | null> = new Set([null, "tool_use", "pause_turn"]);

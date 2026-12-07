@@ -106,7 +106,7 @@ import {
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
-import { noteResponse } from "./run-usage.js";
+import { noteResponse, reopenTail } from "./run-usage.js";
 import { claudeToolView } from "./tool-views.js";
 
 /** `cotal` carrying a tool call's view, or nothing when it has none. */
@@ -497,6 +497,25 @@ function rolledOver(state: RunState): string | null {
   return state.open;
 }
 
+/** `unit` as mapped, after the run it belongs to went on past a response that ended the turn. */
+function continued<U extends { runId: string } | null>(state: RunState, unit: U): U {
+  const runId = unit?.runId ?? state.open;
+  if (runId !== null) reopenTail(state.ledger, runId);
+  return unit;
+}
+
+/** The owner's steer as work for the open run, which goes on past a response that ended the turn. */
+function steered(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[], ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): { runId: string; events: AguiEvent[] } | null {
+  const unit = mapWork(opts, state, events, ts, arrivalMeta);
+  return unit === null ? null : continued(state, unit);
+}
+
+/** A journal line of streamed text: one that carries text means the run goes on, as a response whose entry is not read yet. */
+function streamed(state: RunState, stream: ClaudeStreamState, line: Parameters<typeof mapStreamLine>[2]): { runId: string; events: AguiEvent[] } | null {
+  const unit = mapStreamLine(stream, state.open, line);
+  return line.deltas.length > 0 ? continued(state, unit) : unit;
+}
+
 /** `unit` as mapped, after the entry's response is noted in the ledger of the run it belongs to. */
 function noted<U extends { runId: string } | null>(state: RunState, entry: ClaudeEntry, unit: U): U {
   const runId = unit?.runId ?? state.open;
@@ -516,9 +535,9 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     const uuid = entry.uuid ?? "";
     const events: AguiEvent[] = [];
 
-    if (entry.type === "attachment") return mapWork(opts, state, steerWords(entry, uuid, ts, arrivalMeta), ts, arrivalMeta);
+    if (entry.type === "attachment") return steered(opts, state, steerWords(entry, uuid, ts, arrivalMeta), ts, arrivalMeta);
     if (entry.type === "user") {
-      if (entry.rowSource === "hook") return null; // a hook's output begins no turn (see `rowSource`)
+      if (entry.rowSource === "hook") return continued(state, null); // a hook's output begins no turn (see `rowSource`)
       // A user interrupt ends the open run as an interrupt. No hook reports it, so no later terminal
       // closes this run, and a record with no run open begins nothing.
       const interrupt = userInterrupt(entry);
@@ -742,7 +761,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
   const mapMerged: RecordMapper<Merged<ClaudeEntry>> = (record) => {
-    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record) : null;
+    if (!("harness" in record)) return opts.stream ? streamed(state, opts.stream, record) : null;
     opts.stream?.order.observe(record.harness);
     return map(record.harness);
   };
