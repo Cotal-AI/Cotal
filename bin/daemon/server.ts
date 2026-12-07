@@ -245,6 +245,14 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
     // requester that went away. Once the result is delivered the attempt is no longer here, so a
     // close after it changes nothing.
     const owned = new Set<string>();
+    const disconnectObservers = new Set<() => void>();
+    const disconnect = {
+      closed: () => sock.destroyed || sock.readableEnded,
+      watch(callback: () => void) {
+        disconnectObservers.add(callback);
+        return () => { disconnectObservers.delete(callback); };
+      },
+    };
     const write = (r: DaemonResponse): Promise<void> => new Promise((resolve) => {
       if (sock.destroyed || !sock.writable) return resolve();
       sock.write(encode(r), () => resolve());
@@ -274,6 +282,8 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     sock.once("close", () => {
+      for (const observe of disconnectObservers) observe();
+      disconnectObservers.clear();
       for (const attempt of owned) void worker.cancelLogin(attempt);
       owned.clear();
     });
@@ -356,7 +366,7 @@ async function serveLocked(opts: ServeOptions, uid: number | undefined, lock: He
         }).catch(() => { watchers.delete(watcher); }));
         return;
       }
-      worker.handle(req, { write, replyTask, restartOwner,
+      worker.handle(req, { write, replyTask, restartOwner, disconnect,
         loginStarted: attempt => {
           if (sock.destroyed) void worker.cancelLogin(attempt).catch(() => {});
           else owned.add(attempt);

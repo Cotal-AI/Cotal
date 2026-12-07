@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 
 const BIN = join(import.meta.dirname, "..", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -46,7 +46,7 @@ function loads(...words: string[]): { status: number | null; stderr: string; loa
   const log = join(run, "loaded.txt");
   const r = spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, "register.mjs")).href, BIN, ...words, "--not-an-option"], {
     cwd: join(run, "root"), encoding: "utf8", timeout: 120_000,
-    env: { ...env, COTAL_HOME: join(run, "home"), XDG_CONFIG_HOME: join(run, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ENTRY_MODULE_LOG: log },
+    env: smokeTelemetryEnv({ ...env, COTAL_HOME: join(run, "home"), XDG_CONFIG_HOME: join(run, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ENTRY_MODULE_LOG: log }),
   });
   return { status: r.status, stderr: r.stderr ?? "", loaded: existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [] };
 }

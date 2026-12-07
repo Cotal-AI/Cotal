@@ -1694,10 +1694,15 @@ if (process.platform !== "win32") {
     const arriving = ["root-404", "transitive-404", "metadata-404", "target-missing"].includes(scenario);
     const ready = scenario === "ready" || scenario === "ready-array";
     assert.equal(await executeUpdate(true, fixture.rt), ready || arriving ? 0 : 1, scenario);
-    assert.ok(caches.size === (ready ? 2 : arriving ? 41 : 1) && [...caches].every(cache => !existsSync(cache)), "every private preflight cache is removed");
+    // The target's check makes a cache per attempt, 41 while its release is arriving and one otherwise, and the rollback release's check, which runs beside it, makes one.
+    const expectedCaches = (arriving ? 41 : 1) + 1;
+    assert.equal(caches.size, expectedCaches, `${scenario}: ${caches.size} private preflight caches were made, expected ${expectedCaches}`);
+    const left = [...caches].filter(cache => existsSync(cache));
+    assert.deepEqual(left, [], `${scenario}: every private preflight cache is removed; ${left.length} of ${caches.size} remain`);
     assert.equal(waits, arriving ? 40 : 0, "only structured missing release data waits, for ten minutes total");
     if (ready) {
-      assert.deepEqual(downloaded, [version, "0.13.1"].flatMap(release => Object.keys(manifests).map(name => `${name}@${release}`)), "target and rollback transitive and optional archives are fetched once, despite peer cycles");
+      // The target's and the rollback release's checks run beside each other, so which group starts first is not fixed.
+      assert.deepEqual([...downloaded].sort(), [version, "0.13.1"].flatMap(release => Object.keys(manifests).map(name => `${name}@${release}`)).sort(), "target and rollback transitive and optional archives are fetched once, despite peer cycles");
       assert.equal(fixture.events.filter(event => event.startsWith("npm:cache add")).length, 2, "one bounded archive batch per four-package release replaces repeated npm startup");
       const lastFetch = fixture.events.findLastIndex(event => event.startsWith("npm:cache add"));
       assert.ok(lastFetch < fixture.events.findIndex(event => event.startsWith("claim-global:")), "readiness precedes global mutation custody");
@@ -1782,15 +1787,17 @@ if (process.platform !== "win32") {
   const fixture = updateRuntime({
     npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }),
     releaseNpm: args => {
-      if (args[0] === "cache") return ++attempts < 3 ? { status: 1, stdout: JSON.stringify({ error: { code: "E404" } }) } : { status: 0 };
+      // Only the target is still arriving. The release being left is installed, so the registry serves it, and its check runs beside the target's.
+      if (args[0] === "cache") return args[2].endsWith("@0.13.2") && ++attempts < 3 ? { status: 1, stdout: JSON.stringify({ error: { code: "E404" } }) } : { status: 0 };
       const spec = args[1], at = spec.lastIndexOf("@");
       return { status: 0, stdout: JSON.stringify({ name: spec.slice(0, at), version: spec.slice(at + 1), dist: { tarball: "https://registry.example/package.tgz", integrity: "sha512-fixture" } }) };
     },
   });
   fixture.rt.now = () => clock;
   fixture.rt.sleep = async milliseconds => { clock += milliseconds; };
-  assert.equal(await executeUpdate(true, fixture.rt), 0);
-  assert.equal(clock, 30_000);
+  const status = await executeUpdate(true, fixture.rt);
+  assert.equal(status, 0, `a listed release that becomes downloadable during the wait: the update returned ${status}\n${fixture.events.filter(event => event.startsWith("err:")).join("\n")}`);
+  assert.equal(clock, 30_000, "the target's two refused attempts wait fifteen seconds each");
   assert.ok(fixture.events.some(event => event.startsWith("global:install:")), "arrival continues into the unchanged installer");
   assert.ok(fixture.events.some(event => event.includes("Waiting for cotal-ai@0.13.2")));
   assert.ok(!fixture.events.some(event => event.includes("Keeping cotal-ai@0.13.1")));
@@ -1957,8 +1964,12 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
     } finally { active--; }
   };
   assert.equal(await executeUpdate(true, fixture.rt), 1);
-  assert.equal(maximum, 3, "metadata process concurrency is bounded at three");
-  assert.equal(completed, 4, "all in-flight requests settle before failure");
+  // The target reads its root, then its three dependencies at once. The check of the release being left starts first and reads only its
+  // root, which this fake registry refuses, so that check ends after one request. That read has the same 1 ms delay as the target's
+  // root read and starts before it, so it has ended when the target's dependency reads begin, and the widest moment is the target's
+  // three. The update's own limit is four npm processes counting both checks.
+  assert.equal(maximum, 3, `metadata process concurrency: the most reads in flight at once was ${maximum}, expected the target's three dependencies`);
+  assert.equal(completed, 5, `every started request settles before the update returns: ${completed} settled, expected 5, the target's root and three dependency reads and the release being left's root read`);
   assert.ok(fixture.events.some(event => event.includes("metadata for @cotal-ai/first@0.13.2 is unavailable")), "first discovery-order failure wins, not fastest failure");
   assert.ok([...caches].every(cache => !existsSync(cache)));
   assert.ok(!fixture.events.some(event => event.startsWith("global:")));

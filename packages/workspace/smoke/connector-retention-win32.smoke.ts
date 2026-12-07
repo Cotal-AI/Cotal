@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { constants, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -237,6 +237,30 @@ try {
         try { assert.throws(() => workspace.beginConnectorWrite(), /connector-(pin|write)\.lock.*lets another account write/); }
         finally { writable = undefined; rmSync(path); }
       }
+      assert.equal(workspace.connectorConfigDir(), selected);
+    });
+    // The file gates read the file's stat before the owner rule is asked, so they hold whoever owns the file: a lock or a
+    // record that is a folder (the lock) or has a second link is refused here and never reaches the owner or access list.
+    await cell("W16 a connector set lock that is a folder or has a second link is refused", () => {
+      const selected = seed();
+      const lock = join(dirname(selected), ".connector-pin.lock");
+      mkdirSync(lock);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector set lock is not a private file/); }
+      finally { rmSync(lock, { recursive: true }); }
+      writeFileSync(lock, JSON.stringify({ pid: process.pid, nonce: "fixture" }));
+      linkSync(lock, `${lock}.second`);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector set lock is not a private file/); }
+      finally { rmSync(`${lock}.second`); rmSync(lock); }
+      assert.equal(workspace.connectorConfigDir(), selected);
+    });
+    await cell("W17 a connector selection record that has a second link is refused", () => {
+      const selected = seed();
+      const record = join(dirname(selected), "selection.json");
+      const kept = readFileSync(record);
+      linkSync(record, `${record}.second`);
+      try { assert.throws(() => workspace.beginConnectorWrite(), /connector retention record is not a private file/); }
+      finally { rmSync(`${record}.second`); }
+      assert.deepEqual(readFileSync(record), kept);
       assert.equal(workspace.connectorConfigDir(), selected);
     });
     await cell("W8 copy preserves an extension peer junction without symlink privilege", async () => {

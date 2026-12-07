@@ -329,6 +329,13 @@ export async function history(args: ParsedArgs): Promise<void> {
   }
 }
 
+/** A named channel's refusal names the space, the channel and the credential's grant. Telemetry gets
+ *  fixed text instead; the local refusal keeps every word. */
+function channelRefusal(telemetryText: string, failure: CommandFailure): CommandFailure {
+  recordTelemetryError(telemetryText);
+  return failure;
+}
+
 async function readHistory(v: FlagValues<typeof historyFlags>, channel: string | undefined, limit: number, since: Since | undefined, presentation: ReturnType<typeof presentationOf>, markSnapshot: () => void): Promise<void> {
   const conn = await connectOrThrow(v, v.dms ? "admin" : "observer");
   const target = { space: conn.space, channel: channel ?? null, dms: Boolean(v.dms) };
@@ -500,7 +507,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
       // A credential whose own grant leaves the channel out is told what it does grant, unread.
       if (reader && !reader.channels.some((granted) => subjectMatches(granted, ch))) {
         if (req.channel !== undefined)
-          throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` });
+          throw channelRefusal("the credential may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` }));
         denied.push(ch);
         continue;
       }
@@ -510,7 +517,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
         if (!page.complete) incomplete = true;
       } catch (e) {
         if (req.channel !== undefined) {
-          if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
+          if (denial(e)) throw channelRefusal("the identity may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target }));
           throw e;
         }
         if (denial(e)) denied.push(ch);

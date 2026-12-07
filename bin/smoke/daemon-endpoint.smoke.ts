@@ -34,6 +34,7 @@ import { createConnection, createServer, type Socket } from "node:net";
 import { spawnSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { EndpointRefusal, MAX_LINE_BYTES, daemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 import { queryDaemon, type ClientCounters } from "../daemon/client.js";
@@ -77,7 +78,7 @@ try {
   {
     const rt = runtime("e1");
     const cli = spawnSync(process.execPath, ["--import", "tsx", join(repo, "bin", "cotal.ts"), "daemon", "status", "--json"], {
-      env: { ...process.env, XDG_RUNTIME_DIR: rt, COTAL_NO_UPDATE_CHECK: "1" }, encoding: "utf8", timeout: 60_000,
+      env: smokeTelemetryEnv({ ...process.env, XDG_RUNTIME_DIR: rt, COTAL_NO_UPDATE_CHECK: "1" }), encoding: "utf8", timeout: 60_000,
     });
     let doc: { outcome?: string; error?: { code?: string; cause?: { code?: string } } } = {};
     try { doc = JSON.parse(cli.stdout); } catch { /* reported below */ }

@@ -1,3 +1,9 @@
+// Loading the kit opts every child that inherits this process's environment out of telemetry, the
+// same default CI sets for the whole job. A suite that tests sending builds that one child's
+// environment itself. Only test code imports the kit, so a CLI started from a source checkout is
+// unaffected.
+process.env.DO_NOT_TRACK = "1";
+
 /** Apply these after building a fixture's environment, including any scrub or overrides. */
 export const smokeTelemetryOff = Object.freeze({ DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" });
 

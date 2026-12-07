@@ -462,7 +462,7 @@ empty hosted-Manager admission and reconciles the restored closure before cleari
 computer keeps its service credentials and identity. `cotal daemon uninstall` is not needed and
 would remove them. An incomplete rollback still requires guarded snapshot restoration.
 Before replacing the global binary, `cotal update --self` checks the release's first-party
-package archives through npm. Metadata reads run in bounded parallel batches and npm verifies each archive's integrity.
+package archives through npm. Metadata reads and archive downloads run with at most four npm processes at once, counting the check of the release being left that runs beside it where there is no staged install, and npm verifies each archive's integrity.
 The extension dependency check resolves Cotal peers at the selected release's exact version.
 Reconciliation links those peers to the installed CLI's copies.
 On Linux, `cotal update --self` checks the bundled extensions' peer links even when the CLI is at the latest version. It repairs links to a removed installation without reinstalling intact extensions.

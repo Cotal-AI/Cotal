@@ -3,7 +3,8 @@ import { lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { userInfo } from "node:os";
 import { acquireLock, acquireLockAsync, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
-import { assertSystemdSource, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { assertSystemdSource } from "@cotal-ai/cli/service-systemd-files";
+import { submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { codeSpan, CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { openVerified, recoverServiceLifetime } from "./client.js";

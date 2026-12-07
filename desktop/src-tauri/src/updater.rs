@@ -1,4 +1,4 @@
-use serde::Serialize;
+pub use crate::update_view::UpdateView;
 
 #[cfg(all(feature = "updater-e2e", not(debug_assertions)))]
 compile_error!("The updater-e2e feature requires debug assertions");
@@ -10,30 +10,6 @@ const ENDPOINT: &str = "https://github.com/Cotal-AI/Cotal/releases/latest/downlo
 
 pub fn compiled_config() -> serde_json::Value {
     serde_json::json!({"schema":1,"endpoints":[ENDPOINT],"test":cfg!(feature = "updater-e2e")})
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateView {
-    pub phase: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloaded: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub move_required: Option<bool>,
-}
-impl UpdateView {
-    pub fn disabled() -> Self {
-        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None,
-            reason: Some(if cfg!(target_os = "linux") { "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } else { "This build cannot update itself. Use the installer to update Cotal." }.into()) }
-    }
 }
 
 #[cfg(any(not(cotal_updater), target_os = "linux"))]
@@ -51,6 +27,10 @@ pub async fn app_update_apply() -> Result<UpdateView, String> { Ok(UpdateView::d
 #[cfg(any(not(cotal_updater), target_os = "linux"))]
 #[tauri::command]
 pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(None) }
+
+#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[tauri::command]
+pub fn app_update_service_record() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
 #[cfg(all(test, any(not(cotal_updater), target_os = "linux")))]
 mod disabled_tests {
@@ -74,10 +54,12 @@ mod disabled_tests {
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
+    use crate::update_view::Cache;
+    #[cfg(target_os = "windows")]
+    use crate::update_view::UpdateReasonCode;
     use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
-    use serde::{Deserialize, Serialize};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
@@ -90,17 +72,23 @@ mod configured {
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
     }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
-    pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>> }
+    /// What the start-up wait needs from the receipt it took: the target, and the deadline the guard also uses.
+    struct Watch { target: String, until: Option<u64> }
+    pub struct Updates {
+        gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>>,
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        receipt_reads: std::sync::atomic::AtomicU64,
+    }
     impl Default for Updates {
         fn default() -> Self {
             Self { gate: AsyncMutex::new(()), pending: Mutex::new(Pending {
                 view: UpdateView { phase: "idle", reason: None, ..UpdateView::disabled() }, update: None, bytes: None,
-            }), receipt: Mutex::new(None) }
+            }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None),
+                #[cfg(all(windows, feature = "updater-e2e"))]
+                receipt_reads: std::sync::atomic::AtomicU64::new(0),
+            }
         }
     }
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct Cache { v: u8, checked_at: u64, phase: String, reason: Option<String>, release: Option<serde_json::Value> }
     fn read_cache(app: &AppHandle) -> Result<Updates, String> {
         let state = Updates::default();
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
@@ -152,7 +140,8 @@ mod configured {
         }
         // A window opened while setup still runs must not read the update result: setup has not written it
         // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
-        let saved = if crate::setup_state::running() { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
+        let setup_running = crate::setup_state::running();
+        let saved = if setup_running { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
         let saved = match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
@@ -180,6 +169,9 @@ mod configured {
                             }
                         }
                     }
+                    if crate::update_receipt::stopped_partway(&receipt) {
+                        if let Err(error) = write_receipt(app, &receipt) { eprintln!("{error}"); }
+                    }
                     receipt
                 };
                 Some(Ok(receipt))
@@ -187,11 +179,21 @@ mod configured {
             Ok(None) => None,
             Err(reason) => Some(Err(reason)),
         };
+        // Where the service is started by the updater itself and no setup records the outcome, the start-up
+        // waits for it to answer. Windows setup writes its own record (code 23) into the receipt.
+        #[cfg(not(target_os = "windows"))]
+        if let Some(Ok(receipt)) = &saved {
+            if receipt.phase == "installed" && receipt.target == app.package_info().version.to_string() {
+                *state.watch.lock().expect("new update watch mutex") = Some(Watch { target: receipt.target.clone(), until: receipt.handover_until });
+            }
+        }
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        receipt_observation(app, &format!("startup mutexFound={setup_running} recordPresent={}", matches!(&saved, Some(Ok(_)))));
         *state.receipt.lock().expect("new update receipt mutex") = saved;
         state
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
-        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
+        let cache = with_pending(state, |pending| Cache::from_view(&pending.view, pending.update.as_ref().map(|update| update.raw_json.clone())))?;
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
         fs::create_dir_all(path.parent().ok_or("Desktop update cache directory is unavailable.")?).map_err(|error| error.to_string())?;
         let temporary = path.with_extension(format!("{}.{}.new", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos()));
@@ -218,7 +220,7 @@ mod configured {
 
     pub async fn check(app: AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _guard = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; })?;
+        with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; pending.view.reason_code = None; })?;
         publish(&app, &state)?;
         let result = match updater_builder(&app).and_then(|builder| builder.timeout(Duration::from_secs(30)).build()) {
             Ok(updater) => updater.check().await,
@@ -289,11 +291,12 @@ mod configured {
         publish(&app, &state)
     }
 
-    pub use crate::update_receipt::Receipt;
+    pub use crate::update_receipt::{Receipt, ServiceRecord};
+    use crate::update_receipt::{after_read, not_confirmed, Seen, Step};
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        crate::native_presence::updater_location(app)?;
+        crate::native_presence::updater_location(app, false)?;
         if with_pending(state, |pending| pending.bytes.is_some())? { return publish(app, state); }
         download(app, state).await
     }
@@ -304,8 +307,70 @@ mod configured {
     fn write_receipt(app: &AppHandle, receipt: &Receipt) -> Result<(), String> {
         crate::update_receipt::write(&receipt_path(app)?, receipt)
     }
-    pub fn receipt(state: &Updates) -> Result<Option<Receipt>, String> {
-        state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose()
+    /// The record of a service the updater started that did not answer. Reading it does not take it.
+    pub fn service_record(state: &Updates) -> Result<Option<ServiceRecord>, String> {
+        Ok(state.service.lock().map_err(|_| "The update record is unavailable.")?.clone())
+    }
+    fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+    /// One status read through the app's own request path, and what it showed.
+    async fn read_status(app: &AppHandle, target: &str, wait_for_slot: bool) -> Seen {
+        let slots = app.state::<RequestSlots>();
+        let sent = if wait_for_slot {
+            tokio::time::timeout(Duration::from_secs(30), crate::app::run_request_waiting(app, &slots, DesktopRequest::Status {})).await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), crate::app::run_request(app, &slots, DesktopRequest::Status {}, None)).await
+        };
+        match sent {
+            Err(_) => Seen::Silent,
+            Ok(Err(reason)) if reason == crate::app::SLOTS_BUSY => Seen::SlotBusy,
+            Ok(Err(_)) => Seen::Silent,
+            Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
+            Ok(Ok(_)) => Seen::Silent,
+        }
+    }
+    /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
+    /// guard uses, whatever a single read does. At it, a service that never answered is recorded as started but not confirmed.
+    /// A refusal for lack of a request slot is not an unanswered read. One read at a time, a pause between, so the
+    /// window's own requests always find a slot.
+    pub fn watch_service(app: AppHandle) {
+        let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
+        tauri::async_runtime::spawn(async move {
+            let mut waited_for_slot = false;
+            loop {
+                let seen = read_status(&app, &target, waited_for_slot).await;
+                match after_read(seen, now_ms(), until, waited_for_slot) {
+                    Step::Done => return,
+                    Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
+                    Step::ReadForSlot => waited_for_slot = true,
+                    Step::Record => {
+                        let record = not_confirmed(&target);
+                        if let Ok(mut held) = app.state::<Updates>().service.lock() { *held = Some(record.clone()); }
+                        let _ = app.emit("desktop-update-service", &record);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    fn receipt_observation(app: &AppHandle, line: &str) {
+        // The installer can reopen the window without inheriting the proof's stdout.
+        // Keep only these bounded diagnostic fields in an updater-proof-only file.
+        if let Ok(dir) = app.path().app_config_dir() {
+            let _ = fs::create_dir_all(&dir);
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("desktop-receipt-observation.log")) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    pub fn receipt(_app: &AppHandle, state: &Updates) -> Result<Option<Receipt>, String> {
+        let result = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose();
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        {
+            let count = state.receipt_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            receipt_observation(_app, &format!("pageLoad count={count} recordPresent={}", matches!(&result, Ok(Some(_)))));
+        }
+        result
     }
     #[cfg(target_os = "windows")]
     fn read_setup_result() -> Result<Option<serde_json::Value>, String> {
@@ -328,10 +393,18 @@ mod configured {
             let _ = fs::remove_file(std::path::PathBuf::from(local).join("CotalSetup").join("result.json"));
         }
     }
+    // Enable only once the installer and service supply verified retained admission.
+    #[cfg(target_os = "windows")]
+    const ALLOW_AUTOMATIC_RETAINED_HANDOFF: bool = false;
+
     #[cfg(target_os = "windows")]
     async fn windows_active_agents(app: &AppHandle) -> Result<Option<String>, String> {
         let slots = app.state::<RequestSlots>();
         let frame = crate::app::run_request(app, &slots, DesktopRequest::Status {}, None).await?;
+        // Stock status alone is not retained admission. Until the native preflight is
+        // available, this switch cannot authorize skipping the existing check.
+        #[cfg(target_os = "windows")]
+        let _ = ALLOW_AUTOMATIC_RETAINED_HANDOFF;
         crate::update_receipt::active_agents_reason(&frame)
     }
     pub fn reopen(app: &AppHandle) -> Result<Option<bool>, String> {
@@ -377,12 +450,18 @@ mod configured {
     }
 
     fn waiting(app: &AppHandle, state: &Updates, reason: &str) -> Result<UpdateView, String> {
-        with_pending(state, |pending| pending.view.reason = Some(reason.into()))?;
+        with_pending(state, |pending| {
+            if pending.view.reason_code.take().is_some() {
+                // The status timeout leaves the verified bytes in memory.
+                pending.view.phase = "ready";
+            }
+            pending.view.reason = Some(reason.into());
+        })?;
         publish(app, state)
     }
 
     fn unprivileged_replacement(app: &AppHandle) -> Result<bool, String> {
-        let bundle = crate::native_presence::updater_location(app)?;
+        let bundle = crate::native_presence::updater_location(app, false)?;
         #[cfg(unix)]
         let directory = {
             use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -405,6 +484,12 @@ mod configured {
         }
     }
 
+    #[cfg(feature = "updater-e2e")]
+    fn record_drain_timeout(app: &AppHandle, names: &[&str]) -> Result<(), String> {
+        let dir = app.path().app_config_dir().map_err(|_| "Updater proof could not locate its diagnostic directory.")?;
+        crate::app_activity::write_drain_timeout_record(&dir, names)
+    }
+
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
         let _gate = match state.gate.try_lock() {
             Ok(guard) => guard,
@@ -413,7 +498,7 @@ mod configured {
         };
         if !with_pending(state, |pending| pending.update.is_some())? { return with_pending(state, |pending| pending.view.clone()); }
         if !explicit && windows(&app, false).await? { return with_pending(state, |pending| pending.view.clone()); }
-        if let Err(reason) = crate::native_presence::updater_location(&app) { return waiting(&app, state, &reason); }
+        if let Err(reason) = crate::native_presence::updater_location(&app, explicit) { return waiting(&app, state, &reason); }
         if !explicit && !unprivileged_replacement(&app)? {
             return waiting(&app, state, "This app needs administrator permission to update. Update from Settings or use the installer.");
         }
@@ -424,7 +509,8 @@ mod configured {
                 return waiting(&app, state, &reason);
             }
         }
-        clear_failed_receipt(&app)?;
+        let recovery_reason = receipt_path(&app).and_then(|path| crate::update_receipt::read(&path))?.filter(crate::update_receipt::stopped_partway).and_then(|receipt| receipt.reason);
+        if recovery_reason.is_none() { clear_failed_receipt(&app)?; }
         *state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")? = None;
         if !with_pending(state, |pending| pending.bytes.is_some())? {
             // No replacement admission during network activity: Open, app operations and Quit still work.
@@ -438,10 +524,29 @@ mod configured {
         }
         let activity = app.state::<Activity>();
         let replacement = activity.replace()?;
+        #[cfg(target_os = "windows")]
+        let mut reason_code = None;
+        #[cfg(not(target_os = "windows"))]
+        let reason_code = None;
         let result: Result<UpdateView, String> = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while !activity.drained()? {
+            let counted_drained = || -> Result<bool, String> {
+                #[cfg(windows)]
+                if !explicit && !activity.automatic_reads_drained()? { return Ok(false); }
+                activity.drained()
+            };
+            while !counted_drained()? {
                 if tokio::time::Instant::now() >= deadline {
+                    #[cfg(feature = "updater-e2e")]
+                    {
+                        // Requests can finish between the drain check and the snapshot.
+                        // Record that as an empty list without changing the refusal.
+                        #[cfg(windows)]
+                        let names = if explicit { activity.request_names()? } else { activity.automatic_request_names()? };
+                        #[cfg(not(windows))]
+                        let names = activity.request_names()?;
+                        record_drain_timeout(&app, &names)?;
+                    }
                     return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -455,21 +560,45 @@ mod configured {
             #[cfg(target_os = "windows")]
             if !explicit {
                 let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
-                    .map_err(|_| "The background service status did not answer within five seconds. No app files were changed.".to_string())??;
+                    .map_err(|_| {
+                        reason_code = Some(UpdateReasonCode::StatusTimeout);
+                        "The background service status did not answer within five seconds. No app files were changed.".to_string()
+                    })??;
                 if let Some(reason) = reason {
                     return waiting(&app, state, &reason);
                 }
             }
-            crate::native_presence::updater_location(&app)?;
+            crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
+            }
+            #[cfg(windows)]
+            {
+                if !activity.terminate_reads(explicit) {
+                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !activity.reads_exited() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                #[cfg(feature = "updater-e2e")]
+                if explicit {
+                    if let Ok(dir) = app.path().app_config_dir() {
+                        if dir.join("desktop-listing-held").is_file() {
+                            let _ = fs::write(dir.join("desktop-read-jobs-exited"), []);
+                        }
+                    }
+                }
             }
             if explicit { windows(&app, true).await?; }
             let (update, bytes) = with_pending(state, |pending| {
                 Ok::<_, String>((pending.update.clone().ok_or("The verified update is unavailable.")?, pending.bytes.take().ok_or("The verified download is unavailable.")?))
             })??;
             crate::app::stop_watch(&app);
-            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: None };
+            let mut receipt = Receipt { schema: 1, from: app.package_info().version.to_string(), target: update.version.clone(), phase: "installing".into(), reopen: explicit || activity.take_show_request()?, relaunch_pending: true, reason: recovery_reason, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
             #[cfg(target_os = "windows")]
             let update = {
                 let quit = activity.finish()?;
@@ -479,11 +608,11 @@ mod configured {
                 update.restart_after_install(!quit)
             };
             write_receipt(&app, &receipt)?;
-            with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; })?;
+            with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; pending.view.reason_code = None; })?;
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
-                receipt.phase = "failed".into(); receipt.relaunch_pending = false; receipt.reason = Some(error.to_string());
+                receipt.phase = "failed".into(); receipt.relaunch_pending = false; if !crate::update_receipt::stopped_partway(&receipt) { receipt.reason = Some(error.to_string()); }
                 write_receipt(&app, &receipt)?;
                 return Err(error.to_string());
             }
@@ -502,7 +631,11 @@ mod configured {
         let quit = activity.finish()?;
         drop(replacement);
         if let Err(reason) = &result {
-            with_pending(state, |pending| { pending.view.phase = "failed"; pending.view.reason = Some(reason.clone()); })?;
+            with_pending(state, |pending| {
+                pending.view.phase = "failed";
+                pending.view.reason = Some(reason.clone());
+                pending.view.reason_code = reason_code;
+            })?;
             let _ = publish(&app, state);
         }
         if quit { app.exit(0); }
@@ -534,7 +667,16 @@ pub async fn app_update_apply(app: tauri::AppHandle, state: tauri::State<'_, con
 }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
+pub use configured::watch_service;
+
+#[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
-pub fn app_update_receipt(state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::Receipt>, String> {
-    configured::receipt(&state)
+pub fn app_update_service_record(state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::ServiceRecord>, String> {
+    configured::service_record(&state)
+}
+
+#[cfg(all(cotal_updater, not(target_os = "linux")))]
+#[tauri::command]
+pub fn app_update_receipt(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::Receipt>, String> {
+    configured::receipt(&app, &state)
 }

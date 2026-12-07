@@ -383,7 +383,10 @@ const takeoverRun = startedId()!;
       cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: undefined, CI: undefined,
         COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
     }, (error, output) => resolve({ status: error?.code, output }));
-  }).finally(() => intake.server.close());
+  }).finally(async () => {
+    await intake.waitForCommand();
+    intake.server.close();
+  });
   const local = wrongAnswer.status === 2 && wrongAnswer.output.includes("TARGET_NOT_FOUND") && wrongAnswer.output.includes(step) &&
     wrongAnswer.output.includes("no step is recorded under that key");
   c("an unknown checkpoint answer preserves the missing step locally", local, { status: wrongAnswer.status });

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
 import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
-import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
@@ -292,8 +292,8 @@ export const opencodeConnector: Connector = {
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
     if (fork) {
-      env[FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-opencode-fork-", FORK_FILE_NAME, fork.text);
-      env[FORK_REVISION_ENV] = fork.revision;
+      env[OPENCODE_FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-opencode-fork-", FORK_FILE_NAME, fork.text);
+      env[OPENCODE_FORK_REVISION_ENV] = fork.revision;
     }
 
     // Run the shim (node dist/serve.js): `opencode serve` + an attached foreground TUI.

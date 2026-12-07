@@ -1,5 +1,6 @@
 /** Drive setup with the real Desktop Code binary, without a standalone claude command or login
  * state. Usage: tsx smoke/desktop-only-setup-live.smoke.ts /path/to/Desktop/bundled/claude */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";

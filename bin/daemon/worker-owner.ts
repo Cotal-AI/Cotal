@@ -13,7 +13,7 @@ import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
-import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
@@ -27,7 +27,11 @@ type Pending = {
   statusOnDisconnect?: () => DaemonStatus;
   login?: string;
   replied?: boolean;
+  managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
+
+const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
+const MANAGER_START_QUEUE_EXPIRED = "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.";
 
 type Generation = {
   ticket: WorkerLaunchTicket;
@@ -62,6 +66,7 @@ function finish(peer: Peer, id: number, error?: string): void {
   if (!pending) return;
   peer.pending.delete(id);
   clearTimeout(pending.timer);
+  if (pending.managerStart?.state === "queued") pending.managerStart.stopWatchingDisconnect?.();
   if (pending.login) pending.connection.loginFinished(pending.login);
   if (error && !pending.replied) {
     const base = { v: DAEMON_PROTOCOL_VERSION, id: pending.requestId } as const;
@@ -71,6 +76,71 @@ function finish(peer: Peer, id: number, error?: string): void {
   }
   pending.resolve();
   if (!peer.pending.size) peer.drained?.();
+}
+
+function admitManagerStart(peer: Peer, id: number): void {
+  if (peer.version < MANAGER_START_ADMISSION_PROTOCOL) throw new Error("Unexpected Manager start admission request");
+  const pending = peer.pending.get(id);
+  let granted = false;
+  if (pending?.managerStart?.state === "queued") {
+    // Admission may be dispatched before a due timer or the socket's close listener.
+    if (pending.connection.disconnect?.closed()) withdrawManagerStart(peer, id);
+    else if (pending.managerStart.deadlinePassed()) expireManagerStart(peer, id);
+    else {
+      clearTimeout(pending.timer);
+      pending.managerStart.stopWatchingDisconnect?.();
+      // The prior start may still be marked admitted until its settlement frame is received.
+      // The worker's reconciler still serializes the start callbacks.
+      pending.managerStart = { state: "admitted" };
+      pending.timer = setTimeout(() => finish(peer, id, WORKER_DEADLINE), DAEMON_WORKER_CALL_TIMEOUT_MS);
+      granted = true;
+    }
+  }
+  if (!peer.channel.send({ kind: "manager-start-admission", version: peer.version, id, granted })) peer.channel.close();
+}
+
+export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, { id: number }>, projectStatus: (status: DaemonStatus) => DaemonStatus): void {
+  if (message.kind === "manager-start-at-head") { admitManagerStart(peer, message.id); return; }
+  const pending = peer.pending.get(message.id);
+  if (!pending) return;
+  if ((pending.managerStart?.state === "expired" || pending.managerStart?.state === "withdrawn") && message.kind !== "request-settled") return;
+  if (message.kind === "reply") {
+    pending.replied ||= !("event" in message.frame) || message.frame.event === "login-result";
+    const frame = message.frame;
+    if (frame.ok && "result" in frame && "state" in frame.result && frame.result.state === "ready" && "protocol" in frame.result) {
+      void pending.connection.write({ ...frame, result: projectStatus(frame.result as DaemonStatus) });
+    } else void pending.connection.write(frame);
+    if (pending.login && "event" in message.frame && message.frame.event === "login-result") finish(peer, message.id);
+  } else if (message.kind === "login-started") {
+    pending.login = message.attempt;
+    pending.connection.loginStarted(message.attempt);
+  } else if (message.kind === "login-finished") pending.connection.loginFinished(message.attempt);
+  else if (!pending.login) finish(peer, message.id);
+}
+
+function expireManagerStart(peer: Peer, id: number): void {
+  const pending = peer.pending.get(id);
+  if (pending?.managerStart?.state !== "queued") return;
+  if (pending.connection.disconnect?.closed()) { withdrawManagerStart(peer, id); return; }
+  // Keep the entry until the worker drops it so the in-flight limit still counts it.
+  clearTimeout(pending.timer);
+  pending.managerStart.stopWatchingDisconnect?.();
+  pending.managerStart = { state: "expired" };
+  pending.replied = true;
+  void pending.connection.write({ v: DAEMON_PROTOCOL_VERSION, id: pending.requestId, ok: false,
+    error: { code: "MANAGER_START_NOT_ADMITTED", outcome: "refused", message: MANAGER_START_QUEUE_EXPIRED } });
+  pending.resolve();
+}
+
+function withdrawManagerStart(peer: Peer, id: number): void {
+  const pending = peer.pending.get(id);
+  if (pending?.managerStart?.state !== "queued") return;
+  clearTimeout(pending.timer);
+  pending.managerStart.stopWatchingDisconnect?.();
+  // Keep the request counted until the worker reaches the head and settles after denial.
+  pending.managerStart = { state: "withdrawn" };
+  pending.replied = true;
+  pending.resolve();
 }
 
 function ownerStatus(snapshot: DaemonStatus, startedAt: string, generation?: DaemonStatus["generation"]): DaemonStatus {
@@ -195,21 +265,8 @@ function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefine
     }
     if (!("version" in message) || message.version !== peer.version) throw new Error("Daemon worker frame names the wrong protocol version");
     if (message.kind === "status") { onStatus(peer, message.status); return; }
-    if (message.kind === "reply" || message.kind === "login-started" || message.kind === "login-finished" || message.kind === "request-settled") {
-      const pending = peer.pending.get(message.id);
-      if (!pending) return;
-      if (message.kind === "reply") {
-        pending.replied ||= !("event" in message.frame) || message.frame.event === "login-result";
-        const frame = message.frame;
-        if (frame.ok && "result" in frame && "state" in frame.result && frame.result.state === "ready" && "protocol" in frame.result) {
-          void pending.connection.write({ ...frame, result: projectStatus(frame.result as DaemonStatus) });
-        } else void pending.connection.write(frame);
-        if (pending.login && "event" in message.frame && message.frame.event === "login-result") finish(peer, message.id);
-      } else if (message.kind === "login-started") {
-        pending.login = message.attempt;
-        pending.connection.loginStarted(message.attempt);
-      } else if (message.kind === "login-finished") pending.connection.loginFinished(message.attempt);
-      else if (!pending.login) finish(peer, message.id);
+    if (message.kind === "reply" || message.kind === "login-started" || message.kind === "login-finished" || message.kind === "request-settled" || message.kind === "manager-start-at-head") {
+      receiveRequestFrame(peer, message, projectStatus);
       return;
     }
     const authenticated = peer;
@@ -226,13 +283,14 @@ function acceptWorker(socket: Socket, readPeer: () => { pid: number } | undefine
   send({ kind: "offer", protocols: DAEMON_OWNER_PROTOCOLS });
 }
 
-function routeRequests({ active, fenced, ready, retiring, services, status }: {
+export function routeRequests({ active, fenced, ready, retiring, services, status, monotonicNow = () => performance.now() }: {
   active: () => Peer | undefined;
   fenced: () => boolean;
   ready: () => boolean;
   retiring: ReadonlySet<Peer>;
   services: ServiceConnections;
   status: () => DaemonStatus;
+  monotonicNow?: () => number;
 }): DaemonRequestWorker["handle"] {
   let requestId = 0;
   return (request: Parameters<DaemonRequestWorker["handle"]>[0], connection: Parameters<DaemonRequestWorker["handle"]>[1]) => {
@@ -260,12 +318,21 @@ function routeRequests({ active, fenced, ready, retiring, services, status }: {
     let owner: string | undefined;
     if (request.op === "managers-prepare-restart" || request.op === "managers-abort-restart") { try { owner = connection.restartOwner(); } catch {} }
     const login = request.op === "login-start";
+    const waitForAdmission = request.op === "manager-start" && peer.version >= MANAGER_START_ADMISSION_PROTOCOL;
+    const admissionDeadline = waitForAdmission ? monotonicNow() + DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS : undefined;
     const timeout = login ? 20 * 60_000 : request.op === "agent-app-sign-in"
       ? AGENT_APP_SIGN_IN_TIMEOUT_MS + DAEMON_WORKER_CALL_TIMEOUT_MS : DAEMON_WORKER_CALL_TIMEOUT_MS;
     const settled = new Promise<void>(resolve => peer.pending.set(id, { requestId: request.id, connection, resolve,
       ...(request.op === "status" ? { statusOnDisconnect: status } : {}),
-      timer: setTimeout(() => finish(peer, id, "the daemon worker did not confirm the request before its deadline"), timeout) }));
+      ...(admissionDeadline !== undefined ? { managerStart: { state: "queued" as const, deadlinePassed: () => monotonicNow() >= admissionDeadline } } : {}),
+      timer: waitForAdmission ? setTimeout(() => expireManagerStart(peer, id), DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS)
+        : setTimeout(() => finish(peer, id, WORKER_DEADLINE), timeout) }));
     if (!login) connection.replyTask(settled);
+    const queued = peer.pending.get(id)?.managerStart;
+    if (queued?.state === "queued" && connection.disconnect) {
+      if (connection.disconnect.closed()) { finish(peer, id); return; }
+      queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
+    }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
   };
 }

@@ -57,7 +57,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
@@ -181,7 +181,7 @@ const keepLog = () => { if (existsSync(daemonLog)) seenLines.push(...readFileSyn
 const childEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: process.env.PATH, COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 let daemon: ChildProcess | undefined;
 const serve = async (extra: Record<string, string> = {}) => {
-  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: { ...childEnv, ...extra }, cwd: root, stdio: "ignore" });
+  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: smokeTelemetryEnv({ ...childEnv, ...extra }), cwd: root, stdio: "ignore" });
   for (let i = 0; ; i++) {
     try { if ((await queryDaemon({ paths })).ok) break; } catch { /* starting */ }
     assert.ok(i < 2400, "the service answers");
@@ -435,7 +435,7 @@ try {
     // so once started it stops on the same failure and arms its own retry: a live agent host of another account.
     intend("other", false); intend("third", false); userAuthSpace("other", origins.b);
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -474,7 +474,7 @@ try {
     for (const space of ["other", "third"]) record(space, "before the apply");
     const before = { other: recordOf("other"), third: recordOf("third") };
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -509,7 +509,7 @@ try {
     rmSync(unitPath, { force: true }); rmSync(join(paths.state, "service-unit.json"), { force: true });
     intend("team", true); userAuthSpace("team"); intend("other", false);
     const cli = (args: string[], env: NodeJS.ProcessEnv, cwd = root) => {
-      const r = spawnSync(process.execPath, [cliEntry, ...args], { env, cwd, encoding: "utf8", timeout: 600_000 });
+      const r = spawnSync(process.execPath, [cliEntry, ...args], { env: smokeTelemetryEnv(env), cwd, encoding: "utf8", timeout: 600_000 });
       let doc: { result?: Record<string, unknown> } | undefined; try { doc = JSON.parse(r.stdout); } catch { doc = undefined; }
       return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, doc };
     };

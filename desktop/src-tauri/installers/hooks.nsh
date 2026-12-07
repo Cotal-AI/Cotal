@@ -52,6 +52,15 @@ Function CotalHelperExit
   ${EndIf}
 FunctionEnd
 
+; The mutex is created unowned. Close this setup's handle once its work is finished,
+; before the reopened app reads the result. A competing setup keeps its own handle.
+Function CotalCloseSetupMutex
+  ${If} $CotalSetupMutex != 0
+    System::Call 'kernel32::CloseHandle(p $CotalSetupMutex)'
+    StrCpy $CotalSetupMutex 0
+  ${EndIf}
+FunctionEnd
+
 ; In update mode with /R, every refusal relaunches $INSTDIR\cotal-desktop.exe:
 ; the old app before the copy, or the new app after a finish refusal.
 Function CotalSetupRefused
@@ -63,6 +72,7 @@ Function CotalSetupRefused
     ${IfNot} ${Errors}
     ${AndIf} ${FileExists} "$INSTDIR\cotal-desktop.exe"
       ${GetOptions} $CMDLINE "/ARGS" $0
+      Call CotalCloseSetupMutex
       nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" "$0"
     ${EndIf}
   ${ElseIfNot} ${Silent}
@@ -188,6 +198,7 @@ Function CotalStoppedPartway
   Call CotalSetupMessage
   DetailPrint "$CotalMessage"
   SetErrorLevel 25
+  Call CotalCloseSetupMutex
   ${If} ${FileExists} "$INSTDIR\cotal-desktop.exe"
     nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" ""
   ${EndIf}

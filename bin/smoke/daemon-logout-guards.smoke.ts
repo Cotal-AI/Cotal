@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
 import { loadIdpSession, normalizeIdpUrl, saveIdpSession } from "@cotal-ai/auth";
 import { meshFile, recordMesh, spaceKey, spaceSegment } from "@cotal-ai/workspace";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { runDesktopBridge, sanitizeDesktopLogoutError, sanitizeDesktopLogoutResult } from "../daemon/desktop.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { personStopped, unitReceiptFile } from "../daemon/install.js";
@@ -129,7 +129,7 @@ function cliEnv(overrides: Record<string, string | undefined> = {}): NodeJS.Proc
     ...overrides,
   };
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
-  return env;
+  return smokeTelemetryEnv(env);
 }
 
 function runLogoutCli(args: string[], overrides: Record<string, string | undefined> = {}, timeoutMs = 30_000) {

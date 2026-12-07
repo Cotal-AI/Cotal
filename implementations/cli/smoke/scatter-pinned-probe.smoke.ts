@@ -358,6 +358,7 @@ try {
       timedOut.status === 2 && report.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
       report.error?.code === "TARGET_UNAVAILABLE" && report.error?.cause?.code === "failed-precondition" &&
       report.error?.message?.includes(key) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n", { status: timedOut.status, code: report.error?.code });
+    await intake.waitForCommand();
     const events = intake.received.filter(event => event.event === "command"), [event] = events;
     const privateFree = !JSON.stringify(event ?? {}).includes(IID_LIVE);
     check("a roster registry timeout sends a fixed diagnostic without the Manager instance id",
@@ -378,6 +379,7 @@ try {
         partial.status === 4 && report.outcome === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.kind === kind &&
         managers?.some(row => row.instanceId === IID_LIVE && row.state === "answered") === true &&
         managers.some(row => row.instanceId === IID_CORPSE && row.state === "silent"), { exit: partial.status, code: report.error?.code });
+      await partialIntake.waitForCommand(before);
       const events = partialIntake.received.slice(before).filter(row => row.event === "command"), [event] = events;
       check(`a partial ${kind} roster records a fixed diagnostic without Manager details`,
         events.length === 1 && event?.command === verb && event.outcome === "error" && event.exitCode === 4 &&
