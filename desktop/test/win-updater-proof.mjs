@@ -341,7 +341,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   await until('app returned after occupied refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
   await ui('click', 'check-updates');
-  await until('candidate after occupied refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  await observeAfterDespawn();
   await submitUpdate('idle retry');
   const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0);
   const after = await call('daemon', 'status');
@@ -405,6 +405,22 @@ async function observeOccupiedSubmission() {
     await submitUpdate('occupied');
     return await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
   } finally { done = true; await monitor; }
+}
+async function observeAfterDespawn() {
+  const samples = [];
+  const prefix = `${installDir}\\`.replaceAll("'", "''");
+  const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object Name,ProcessId); ConvertTo-Json -InputObject $rows -Compress`;
+  await until('candidate after occupied refusal', async () => {
+    const at = new Date().toISOString();
+    const processes = await run(ps, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]).then(JSON.parse).catch(error => ({ error: error.message }));
+    const status = await call('daemon', 'status').catch(error => ({ error: error.message }));
+    const sentence = await ui('text', 'settings-update-summary').catch(error => ({ error: error.message }));
+    const heldPath = join(setupHome, 'stopped-partway.txt');
+    const held = existsSync(heldPath) ? readFileSync(heldPath, 'utf8') : null;
+    samples.push({ at, observedAt: new Date().toISOString(), processes, update: status.result?.update, service: status.result?.state, sentence, held, heldSource: 'last setup held-file diagnostic, not a live handle census' });
+    writeFileSync(join(out, 'after-despawn-samples.json'), JSON.stringify(samples, null, 2));
+    return sentence;
+  }, text => typeof text === 'string' && text.includes('0.164.9') && text.includes('Download update'));
 }
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
