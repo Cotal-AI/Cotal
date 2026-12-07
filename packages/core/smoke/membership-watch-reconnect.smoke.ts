@@ -426,6 +426,70 @@ try {
     await ep.stop();
   }
 
+  // A reconnect trigger that lands just as a re-arm pass ends must not be dropped. The trigger is delivered
+  // `hops` microtask hops after the pass finished, for every hops from 0 to 10, and each must cause a second pass.
+  {
+    const space = await newSpace("gap");
+    const { ep } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { retryMembershipWatchRearm: (...a: unknown[]) => Promise<void>; rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const pass = subs.retryMembershipWatchRearm.bind(subs);
+    let passes = 0, hops = -1;
+    subs.retryMembershipWatchRearm = async (...args) => {
+      passes++;
+      await pass(...args);
+      if (hops >= 0) {
+        let tick: Promise<void> = Promise.resolve();
+        for (let i = 0; i < hops; i++) tick = tick.then(() => {});
+        hops = -1;
+        void tick.then(() => subs.rearmMembershipWatchesAfterReconnect());
+      }
+    };
+    const dropped: number[] = [];
+    for (let h = 0; h <= 10; h++) {
+      passes = 0;
+      hops = h;
+      subs.rearmMembershipWatchesAfterReconnect();
+      await wait(300);
+      if (passes !== 2) dropped.push(h);
+    }
+    subs.retryMembershipWatchRearm = pass;
+    check("gap: a reconnect delivered 0 to 10 microtask hops after a pass ends always causes a second pass", dropped.length === 0, { droppedAtHops: dropped });
+    await handle.stop();
+    await ep.stop();
+  }
+
+  // A reconnect that lands during a sleeping pause ends the pause: the next attempt starts at once.
+  {
+    const space = await newSpace("pausewake");
+    const { ep, transportUp, nc } = await newEndpoint(space);
+    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    const upAt = Date.now();
+    await wait(Math.max(0, 8_500 - (Date.now() - upAt)));
+    const asleep = sleeping() === 1;
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const socket = nc();
+    await socket.reconnect();
+    const reconnectedAt = Date.now();
+    const key = memberKey();
+    await wait(1_000);
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 20_000);
+    const seconds = Number(((Date.now() - reconnectedAt) / 1000).toFixed(1));
+    check("pausewake: the retry is asleep in its 8 s pause when the reconnect lands", asleep, sleeping());
+    check("pausewake: the watch delivers within 4 s of that reconnect, not after the pause", seen && seconds <= 4, { seen, seconds });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
