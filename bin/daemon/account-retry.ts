@@ -2,7 +2,7 @@
 
 import type { AuthSpaceCatalogAccount } from "@cotal-ai/core";
 import { fetchIdpJwt, IdpSessionRejectedError, loadIdpSession, requestAccountMachine } from "@cotal-ai/auth";
-import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli";
+import { validateCatalogSnapshot, type SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";

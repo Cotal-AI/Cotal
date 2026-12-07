@@ -1,7 +1,7 @@
 import { existsSync, rmSync } from "node:fs";
 import { withIdpSessionDir } from "@cotal-ai/auth";
 import { parseRemoteEndpointDeregisterResult, registry, type AuthProvider } from "@cotal-ai/core";
-import { remoteManagerClient } from "@cotal-ai/manager";
+import { loadRemoteManagerInstanceId } from "@cotal-ai/manager/remote-authority";
 import { findMesh, isCommandFailure, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { StaleManagerAuthorityRefusal, managerCleanupFile, readManagerCleanup, rebindRemovedManagerCleanup, validateManagerCleanupAuthority, writeManagerCleanup } from "./manager-cleanup.js";
 import { daemonManagerRoot } from "./manager-root.js";
@@ -13,7 +13,7 @@ export const CLEANUP_REPAIR = "Choose Repair for this space in the app, or run `
 export function readStaleManagerCleanup(home: string, space: string): StaleCleanup | undefined {
   const recorded = readManagerCleanup(home, space)?.instanceId;
   if (!recorded) return undefined;
-  const current = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space);
+  const current = loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space);
   return current !== recorded ? { space, recorded, current } : undefined;
 }
 
