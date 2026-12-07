@@ -1012,6 +1012,7 @@
     "smoke:tag-store": "tsx implementations/auth/smoke/tag-store.smoke.ts",
     "smoke:tag-store-proposal": "tsx implementations/auth/smoke/tag-store-proposal.smoke.ts",
     "smoke:channel-tag-join": "tsx implementations/auth/smoke/channel-tag-join.smoke.ts",
+    "smoke:channel-tag-broker-restart": "tsx implementations/auth/smoke/channel-tag-broker-restart.smoke.ts",
     "smoke:channel-tag-request-join": "tsx implementations/auth/smoke/channel-tag-request-join.smoke.ts",
     "smoke:channel-tag-entry": "tsx implementations/auth/smoke/channel-tag-entry.smoke.ts",
     "smoke:channel-tag-decision": "tsx implementations/auth/smoke/channel-tag-decision.smoke.ts",
