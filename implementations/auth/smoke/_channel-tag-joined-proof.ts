@@ -31,6 +31,7 @@ export function witnessStandInSelfCheck() {
   noted.settle(first, "landed");
   noted.noteExternal("i:external", 2, "{}");
   assert.equal(noted.check([first], 1), false, "a noted external append that is not in the prefix is a possible suffix");
+  console.log("STAND-IN self-check ran: the fixture witness alone, no shipped code (not counted)");
 }
 
 async function saveAuthorityToken(broker: HostedAuthFixture, account: HostedAuthAccount) {

@@ -282,6 +282,22 @@ function assertSamples() {
     { scanned: 4, reaches: [] });
 }
 
+// Forms the text scan does not flag today. Each is a sample that passes, so the list of what the scan cannot see is visible and a change shows.
+const notFlagged: Record<string, string> = {
+  "(0, require)(x) with a private literal": 'export const x = (0, require)("../../auth/src/channel-tag-policy.js");',
+  'module["require"](x) with a private literal': 'export const x = module["require"]("../../auth/src/channel-tag-policy.js");',
+  "a name bound to require, then called": 'const load = require; export const x = load("../../auth/src/channel-tag-policy.js");',
+  "import.meta.resolve of a private file": 'export const x = import.meta.resolve("../../auth/src/channel-tag-policy.js");',
+  "a Worker started on a private file": 'import { Worker } from "node:worker_threads"; export const x = new Worker("../../auth/src/channel-tag-policy.js");',
+  "a child process forked on a private file": 'import { fork } from "node:child_process"; export const x = fork("../../auth/src/channel-tag-entry.js");',
+  "a computed load outside the auth package whose text does not name a private file": "export const load = (name: string) => import(name);",
+};
+
+const notFlaggedCells = Object.entries(notFlagged).map(([form, text]) => [`not flagged: ${form}`, async () => {
+  const file = "implementations/manager/src/sample.ts";
+  assert.deepEqual(privateReaches([file], () => text, {}), { scanned: 1, reaches: [] });
+}] as const);
+
 export const savedEffectCells = [
   ["Saved withdrawal retains controlled containment and deferred native work", withdrawal],
   ["Saved mixed edit retains its precise closes and gain holds", mixed],
@@ -289,5 +305,6 @@ export const savedEffectCells = [
   ["Saved held-only coverage retains the exact accepted block and zero charge", heldOnly],
   ["Saved cross-owner support records independently trusted and eligible writers (OWNER CHOICE 4)", crossOwner],
   ["Saved controller admission preserves inherited forbids (OWNER CHOICE 6)", controllerAdmission],
-  ["J17 service compositions and package exports cannot reach private Save, including dynamic, re-exported and retargeted reaches", async () => composition()],
+  ["J17 a text scan of the tracked sources and manifests finds no static import, re-export, named load or manifest target reaching the private tag files; loads assembled at run time outside the auth package are not seen", async () => composition()],
+  ...notFlaggedCells,
 ] as const;

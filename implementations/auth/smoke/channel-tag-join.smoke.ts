@@ -399,7 +399,7 @@ const cells: readonly [string, () => Promise<void>][] = [
   ["J10: lost recovery ack at full capacity; prove abort before cleaning, no second reservation", () => using((f, s) => recoverFull(f, s, true), full)],
   ["J12: a different valid immediate successor excludes only this attempted terminal", () => using(competingSuccessor)],
   ["J13: beyond dedup with a missing successor only independent continuity and drain can reopen", () => using(quiet)],
-  ["J14: restore exactly to last witnessed marker across the Save/checkpoint gap", () => using(restoreMissingSave)],
+  ["J14: STAND-IN witness and its call site in the shipped open: restore exactly to last witnessed marker across the Save/checkpoint gap", () => using(restoreMissingSave)],
   ["J15: interrupted first use cannot claim a second genesis even if the stream disappears", firstUse],
   ["J15: known genesis survives repeat provisioning; a fresh witness cannot adopt it", () => using(provisionOnce)],
   ["J06/J14: exact decimal stale is durably distinct; missing and stale proofs close release", () => using(staleAndMissingAuthority)],

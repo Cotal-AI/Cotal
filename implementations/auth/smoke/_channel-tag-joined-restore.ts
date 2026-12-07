@@ -117,8 +117,9 @@ function holds(dir: string, needles: Buffer[]) {
   });
 }
 
-// The copy is proved complete when one stored file holds the id and the exact bytes of the last acknowledged message.
-async function provedCopy(f: Fixture, live: string, saved: string) {
+// A heuristic, not a proof of completeness: the copy is retaken until one stored file holds the id and the exact bytes of the last acknowledged message.
+// Other files of the copy are not read.
+async function copyHoldingTip(f: Fixture, live: string, saved: string) {
   const tip = await f.manager.streams.getMessage(f.stream, { last_by_subj: f.subject });
   assert(tip?.header);
   const needles = [Buffer.from(tip.header.get("Nats-Msg-Id")), Buffer.from(tip.data)];
@@ -159,7 +160,7 @@ async function restoredSave(variant: RestoreVariant) {
     const { subject, writer, openOptions, stream, placementAuthority } = fx;
     const request = writer.nc.request;
     let copied: { seq: number; witness: ReturnType<typeof placementAuthority.witness.snapshot> } | undefined;
-    const copy = async () => { copied = { seq: await provedCopy(fx, live, saved), witness: placementAuthority.witness.snapshot() }; };
+    const copy = async () => { copied = { seq: await copyHoldingTip(fx, live, saved), witness: placementAuthority.witness.snapshot() }; };
     if (variant === "after-save") await copy();
     else {
       writer.nc.request = async function(name, body, options) {
@@ -213,7 +214,7 @@ async function lostRecoveryMarkerRestored() {
     try { assert.deepEqual(await decide(fx, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
     finally { fx.writer.nc.request = request; }
     const prepared = before.position + 1, live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint");
-    assert.equal(await provedCopy(fx, live, saved), prepared, "the copy holds the landed marker and nothing after it");
+    assert.equal(await copyHoldingTip(fx, live, saved), prepared, "the copy holds the landed marker and nothing after it");
     const { witness } = fx.placementAuthority;
     // STAND-IN: the drain certificate lets the replacement open past the unsent Save and append the recovery marker at the next position.
     witness.certifyDrained(prepared + 1, fx.placementAuthority.read()!.epoch);
@@ -321,10 +322,10 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
   return [
     ["P4 inspecting a Save attempt reports stored, unresolved without a successor, and excluded after a recovered abort", () => inspectResults(broker, account)],
     ["P4 a gapped slot after the attempted successor refuses before establishing exclusion", () => successorGap(broker, account)],
-    ["P4 a restored broker cannot open past a landed Save or a landed Save marker, even when the witness is restored to the marker", async () => {
+    ["P4 STAND-IN witness and its call site in the shipped open: a restored broker cannot open past a landed Save or a landed Save marker, even when the witness is restored to the marker", async () => {
       for (const variant of ["after-save", "at-marker", "witness-at-marker"] as const) await restoredSave(variant);
     }],
-    ["P2 a recovery marker whose acknowledgement was lost is a possible suffix after the broker is restored to before it", () => lostRecoveryMarkerRestored()],
+    ["P2 STAND-IN witness and its call site in the shipped open: a recovery marker whose acknowledgement was lost is a possible suffix after the broker is restored to before it", () => lostRecoveryMarkerRestored()],
     ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement reconciles (current behaviour)", async () => {
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");

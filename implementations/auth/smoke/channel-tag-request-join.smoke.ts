@@ -510,7 +510,7 @@ async function main() {
         for (const bytes of [false, true]) for (const sameKey of [false, true]) await collisionAndReserve(broker, account, sameKey, bytes);
       }],
       ["J10 full admission still owes bounded recovery, including lost cleanup acknowledgment", () => recoveryAck(broker, account)],
-      ["J14 missing proof, stale epoch and restored possible suffix fail closed", async () => {
+      ["J14 missing proof, stale epoch and, through the STAND-IN witness, a restored possible suffix fail closed", async () => {
         await missingProof(broker, account);
         await restoredCheckpoint();
         await releaseAtEpochChange(broker, account);
@@ -525,7 +525,7 @@ async function main() {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 52 behavior cells plus this count check", suite.passed() + suite.failed() === 52);
+    suite.check("cell count: 59 behavior cells plus this count check", suite.passed() + suite.failed() === 59);
   } finally {
     await broker.close();
     suite.finish();
