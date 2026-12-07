@@ -92,7 +92,18 @@ pub fn stopped_partway(receipt: &Receipt) -> bool {
 
 /// Reconciles an out-of-process Windows NSIS setup result with the pending session receipt.
 pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Result<Option<&serde_json::Value>, &str>) -> (Receipt, Option<String>) {
-    if receipt.phase != "installing" { return (receipt, None); }
+    if receipt.phase != "installing" {
+        // A stopped-partway receipt is written back in the original durable schema.
+        // The matching installer result remains on disk until a new install starts.
+        if stopped_partway(&receipt) {
+            if let Ok(Some(result)) = setup_result {
+                if result["schema"].as_u64() == Some(1) && result["toVersion"].as_str() == Some(receipt.target.as_str()) && result["code"].as_i64() == Some(25) {
+                    read_setup_fields(&mut receipt, result);
+                }
+            }
+        }
+        return (receipt, None);
+    }
     let result = match setup_result {
         Err(error) => {
             let reason = error.to_string();
@@ -111,12 +122,7 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     let code = result["code"].as_i64().unwrap_or(-1);
     let outcome = result["outcome"].as_str().unwrap_or("");
     let message = result["message"].as_str().unwrap_or("Setup did not complete.").trim();
-    receipt.code = Some(code);
-    receipt.outcome = Some(outcome.to_string());
-    receipt.blocking = result.get("blocking").filter(|value| value.is_array()).cloned();
-    if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
-        receipt.continuity = Some(continuity.clone());
-    }
+    read_setup_fields(&mut receipt, result);
     if outcome == "updated" && code == 0 && app_version == receipt.target {
         receipt.phase = "installed".into();
         receipt.reason = None;
@@ -137,6 +143,15 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     receipt.phase = "failed".into();
     if !stopped_partway(&receipt) || code == 25 { receipt.reason = Some(reason.clone()); }
     (receipt, Some(reason))
+}
+
+fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
+    receipt.code = Some(result["code"].as_i64().unwrap_or(-1));
+    receipt.outcome = Some(result["outcome"].as_str().unwrap_or("").to_string());
+    receipt.blocking = result.get("blocking").filter(|value| value.is_array()).cloned();
+    if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
+        receipt.continuity = Some(continuity.clone());
+    }
 }
 
 /// Checks the daemon's own status frame for held seats before an automatic Windows update handoff.
