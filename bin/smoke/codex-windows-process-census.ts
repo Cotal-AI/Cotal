@@ -28,11 +28,18 @@ while ($true) {
 const identity = (entry: ProcessEntry) => `${entry.pid}:${entry.startedAt}`;
 const consoleHost = (entry: ProcessEntry) => /^(?:OpenConsole|conhost)\.exe$/i.test(entry.name);
 const bundledHost = (entry: ProcessEntry) => /[\\/]node_modules[\\/].*[\\/]conpty[\\/]OpenConsole\.exe$/i.test(entry.path ?? "");
+const CONHOST_CENSUS_SETTLE_MS = 2_000;
+
+function liveBridgeProcesses(survivors: ProcessEntry[], bridgePid: number, bridgeExited: boolean): ProcessEntry[] {
+  // Windows can still list the exited process while its image path is already gone.
+  return survivors.filter(entry => !(bridgeExited && entry.pid === bridgePid && entry.path === null));
+}
 
 export function assertNoBridgeSurvivors(label: string, survivors: ProcessEntry[], bridgePid: number, bridgeExited: boolean): void {
-  // Windows can still list the exited process while its image path is already gone.
-  const live = survivors.filter(entry => !(bridgeExited && entry.pid === bridgePid && entry.path === null));
-  assert.deepEqual(live, [], `${label} left processes running after the bridge exited`);
+  const live = liveBridgeProcesses(survivors, bridgePid, bridgeExited);
+  assert.equal(live.length, 0, `${label} left processes running after the bridge exited: ${JSON.stringify(
+    live.map(({ pid, parentPid, name, startedAt }) => ({ pid, parentPid, name, startedAt })),
+  )}`);
 }
 
 /** Record process ancestry while the bridge is open; parent PIDs survive in Windows after exit. */
@@ -85,10 +92,16 @@ export async function watchCodexProcesses(powershell: string) {
         const hosts = [...observed.values()].flat().filter(entry => consoleHost(entry) && belongs(entry));
         const survivors = fresh.filter(belongs);
         const helpers = fresh.filter(entry => /^(?:OpenConsole|rundll32)\.exe$/i.test(entry.name));
+        const didExit = exitObserved && bridgeExited();
+        const live = liveBridgeProcesses(survivors, pid, didExit);
+        // CIM can briefly list the bridge's own console host without an image path during teardown.
+        // Require it to disappear; keep the immediate failure for other descendants and helpers.
+        if (didExit && helpers.length === 0 && live.length > 0 && snapshot.at - bridgeExitedAt < CONHOST_CENSUS_SETTLE_MS &&
+          live.every(entry => entry.parentPid === pid && /^conhost\.exe$/i.test(entry.name) && entry.path === null)) continue;
         console.log(`[Codex smoke] ${label}: console hosts observed: ${JSON.stringify(hosts)}`);
-        console.log(`[Codex smoke] ${label}: live bridge descendants and console helpers: ${JSON.stringify(survivors)}`);
+        console.log(`[Codex smoke] ${label}: live bridge descendants and console helpers: ${JSON.stringify(live)}`);
         console.log(`[Codex smoke] ${label}: new OpenConsole and rundll32 processes: ${JSON.stringify(helpers)}`);
-        assertNoBridgeSurvivors(label, survivors, pid, exitObserved && bridgeExited());
+        assertNoBridgeSurvivors(label, survivors, pid, didExit);
         assert.deepEqual(helpers, [], `${label} left a new OpenConsole or rundll32 process`);
         if (expectedHost === "required") assert.ok(hosts.some(bundledHost), `${label} did not observe the bundled OpenConsole host while the installer ran`);
         if (expectedHost === "absent") assert.ok(!hosts.some(bundledHost), `${label} unexpectedly started the bundled OpenConsole host`);
