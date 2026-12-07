@@ -72,6 +72,19 @@ export interface OpenCode2Record {
   call?: true;
 }
 
+/** The id a fork gives a copy of the source's n-th message: OpenCode's own 26-character id of the fork, then
+ *  `_` and n. The copies of one fork share the prefix, and n counts them in the order they were written. */
+const COPY_ID = /^(msg_[0-9a-f]{12}[0-9A-Za-z]{14})_([1-9]\d{0,8})$/;
+
+/** Orders two message ids as strings, except that two copies of one fork are ordered by n, because `_10` sorts
+ *  before `_2` as a string. An id that is not a copy, or a copy of another fork, compares as a string. */
+function compareIds(a: string, b: string): number {
+  const x = COPY_ID.exec(a);
+  const y = COPY_ID.exec(b);
+  if (x && y && x[1] === y[1]) return Number(x[2]) - Number(y[2]);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** A position before this assistant step's parts but after the prompt that started its run. */
 export const stepAnchor2 = (messageId: string): string => `${messageId}:-2`;
 
@@ -97,7 +110,7 @@ function parseCursor(cursor: string): Position {
 /** Negative when `x` is before `y`, zero at the same position, positive after. A tool's call comes
  *  before its result. */
 function comparePositions(x: Position, y: Position): number {
-  if (x.messageId !== y.messageId) return x.messageId < y.messageId ? -1 : 1;
+  if (x.messageId !== y.messageId) return compareIds(x.messageId, y.messageId);
   return x.index - y.index || Number(!x.call) - Number(!y.call);
 }
 
@@ -156,7 +169,7 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
       const page = await this.page(next);
       out.push(...page.data);
       const oldest = page.data.at(-1);
-      if (oldest === undefined || !page.cursor.next || (from !== undefined && oldest.id <= from)) return out;
+      if (oldest === undefined || !page.cursor.next || (from !== undefined && compareIds(oldest.id, from) <= 0)) return out;
       next = page.cursor.next;
     }
   }
@@ -165,11 +178,11 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
    *  message maps to nothing and is not a position: the server's fork hook writes one under a fixed id
    *  that sorts above every id written after it, which would leave every later record behind the cursor. */
   private async ordered(from: string | undefined): Promise<Array<{ record: OpenCode2Record; turnEnded: boolean }>> {
-    const messages = (await this.messages(from)).filter((m) => m.type !== "synthetic").sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const messages = (await this.messages(from)).filter((m) => m.type !== "synthetic").sort((a, b) => compareIds(a.id, b.id));
     const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
     const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
     for (const message of messages) {
-      const turnEnded = lastIdle !== undefined && message.id < lastIdle;
+      const turnEnded = lastIdle !== undefined && compareIds(message.id, lastIdle) < 0;
       const content = message.type === "assistant" ? (message.content ?? []) : [];
       if (message.type === "assistant") ordered.push({ record: { message, index: -2 }, turnEnded });
       if (content.length === 0) ordered.push({ record: { message, index: -1 }, turnEnded });

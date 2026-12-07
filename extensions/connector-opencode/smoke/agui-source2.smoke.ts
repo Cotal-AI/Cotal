@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { OpenCode2SessionSource, type OpenCode2Element, type OpenCode2Message, type OpenCode2Record } from "../src/agui-source2.js";
+import { OpenCode2SessionSource, compareCursors2, type OpenCode2Element, type OpenCode2Message, type OpenCode2Record } from "../src/agui-source2.js";
 
 const { check, finish, passed, failed } = createSuite();
 
@@ -33,6 +33,23 @@ function server(size: number) {
       const desc = [...list].sort((a, b) => (a.id < b.id ? 1 : -1));
       const start = next === undefined ? 0 : desc.findIndex((m) => m.id < next);
       const data = start < 0 ? [] : desc.slice(start, start + size);
+      return { data, cursor: { next: data.at(-1)?.id ?? null } };
+    },
+  };
+}
+
+/** A server that pages in the order messages were written, newest first, and names the next page by the id of the
+ *  last message it returned: the paging a fork's copied ids need, since their order is not the order of the strings. */
+function writeOrderServer(size: number) {
+  let list: OpenCode2Message[] = [];
+  return {
+    set(next: OpenCode2Message[]): void {
+      list = next;
+    },
+    page: async (next: string | undefined) => {
+      const desc = [...list].reverse();
+      const start = next === undefined ? 0 : desc.findIndex((m) => m.id === next) + 1 || desc.length;
+      const data = desc.slice(start, start + size);
       return { data, cursor: { next: data.at(-1)?.id ?? null } };
     },
   };
@@ -190,6 +207,45 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   check("fork:records written after the notice are read although their ids sort below it", keys((await src.read(first.cursor)).records) === "msg_6:-1 msg_7:-2 msg_7:0");
 }
 
-const EXPECTED = 30;
+{
+  const P = "msg_2525fcdfe001IGFoExykWn47VA";
+  const Q = "msg_2525fcdff001IGFoExykWn47VA";
+  const copies = (n: number) => Array.from({ length: n }, (_, i) => `${P}_${i + 1}`);
+  const asStrings = [...copies(13)].sort();
+  check("copies:the sort of a fork's copied ids by string puts _10 before _2, which is what a numeric order must undo",
+    asStrings.indexOf(`${P}_10`) < asStrings.indexOf(`${P}_2`));
+  const order = (ids: string[]) => ids.map((id) => id.slice(P.length + 1)).join(" ");
+  const s = writeOrderServer(5);
+  const user13: OpenCode2Message[] = copies(13).map((id, i) => (i % 3 === 0 ? user(id) : i % 3 === 1 ? step(id, [text("a")], { streamed: 5, completed: 6 }) : { id, type: "idle", time: { created: 9 }, outcome: "succeeded" as const }));
+  s.set(user13);
+  const src = new OpenCode2SessionSource({ page: s.page });
+  const all = await src.read("");
+  const messageIds = [...new Set(all.records.map((r) => r.value.message.id))];
+  check("copies:the records of a fork's copied messages come in the order the source wrote them, over several pages", order(messageIds) === "1 2 3 4 5 6 7 8 9 10 11 12 13", order(messageIds));
+  const live = "msg_2525fd000001ZZZZZZZZZZZZZZ";
+  s.set([...user13, user(live)]);
+  check("copies:a record written after the copies is read from the last copy's cursor, and a read from a middle copy starts after it",
+    keys((await src.read(all.cursor)).records) === `${live}:-1` && keys((await src.read(`${P}_9:-1`)).records).startsWith(`${P}_10:-1 ${P}_11:-2`));
+  check("copies:ids that only look like a copy compare as strings: another fork's prefix, a suffix with a leading zero, a suffix too long, no suffix",
+    compareCursors2(`${P}_2:0`, `${Q}_10:0`) < 0 && compareCursors2(`${P}_10:0`, `${P}_02:0`) > 0 && compareCursors2(`${P}_9:0`, `${P}_1234567890:0`) > 0 && compareCursors2(`${P}:0`, `${P}_1:0`) < 0,
+    [compareCursors2(`${P}_2:0`, `${Q}_10:0`), compareCursors2(`${P}_10:0`, `${P}_02:0`), compareCursors2(`${P}_9:0`, `${P}_1234567890:0`), compareCursors2(`${P}:0`, `${P}_1:0`)]);
+  check("copies:ids with no copy among them compare as strings, as before", compareCursors2("msg_2:0", "msg_10:0") > 0 && compareCursors2("msg_a:0", "msg_b:0") < 0 && compareCursors2(`${live}:0`, `${P}_1:0`) > 0);
+}
+
+{
+  const s = server(200);
+  const src = new OpenCode2SessionSource({ page: s.page });
+  const notice: OpenCode2Message = { id: "msg_fork_notice_ses_1", type: "synthetic", time: { created: 5 } };
+  s.set([user("msg_1"), step("msg_2", [text("a")], { streamed: 3, completed: 4 })]);
+  const first = await src.read("");
+  s.set([user("msg_1"), step("msg_2", [text("a")], { streamed: 3, completed: 4 }), notice]);
+  const again = await src.read(first.cursor);
+  check("fork:a read whose only new record is the notice hands over nothing and leaves the cursor where it was", again.records.length === 0 && again.cursor === first.cursor, again);
+  s.set([notice]);
+  const alone = await src.read("");
+  check("fork:a session that holds only the notice reads nothing from the start and ends at the empty cursor", alone.records.length === 0 && alone.cursor === "" && (await src.end()) === "", alone);
+}
+
+const EXPECTED = 37;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
