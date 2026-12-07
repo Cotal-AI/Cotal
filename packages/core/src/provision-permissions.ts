@@ -157,7 +157,8 @@ function addAgentListingRows(space: string, opts: MintOpts, caller: EpCaller, pu
   sub.push(...rows.sub);
   if (opts.displayLabels || opts.displayLabelPurge) {
     const issued = { ...caller, generation: assertGeneration(opts.listing.generation) };
-    const commands = opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE] : [DISPLAY_LABEL_PURGE];
+    const commands = [...(opts.displayLabels ? [...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY] : []),
+      ...(opts.displayLabelPurge ? [DISPLAY_LABEL_PURGE] : [])];
     for (const command of commands)
       pub.push(...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, issued));
   }

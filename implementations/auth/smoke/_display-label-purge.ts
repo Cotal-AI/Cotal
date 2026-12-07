@@ -7,7 +7,9 @@ import type { NatsConnection } from "@nats-io/transport-node";
 type Caller = { nc: NatsConnection; issued: IssuedCaller; service: ResolvedService };
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 const command = "label-purge";
-const denied = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to purge that channel." };
+/** A credential minted without the purge right never holds the request subject: the broker refuses the publish. */
+export const brokerDenied = (error: unknown) => (error as { code?: string }).code === "permission-denied" &&
+  (error as { outcome?: string }).outcome === "not-executed" && String((error as { message?: string }).message).includes("REFUSED BY THE BROKER");
 
 export function callLabelPurge(space: string, c: Caller, channel: string) {
   const commands = new Map(c.service.commands);
@@ -28,8 +30,8 @@ export async function checkLabelPurgeCommand({ check, space, channel, reader, ad
   const before = await row();
   const refused = await callLabelPurge(space, readerOnly, channel);
   const unchanged = await row();
-  check("label-purge requires purge authority even with tags and read", refused.ok === false &&
-    isDeepStrictEqual(refused.error, denied) && unchanged?.seq === before?.seq &&
+  check("a tags-only credential holds no label-purge request permission, so the broker refuses even with tags and read", refused.ok === false &&
+    brokerDenied(refused.error) && unchanged?.seq === before?.seq &&
     isDeepStrictEqual(unchanged?.data, before?.data) && before?.json<{ labels: string[] }>().labels.length === 1, refused);
   let revision = before!.seq;
   const version = before!.json<{ version: number }>().version;
