@@ -173,6 +173,17 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
+    // Keep the durable schema readable by an older app that setup may reopen.
+    // The enriched Receipt is still serialized to the current window over IPC.
+    let durable = serde_json::json!({
+        "schema": receipt.schema,
+        "from": receipt.from,
+        "target": receipt.target,
+        "phase": receipt.phase,
+        "reopen": receipt.reopen,
+        "relaunchPending": receipt.relaunch_pending,
+        "reason": receipt.reason,
+    });
     fs::create_dir_all(path.parent().ok_or("Desktop result directory is unavailable.")?).map_err(|error| error.to_string())?;
     let temporary = path.with_extension(format!("{}.new", unique()));
     let mut options = fs::OpenOptions::new();
@@ -180,7 +191,7 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
     let mut file = options.open(&temporary).map_err(|error| error.to_string())?;
-    file.write_all(&serde_json::to_vec(receipt).map_err(|error| error.to_string())?).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+    file.write_all(&serde_json::to_vec(&durable).map_err(|error| error.to_string())?).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
     drop(file);
     fs::rename(temporary, path).map_err(|error| error.to_string())
 }
