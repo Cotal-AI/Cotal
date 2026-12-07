@@ -70,6 +70,15 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
 }
 
 {
+  // a compaction is a model call OpenCode records no counts for (measured: its message holds status, reason, summary, recent, time)
+  const compaction: OpenCode2Message = { id: "msg_03", type: "compaction", time: { created: 12 } };
+  const compacted = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), compaction, done("msg_04", 13, "claude-sonnet-5-5", tok(3, 1, 0, 0)), idle("msg_05", 20, "succeeded")]]);
+  check("2.x: a run that contained a compaction reports no block, since the app records no counts for that call (not determinable)", compacted[0]?.type === T.RUN_FINISHED && cotalOf(compacted[0]) === undefined, compacted[0]);
+  const plain = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), done("msg_04", 13, "claude-sonnet-5-5", tok(3, 1, 0, 0)), idle("msg_05", 20, "succeeded")]]);
+  check("2.x: the same run without the compaction reports", (cotalOf(plain[0]) as { usage?: { inputTokens?: number } } | undefined)?.usage?.inputTokens === 8, cotalOf(plain[0]));
+}
+
+{
   const failedRun = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), idle("msg_03", 20, "failed")]]);
   check("2.x: a run that closes with an error carries no usage, whatever was spent", failedRun[0]?.type === T.RUN_ERROR && cotalOf(failedRun[0]) === undefined, failedRun[0]);
   const interrupted = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), idle("msg_03", 20, "interrupted")]]);
@@ -142,6 +151,6 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
     (cotalOf(closes[0]) as { usage?: { model?: string } })?.usage?.model === "us.anthropic.claude-sonnet-4-20250514-v1:0" && !JSON.stringify(closes[0]).includes("123456789012"), cotalOf(closes[0]));
 }
 
-const EXPECTED = 19;
+const EXPECTED = 21;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
