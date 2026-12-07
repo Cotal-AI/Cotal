@@ -38,6 +38,11 @@ on:
         type: choice
         options: [no-set, set-then-admin]
         default: no-set
+      mesh_record:
+        description: With release_path, keep the signed-in mesh record the fixture makes, or remove it so the update's Manager check finds no Manager.
+        type: choice
+        options: [keep, none]
+        default: keep
       settings_owner:
         description: Settings owner run. account makes the Cotal settings folders the account's own first, administrators leaves them as the elevated fixture made them. Either one stops before the update.
         type: choice
@@ -58,6 +63,7 @@ jobs:
       PROOF_SETTINGS_OWNER: ${{ inputs.settings_owner || 'none' }}
       PROOF_RELEASE_PATH: ${{ inputs.release_path || 'none' }}
       PROOF_SETTINGS_STATE: ${{ inputs.settings_state || 'no-set' }}
+      PROOF_MESH_RECORD: ${{ inputs.mesh_record || 'keep' }}
       DO_NOT_TRACK: '1'
       COTAL_TELEMETRY: 'off'
     steps:
