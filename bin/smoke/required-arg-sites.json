@@ -5,7 +5,7 @@
   "bin/smoke/connection-cleanup.smoke.ts": 4,
   "bin/smoke/daemon-service-connect.smoke.ts": 7,
   "bin/smoke/daemon-update-connect-rate.smoke.ts": 1,
-  "bin/smoke/hosted-executor-linux-baseline.mjs": 2,
+  "bin/smoke/hosted-executor-linux-baseline.mjs": 3,
   "bin/smoke/jcode-once.smoke.ts": 2,
   "bin/smoke/lang-spawn-live-conclave.ts": 4,
   "bin/smoke/run-cancel-live.smoke.ts": 2,

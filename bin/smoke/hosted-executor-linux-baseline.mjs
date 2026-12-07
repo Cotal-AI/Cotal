@@ -796,29 +796,33 @@ async function meshListings() {
 async function renewingMeshListings() {
   const connection = await connectUserControlOrThrow({space, readOnly: true});
   const mint = () => userViewAuthOrThrow(connection, 'manager-caller', {managerInstanceId: instance});
-  const initialAuth = await mint();
-  let first = initialAuth.bearer;
-  let bearerAt = Date.now();
-  const caller = new core.CotalEndpoint({space, servers: connection.server, tls: connection.tls,
-    sentinelCreds: initialAuth.sentinelCreds, lifecycleUid: initialAuth.lifecycleUid,
-    card: {owner: initialAuth.owner, actor: initialAuth.actor, name: 'hosted-listing', kind: 'endpoint'},
-    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
-    bearer: async () => {
-      if (first) { const bearer = first; first = undefined; return bearer; }
-      const auth = await mint();
-      bearerAt = Date.now();
-      return auth.bearer;
-    }});
-  let epoch;
-  const transport = ({connected}) => {
-    const at = Date.now();
-    console.log(cell, 'MESH LISTING TRANSPORT', JSON.stringify({at, connected, recentBearer: at - bearerAt <= 3000}));
-  };
+  let epoch, active;
+  async function rotate() {
+    const auth = await mint();
+    const opts = standaloneConnectOpts({tls: connection.tls, sentinelCreds: auth.sentinelCreds, bearer: auth.bearer});
+    const nc = await dialerFor(connection.server)({servers: connection.server, ...opts, maxReconnectAttempts: 0});
+    let closing = false;
+    const close = () => { closing = true; return nc.close(); };
+    void nc.closed().then(error => {
+      if (!closing) console.log(cell, 'MESH LISTING CONNECTION CLOSED', JSON.stringify({at: Date.now(), reason: error?.name ?? 'normal close'}));
+    });
+    try {
+      const caller = await issuedUserCaller(nc, space, String(opts.name), {owner: auth.owner, actor: auth.actor, uid: auth.lifecycleUid});
+      const service = await resolveService(nc, space, 'manager', caller, {instanceId: instance, commands: ['ps'], deadlineMs: 3000});
+      epoch ??= service.responder.epoch;
+      assert.equal(service.responder.epoch, epoch, 'mesh listing responder epoch changed during caller renewal');
+      const previous = active;
+      active = {nc, service, close, renewAt: Date.now() + 240_000};
+      await previous?.close();
+      console.log(cell, 'MESH LISTING CALLER RENEWED', JSON.stringify({at: Date.now(), epoch}));
+    } catch (error) { await close(); throw error; }
+  }
   const listings = {
     get epoch() { return epoch; },
-    close() { caller.off('transport', transport); return caller.stop(); },
+    close() { return active?.close(); },
     async list() {
-      const {reply, responder} = await caller.invokeService('manager', 'ps', undefined, {instanceId: instance, deadlineMs: 3000});
+      if (Date.now() >= active.renewAt) await rotate();
+      const {reply, responder} = await invokeCommand(active.nc, space, active.service, 'ps', undefined, {deadlineMs: 3000});
       assert(reply.ok, `mesh ps refused: ${reply.error?.code ?? 'unknown'}`);
       assert.equal(responder.instanceId, instance);
       epoch ??= responder.epoch;
@@ -826,9 +830,7 @@ async function renewingMeshListings() {
       return reply.data;
     },
   };
-  caller.on('error', error => console.log(cell, 'MESH LISTING ERROR', JSON.stringify({at: Date.now(), name: error.name})));
-  caller.on('transport', transport);
-  try { await caller.start(); await listings.list(); return listings; }
+  try { await rotate(); await listings.list(); return listings; }
   catch (error) { await listings.close(); throw error; }
 }
 
