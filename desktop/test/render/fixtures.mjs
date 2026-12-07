@@ -1876,6 +1876,22 @@ export const scenarios = [
     assert.equal(paints.some(paint => paint.title === "Cotal couldn't finish updating"), false, "the failed title was painted");
     assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed");
   } },
+  // The first status read is held open. The watch is started only after a read has completed (refresh and start() both need ready), so with the
+  // read pending no watch has been asked for, no read has ended, and the window holds the ordinary line and paints no verdict. Released with the service
+  // answering on the target, Repair needed is still never painted.
+  { name: "windows-update-code-23-first-read-held", state: { installed: true, signedIn: true, connected: true, platform: "win32", recordPaints: true, holdSelectionStatus: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
+    await page.waitForFunction(() => window.__renderState.statusRequests >= 1 && typeof window.__releaseSelectionStatus === "function");
+    await page.waitForTimeout(400);
+    assert.equal((await page.evaluate(() => window.__renderState.daemonOps)).includes("status-watch"), false, "no watch is started while the first read is pending");
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Updating");
+    assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service…");
+    await page.evaluate(() => { window.__renderState.holdSelectionStatus = false; window.__releaseSelectionStatus(); });
+    await page.waitForFunction(() => window.__renderState.daemonOps.includes("status-watch"));
+    await page.waitForTimeout(300);
+    const paints = await page.evaluate(() => window.__paints);
+    assert.equal(paints.some(paint => paint.word === "Repair needed"), false, `Repair needed was painted: ${JSON.stringify(paints)}`);
+  } },
   // The mirror: the same receipt, and the first read ends by the app's own limit. A read that ended counts as completed, so the verdict shows.
   { name: "windows-update-code-23-first-read-times-out", state: { installed: true, signedIn: true, connected: true, platform: "win32", statusTimesOut: true, recordPaints: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
