@@ -1683,7 +1683,7 @@ export const scenarios = [
     } })),
   ...installerDetailsCases.map(({ name, reason, receipt, code }) => ({ name: `settings-installer-details-${name}`, state: {
     installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
-    appUpdate: { phase: "available", version: "0.161.0", reason },
+    appUpdate: { phase: "available", version: "0.161.0", ...(receipt ? { reason } : {}) },
     ...(receipt ? { appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason, ...(code ? { code } : {}) } } : {}),
     ...(code === 25 ? { finishedStoppedUpdate: "0.161.0", statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } : {}),
   }, act: async page => {
@@ -1709,7 +1709,7 @@ export const scenarios = [
   } })),
   { name: "settings-installer-details-restart", state: {
     installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
-    appUpdate: { phase: "available", version: "0.161.0", reason: "Setup code 24: Programs still running: node.exe (5724)." },
+    appUpdate: { phase: "available", version: "0.161.0" },
     appUpdateAfterCheck: { phase: "current" },
   }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
     const summary = page.locator("#settings-update-summary");
