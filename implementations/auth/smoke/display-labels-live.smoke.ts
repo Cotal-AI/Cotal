@@ -1,7 +1,7 @@
 /** Run after building. Real device login, built CLI, auth daemon, and broker. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import { chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABE
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
+import { managedActorLedgerDir, ledgerRowFilename } from "../src/ledger.js";
 import { establishIdpSession } from "../src/login.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/store.js";
@@ -100,7 +101,7 @@ async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
   const service = { endpoint: "auth", owner: answer.descriptor.owner, caller, responder,
     commands: new Map(commands.map(command => [command, { command, contract: DISPLAY_LABEL_CONTRACTS[command as keyof typeof DISPLAY_LABEL_CONTRACTS],
       class: "ephemeral", capability: "tags", modes: [], targeted: false }])) };
-  return { nc, issued, service, call: (command: string, args: Record<string, unknown>, useIssued = true) =>
+  return { nc, issued, service, advertised: answer.descriptor.clusters.flatMap(cluster => cluster.commands), call: (command: string, args: Record<string, unknown>, useIssued = true) =>
     invokeCommand(nc, space, service, command, args, { deadlineMs, noInstanceRepair: true, ...(useIssued ? { caller: issued } : {}) }) };
 }
 
@@ -144,17 +145,26 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
 
 async function checkManaged(parent: EpCaller, person: Awaited<ReturnType<typeof connectAs>>) {
   const expected = { channel, labelVersion: 4, labels: ["status:new"] };
-  const names = ["negative regression for an unproved managed root", "managed child with parent", "alias-only managed row"];
+  const names = ["negative regression for an unproved managed root", "managed child with parent", "alias-only managed row", "conversation actor", "unparseable managed row"];
   const replies: unknown[] = [];
   for (const [index, name] of names.entries()) {
-    const { owner } = parent, actor = newIdentity().id, uid = mintLifecycleUid();
+    const { owner } = parent, actor = index === 3 ? "pa_abcdefghijklmnopqrstuvwxyz" : newIdentity().id, uid = mintLifecycleUid();
     const grant = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor,
       lifecycleUid: uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
-      ...(index === 0 ? {} : { parent: `${owner}.${parent.actor}` }), custody: { kind: "foreground" }, fresh: true });
+      ...(index === 1 || index === 2 ? { parent: `${owner}.${parent.actor}` } : {}), custody: { kind: "foreground" }, fresh: true });
     try {
       const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
-      const result = await managed.call("label-add", { channel, tag: "managed" });
+      const path = join(managedActorLedgerDir(dir), ledgerRowFilename(owner, actor));
+      const original = readFileSync(path);
+      if (index === 4) writeFileSync(path, "{");
+      const result = await managed.call("label-add", { channel, tag: "managed" }).finally(() => {
+        if (index === 4) writeFileSync(path, original);
+      });
       replies.push(result.reply.error);
+      if (index === 0) suite.check("managed describe lists label commands but execution refuses",
+        commands.every(command => managed.advertised.includes(command)) && !result.reply.ok &&
+        result.reply.error?.code === denial.code && result.reply.error.outcome === denial.outcome &&
+        result.reply.error.message === denial.message, { advertised: managed.advertised, reply: result.reply });
       const stored = await person.call("label-list", { channel });
       suite.check(name, !result.reply.ok && result.reply.error?.code === denial.code && result.reply.error.outcome === denial.outcome && result.reply.error.message === denial.message &&
         JSON.stringify(stored.reply.data) === JSON.stringify(expected), { reply: result.reply, stored: stored.reply });
@@ -166,7 +176,7 @@ async function checkManaged(parent: EpCaller, person: Awaited<ReturnType<typeof 
       await managed.nc.close();
     } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
   }
-  suite.check("all managed provenance refusals are identical", replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0])), replies);
+  suite.check("all managed, conversation and unparseable provenance refusals are identical", replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0])), replies);
 }
 
 async function checkHistory(expected: readonly EpCaller[]) {
