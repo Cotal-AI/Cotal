@@ -443,10 +443,6 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
-  if (probe.handoverPending) {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
-    return { digest: digestOf([waiting]), steps: [waiting] };
-  }
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
@@ -455,6 +451,10 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
+  if (probe.handoverPending && owner.outcome === "ok") {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+    return { digest: digestOf([waiting]), steps: [waiting] };
+  }
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;

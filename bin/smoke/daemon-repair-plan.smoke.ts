@@ -383,6 +383,16 @@ await cell("apply refuses with its own code while the hand-over is pending, and 
   assert.equal(guard.handoverRefusal(waiting({ status: undefined })), "HANDOVER_PENDING");
   assert.equal(guard.handoverRefusal({ status: undefined, statusUnknown: false, service: { kind: "this" } }), undefined);
 });
+await cell("pending hand-over preserves ownership diagnostics but refuses apply", () => {
+  const probe = waiting({ service: other("2.3.0") });
+  const owner = step(probe, "service-owner");
+  assert.equal(owner.outcome, "fix");
+  assert.equal(owner.consent, "takeover");
+  assert.equal(guard.handoverRefusal(probe), "HANDOVER_PENDING");
+  const damaged = waiting({ service: { kind: "record", digest: "a".repeat(64) } });
+  assert.equal(step(damaged, "service-owner").outcome, "fix");
+  assert.equal(guard.handoverRefusal(damaged), "HANDOVER_PENDING");
+});
 await cell("the app's request may carry the hand-over fact on the plan and the apply, and nothing else with it", () => {
   const fact = { target: "2.4.0", until: NOW };
   assert.deepEqual((parseDesktopRequest({ op: "repair-plan", handover: fact }) as { handover?: unknown }).handover, fact);
@@ -428,8 +438,19 @@ await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expi
     const expired = new Date(Date.now() - 120_000);
     utimesSync(consumed, expired, expired);
     assert.equal(plan().digest, before.digest, "expired hand-over does not prevent ordinary repair");
+    const otherSource = source.replace(entry, join(root, "missing-install/dist/cotal.js"));
+    writeFileSync(unitPath, otherSource);
+    writeFileSync(join(home, "daemon/service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(otherSource).digest("hex"), installedAt: new Date().toISOString() }));
+    const now = new Date();
+    utimesSync(consumed, now, now);
+    const takeover = plan();
+    assert.ok(takeover.steps.some((step: RepairStep) => step.consent === "takeover"), "pending hand-over retains the ownership finding");
+    const blocked = run("--apply", takeover.digest, "--yes");
+    assert.notEqual(blocked.status, 0);
+    assert.equal(JSON.parse(blocked.stdout).error.native.code, "HANDOVER_PENDING");
+    assert.equal(readFileSync(effects, "utf8"), "", "no takeover was attempted");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-const CELLS = 26;
+const CELLS = 27;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
