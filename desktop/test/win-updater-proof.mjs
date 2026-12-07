@@ -425,7 +425,7 @@ try {
     failure.settingsMessage = settingsDump.nodes.find(item => item.id === 'settings-message')?.text ?? '';
     failure.settingsLastCheck = settingsDump.nodes.find(item => item.id === 'settings-last-check')?.text ?? '';
     failure.restartButtonVisible = settingsDump.nodes.some(item => item.id === 'restart-update' && !item.offscreen);
-    await ui('click', 'open-settings');
+    await ui('click', 'view-settings');
     const mainDump = await ui('dump');
     failure.appliedUpdate = mainDump.nodes.find(item => item.id === 'applied-update')?.text ?? '';
     failure.notice = mainDump.nodes.find(item => item.id === 'notice')?.text ?? '';
