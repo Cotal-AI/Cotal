@@ -1,10 +1,11 @@
 /** The built tags command with a local IdP and a real Auth service and broker. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { recordMesh, userAuthStateDir } from "@cotal-ai/workspace";
@@ -38,7 +39,7 @@ try {
   try { await checkRefusals(fixture); }
   finally { await fixture.close(); }
 } finally { await new Promise<void>(resolve => idp.close(() => resolve())); }
-assert.equal(suite.passed() + suite.failed(), 6);
+assert.equal(suite.passed() + suite.failed(), 10);
 suite.finish();
 
 async function checkRefusals(fixture: HostedAuthFixture) {
@@ -58,30 +59,28 @@ async function checkRefusals(fixture: HostedAuthFixture) {
   await seedChannelRegistry({ ...broker, file: { channels: { [channel]: {} } } });
   const ownerSecret = await loadOwnerSecret(store, space);
   assert.ok(ownerSecret);
-  for (const [person, scope, allowSubscribe] of [["no-tags", [], [channel]], ["no-read", ["tags"], []]] as const) {
+  for (const [person, scope, allowSubscribe] of [["no-tags", [], [channel]], ["no-read", ["tags"], []], ["editor", ["tags"], [channel]]] as const) {
     grantActor(stateDir, { owner: deriveOwnerForIdpSubject(ownerSecret, origin, person), actor: "cli", lifecycleUid: mintLifecycleUid(),
       scope: [...scope], allowSubscribe: [...allowSubscribe], allowPublish: [] });
     tokens.set(person, await new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setIssuer(origin)
       .setAudience(origin).setSubject(person).setIssuedAt().setExpirationTime("10m").sign(key.privateKey));
   }
+  let writer: NatsConnection | undefined;
   const service = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space,
-    servers: fixture.servers, stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false } });
+    servers: fixture.servers, stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false },
+    probeDisplayLabelWriter: nc => { writer = nc; } });
   try {
     assert.ok(service.publicUrl);
     recordMesh({ space, server: fixture.servers, root, mode: "user", origin: "manual", ts: new Date().toISOString(),
       userAuth: { provider: "cotal", remote: true, sentinelCredsPath, idp: { url: idpUrl, issuer: origin, audience: origin }, endpoints: { url: service.publicUrl } } });
     await gradeRefusals(space, root, env);
+    assert.ok(writer);
+    await gradeFaults({ space, root, env, server: fixture.servers, sentinelCredsPath, sentinelCreds, writer });
   } finally { await service.close(); }
 }
 
 async function gradeRefusals(space: string, root: string, env: NodeJS.ProcessEnv) {
-  const cli = (format: string) => new Promise<{ code: number; text: string }>((resolve, reject) => {
-    execFile(process.execPath, [bin, "tags", "list", channel, "--space", space, format], { cwd: root, env, timeout: 45_000 }, (error, stdout, stderr) => {
-      const code = error?.code ?? 0;
-      if (typeof code !== "number") { reject(error); return; }
-      resolve({ code, text: stdout + stderr });
-    });
-  });
+  const cli = (format: string) => runCli(root, env, [], ["list", channel, "--space", space, format]);
   const signedOut = await cli("--json");
   const error = JSON.parse(signedOut.text).error;
   suite.check("the signed-out CLI preserves the local sign-in remedy and never talks to the IdP", signedOut.code === 2 &&
@@ -102,4 +101,58 @@ async function gradeRefusals(space: string, root: string, env: NodeJS.ProcessEnv
   }
   suite.check("the two mesh refusals are indistinguishable in both formats",
     JSON.stringify(denied.get("no-read")) === JSON.stringify(denied.get("no-tags")), [...denied]);
+}
+
+function runCli(root: string, env: NodeJS.ProcessEnv, preload: string[], args: string[]) {
+  return new Promise<{ code: number; text: string }>((resolve, reject) => {
+    execFile(process.execPath, [...preload, bin, "tags", ...args], { cwd: root, env, timeout: 45_000 }, (error, stdout, stderr) => {
+      const code = error?.code ?? 0;
+      if (typeof code !== "number") { reject(error); return; }
+      resolve({ code, text: stdout + stderr });
+    });
+  });
+}
+
+async function gradeFaults(f: { space: string; root: string; env: NodeJS.ProcessEnv; server: string;
+  sentinelCredsPath: string; sentinelCreds: string; writer: NatsConnection }) {
+  saveIdpSession(f.env.COTAL_HOME!, idpUrl, { token: "editor", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "editor" });
+  const preload = ["--import", new URL("./fixtures/tags-cli-fault.mjs", import.meta.url).href];
+  const target = ["--space", f.space, "--server", f.server];
+  const cli = async (fault: string, action: string[]) => {
+    const trace = join(f.root, `${fault}.trace`);
+    const env = { ...f.env, SMOKE_TAGS_CASE: fault, SMOKE_TAGS_SPACE: f.space, SMOKE_TAGS_TRACE: trace };
+    const result = await runCli(f.root, env, preload, [...action, ...target, "--json"]);
+    return { ...result, error: JSON.parse(result.text).error, events: existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [] };
+  };
+  const contract = await cli("contract-read", ["list", channel]);
+  suite.check("failed contract read after describe exits 5 without invoking", contract.code === 5 && contract.error?.code === "OPERATION_FAILED" &&
+    contract.error.cause?.code === "unavailable" && contract.events.includes("describe") && contract.events.includes("contract-read") &&
+    !contract.events.includes("label-list"), contract);
+
+  const broker = await cli("broker-auth", ["add", channel, "broker-test"]);
+  suite.check("the broker's credential rejection exits 2 and names the credential", broker.code === 2 && broker.error?.code === "AUTH_REQUIRED" &&
+    /broker.*credential/i.test(broker.error.message) && broker.events.join() === "exchange", broker);
+
+  writeFileSync(f.sentinelCredsPath, "");
+  try {
+    const missing = await cli("missing-sentinel", ["add", channel, "sentinel-test"]);
+    suite.check("missing sentinel exits 2 before discovery or sending the edit", missing.code === 2 && missing.error?.code === "AUTH_REQUIRED" &&
+      /sentinel/i.test(missing.error.message) && missing.events.join() === "exchange", missing);
+  } finally { writeFileSync(f.sentinelCredsPath, f.sentinelCreds); }
+
+  const request = f.writer.request;
+  let writes = 0;
+  f.writer.request = async (subject, data, opts) => {
+    const reply = await request.call(f.writer, subject, data, opts);
+    if (subject !== `$KV.cotal_display_labels_${f.space}.channel.${channel}`) return reply;
+    writes++;
+    throw new Error("fixture withheld the write acknowledgement");
+  };
+  try {
+    const unknown = await cli("lost-ack", ["add", channel, "lost-ack"]);
+    const readback = `cotal tags list ${channel} ${target.join(" ")}`;
+    suite.check("unknown edit exits 3 once and prints a complete readback command", unknown.code === 3 &&
+      unknown.error?.cause?.outcome === "unknown" && unknown.error?.remedy?.includes(readback) &&
+      unknown.events.filter(event => event === "label-add").length === 1 && writes === 1, unknown);
+  } finally { f.writer.request = request; }
 }

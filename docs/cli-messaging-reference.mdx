@@ -715,7 +715,8 @@ with that name.
 `list` shows sorted labels and the channel's label version. Edits report whether they saved a
 change or left the labels unchanged. A successful edit or list exits 0. A usage error exits 1,
 a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown, the command
-exits 3. Run `cotal tags list` on the same channel and space to see the current labels.
+exits 3 and prints the `cotal tags list` command for the same channel and space, preserving
+`--server` if you supplied it. Run that command to see the current labels before trying another edit.
 
 Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
 `--purge`, which clears them.
