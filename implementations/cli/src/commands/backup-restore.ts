@@ -39,11 +39,10 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   // artifact with no runs leaves the runs empty. Warn about history that may be missing from an
   // older artifact and about other accounts' streams left in the store the restore replaced.
   const registryOnly = result.selection === "registry";
-  const { onlyCopy, emptyNote } = restoreHistory(result.root, result.attemptId);
-  const previousStore = onlyCopy?.previousStore;
+  const { onlyCopy, emptyNote, previousStore } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
   const displayLabels = restoreDisplayLabelReceipt(result.root, result.attemptId);
-  const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels?.cut);
+  const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.
   const data = {

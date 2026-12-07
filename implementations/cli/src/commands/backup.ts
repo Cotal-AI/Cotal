@@ -205,7 +205,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   held: readonly string[];
   checkpoints: PersistentConsumerCheckpoint[];
   displayLabels: "absent" | "snapshot" | "omitted";
-  displayLabelCutAt?: string;
+  displayLabelCutAt?: string | null;
 }> {
   const requestPage = async <T>(subject: string, offset: number): Promise<T & { total: number; offset: number; limit: number }> => {
     const msg = await nc.request(subject, JSON.stringify({ offset }), { timeout: 10_000 });
@@ -236,7 +236,7 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   const labelStream = displayLabelStream(space);
   const present = inventory.full.includes(labelStream);
   const displayLabels = selected === "registry" ? "omitted" : present ? "snapshot" : "absent";
-  let displayLabelCutAt: string | undefined;
+  let displayLabelCutAt: string | null | undefined;
   if (present) {
     const message = await nc.request(`$JS.API.STREAM.INFO.${labelStream}`, "{}", { timeout: 10_000 });
     const info = JSON.parse(message.string()) as { config?: Record<string, unknown> };

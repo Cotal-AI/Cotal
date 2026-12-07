@@ -110,7 +110,7 @@ import type { RestoreStartupResult } from "./up.js";
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
   const displayLabels = restoreDisplayLabelReceipt(restored.root, restored.attemptId);
-  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels?.cut);
+  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
   for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
@@ -504,7 +504,7 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
       targetPath, runtime: launch.runtime, brokerPid: broker.pid, delivery: has("delivery"), authService: has("auth"), controlPlane: true, manager: true,
     };
     const displayLabels = restoreDisplayLabelReceipt(root, attemptId);
-    const composition = restoreComposition(space, result.restoredStreams, result.mode, displayLabels?.cut);
+    const composition = restoreComposition(space, result.restoredStreams, result.mode, displayLabels !== undefined);
     const { onlyCopy, emptyNote } = restoreHistory(root, attemptId);
     if (restoreSink) restoreSink(result);
     else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, ...(displayLabels ? { displayLabels } : {}), retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [

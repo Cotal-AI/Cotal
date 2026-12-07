@@ -65,7 +65,8 @@ export interface BackupManifest {
   createdAt: string;
   sourceCutAt?: string;
   displayLabels?: "absent" | "snapshot" | "omitted";
-  displayLabelCutAt?: string;
+  /** Omitted for an ordinary source; null for an explicitly undated sealed snapshot. */
+  displayLabelCutAt?: string | null;
   space: string;
   selection: SpaceBackupSelection;
   mode: MaintenanceAuthMode;
@@ -362,7 +363,9 @@ function validManifest(value: BackupManifest): BackupManifest {
     for (const key of ["sourceCutAt", "displayLabelCutAt"] as const) {
       const timestamp = value[key];
       if (timestamp === undefined) continue;
-      if (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp)) || key === "displayLabelCutAt" && value.displayLabels !== "snapshot")
+      const labelCut = key === "displayLabelCutAt";
+      const valid = typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp));
+      if (labelCut ? value.displayLabels !== "snapshot" || (!valid && timestamp !== null) : !valid)
         throw new Error(`backup manifest has an invalid ${key}`);
       expectedKeys.push(key);
     }
@@ -656,6 +659,8 @@ export function snapshotFileName(stream: string): string {
 }
 
 /** A rebackup can capture a newer registry cut while its sealed label values are still older. */
-export function artifactDisplayLabelCut(manifest: BackupManifest, onlyRegistry: boolean): string {
-  return new Date((onlyRegistry ? undefined : manifest.displayLabelCutAt) ?? manifest.sourceCutAt ?? manifest.createdAt).toISOString();
+export function artifactDisplayLabelCut(manifest: BackupManifest, onlyRegistry: boolean): string | null {
+  if (onlyRegistry || manifest.displayLabels !== "snapshot") return null;
+  const cut = manifest.displayLabelCutAt === undefined ? manifest.sourceCutAt : manifest.displayLabelCutAt;
+  return cut == null ? null : new Date(cut).toISOString();
 }

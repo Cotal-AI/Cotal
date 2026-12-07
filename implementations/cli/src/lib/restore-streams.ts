@@ -14,8 +14,9 @@ import {
   displayLabelBucket,
   displayLabelStreamConfig,
   DISPLAY_LABEL_KEY_PREFIX,
+  DISPLAY_LABEL_RESTORE_EMPTY,
   DISPLAY_LABEL_RESTORE_PREFIX,
-  restoredDisplayLabelCut,
+  DISPLAY_LABEL_RESTORE_UNKNOWN_CUT,
   downloadStreamSnapshot,
   finalizeStreamRestore,
   initiateStreamRestore,
@@ -380,12 +381,13 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
     const expected = record?.state ?? { messages: 0, bytes: 0, first_seq: 0, last_seq: 0, consumer_count: 0 };
     assertRestoredState(name, { ...expected }, { ...before });
     // The broker supports one-way sealing; the client's update type omits the field.
-    const sealedConfig = { ...config, sealed: true, description: `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}` };
+    const description = !record ? DISPLAY_LABEL_RESTORE_EMPTY : cut === null ? DISPLAY_LABEL_RESTORE_UNKNOWN_CUT : `${DISPLAY_LABEL_RESTORE_PREFIX}${cut}`;
+    const sealedConfig = { ...config, sealed: true, description };
     await manager.streams.update(name, sealedConfig);
     const { config: sealed, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...sealed }, { allowRestoredDisplayLabels: true });
-    if (restoredDisplayLabelCut({ ...sealed }) !== cut || state.consumer_count !== 0)
-      throw new Error("broker did not confirm the expected sealed label store and cut");
+    if (sealed.sealed !== true || sealed.description !== description || state.consumer_count !== 0)
+      throw new Error("broker did not confirm the expected seal and restore description");
     assertRestoredState(name, { ...expected }, { ...state });
   } catch (error) {
     throw new Error(`${name}: could not establish read-only restore storage: ${(error as Error).message}`, { cause: error });

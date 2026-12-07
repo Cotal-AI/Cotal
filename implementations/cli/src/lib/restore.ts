@@ -515,8 +515,8 @@ const CLASS_WORDS: Record<string, string> = {
 /** What a restore brought back from the artifact and what it recreated empty, by stream, and the
  *  same in words. A full restore that brought back no workflow store carries a note that says why:
  *  a user-mode artifact holds none, and an older artifact was made before full backups held runs. */
-export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"], restoredLabelCut?: string): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
-  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)), restoredLabelCut !== undefined);
+export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"], hasLabelStore = false): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
+  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)), hasLabelStore);
   const all = [...inventory.backedUp, ...inventory.excluded];
   const empty = all.filter((entry) => !restored.includes(entry.name));
   const words = (entries: readonly { class: string }[]) => [...new Set(entries.map((entry) => CLASS_WORDS[entry.class]))].join(", ") || "none";
@@ -531,17 +531,18 @@ export function restoreComposition(space: string, restored: readonly string[], m
   };
 }
 
-export function restoreDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; cut: string; notes: string[] } | undefined {
+export function restoreDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
   const journal = readMaintenanceJournal(root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId || !("launch" in journal)) return undefined;
   const cut = journal.launch.displayLabelCut;
   if (cut === undefined) return undefined; // A restore already journaled by an older release.
-  if (typeof cut !== "string" || !Number.isFinite(Date.parse(cut))) throw new Error("restore journal has an invalid display label cut");
+  if (cut !== null && (typeof cut !== "string" || !Number.isFinite(Date.parse(cut)))) throw new Error("restore journal has an invalid display label cut");
   const names = journaledRestoredStreams(journal.launch, journal.space, journal.mode);
-  return { restored: true, readOnly: true, cut, notes: [
-    ...(names.includes(displayLabelStream(journal.space)) ? [] : ["Display label history starts empty."]),
-    `Restored display labels are read-only (cut: ${cut}).`,
-  ] };
+  const sourceNote = journal.restore.method === "disaster" ? ["No previous store was retained."] : [];
+  if (!names.includes(displayLabelStream(journal.space)))
+    return { restored: true, readOnly: true, history: "empty", cut: null, notes: ["Display label history starts empty.", "The display label store is read-only.", ...sourceNote] };
+  const note = cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`;
+  return { restored: true, readOnly: true, history: "snapshot", cut, notes: [note, ...sourceNote] };
 }
 
 const USER_MODE_NO_RUNS = "A user-mode backup holds no workflow runs, because the records store's lifecycle heads name credential rows in the auth store, which a backup does not carry; the workflow run stores were recreated empty.";
@@ -622,14 +623,15 @@ interface RestoreOnlyCopy {
 }
 
 /** The history evidence recorded for this attempt, including what remains only in the fallback. */
-export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string } {
+export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string; previousStore?: string } {
   try {
     const journal = readMaintenanceJournal(root);
     if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) return {};
     const leftOut = restoreLeftOut(journal);
-    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), ...(journal.restore.previousSource ? { previousStore: journal.restore.previousSource.identity.path } : {}) } : undefined;
+    const previousStore = journal.restore.previousSource?.identity.path;
+    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
-    return { onlyCopy, emptyNote };
+    return { onlyCopy, emptyNote, previousStore };
   } catch { return {}; }
 }
 

@@ -387,12 +387,16 @@ canonical configs before exposing the normal listener, so endpoint sessions do n
 
 A registry backup contains channel settings only; it contains no display label history. This also
 applies when restoring only the registry from a full backup: restore checks the label snapshot in
-isolation and leaves it out of the target. Display label history starts empty in either registry
-restore or when restoring a full artifact with no label store. The restored store is read-only
-until a later release. The receipt gives the cut for the restored labels; it is the backup time
-for older artifacts that did not record the cut separately. A restored label is the value at that
-cut, and cannot create a channel or grant access. A full backup from before a channel purge can
-still contain the labels and channel as they were at its cut.
+isolation and leaves it out of the target. Display label history starts empty after a registry
+restore or a full restore of an artifact with no label snapshot. The restored store is read-only
+until a later release. A restore receipt gives the stopped cut for a label snapshot, including a
+snapshot of an empty store. If the backup did not record the label cut, the receipt says so. For an
+archive or selection that holds no label snapshot, the receipt instead says that label history starts
+empty and that the store is read-only. In JSON, `displayLabels.history` is `snapshot` or `empty`,
+`readOnly` is `true`, and `cut` is `null` when there is no recorded label cut to show.
+A restored label is the value in the restored space, and cannot create a channel or grant access.
+A full backup from before a channel purge can still contain the labels and channel as they were at
+its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
 seat disconnects, if the inbox has the standard inactivity threshold or none. A full restore
 recreates the inbox at the checkpoint's replay position with the standard inactivity threshold.
