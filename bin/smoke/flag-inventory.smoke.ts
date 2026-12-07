@@ -281,6 +281,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     ],
     positionals: true,
   },
+  // `artifacts store` (2026-12): show the space's artifact store binding, or unbind it back to the default.
+  artifacts: { flags: ["json:boolean:j", "plain:boolean", "space:string:s", "yes:boolean:y"], positionals: true },
   // Saved references, discovery and every control-surface verb. `--refresh` on describe refuses
   // because no contract is cached; `--handle`, `--since`, `--lease` and `--result` refuse until
   // their native adapters exist.

@@ -9,6 +9,19 @@ test("none and unavailable are distinct", () => {
   assert.deepEqual(agentInventory({ agents: [] }), { agents: [], unreadable: [], available: true });
   assert.equal(agentInventory({}).available, false);
 });
+for (const mode of ["per-space", "account"]) {
+  test(`${mode} mode respects the meaning of undesired spaces in the agent list`, () => {
+    const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+    const prior = globalThis.document;
+    globalThis.document = dom.window.document;
+    try {
+      const root = dom.window.document.getElementById("running-agents")!;
+      renderAgents({ account: { mode, hostSupport: mode === "account" ? "supported" : "unsupported", spaces: [{ space: "team", desired: false, observed: "connected" }] }, agents: [read("team")] }, root);
+      assert.equal(root.querySelectorAll(".agent-row").length, mode === "account" ? 0 : 1);
+      assert.equal(root.querySelector(".agent-count")?.textContent, mode === "account" ? "(0)" : "(1)");
+    } finally { globalThis.document = prior; dom.window.close(); }
+  });
+}
 test("refresh keeps row nodes and unknown reads never claim a zero count", () => {
   const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
   const prior = globalThis.document;

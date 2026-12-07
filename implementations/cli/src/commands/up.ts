@@ -89,7 +89,7 @@ import { admitAndRestoreSeatCheckpoints } from "../lib/seat-resume.js";
 import { NATS_DEFAULT_MAX_PAYLOAD, natsServerLabel, resolveNatsServer, unreadVersion } from "../lib/nats-bin.js";
 import { cotalPath, cotalRoot } from "../lib/paths.js";
 import { channelsReads, loadChannelsFile, readChannelsFile, readDefaultChannelsFile } from "../lib/channel-seed.js";
-import { controllerManifestRemedy, detachedNext, renderDetachedSummary } from "../lib/up-report.js";
+import { controllerManifestRemedy, detachedNext, exitRecorded, recordDegraded, renderDetachedSummary } from "../lib/up-report.js";
 import { seedBeforeLaunch, seedMoveNote } from "../seed/launch.js";
 import { seedDir } from "../seed/paths.js";
 import { seedStoreMoved } from "../seed/reconcile.js";
@@ -1348,7 +1348,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
                   `✗ mesh "${repairSpace}" is recorded at ${server} with store ${heldForRepair.storeDir} - a stopped broker can't change --store-dir (it is fixed at start); repair it with \`cotal up --store-dir ${heldForRepair.storeDir}\`, or \`cotal down\` it first`,
                 ),
               );
-              process.exit(1);
+              exitRecorded("refused", "CONFLICT", "a stopped broker cannot change its recorded store directory");
             }
           } else if (heldForRepair.storeDir !== undefined) {
             values["store-dir"] = heldForRepair.storeDir;
@@ -1456,7 +1456,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't rotate its system account (it would keep serving the retired one); \`cotal down\` it first, then \`cotal up --rotate-sys\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot rotate its system account");
       }
       if (values["recreate-issued-stores"] !== undefined)
         throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `mesh "${held.space}" is already running at ${server}, and its issued-authority stores are recreated only on a fresh broker start, before any issuer runs; nothing was changed`, { target: { space: held.space }, remedy: "stop the stack first, then run `cotal up --recreate-issued-stores <backup-dir>` again" });
@@ -1486,7 +1486,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change its transport; \`cotal down\` it first, then \`cotal up --tls-cert <cert> --tls-key <key>\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its transport");
       }
       // The store cap is fixed when nats-server reads its config, and nats-server refuses a reload
       // from its dynamic cap to an explicit one. This branch starts nothing, so a different cap can
@@ -1497,7 +1497,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --max-file-store (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-file-store ${maxFileStore}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its file store limit");
       }
       // So is the auth callout timeout: the running broker keeps the one it was started with, which
       // its broker policy records.
@@ -1509,7 +1509,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --auth-timeout (it is fixed at start); \`cotal down\` it first, then \`cotal up --user-auth --auth-timeout ${authTimeout}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its auth timeout");
       }
       // And so is the payload limit, which the same record carries.
       if (maxPayload !== undefined && maxPayload !== (runningPolicy?.maxPayload ?? NATS_DEFAULT_MAX_PAYLOAD)) {
@@ -1518,7 +1518,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --max-payload (it is fixed at start); \`cotal down\` it first, then \`cotal up${noManager ? " --no-manager" : ""} --max-payload ${maxPayload}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its maximum payload");
       }
       // nats-server switches account resolvers only at start, and refuses a reload that changes one.
       if (accountResolver !== undefined && accountResolver !== (runningPolicy?.accountResolver ?? "memory")) {
@@ -1527,7 +1527,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --account-resolver (nats-server switches resolvers only at start); \`cotal down\` it first, then \`cotal up --account-resolver ${accountResolver}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its account resolver");
       }
       // A bare refresh adds the manager this broker was started without. The manager publishes its
       // contract on the limit the broker already serves, so a recorded one below the floor is refused
@@ -1540,7 +1540,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           ),
         );
         console.error(`  From the stack's project root, run \`cotal down --yes\`, then \`cotal up --max-payload ${NATS_DEFAULT_MAX_PAYLOAD}\`, or keep it broker-only with \`cotal up --no-manager\`.`);
-        process.exit(1);
+        exitRecorded("refused", "USAGE_INVALID", "the maximum payload is below what the manager needs to start");
       }
       // The store directory is fixed the same way: an explicit --store-dir on a live refresh can
       // only be refused when it disagrees with what the running broker actually opened. Absent
@@ -1551,7 +1551,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" is already running at ${server} - a running broker can't change --store-dir (it is fixed at start); \`cotal down\` it first, then \`cotal up --store-dir ${resolve(values["store-dir"])}\``,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running broker cannot change its store directory");
       }
       // `--max-sessions` is fixed when the manager starts. A refresh reuses a live manager as-is
       // (`ensureManager` returns immediately), then used to persist the requested ceiling anyway.
@@ -1566,7 +1566,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
               `✗ mesh "${held.space}" is already running at ${server} - a running manager can't change --max-sessions (it is fixed at start); \`cotal down\` it first, then \`cotal up --max-sessions ${maxSessions}\``,
             ),
           );
-          process.exit(1);
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a running manager cannot change its session limit");
         }
       }
       // `--no-manager` on a refresh whose manager is LIVE is the same class of refusal: this branch
@@ -1584,7 +1584,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
               `✗ mesh "${held.space}" is already running at ${server} with a live manager - \`cotal up --no-manager\` will not keep or stop one, and this stack has no command that stops only its manager; \`cotal down\` stops the whole stack, then \`cotal up --no-manager --space ${held.space}\` starts it broker-only`,
             ),
           );
-          process.exit(1);
+          exitRecorded("refused", "LIFECYCLE_BLOCKED", "a broker-only start cannot keep or stop a live manager");
         }
       }
       // Live INFO must agree with the recorded/requested transport. A bare refresh that greets
@@ -1598,7 +1598,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" at ${server} is recorded/expected TLS-required but the live listener is plaintext - refuse rather than claim it is up; \`cotal down\` then \`cotal up --tls-cert <cert> --tls-key <key>\` (or fix the broker)`,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "CONFLICT", "the live listener is plaintext but the mesh requires TLS");
       }
       if (!wantTls && liveTls === true) {
         console.error(
@@ -1606,7 +1606,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
             `✗ mesh "${held.space}" at ${server} is serving TLS but this mesh is recorded plaintext - \`cotal down\` then re-up with matching flags`,
           ),
         );
-        process.exit(1);
+        exitRecorded("refused", "CONFLICT", "the live listener serves TLS but the mesh is recorded plaintext");
       }
       // #286: reconcile the presence/lease bucket TTLs, HERE, before the success line.
       //
@@ -1633,7 +1633,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           spaceAuth = await getSpaceAuth(workspaceSecretStore(root), held.space);
           if (!spaceAuth) {
             stderrLine("✗ ", `mesh "${held.space}" has no trust material under ${authDir(root)} - cannot reconcile its Memory buckets and lease TTLs; restore or re-provision \`.cotal/auth\``, c.red);
-            process.exit(1);
+            exitRecorded("refused", "PERMISSION_DENIED", "the running mesh has no trust material in this root");
           }
           // Ephemeral, reconcile-only, discarded with the connection. Same enumerated `provisioner`
           // scope the create path mints — no principal gains authority it did not already have, since
@@ -1659,7 +1659,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       } catch (e) {
         if (isCommandFailure(e) && e.code === "LIFECYCLE_BLOCKED") throw e;
         stderrLine("✗ ", `mesh "${held.space}" is running at ${server} but its Memory buckets and lease TTLs could not be reconciled: ${(e as Error).message}`, c.red);
-        process.exit(1);
+        exitRecorded("failed", "OPERATION_FAILED", "the stores of the running mesh could not be reconciled");
       }
       // A refresh is a receipt like any other start: it names its mesh before it says anything
       // about it, and ends with the steps to take. It used to print this one green line alone, so
@@ -1677,7 +1677,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         const auth = await getSpaceAuth(workspaceSecretStore(root), held.space);
         if (!auth) {
           stderrLine("✗ ", `mesh "${held.space}" is user-auth but this root has no trust material under ${authDir(root)} - \`cotal down\` it, restore or re-provision \`.cotal/auth\`, then \`cotal up --user-auth\``, c.red);
-          process.exit(1);
+          exitRecorded("refused", "PERMISSION_DENIED", "the running mesh has no trust material in this root");
         }
         const stateDir = userAuthStateDir(root, held.space);
         let prepared: AuthPrepared;
@@ -1692,13 +1692,13 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           });
         } catch (e) {
           stderrLine("✗ ", `${(e as Error).message}`, c.red);
-          process.exit(1);
+          exitRecorded("failed", "OPERATION_FAILED", "the user-auth service could not be prepared");
         }
         startAuth = async () => {
           const svc = await startUserAuthService(held.space, server, { prepared, stateDir }, [...publicExchange, ...authTimeoutArgs(runningTimeout)]);
           userAuth = svc.userAuth;
           // The refresh IS the recovery command — a heal that didn't heal must not exit 0.
-          if (!svc.ok) process.exitCode = 1;
+          if (!svc.ok) recordDegraded("the user-auth service did not become ready");
         };
       }
       // Re-ensure the control plane on a refresh, in every mode, under the decision the first boot
@@ -1737,7 +1737,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         managerSeatCap, managerMaxAgents,
         noManager,
       }, startAuth);
-      if (!controlPlane) process.exitCode = 1;
+      if (!controlPlane) recordDegraded("the control plane did not come up");
       // #883: a refresh that HEALED a missing manager must say so — the summary line otherwise reads
       // identically to a refresh that found everything already up, and the operator cannot tell which
       // world they are in without a second command. Only here does a started manager mean one was
@@ -1776,7 +1776,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
         c.red(`✗ ${server} is answering and it is not this root's recorded mesh (${registeredAt ?? occupant})`) +
           c.dim(" - `--rotate-sys` will not start on another port around an unidentified broker: it may be serving this root's own server.conf and JetStream store. Stop whatever is listening there (`cotal down` if it was started here), then rotate."),
       );
-      process.exit(1);
+      exitRecorded("refused", "CONFLICT", "an unidentified listener holds the requested broker address");
     }
     if (values.server === undefined && (!held || held.root !== root)) {
       const next = await serverWithFreePort(server, host);
@@ -1788,7 +1788,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           `✗ ${server} is ${occupied} - to run "${space}" use \`--server nats://${host}:<port>\` with a free port`,
         ),
       );
-      process.exit(1);
+      exitRecorded("refused", "CONFLICT", "the requested broker address is already in use");
     }
   }
   const openMaxPayload = values.open ? maxPayload ?? readBrokerPolicy(cotalRoot())?.maxPayload : undefined;
@@ -1890,7 +1890,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     // A user mesh whose auth service never became ready, or a mesh whose control plane is degraded,
     // is recorded + running, but this `up` did NOT deliver what was asked — automation must see that
     // in the exit code, as it does on a refresh, not only in the line printed above.
-    if (!authService || !controlPlane) process.exitCode = 1;
+    if (!authService || !controlPlane) recordDegraded(!authService ? "the user-auth service did not become ready" : "the control plane did not come up");
     await completeResumeActivation(
       resumeAttempt,
       controlPlane && authService,

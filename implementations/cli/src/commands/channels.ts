@@ -11,10 +11,10 @@ import {
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, staticLabelPurgerCreds, targetFlags, writeResult,
+  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, staticLabelPurgerCreds, targetFlags, userViewAuthOrThrow, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
-import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow } from "../lib/connect.js";
 import { batchedRead } from "../lib/transient.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 import { canPrompt } from "./meshes-wizard.js";
@@ -144,7 +144,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   const connection = await connectOrThrow(values, profile);
   if (values.delivery === "durable" && connection.mode !== "auth" && connection.mode !== "user")
     throw new CommandFailure("refused", "UNSUPPORTED", "the selected mesh has no recorded authenticated delivery service; durable membership was not promised by a metadata write", { target: { space: connection.space, mode: connection.mode ?? "unrecorded" }, remedy: "select a registered authenticated space with its delivery service, or use --delivery live for a live-only channel" });
-  const user = connection.bearer && writes ? await userViewAuthOrExit(connection, profile === "channel-purger" ? "channel-purger" : "channel-writer") : undefined;
+  const user = connection.bearer && writes ? await userViewAuthOrThrow(connection, profile === "channel-purger" ? "channel-purger" : "channel-writer") : undefined;
   const auth = user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds }
     : connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds }
     : { creds: connection.creds };

@@ -20,7 +20,7 @@ import { pathToFileURL } from "node:url";
 import { fileURLToPath } from "node:url";
 import { writeSecretFile } from "@cotal-ai/core";
 import { peerCredentials } from "@cotal-ai/seat";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { recordMesh, removeMesh } from "@cotal-ai/workspace";
 import { resolveHarness } from "../../implementations/manager/src/harness-resolution.js";
@@ -95,7 +95,7 @@ function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
   const copy: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(copy)) if (key.startsWith("COTAL_")) delete copy[key];
   copy.COTAL_HOME = process.env.COTAL_HOME;
-  return { ...copy, DO_NOT_TRACK: "1", NO_COLOR: "1", ...extra };
+  return smokeTelemetryEnv({ ...copy, NO_COLOR: "1", ...extra });
 }
 
 const run = (args: string[], program = cli) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {

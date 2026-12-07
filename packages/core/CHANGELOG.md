@@ -1,5 +1,33 @@
 # @cotal-ai/core
 
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Minor Changes
+
+- 285794c: Artifacts can live in a store that takes the bytes itself, so no artifact byte passes through the
+  delivery daemon or the broker. The `artifacts` endpoint moves to revision 3: `put-begin` and
+  `fetch-chunk` hand a client a short-lived link for one upload or one byte range, and `put-commit`
+  asks the store for its own full-object SHA-256 and length before anything is kept. The daemon keeps
+  every authorization decision, the digest index, the sweep and the storage generations.
+  
+  Core adds the direct facet to the store contract (`ArtifactStore.direct`, `materialKinds`, `inspect`)
+  and the client's direct leg in `putArtifact` and `fetchArtifact`; a revision 2 client gets a refusal
+  that says so. Workspace adds a direct store's material, kept per store under its own key builder
+  (`artifactStoreMaterialKey`), and the bind record that vouches for it (`writeArtifactStoreBound`). The
+  daemon serves a direct store only when that record names the bound store, its material kinds, the
+  location and the exact bytes. The delivery daemon refuses a binding that would leave live artifacts
+  unreachable, moves the index to a new store only once nothing is live, and answers `artifactHolders`
+  for what the index holds.
+
+### Patch Changes
+
+- ffcbab5: State what to check before retrying an unknown goal outcome, stale reply, or split unpinned handle without naming CLI verbs.
+- f103cb0: Cotal retries ending saved conversations before sign-out and checks pending cleanup the next time you sign in to the same account.
+
 ## 0.198.0
 
 ### Minor Changes

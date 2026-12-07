@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
@@ -34,7 +34,7 @@ writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nconst fs=requir
 const seed = join(config, "cotal/seed"); mkdirSync(seed, { recursive: true, mode: 0o700 });
 const version = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version;
 writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }), { mode: 0o600 });
-const child = spawn(process.execPath, [entry, "daemon", "serve"], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+const child = spawn(process.execPath, [entry, "daemon", "serve"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["ignore", "pipe", "pipe"] });
 let output = ""; child.stdout.on("data", bytes => output += bytes); child.stderr.on("data", bytes => output += bytes);
 try {
   const startupDeadline = Date.now() + 30_000;

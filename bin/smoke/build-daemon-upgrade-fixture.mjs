@@ -202,8 +202,8 @@ for (const version of versions) {
   if (version === '0.151.3' && process.env.COTAL_SMOKE_INCOMPATIBLE_WORKER === '1') {
     const protocol = join(build, 'dist/daemon/worker-protocol.js');
     const source = readFileSync(protocol, 'utf8');
-    const changed = source.replace('DAEMON_WORKER_PROTOCOLS = [1]', 'DAEMON_WORKER_PROTOCOLS = [2]');
-    if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 2');
+    const changed = source.replace(/DAEMON_WORKER_PROTOCOLS = \[[\d, ]+\]/, 'DAEMON_WORKER_PROTOCOLS = [99]');
+    if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 99');
     writeFileSync(protocol, changed);
   }
   const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;

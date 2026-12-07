@@ -1,5 +1,34 @@
 # @cotal-ai/manager
 
+## 0.199.1
+
+### Patch Changes
+
+- e164eec: A Manager that starts just as its predecessor's lease row goes away now starts, where it used to exit with "could not acquire the manager lease ... wrong last sequence". When its first claim on the lease is refused and the row is gone by the time it looks, it claims the lease again, at most twice more. A lease a live Manager holds is still refused.
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+- ac88ddf: A slow agent app no longer holds up the other model lists or keeps ACP from loading a seat.
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/seat@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
+## 0.199.0
+
+### Patch Changes
+
+- ffcbab5: Use a runnable roster lookup when all answering Managers confirm that a named agent is absent, even without a global CLI.
+- 78a439c: The background service and its hosted Manager load fewer command modules when they start.
+- ffcbab5: A spawn refused by the static delegation bound now carries `permission-denied` with outcome `not-executed`, as `define-persona` already does for the same bound. Before, the refusal had no code, so it was reported as `failed-precondition` and `cotal spawn` printed `LIFECYCLE_BLOCKED`, which reads as a state to wait out rather than a grant the spawner lacks. The message, the exit code and the no-launch guarantee are unchanged.
+- Updated dependencies [285794c]
+- Updated dependencies [82d5a36]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [64f885c]
+- Updated dependencies [301e213]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/seat@0.199.0
+
 ## 0.198.0
 
 ### Patch Changes

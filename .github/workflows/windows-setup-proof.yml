@@ -32,6 +32,13 @@ on:
         description: 'Include the 18 timing repeat cells (running 1..9 and app-tray 1..9)'
         type: boolean
         default: false
+# A newer push to the same pull request replaces the run of the older head, so a superseded head
+# does not hold Windows runners. Runs on a branch or by dispatch are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Tracks the line above: `queue: max` with `cancel-in-progress: true` is a validation error.
+  queue: ${{ github.event_name == 'pull_request' && 'single' || 'max' }}
 permissions:
   contents: read
   actions: read

@@ -6,12 +6,19 @@ import { join, resolve } from 'node:path';
 import { isMainEntry } from './main-entry.mjs';
 import { candidateRegistry } from './automatic-update-platform-baseline.mjs';
 
+const timingParts = ['archives-view', 'archives-cache', 'reconcile-seed', 'reconcile-verify', 'reconcile-refresh', 'reconcile-replay'];
 const timingSteps = ['latest', 'archives', 'closure', 'stage-install', 'stage-verify', 'stage-retain', 'stage-preinstall', 'stage-manager', 'replacement-prep', 'snapshot', 'install', 'reconcile', 'activation', 'cleanup', 'rollback'];
 
 /** A real update leaves one bounded record: every step name, numbers only, and the steps it ran add up to its wall time. */
 export function assertUpdateTiming(timing, wallMs) {
   assert(timing && typeof timing === 'object', 'update-attempt.json has no lastAttemptTiming');
-  assert.deepEqual(Object.keys(timing).sort(), ['exitCode', 'startedAt', 'stepsMs', 'totalMs']);
+  assert.deepEqual(Object.keys(timing).sort(), ['exitCode', 'partsMs', 'startedAt', 'stepsMs', 'totalMs', ...(timing.snapshotEntries === undefined ? [] : ['snapshotEntries'])].sort());
+  assert.deepEqual(Object.keys(timing.partsMs), timingParts);
+  for (const value of Object.values(timing.partsMs)) assert(Number.isFinite(value) && value >= 0, `timing part ${value}`);
+  for (const part of ['archives-view', 'archives-cache', 'reconcile-seed']) assert(timing.partsMs[part] > 0, `part ${part} was not timed`);
+  assert(timing.partsMs['archives-view'] + timing.partsMs['archives-cache'] <= timing.stepsMs.archives + 1, 'the archive parts lie inside the archives step');
+  assert(timing.partsMs['reconcile-verify'] <= timing.partsMs['reconcile-seed'] + 1, 'the verify children run inside the seed set');
+  assert(!('partsHandoff' in timing), 'the child hand-off is not left in the final record');
   assert.deepEqual(Object.keys(timing.stepsMs), timingSteps);
   for (const value of [timing.startedAt, timing.totalMs, timing.exitCode, ...Object.values(timing.stepsMs)]) assert(Number.isFinite(value) && value >= 0, `timing value ${value}`);
   assert.equal(timing.exitCode, 0);

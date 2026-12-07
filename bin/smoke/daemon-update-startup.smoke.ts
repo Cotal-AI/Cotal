@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { claimUpdateClosureAccess, updateClosureOwner, writeUpdateRecovery, readUpdateRecovery, clearUpdateRecovery, liveUpdateClosureOwner } from "@cotal-ai/workspace";
 import { queryDaemon } from "../daemon/client.js";
 import { daemonPaths } from "../daemon/endpoint.js";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-update-startup: Linux only");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -24,7 +24,7 @@ for (const phase of ["replacing", "verified-ready", "paused", "restoring"] as co
     ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
     HOME: join(directory, "home"), COTAL_HOME: join(directory, "home", ".cotal"),
     XDG_CONFIG_HOME: join(directory, "config"), XDG_RUNTIME_DIR: join(directory, "run"), TMPDIR: join(directory, "tmp"),
-    DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1",
+    COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff,
   };
   for (const key of ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "TMPDIR"] as const) {
     process.env[key] = env[key];
@@ -59,7 +59,7 @@ for (const phase of ["replacing", "verified-ready", "paused", "restoring"] as co
     assert.equal(readUpdateRecovery()?.phase, phase, "startup must not restore or retire a live owner's transaction");
     if (phase === "restoring") {
       const reconcile = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "update"], {
-        cwd: repo, env: { ...env, ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("COTAL_UPDATE_CLOSURE_"))), COTAL_UPDATE_PARENT: String(process.pid), COTAL_UPDATE_TARGET_VERSION: version, COTAL_ALLOW_CHECKOUT_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"],
+        cwd: repo, env: smokeTelemetryEnv({ ...env, ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith("COTAL_UPDATE_CLOSURE_"))), COTAL_UPDATE_PARENT: String(process.pid), COTAL_UPDATE_TARGET_VERSION: version, COTAL_ALLOW_CHECKOUT_SEED: "1" }), stdio: ["ignore", "pipe", "pipe"],
       });
       let text = ""; reconcile.stdout.on("data", b => { text += String(b); }); reconcile.stderr.on("data", b => { text += String(b); });
       const code = await new Promise(resolve => reconcile.once("close", resolve));
@@ -86,7 +86,7 @@ for (const phase of ["replacing", "verified-ready", "paused", "restoring"] as co
 }
 for (const phase of ["replacing", "verified-ready", "paused"] as const) {
   const directory = join(root, `k-${phase.slice(0, 1)}`);
-  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: join(directory, "home"), COTAL_HOME: join(directory, "home/.cotal"), XDG_CONFIG_HOME: join(directory, "config"), XDG_RUNTIME_DIR: join(directory, "run"), TMPDIR: join(directory, "tmp"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  const env: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: join(directory, "home"), COTAL_HOME: join(directory, "home/.cotal"), XDG_CONFIG_HOME: join(directory, "config"), XDG_RUNTIME_DIR: join(directory, "run"), TMPDIR: join(directory, "tmp"), COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", ...smokeTelemetryOff };
   for (const key of Object.keys(env)) if (key.startsWith("COTAL_UPDATE_CLOSURE_")) delete env[key];
   for (const key of ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "TMPDIR"] as const) mkdirSync(env[key]!, { recursive: true, mode: 0o700 });
   const ownerScript = `import {claimUpdateClosureAccess,updateClosureOwner,writeUpdateRecovery} from ${JSON.stringify(new URL("../../packages/workspace/dist/index.js", import.meta.url).href)};import{mkdirSync}from'node:fs';import{join}from'node:path';const snapshot=join(process.env.XDG_CONFIG_HOME,'cotal/.update-snapshot-killed');mkdirSync(snapshot,{recursive:true,mode:0o700});claimUpdateClosureAccess();writeUpdateRecovery({previous:'0.0.1',target:'0.0.2',installed:'0.0.2',phase:${JSON.stringify(phase)},reason:'killed updater regression',owner:updateClosureOwner(),preparedRestart:true,snapshot});console.log('owner ready');setInterval(()=>{},1000);`;

@@ -4,6 +4,7 @@
  *
  * Run: pnpm smoke:conversation-approval-live
  */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";

@@ -23,6 +23,13 @@ test("computer list follows desired intent while retaining connected local space
   assert.deepEqual(computerSpaces({ spaces: [desired, local] }).map(row => row.space), ["mine", "legacy"]);
 });
 
+for (const observed of ["refused", "ended", "conflict", "credential-expired", "credential-not-yet-valid", "disconnected", "unavailable", "local-state-error", "reconnect-not-saved", "account-mismatch", "not-signed-in", "not-registered", "unsupported", "stopped"]) {
+  test(`settled space ${observed} points to its row without promising reconnection`, () => {
+    const surface = surfaceState({ rows: [{ space: "team", desired: true, observed }], anyConnected: false });
+    assert.equal(surface.description, "Each space below shows what happened.");
+  });
+}
+
 test("computer rows use observed account state and actionable refusal", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   assert.equal(computerSpaceState(row), "Starting");

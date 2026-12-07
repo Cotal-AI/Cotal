@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
@@ -25,6 +25,8 @@ import {
   recordOperationContext,
   recordUpdateCompletion,
   updateStep,
+  timeUpdatePart,
+  withChildUpdateParts,
   withUpdateTiming,
   recordUpdateDeferral,
   recordUpdateReleaseHold,
@@ -94,10 +96,13 @@ import {
   ReleaseNotAvailable,
   ReleaseDateExcluded,
   DependencyCheckInterrupted,
+  ReleaseCheckTimedOut,
+  ReleaseCheckStopUnconfirmed,
   DependencyCheckNoSpace,
   registryNetworkFailure,
   deferStagingFailure,
   offlineUpdateMessage,
+  startRecoveryArchiveCheck,
   waitForReleasePreflight,
 } from "./update-release.js";
 import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
@@ -197,7 +202,11 @@ export interface UpdateRuntime {
   /** The verified prefix of an installed POSIX npm CLI, absent for a checkout or local/npx copy. */
   installPrefix(): string | undefined;
   npm(args: string[], inherit?: boolean): CommandResult;
-  npmAsync(args: string[], cache?: string, stopOnSignal?: boolean): Promise<CommandResult>;
+  npmAsync(args: string[], cache?: string, stopOnSignal?: boolean, stop?: AbortSignal): Promise<CommandResult>;
+  /** How long one npm call of the release archive check may run, for a metadata read and for a group of archives. Absent means the
+   *  module's own limits; only a test sets them. */
+  archiveViewLimitMs?: number;
+  archiveCacheLimitMs?: number;
   spawn(file: string, args: string[], env: NodeJS.ProcessEnv, inherit?: boolean): CommandResult;
   spawnGlobal(
     root: string,
@@ -319,7 +328,9 @@ export async function update(args: ParsedArgs, rt: UpdateRuntime = updateRuntime
     return;
   }
   const run = () => withPlainUpdateOutput(args.values.plain === true && args.values.check !== true, rt.env, () => updateWithScratch(args, rt));
-  return args.values.check === true || childBinding(rt).kind !== "none" ? run() : withUpdateTiming(run);
+  if (args.values.check === true) return run();
+  const binding = childBinding(rt).kind;
+  return binding === "bound" ? withChildUpdateParts(run) : binding !== "none" ? run() : withUpdateTiming(run);
 }
 async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<void> {
   let scratch: string | undefined;
@@ -343,7 +354,8 @@ async function updateWithScratch(args: ParsedArgs, rt: UpdateRuntime): Promise<v
       if (value === undefined) delete env[key];
       else env[key] = value;
     }
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    if (process.platform === "win32" || !readdirSync(scratch).some(name => /^cotal-release-check-[a-zA-Z0-9]{6}$/.test(name)))
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
     releaseOutput?.();
   }
   if (continuation) {
@@ -726,7 +738,7 @@ async function reconcileCurrent(
 
   rt.out(c.bold("Built-in connectors and extensions"));
   try {
-    await rt.reconcile(selfUpdate);
+    await timeUpdatePart("reconcile-seed", () => rt.reconcile(selfUpdate));
   } catch (e) {
     rt.err(c.red(`✗ connector and extension reconciliation: ${refusal(e)}`));
     if (e instanceof Error && (e.cause === "unreachable" || e.cause === "timeout"))
@@ -748,7 +760,7 @@ async function reconcileCurrent(
   try {
     rt.out("Refreshing connector integrations");
     const refreshStarted = Date.now();
-    await rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate);
+    await timeUpdatePart("reconcile-refresh", () => rt.refreshConnectors((line) => rt.out(c.green(`✓ ${line}`)), selfUpdate));
     rt.out(`✓ connector integrations refreshed (${((Date.now() - refreshStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
     rt.err(c.red(`✗ connector installs: ${message(e)}`));
@@ -772,7 +784,7 @@ async function reconcileCurrent(
     return finish(false);
   }
   try {
-    extensionsCurrent = await updateOperatorExtensions(rt, current);
+    extensionsCurrent = await timeUpdatePart("reconcile-replay", () => updateOperatorExtensions(rt, current));
     if (extensionsCurrent) reportManagedPiUpdate(rt);
     if (!selfUpdate) latest = latestVersion(rt);
   } finally {
@@ -791,7 +803,7 @@ async function replayWindowsExtensions(rt: UpdateRuntime, current: string): Prom
     return await withConnectorWrite(async () => {
       const release = rt.claimUpdatePass();
       try {
-        if (!await updateOperatorExtensions(rt, current)) throw incomplete;
+        if (!await timeUpdatePart("reconcile-replay", () => updateOperatorExtensions(rt, current))) throw incomplete;
         return true;
       } finally { release(); }
     });
@@ -903,6 +915,21 @@ function preflightDetail(error: unknown): string {
   return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
 }
 
+/** The refusal for a release archive check whose npm call ran out of time. Nothing was replaced, the automatic path records why, and the person is told to run the update again. */
+function reportArchiveStop(error: ReleaseCheckTimedOut | ReleaseCheckStopUnconfirmed, targetVersion: string, rt: UpdateRuntime): number {
+  recordUpdateDeferral(targetVersion, error instanceof ReleaseCheckTimedOut ? "release archive check timed out" : "npm process group could not be confirmed stopped");
+  rt.err(c.red(`✗ ${message(error)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
+  return 1;
+}
+
+async function settleRecoveryArchives(recovery: ReturnType<typeof startRecoveryArchiveCheck> | undefined, targetVersion: string, rt: UpdateRuntime): Promise<number | undefined> {
+  try { await recovery?.settle(); }
+  catch (error) {
+    if (error instanceof ReleaseCheckStopUnconfirmed) return reportArchiveStop(error, targetVersion, rt);
+    throw error;
+  }
+}
+
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
@@ -919,9 +946,12 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   }
 
   let repairedSelection = false, selectionAccessRestored = false;
+  let recovery: ReturnType<typeof startRecoveryArchiveCheck> | undefined;
   updateStep("archives"); const releaseChecksStarted = Date.now();
   try {
     pinPosixGateIfNeeded(rt.env);
+    // In-place rollback downloads the previous release. Staged rollback retains its complete graph.
+    recovery = rt.prepareExecution ? undefined : startRecoveryArchiveCheck(current, rt);
     const release = await waitForReleasePreflight(targetVersion, current, rt, () => {
       try {
         repairedSelection = repairUpdateConnectorSelection(Boolean(rt.prepareExecution), line => rt.err(line), () => { selectionAccessRestored = true; });
@@ -934,10 +964,9 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       }
     });
     if (release !== "ready") return release === "deferred" ? 0 : 1;
-    // In-place rollback downloads the previous release. Staged rollback retains its complete graph.
-    if (!rt.prepareExecution) {
+    if (recovery) {
       updateStep("archives"); rt.out(`Checking cotal-ai@${current} recovery archives`);
-      await checkReleaseArchives(current, rt);
+      await recovery.wait();
     }
     updateStep(); rt.out(`✓ release archives checked (${((Date.now() - releaseChecksStarted) / 1000).toFixed(1)} s)`);
   } catch (e) {
@@ -946,6 +975,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       rt.err(c.red(`✗ ${message(e)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
       return 1;
     }
+    if (e instanceof ReleaseCheckTimedOut || e instanceof ReleaseCheckStopUnconfirmed) return reportArchiveStop(e, targetVersion, rt);
     if (e instanceof DependencyCheckNoSpace) {
       recordUpdateDeferral(targetVersion, "temporary filesystem is out of space", true);
       rt.err(c.red(`✗ ${message(e)}. No global install was attempted. Free space on the temporary filesystem, then run \`cotal update --self\` again.`));
@@ -964,7 +994,7 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     recordUpdateDeferral(targetVersion, "waiting for registry or extension closure availability", true);
     rt.err(c.red(`✗ cotal-ai@${targetVersion} update preflight failed: ${message(e)}. No global install was attempted. ${e instanceof ReleaseNotAvailable ? "The release is still reaching the registry; run `cotal update --self` again in a few minutes." : "Correct the reported failure, then run `cotal update --self` again."}`));
     return 1;
-  }
+  } finally { const status = await settleRecoveryArchives(recovery, targetVersion, rt); if (status !== undefined) return status; }
 
   let prefix: string | undefined;
   try {

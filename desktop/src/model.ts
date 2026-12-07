@@ -1,7 +1,7 @@
 import { WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -14,6 +14,23 @@ export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progres
 
 export class DaemonRefusal extends Error {
   constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"]) { super(message); }
+}
+
+export function reportReadFailure<T>(error: unknown, report: (error: unknown) => T): T | undefined {
+  if (!(error instanceof DaemonRefusal && error.code === "APP_READ_CANCELLED")) return report(error);
+}
+
+export function cancelledWatchRecovery(restart: () => void) {
+  let cancelled = false;
+  const resume = (applying: boolean) => {
+    if (!cancelled || applying) return;
+    cancelled = false;
+    restart();
+  };
+  return {
+    cancelled(applying: boolean) { cancelled = true; resume(applying); },
+    applyFinished() { resume(false); },
+  };
 }
 
 export function launchReady(manager: unknown): boolean {
@@ -200,7 +217,7 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.service === "not-set-up") return { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   if (input.updating) return { word: "Updating", dot: "waiting", title: "Cotal is updating", description: "It finishes by itself. Agents keep running." };
   const refused = (row: ComputerSpace) => spaceConnectionRefused(row) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed);
-  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Cotal reconnects by itself when the space answers again." };
+  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Each space below shows what happened." };
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
   if (desired.some(row => row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
   if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
@@ -495,6 +512,15 @@ export function initialSpace(spaces: readonly AccountSpace[], requested?: string
   return spaces.find(item => item.kind === "personal")?.space ?? (spaces.length === 1 ? spaces[0].space : undefined);
 }
 
+/** What a link to a space this account cannot reach says. With another space selected it names that space.
+ *  Where the space list cannot be refreshed from the screen, the sentence ends with opening the link again. */
+export function unavailableLinkNotice(spaces: readonly AccountSpace[], requested: string | undefined, selected: AccountSpace | undefined, refreshable = true): string | undefined {
+  if (!requested || spaces.some(item => item.space === requested || item.catalogId === requested)) return undefined;
+  if (!refreshable) return "The requested space is not available to this account. Ask its owner for access, then open the link again.";
+  if (!selected) return "The requested space is not available to this account. Ask its owner for access, then refresh spaces.";
+  return `The requested space is not available to this account, so ${shownSpaceLabel(selected.label, selected.space)} is selected instead. Ask the requested space's owner for access, then open the link again.`;
+}
+
 export function connectionView(state: string): { title: string; description: string; connected: boolean } {
   switch (state) {
     case "launch-ready": return { title: "This computer is connected", description: "Manage the spaces that can launch agent applications on this computer.", connected: true };
@@ -531,6 +557,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SIGN_IN_UNREACHABLE": return { title: "The sign-in service isn't answering.", description: "Try signing in again.", action: "login", label: "Try again" };
     case "NO_AVAILABLE_CONNECTOR": return { title: "No agent app is installed", description: `Set up ${applications.length ? new Intl.ListFormat("en", { type: "disjunction" }).format(applications) : "an agent app"}. Cotal checks again when you return.`, action: "apps", label: "Set up agent apps" };
     case "SERVICE_MANAGER_SILENT": return { title: "The agent host can't start yet", description: "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.", action: "refresh", label: "Check again" };
+    // The daemon refused an explicit Manager start because Cotal was still starting up. The start never began, so nothing needs fixing.
+    case "MANAGER_START_NOT_ADMITTED": return { title: "The agent host can't start yet", description: "Cotal was still starting up, so the agent host for this space was not started.", action: "refresh", label: "Check again" };
     case "SEATS_ACTIVE": return { title: "Agent sessions are still running", description: "The connection cannot be updated while agent applications are using it. Stop those sessions, then check again.", action: "connect", label: "Check again" };
     case "DENIED": return { title: "Sign-in was declined", description: "This computer was not approved in your browser. You can try again when you are ready.", action: "login", label: "Try sign-in again" };
     case "EXPIRED": return { title: "Your code has expired", description: "This code can no longer approve your sign-in. Get a new code to continue in your browser.", action: "login", label: "Get a new code" };
@@ -539,6 +567,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SETUP_INTERRUPTED": return { title: "Setup was interrupted", description: "This copy of Cotal did not finish installing. Download the installer and run it again.", action: "installer", label: "Download installer" };
     // Setup is running now (a window opened during an update): nothing is broken, and setup finishes by itself.
     case "SETUP_RUNNING": return { title: "Cotal is being updated", description: "Setup is still replacing Cotal's files. Check again once it finishes.", action: "refresh", label: "Check again" };
+    // Repair was refused because an update is handing the service over: nothing is broken and nothing was changed.
+    case "HANDOVER_PENDING": return { title: "Cotal is being updated", description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.", action: "refresh", label: "Check again" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };

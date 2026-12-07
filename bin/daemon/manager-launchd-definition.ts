@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, rmSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
+import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
 import { checkDir } from "./endpoint.js";
 import { xmlText } from "./install-xml.js";

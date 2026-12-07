@@ -1,5 +1,18 @@
 # @cotal-ai/connector-opencode
 
+## 0.199.1
+
+### Patch Changes
+
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+
+## 0.199.0
+
+### Patch Changes
+
+- 536060d: OpenCode 2 agents receive their persona and shared briefing before the first turn. Cotal verifies the session instruction entry before starting the seat and reports a startup error if OpenCode cannot confirm it.
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
 ## 0.198.0
 
 No changes in this release.

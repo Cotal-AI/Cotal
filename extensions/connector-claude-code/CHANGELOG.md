@@ -1,5 +1,19 @@
 # @cotal-ai/connector-claude-code
 
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Minor Changes
+
+- 69010e9: An owner can send words into a turn a Claude Code session is running. Before, the Claude Code connector served no `steer`, so a viewer such as Cotal Cloud could only queue the words for the next turn. The words now join the running turn after its next tool call, or at its end before it closes, and show as the owner's message inside that run. A turn that is interrupted or fails first drops words it had not taken. Sessions need the updated plugin.
+
+### Patch Changes
+
+- 646f081: A Claude Code turn that a scheduled prompt starts, such as each round of `/loop` or a scheduled wakeup, now publishes its events. Before, such a turn opened no run and none of its work reached the session's event channel.
+
 ## 0.198.0
 
 ### Patch Changes
