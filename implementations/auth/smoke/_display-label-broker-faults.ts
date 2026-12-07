@@ -7,12 +7,12 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { decodeJwt } from "jose";
 import { recordMesh, removeMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller,
-  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller } from "@cotal-ai/core";
-import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
+  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller, type ResolvedService } from "@cotal-ai/core";
+import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { checkDisplayLabelBatch } from "./_display-label-batch.js";
+import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Caller = Awaited<ReturnType<typeof connectPerson>>;
@@ -22,10 +22,10 @@ type Service = Awaited<ReturnType<typeof startAuthService>>;
 const channel = "faults.labels";
 type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
 
-async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, idpToken: string) {
+async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, proof: string | { actorToken: string }, knownService?: ResolvedService) {
   const res = await fetch(`${service.url}/exchange`, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${service.cap}` },
-    body: JSON.stringify({ idpToken, actor: caller.actor }),
+    body: JSON.stringify(typeof proof === "string" ? { idpToken: proof, actor: caller.actor } : { owner: caller.owner, actor: caller.actor, ...proof }),
   });
   assert.equal(res.status, 200);
   const { token } = await res.json() as { token: string };
@@ -34,7 +34,7 @@ async function connectPerson(a: Account, server: string, service: Service, calle
   try {
     const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
     assert.ok(issued);
-    const resolved = await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
+    const resolved = knownService ? { ...knownService, caller } : await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
     return { nc, issued, resolved, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
       { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
   } catch (error) { await nc.close(); throw error; }
@@ -230,6 +230,16 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     await checkDisplayLabelBatch({ check, channel, space: a.space, writer, server: fixture.servers, dataAccount, narrow: first, broad, noTags, hold,
       setNarrow: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); },
       setBroadRead: names => { grant(betaToken, ["tags"], beta.uid, names); } });
+    const managedActor = { owner: alpha.owner, actor: newIdentity().id, uid: mintLifecycleUid() };
+    const managedGrant = await cotalAuthProvider.grantAgent({ store: a.store, dir: stateDir, space: a.space, broker: { server: fixture.servers },
+      owner: managedActor.owner, actor: managedActor.actor, lifecycleUid: managedActor.uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
+      custody: { kind: "foreground" }, fresh: true });
+    const managed = await connectPerson(a, fixture.servers, service, managedActor, { actorToken: managedGrant.actorToken });
+    callers.push(managed);
+    await checkManagedLabelReads(writer, a.space, channel, managed, check, "described");
+    const direct = await connectPerson(a, fixture.servers, service, managedActor, { actorToken: managedGrant.actorToken }, first.resolved);
+    callers.push(direct);
+    await checkManagedLabelReads(writer, a.space, channel, direct, check, "without discovery");
     const calloutKey = authCalloutKey(a.space);
     await workspaceSecretStore(root).put(calloutKey, (await a.store.get(calloutKey))!);
     saveAuthServiceInfo(stateDir, { pid: process.pid, url: service.url, cap: service.cap });

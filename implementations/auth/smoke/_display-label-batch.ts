@@ -180,3 +180,24 @@ async function checkBatchRefusals(f: Fixture, observer: ReturnType<typeof observ
   check("unknown authority is a non-oracular failure with no discovery, not an empty reply", unknown.error?.code === "unavailable" &&
     !unknown.error.message.includes(hidden[0]!) && observer.seen.length === 0, unknown);
 }
+
+/** Count the same broker reads as the hidden-channel controls. */
+export async function checkManagedLabelReads(writer: NatsConnection, space: string, channel: string, managed: Caller, check: Fixture["check"], path: string) {
+  const original = writer.request;
+  const seen: string[] = [];
+  writer.request = async (subject, data, opts) => {
+    if (subject === `$JS.API.STREAM.MSG.GET.KV_cotal_display_labels_${space}` ||
+        subject === `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}` || subject.includes(".STREAM.INFO.CHAT_")) seen.push(subject);
+    return original.call(writer, subject, data, opts);
+  };
+  try {
+    const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
+    for (const command of ["label-list", batch]) {
+      const args = command === batch ? { channels: [channel, "batch.absent"] } : { channel };
+      const reply = await invokeCommand(managed.nc, space, managed.resolved, command, args, { caller: managed.issued, noInstanceRepair: true, deadlineMs: 8000 });
+      check(`managed ${command} (${path}) refuses before any store or channel read`, !reply.reply.ok &&
+        reply.reply.error?.code === denial.code && reply.reply.error.outcome === denial.outcome &&
+        reply.reply.error.message === denial.message && seen.length === 0, { reply: reply.reply, reads: seen.slice() });
+    }
+  } finally { writer.request = original; }
+}
