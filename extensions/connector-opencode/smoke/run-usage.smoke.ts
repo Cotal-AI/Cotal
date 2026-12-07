@@ -55,34 +55,34 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
 {
   const session = [
     prompt("msg_01", 10),
-    done("msg_02", 11, "m-first", tok(50, 5, 400, 25, 2), { cost: 0.004, finish: "tool-calls" }),
-    done("msg_03", 14, "m-last", tok(10, 20, 500, 0, 8), { cost: 0.006 }),
+    done("msg_02", 11, "claude-haiku-5-5", tok(50, 5, 400, 25, 2), { cost: 0.004, finish: "tool-calls" }),
+    done("msg_03", 14, "claude-opus-4-1-20250805", tok(10, 20, 500, 0, 8), { cost: 0.006 }),
     idle("msg_04", 20, "succeeded"),
     prompt("msg_05", 30),
-    done("msg_06", 31, "m-two", tok(3, 2, 0, 0)),
+    done("msg_06", 31, "claude-sonnet-5-5", tok(3, 2, 0, 0)),
     idle("msg_07", 40, "succeeded"),
   ];
   const [first, second] = await published([session]);
   check("2.x: a run the app ended closes with the sum over its steps, cache inside the input, and the last step's model",
-    same(cotalOf(first), { usage: { inputTokens: 985, cacheReadTokens: 900, cacheWriteTokens: 25, outputTokens: 35, reasoningTokens: 10, costUsd: 0.01, model: "m-last" } }), cotalOf(first));
+    same(cotalOf(first), { usage: { inputTokens: 985, cacheReadTokens: 900, cacheWriteTokens: 25, outputTokens: 35, reasoningTokens: 10, costUsd: 0.01, model: "claude-opus-4-1-20250805" } }), cotalOf(first));
   check("2.x: the next run carries its own numbers, not a running total, and no cost when OpenCode had no price",
-    same(cotalOf(second), { usage: { inputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0, model: "m-two" } }), cotalOf(second));
+    same(cotalOf(second), { usage: { inputTokens: 3, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0, model: "claude-sonnet-5-5" } }), cotalOf(second));
 }
 
 {
-  const failedRun = await published([[prompt("msg_01", 10), done("msg_02", 11, "m", tok(5, 2, 0, 0)), idle("msg_03", 20, "failed")]]);
+  const failedRun = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), idle("msg_03", 20, "failed")]]);
   check("2.x: a run that closes with an error carries no usage, whatever was spent", failedRun[0]?.type === T.RUN_ERROR && cotalOf(failedRun[0]) === undefined, failedRun[0]);
-  const interrupted = await published([[prompt("msg_01", 10), done("msg_02", 11, "m", tok(5, 2, 0, 0)), idle("msg_03", 20, "interrupted")]]);
+  const interrupted = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), idle("msg_03", 20, "interrupted")]]);
   check("2.x: an interrupted run carries no usage", interrupted[0]?.type === T.RUN_FINISHED && cotalOf(interrupted[0]) === undefined, interrupted[0]);
 }
 
 {
   // the step's counts arrive after its last record: only a later read of the session shows them
   const early = step2("msg_02", 11, "m", { time: { created: 11, streamed: 12 }, tokens: tok(0, 0, 0, 0), cost: 0 });
-  const finalStep = done("msg_02", 11, "m", tok(40, 6, 160, 0, 1), { cost: 0.002 });
+  const finalStep = done("msg_02", 11, "claude-sonnet-5-5", tok(40, 6, 160, 0, 1), { cost: 0.002 });
   const closes = await published([[prompt("msg_01", 10), early], [prompt("msg_01", 10), finalStep, idle("msg_03", 20, "succeeded")]]);
   check("2.x: counts written after the step's last record are read from the later fetch, not the zeros the step started with",
-    same(cotalOf(closes[0]), { usage: { inputTokens: 200, cacheReadTokens: 160, cacheWriteTokens: 0, outputTokens: 7, reasoningTokens: 1, costUsd: 0.002, model: "m" } }), cotalOf(closes[0]));
+    same(cotalOf(closes[0]), { usage: { inputTokens: 200, cacheReadTokens: 160, cacheWriteTokens: 0, outputTokens: 7, reasoningTokens: 1, costUsd: 0.002, model: "claude-sonnet-5-5" } }), cotalOf(closes[0]));
 }
 
 {
@@ -91,14 +91,14 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
   check("2.x: a run with a step OpenCode has not marked completed reports no block", cotalOf(closes[0]) === undefined, closes[0]);
   const noCounts = await published([[prompt("msg_01", 10), step2("msg_02", 11, "m", { time: { created: 11, streamed: 12, completed: 13 } }), idle("msg_03", 20, "succeeded")]]);
   check("2.x: a completed step with no counts leaves the run with no block", cotalOf(noCounts[0]) === undefined, noCounts[0]);
-  const partial = await published([[prompt("msg_01", 10), done("msg_02", 11, "m", tok(8, 2, 0, 0)), step2("msg_03", 14, "m", { time: { created: 14, streamed: 15, completed: 16 } }), idle("msg_04", 20, "succeeded")]]);
+  const partial = await published([[prompt("msg_01", 10), done("msg_02", 11, "claude-sonnet-5-5", tok(8, 2, 0, 0)), step2("msg_03", 14, "m", { time: { created: 14, streamed: 15, completed: 16 } }), idle("msg_04", 20, "succeeded")]]);
   check("2.x: a run whose last step has no counts reports nothing, not the sum of the others", cotalOf(partial[0]) === undefined, partial[0]);
 }
 
 {
   // a step that streams before the message list shows it begins in the ledger
-  const a = done("msg_02", 11, "m", tok(8, 2, 0, 0));
-  const b = done("msg_03", 19, "m", tok(3, 1, 0, 0));
+  const a = done("msg_02", 11, "claude-sonnet-5-5", tok(8, 2, 0, 0));
+  const b = done("msg_03", 19, "claude-sonnet-5-5", tok(3, 1, 0, 0));
   const closeAfter = (feed: (m: ReturnType<typeof createOpenCode2Mapper>) => void): AguiEvent | undefined => {
     const m = createOpenCode2Mapper({ threadId: "s", mintRunId: () => "run-1" });
     m.mapMerged({ harness: { message: prompt("msg_01", 10), index: -1 } } as never);
@@ -108,38 +108,38 @@ const cotalOf = (e: AguiEvent | undefined): unknown => (e as { cotal?: CotalMeta
     return applyAguiEgressPolicy(unit !== null && "events" in unit ? unit.events : []).find((e) => e.type === T.RUN_FINISHED);
   };
   check("2.x: after one completed step that answered, the run reports",
-    same(cotalOf(closeAfter(() => {})), { usage: { inputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0, model: "m" } }), cotalOf(closeAfter(() => {})));
+    same(cotalOf(closeAfter(() => {})), { usage: { inputTokens: 8, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 2, reasoningTokens: 0, model: "claude-sonnet-5-5" } }), cotalOf(closeAfter(() => {})));
   const streamed = (m: ReturnType<typeof createOpenCode2Mapper>) => void m.mapMerged({ deltas: [{ key: "stream:msg_03:text:0", kind: "text", text: "next step" }], timestamp: 20 } as never);
   check("2.x: a streamed delta of a step the message list does not show yet keeps the run from reporting", cotalOf(closeAfter(streamed)) === undefined, cotalOf(closeAfter(streamed)));
   const refreshed = (m: ReturnType<typeof createOpenCode2Mapper>) => { streamed(m); m.refresh([prompt("msg_01", 10), a, b]); };
   check("2.x: and the run reports once that step's counts arrive",
-    same(cotalOf(closeAfter(refreshed)), { usage: { inputTokens: 11, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 3, reasoningTokens: 0, model: "m" } }), cotalOf(closeAfter(refreshed)));
+    same(cotalOf(closeAfter(refreshed)), { usage: { inputTokens: 11, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 3, reasoningTokens: 0, model: "claude-sonnet-5-5" } }), cotalOf(closeAfter(refreshed)));
 }
 
 {
   // a step that ended in a tool call hands the turn on: the run that stops there has not shown that it is complete
-  const toolStep = done("msg_02", 11, "m", tok(8, 2, 0, 0), { finish: "tool-calls" });
+  const toolStep = done("msg_02", 11, "claude-sonnet-5-5", tok(8, 2, 0, 0), { finish: "tool-calls" });
   const closes = await published([[prompt("msg_01", 10), toolStep, idle("msg_03", 20, "succeeded")]]);
   check("2.x: a succeeded run whose last completed step ended in a tool call reports no block (the second line of defence, apart from who closed it)", cotalOf(closes[0]) === undefined, closes[0]);
-  const answered = await published([[prompt("msg_01", 10), toolStep, done("msg_03", 14, "m", tok(3, 1, 0, 0)), idle("msg_04", 20, "succeeded")]]);
+  const answered = await published([[prompt("msg_01", 10), toolStep, done("msg_03", 14, "claude-sonnet-5-5", tok(3, 1, 0, 0)), idle("msg_04", 20, "succeeded")]]);
   check("2.x: and every step once the last one answered", same((cotalOf(answered[0]) as { usage?: { inputTokens?: number } })?.usage?.inputTokens, 11), cotalOf(answered[0]));
 }
 
 {
   // delegation: the subagent's steps are in a child session with its own messages
-  const delegating = done("msg_02", 11, "m", tok(8, 2, 0, 0), { content: [{ type: "tool", id: "c1", name: "task", state: { status: "completed", input: {}, content: [] }, time: { created: 11 } } as never] });
+  const delegating = done("msg_02", 11, "claude-sonnet-5-5", tok(8, 2, 0, 0), { content: [{ type: "tool", id: "c1", name: "task", state: { status: "completed", input: {}, content: [] }, time: { created: 11 } } as never] });
   const closes = await published([[prompt("msg_01", 10), delegating, idle("msg_03", 20, "succeeded")]]);
   check("2.x: a run that called the task tool reports no block", cotalOf(closes[0]) === undefined, closes[0]);
-  const subagent = done("msg_02", 11, "m", tok(8, 2, 0, 0), { content: [{ type: "tool", id: "c1", name: "subagent", state: { status: "completed", input: {}, content: [] }, time: { created: 11 } } as never] });
+  const subagent = done("msg_02", 11, "claude-sonnet-5-5", tok(8, 2, 0, 0), { content: [{ type: "tool", id: "c1", name: "subagent", state: { status: "completed", input: {}, content: [] }, time: { created: 11 } } as never] });
   const closes2 = await published([[prompt("msg_01", 10), subagent, idle("msg_03", 20, "succeeded")]]);
   check("2.x: a run that called the subagent tool reports no block", cotalOf(closes2[0]) === undefined, closes2[0]);
 }
 
 {
-  const arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x-v1:0";
-  const closes = await published([[prompt("msg_01", 10), { ...done("msg_02", 11, "m", tok(5, 2, 0, 0)), model: { id: arn, providerID: "amazon-bedrock" } }, idle("msg_03", 20, "succeeded")]]);
+  const arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-20250514-v1:0";
+  const closes = await published([[prompt("msg_01", 10), { ...done("msg_02", 11, "claude-sonnet-5-5", tok(5, 2, 0, 0)), model: { id: arn, providerID: "amazon-bedrock" } }, idle("msg_03", 20, "succeeded")]]);
   check("2.x: a Bedrock model id carrying an account id reaches the block as its resource name",
-    (cotalOf(closes[0]) as { usage?: { model?: string } })?.usage?.model === "us.anthropic.claude-x-v1:0" && !JSON.stringify(closes[0]).includes("123456789012"), cotalOf(closes[0]));
+    (cotalOf(closes[0]) as { usage?: { model?: string } })?.usage?.model === "us.anthropic.claude-sonnet-4-20250514-v1:0" && !JSON.stringify(closes[0]).includes("123456789012"), cotalOf(closes[0]));
 }
 
 const EXPECTED = 19;

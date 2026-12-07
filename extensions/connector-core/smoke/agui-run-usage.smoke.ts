@@ -21,7 +21,7 @@ import { AguiEmitterHolder } from "../src/agui-holder.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
 import { RunUsageLedger, runUsageMeta } from "../src/run-usage.js";
-import { usageModel } from "../src/usage-model.js";
+import { MODEL_FAMILIES, MODEL_VERSION_LETTERS, MODEL_WORDS, usageModel } from "../src/usage-model.js";
 
 const { check, finish } = createSuite();
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -41,16 +41,16 @@ class FakeEndpoint {
   }
 }
 
-const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, outputTokens: 80, reasoningTokens: 30, costUsd: 0.0123, model: "claude-x" };
+const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, outputTokens: 80, reasoningTokens: 30, costUsd: 0.0123, model: "claude-sonnet-5-5" };
 
 // ledger: a run's steps are summed, and only when every one of them is final
 {
   const meta = runUsageMeta([
-    { input: 1000, cacheRead: 800, cacheWrite: 50, output: 40, reasoning: 10, costUsd: 0.01, model: "p/a" },
-    { input: 200, cacheRead: 100, cacheWrite: 50, output: 40, reasoning: 20, costUsd: 0.0023, model: "p/b" },
+    { input: 1000, cacheRead: 800, cacheWrite: 50, output: 40, reasoning: 10, costUsd: 0.01, model: "claude-sonnet-5-5" },
+    { input: 200, cacheRead: 100, cacheWrite: 50, output: 40, reasoning: 20, costUsd: 0.0023, model: "claude-opus-4-1-20250805" },
   ]);
   check("ledger: counts are summed over the steps and the model is the last step's",
-    JSON.stringify(meta) === JSON.stringify({ usage: { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, outputTokens: 80, reasoningTokens: 30, costUsd: 0.0123, model: "b" } }), meta);
+    JSON.stringify(meta) === JSON.stringify({ usage: { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, outputTokens: 80, reasoningTokens: 30, costUsd: 0.0123, model: "claude-opus-4-1-20250805" } }), meta);
   check("ledger: a count no step reported is omitted, not zero",
     JSON.stringify(runUsageMeta([{ input: 5, output: 2 }])) === JSON.stringify({ usage: { inputTokens: 5, outputTokens: 2 } }));
   check("ledger: steps that reported nothing give no block", runUsageMeta([{}, {}]) === undefined && runUsageMeta([]) === undefined);
@@ -70,7 +70,7 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("ledger: a second run carries its own numbers, not a running total",
     JSON.stringify(ledger.meta("r2")) === JSON.stringify({ usage: { inputTokens: 3, outputTokens: 1 } }) && ledger.meta("r1") !== undefined);
   const partial = new RunUsageLedger();
-  partial.attach("r", "s1", { final: true, usage: { input: 10, output: 5, model: "p/early" } });
+  partial.attach("r", "s1", { final: true, usage: { input: 10, output: 5, model: "claude-sonnet-5-5" } });
   partial.attach("r", "s2", { final: true });
   check("ledger: a run whose last step has no usage reports nothing, not the sum of the others", partial.meta("r") === undefined, partial.meta("r"));
   const first = new RunUsageLedger();
@@ -106,48 +106,103 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
     ledger.meta("r1") === undefined && new RunUsageLedger("r9").meta("r9") === undefined);
 }
 
-// model: the one rule every connector's value passes through
+// model: the closed rule every connector's value passes through (src/usage-model.ts holds the grammar and the lists)
 {
-  const arnProfile = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-20250514-v1:0";
-  const arnApp = "arn:aws:bedrock:eu-west-1:210987654321:application-inference-profile/a1b2c3d4e5f6";
-  const vertex = "projects/acme-prod-482910/locations/us-east5/publishers/anthropic/models/claude-sonnet-4@20250514";
-  const ft = "ft:gpt-4o-2024-08-06:acme-org:proj:9abc";
-  check("model: an inference-profile ARN is cut at its last / and keeps its resource name, the account id gone", usageModel(arnProfile) === "us.anthropic.claude-sonnet-4-20250514-v1:0", usageModel(arnProfile));
-  check("model: an application inference profile ARN keeps its resource name", usageModel(arnApp) === "a1b2c3d4e5f6", usageModel(arnApp));
-  check("model: a Vertex path drops the project and location", usageModel(vertex) === "claude-sonnet-4@20250514", usageModel(vertex));
-  check("model: a Fireworks account path drops the account", usageModel("fireworks/accounts/acme-corp/models/ft-1") === "ft-1");
-  check("model: a provider/model pair keeps the model only", usageModel("anthropic/claude-sonnet-4-5") === "claude-sonnet-4-5");
-  check("model: a fine-tune keeps ft: and its base model only", usageModel(ft) === "ft:gpt-4o-2024-08-06", usageModel(ft));
-  check("model: an ft: with no base is omitted", usageModel("ft:") === undefined && usageModel("ft::org") === undefined);
-  check("model: a version suffix with one : is kept", usageModel("us.anthropic.claude-sonnet-4-20250514-v1:0") === "us.anthropic.claude-sonnet-4-20250514-v1:0" && usageModel("qwen2.5-coder:32b") === "qwen2.5-coder:32b");
-  check("model: two : in a value that is not ft: is omitted", usageModel("a:b:c") === undefined && usageModel("vendor/model:one:two") === undefined);
-  check("model: nothing after the last / is no model", usageModel("anthropic/") === undefined && usageModel("/") === undefined);
-  check("model: the cut at the last / comes before every other test, so a provider prefix on arn:local does not hide it", usageModel("amazon-bedrock/arn:local") === undefined && usageModel("cliproxy/arn:aws:iam::123456789012:root") === undefined);
-  check("model: an arn: value with no / has no resource name and is omitted", usageModel("arn:local") === undefined && usageModel("arn:aws:iam::123456789012:root") === undefined && usageModel("arn:") === undefined);
-  check("model: only a value of 12 digits is omitted, as is one holding a run of 12", usageModel("123456789012") === undefined && usageModel("m-123456789012") === undefined && usageModel("m-12345678901") === "m-12345678901");
-  check("model: 128 characters pass and 129 are omitted, never truncated", usageModel("m".repeat(128)) === "m".repeat(128) && usageModel("m".repeat(129)) === undefined && usageModel("m".repeat(200)) === undefined);
-  check("model: a space, a control character or a non-ASCII letter is omitted", usageModel("claude x") === undefined && usageModel("claude\u0007x") === undefined && usageModel("clauđe") === undefined && usageModel("a\nb") === undefined);
-  check("model: an ordinary id passes unchanged", usageModel("gpt-5.5") === "gpt-5.5" && usageModel("opus-5@2025+beta") === "opus-5@2025+beta");
-  check("model: an empty value and a non-string are omitted", usageModel("") === undefined && usageModel(42) === undefined && usageModel(undefined) === undefined);
+  /** Every entry of the family list, the word list and the letter list, each with the name that keeps it. */
+  const FAMILY_CELLS: Record<string, string> = {
+    claude: "claude-sonnet-5-5", gpt: "gpt-6.2-sol", chatgpt: "chatgpt-4o-latest", o: "o3", codex: "codex-mini-latest",
+    gemini: "gemini-2.5-flash-lite", gemma: "gemma-3-27b", grok: "grok-4", glm: "glm-4.6", llama: "llama-3.3-70b-instruct",
+    mistral: "mistral-large-latest", codestral: "codestral-latest", devstral: "devstral-small", magistral: "magistral-medium",
+    ministral: "ministral-8b", pixtral: "pixtral-large", qwen: "qwen2.5-coder:32b", qwq: "qwq-32b", deepseek: "deepseek-chat-v3.1",
+    kimi: "kimi-k2", minimax: "minimax-m1", nova: "nova-pro", command: "command-r-plus", phi: "phi-4-mini", sonar: "sonar-pro",
+  };
+  const WORD_CELLS: Record<string, string> = {
+    opus: "claude-opus-4-1-20250805", sonnet: "claude-sonnet-5-5", haiku: "claude-haiku-5-5", fable: "claude-fable-5-2",
+    mythos: "claude-mythos-5-2", mini: "gpt-4o-mini", nano: "gpt-5-nano", micro: "nova-micro", pro: "gemini-2.5-pro",
+    max: "qwen-max", plus: "qwen-plus", ultra: "gemini-1.0-ultra", flash: "gemini-2.5-flash", lite: "gemini-2.5-flash-lite",
+    turbo: "gpt-4-turbo", preview: "gemini-2.5-pro-preview", latest: "chatgpt-4o-latest", exp: "gemini-2.0-flash-exp",
+    thinking: "gemini-2.0-flash-thinking-exp", reasoning: "grok-4-fast-reasoning", reasoner: "deepseek-reasoner", high: "o3-mini-high",
+    medium: "magistral-medium", fast: "grok-4-fast", chat: "deepseek-chat", instruct: "llama-3.3-70b-instruct", coder: "qwen2.5-coder",
+    code: "grok-code-fast-1", codex: "gpt-5-codex", vision: "llama-3.2-11b-vision", large: "mistral-large-latest", small: "devstral-small",
+    sol: "gpt-6.2-sol", air: "glm-4-air", long: "glm-4-long", beta: "grok-beta", free: "glm-4.5-air:free", premier: "nova-premier",
+    r: "command-r-plus",
+  };
+  const LETTER_CELLS: Record<string, string> = { v: "deepseek-chat-v3.1", k: "kimi-k2", r: "deepseek-r1", m: "minimax-m1" };
+  const entryCells = (cells: Record<string, string>, list: Iterable<string>): { missing: string[]; extra: string[]; dropped: string[] } => {
+    const listed = [...list];
+    return {
+      missing: listed.filter((x) => cells[x] === undefined),
+      extra: Object.keys(cells).filter((x) => !listed.includes(x)),
+      dropped: Object.values(cells).filter((name) => usageModel(name) !== name),
+    };
+  };
+  const families = entryCells(FAMILY_CELLS, MODEL_FAMILIES), words = entryCells(WORD_CELLS, MODEL_WORDS), letters = entryCells(LETTER_CELLS, MODEL_VERSION_LETTERS);
+  check(`model: every one of the ${MODEL_FAMILIES.size} families on the list has a kept cell, and each cell is published unchanged`,
+    families.missing.length === 0 && families.extra.length === 0 && families.dropped.length === 0, families);
+  check(`model: every one of the ${MODEL_WORDS.size} words on the list has a kept cell, and each cell is published unchanged`,
+    words.missing.length === 0 && words.extra.length === 0 && words.dropped.length === 0, words);
+  check("model: every letter a version token may start with has a kept cell, and each cell is published unchanged",
+    letters.missing.length === 0 && letters.extra.length === 0 && letters.dropped.length === 0, letters);
+  check("model: each kept cell contains the list entry it is the cell for",
+    Object.entries({ ...FAMILY_CELLS, ...WORD_CELLS }).every(([entry, name]) => name.includes(entry)), "an example does not contain its list entry");
+  const unchanged = ["o4-mini", "llama3.1", "claude-sonnet-4@20250514", "us.anthropic.claude-sonnet-4-20250514-v1:0", "anthropic.claude-sonnet-4-20250514-v1:0", "gpt-1234567"];
+  check("model: names with a date suffix, a cloud prefix, a version directly after the family and a bare number of up to 8 digits are published unchanged",
+    unchanged.every((n) => usageModel(n) === n), unchanged.map((n) => [n, usageModel(n)]).filter(([n, m]) => n !== m));
+  const cutCases: [string, string][] = [
+    ["cliproxy/claude-sonnet-5-5", "claude-sonnet-5-5"], ["anthropic/claude-sonnet-4.5", "claude-sonnet-4.5"],
+    ["projects/acme-prod-482910/locations/us-east5/publishers/anthropic/models/claude-sonnet-4@20250514", "claude-sonnet-4@20250514"],
+  ];
+  check("model: a provider, a project path and a Vertex path are cut at the last / and the model is published",
+    cutCases.every(([input, out]) => usageModel(input) === out), cutCases.map(([i]) => [i, usageModel(i)]));
+  const NONE: Record<string, string[]> = {
+    "a deployment name or gateway alias": ["my-gpt4-prod", "acme-claude", "prod-eu-1"],
+    "a family with an unknown word": ["gpt-acme-prod", "claude-internal-build"],
+    "a family followed by an unlisted letter and digits": ["gpt-u1234567", "claude-x9"],
+    "a Bedrock application inference profile id": ["arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/ab12cd34ef56"],
+    "a fine-tune": ["ft:gpt-4o-2024-08-06:acme-org:proj:9abc", "fireworks/accounts/acme-corp/models/ft-1", "curie:ft-acme-2023-01-01"],
+    "a key-shaped string": ["sk-proj-abcdef0123456789"],
+    "a credentialed host": ["user:secret@host"],
+    "an arn:local, even behind a provider, a trailing slash and an empty string": ["amazon-bedrock/arn:local", "arn:local", "anthropic/", ""],
+    "upper case, a space and 129 characters": ["Claude-Sonnet-5-5", "claude sonnet", "m".repeat(129)],
+    "nine tokens": ["gpt-1-2-3-4-5-6-7-8-9"],
+    "a 9-digit version token": ["gpt-123456789"],
+    "two suffixes": ["gpt-4o:free@20250101"],
+    "o alone and o with a word": ["o", "o-mini"],
+    "a family that is not on the list": ["mixtral-8x7b"],
+  };
+  for (const [what, inputs] of Object.entries(NONE))
+    check(`model: ${what} names no model`, inputs.every((n) => usageModel(n) === undefined), inputs.map((n) => [n, usageModel(n)]).filter(([, m]) => m !== undefined));
+  check("model: a non-string names no model", usageModel(42) === undefined && usageModel(undefined) === undefined && usageModel(null) === undefined && usageModel({}) === undefined);
+  check("model: the edges of the grammar: an empty token, a lone family, two prefixes, a bare suffix, 8 and 9 character tails",
+    usageModel("gpt-") === undefined && usageModel("-gpt") === undefined && usageModel("gpt--4") === undefined && usageModel("gpt") === "gpt"
+    && usageModel("eu.us.claude-sonnet-4") === undefined && usageModel("anthropic.") === undefined && usageModel("gpt-4@2025") === undefined
+    && usageModel("gpt-12345678ab") === "gpt-12345678ab" && usageModel("gpt-12345678abc") === undefined && usageModel("gpt-4ooo") === undefined);
+  const policed2 = (model: string) => (applyAguiEgressPolicy([runFinished({ threadId: "t", runId: "r", timestamp: 1, cotal: { usage: { inputTokens: 1, model } } })].map(markAppEnded))[0] as { cotal?: { usage?: { inputTokens?: number; model?: string } } }).cotal?.usage;
+  const viaPolicy = [...unchanged, "claude-sonnet-5-5", "o3", "glm-4.5-air:free"].filter((n) => policed2(n)?.model !== n || policed2(n)?.inputTokens !== 1);
+  check("model: through the egress policy, names the rule emits unchanged keep their model and their counts", viaPolicy.length === 0, viaPolicy);
+  const policyCut = cutCases.filter(([input, out]) => policed2(input)?.model !== out);
+  check("model: through the egress policy, a path is cut at the last / and the model is published", policyCut.length === 0, policyCut);
+  const policyNone = Object.values(NONE).flat().filter((n) => { const u = policed2(n); return u === undefined || "model" in u || u.inputTokens !== 1; });
+  check("model: through the egress policy, every name that names no model loses the model and keeps the counts", policyNone.length === 0, policyNone);
   const noName = runUsageMeta([{ input: 10, output: 5, model: "arn:local" }]);
   check("model: an arn: value with no / keeps the counts and names no model", same(noName, { usage: { inputTokens: 10, outputTokens: 5 } }), noName);
-  const bad = runUsageMeta([{ input: 10, output: 5, model: "bad model name" }]);
+  const bad = runUsageMeta([{ input: 10, output: 5, model: "my-gpt4-prod" }]);
   check("model: counts are still reported when the model is omitted", same(bad, { usage: { inputTokens: 10, outputTokens: 5 } }), bad);
-  const reduced = runUsageMeta([{ input: 10, output: 5, model: arnApp }]);
-  check("model: runUsageMeta reduces a model before it reaches the block", same(reduced, { usage: { inputTokens: 10, outputTokens: 5, model: "a1b2c3d4e5f6" } }), reduced);
+  const reduced = runUsageMeta([{ input: 10, output: 5, model: "cliproxy/claude-sonnet-5-5" }]);
+  check("model: runUsageMeta cuts a model at the last / before it reaches the block", same(reduced, { usage: { inputTokens: 10, outputTokens: 5, model: "claude-sonnet-5-5" } }), reduced);
   const finished = (cotal: CotalMeta, marked = true) => { const e = runFinished({ threadId: "t", runId: "r", timestamp: 1, cotal }); return marked ? markAppEnded(e) : e; };
-  const [policed] = applyAguiEgressPolicy([finished({ usage: { inputTokens: 1, model: arnApp } })]);
-  check("model: the egress policy reduces a model a connector's own meta carried and publishes no appEnded mark", same((policed as { cotal?: unknown }).cotal, { usage: { inputTokens: 1, model: "a1b2c3d4e5f6" } }), policed);
+  const [policed] = applyAguiEgressPolicy([finished({ usage: { inputTokens: 1, model: "cliproxy/claude-sonnet-5-5" } })]);
+  check("model: the egress policy cuts a model a connector's own meta carried and publishes no appEnded mark", same((policed as { cotal?: unknown }).cotal, { usage: { inputTokens: 1, model: "claude-sonnet-5-5" } }), policed);
   const [dropped] = applyAguiEgressPolicy([finished({ usage: { inputTokens: 1, model: "x".repeat(200) } })]);
   check("model: the egress policy omits an unfit model and keeps the counts", same((dropped as { cotal?: unknown }).cotal, { usage: { inputTokens: 1 } }), dropped);
   const [empty] = applyAguiEgressPolicy([finished({ usage: { model: "x".repeat(200) } })]);
   check("model: a block whose only member was an unfit model is no block", !("cotal" in (empty as object)), empty);
-  const [kept] = applyAguiEgressPolicy([finished({ tsSource: "arrival", usage: { model: "x y" } })]);
+  const [kept] = applyAguiEgressPolicy([finished({ tsSource: "arrival", usage: { model: "my-gpt4-prod" } })]);
   check("model: an unfit-only block leaves the event's other cotal members", same((kept as { cotal?: unknown }).cotal, { tsSource: "arrival" }), kept);
   const [undef] = applyAguiEgressPolicy([finished({ usage: { inputTokens: undefined, outputTokens: undefined } as never })]);
   check("usage: a block whose members are all undefined is no block, not an empty object", !("cotal" in (undef as object)), undef);
-  const [mixed] = applyAguiEgressPolicy([finished({ usage: { inputTokens: "5", outputTokens: 3, cacheReadTokens: -1, costUsd: Number.NaN, model: "claude-x", secret: "x" } as never })]);
-  check("usage: only finite non-negative numbers and a fit model survive, and an unknown member is dropped", same((mixed as { cotal?: unknown }).cotal, { usage: { outputTokens: 3, model: "claude-x" } }), mixed);
+  const [mixed] = applyAguiEgressPolicy([finished({ usage: { inputTokens: "5", outputTokens: 3, cacheReadTokens: -1, costUsd: Number.NaN, model: "claude-sonnet-5-5", secret: "x" } as never })]);
+  check("usage: only finite non-negative numbers and a fit model survive, and an unknown member is dropped", same((mixed as { cotal?: unknown }).cotal, { usage: { outputTokens: 3, model: "claude-sonnet-5-5" } }), mixed);
   const [stray] = applyAguiEgressPolicy([markAppEnded(runFinished({ threadId: "t", runId: "r", timestamp: 1 }))]);
   check("usage: a finish marked appEnded with no usage loses only the mark", !("cotal" in (stray as object)), stray);
   const [onStart] = applyAguiEgressPolicy([{ ...runStarted({ threadId: "t", runId: "r", timestamp: 1 }), cotal: { appEnded: true, usage: { inputTokens: 1 } } } as AguiEvent]);
@@ -160,12 +215,14 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("usage: the appEnded mark never leaves, and other members stay", same((stamp as { cotal?: unknown }).cotal, { tsSource: "arrival", runIdSource: "connector" }), stamp);
   const frozen = (cotal: unknown, type = "RUN_FINISHED") => ({ kind: "ag-ui.frame", protocol: AGUI_PROTOCOL, threadId: "t", runId: "r", epoch: "e", seq: 0, events: [type === "RUN_ERROR" ? { type, message: "run failed", cotal } : { type, threadId: "t", runId: "r", cotal }] }) as unknown as Part;
   const verdict = (cotal: unknown, type?: string) => frozenBodyEgressVerdict([frozen(cotal, type)]);
-  check("model: a frozen frame carrying an unfit model is refused on replay", verdict({ usage: { inputTokens: 1, model: "arn:aws:bedrock:us-east-1:123456789012:inference-profile/x" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "m-123456789012" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a b" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: 7 } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a/b" } }) === "usage-model");
+  const replayNone = Object.values(NONE).flat().filter((n) => verdict({ usage: { inputTokens: 1, model: n } }) !== "usage-model");
+  check("model: a frozen frame carrying any name that names no model is refused on replay", replayNone.length === 0, replayNone);
+  check("model: a frozen frame carrying an unfit model is refused on replay", verdict({ usage: { inputTokens: 1, model: "arn:aws:bedrock:us-east-1:123456789012:inference-profile/x" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "m-123456789012" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a b" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: 7 } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "a/b" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "cliproxy/claude-sonnet-5-5" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, model: "my-gpt4-prod" } }) === "usage-model");
   check("usage: a frozen frame carrying an appEnded mark, an empty block or usage on a RUN_ERROR is refused on replay", verdict({ appEnded: true }) === "usage-model" && verdict({ usage: {} }) === "usage-model" && verdict({ usage: { inputTokens: 1 } }, "RUN_ERROR") === "usage-model");
   const startFrame = (cotal: unknown) => ({ kind: "ag-ui.frame", protocol: AGUI_PROTOCOL, threadId: "t", runId: "r", epoch: "e", seq: 0, events: [{ type: "RUN_STARTED", threadId: "t", runId: "r", cotal }] }) as unknown as Part;
   check("usage: a frozen frame carrying usage on an event that is not a RUN_FINISHED is refused on replay", frozenBodyEgressVerdict([startFrame({ usage: { inputTokens: 1 } })]) === "usage-model");
   check("usage: a frozen frame whose usage holds a non-numeric count or an unknown member is refused on replay", verdict({ usage: { inputTokens: "5" } }) === "usage-model" && verdict({ usage: { inputTokens: 1, secret: "x" } }) === "usage-model" && verdict({ usage: { inputTokens: -1 } }) === "usage-model" && verdict({ usage: "x" }) === "usage-model");
-  check("model: a frozen frame carrying a clean model, or none, replays clean", verdict({ usage: { inputTokens: 1, model: "claude-x" } }) === "clean" && verdict({ usage: { inputTokens: 1 } }) === "clean" && verdict(undefined) === "clean");
+  check("model: a frozen frame carrying a clean model, or none, replays clean", verdict({ usage: { inputTokens: 1, model: "claude-sonnet-5-5" } }) === "clean" && verdict({ usage: { inputTokens: 1 } }) === "clean" && verdict(undefined) === "clean");
 }
 
 // the published 0.198.0 reader, vendored byte for byte (fixtures/published-0.198.0/README.md), run on the frames this tree emits
@@ -238,7 +295,7 @@ async function closeWith(kind: Kind) {
   const asked: string[] = [];
   const usage: Record<Kind, CotalMeta | undefined> = {
     "app-ended finish": { usage: FULL }, "connector finish": { usage: FULL }, error: { usage: FULL }, none: undefined,
-    "unfit model": { usage: { ...FULL, model: "x".repeat(200) } }, "unfit only": { usage: { model: "x y" } },
+    "unfit model": { usage: { ...FULL, model: "x".repeat(200) } }, "unfit only": { usage: { model: "my-gpt4-prod" } },
   };
   const errors: string[] = [];
   const holder = new AguiEmitterHolder<{ open: string }>(
