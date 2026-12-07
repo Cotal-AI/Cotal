@@ -504,6 +504,32 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
+// ---- Point 2, the reader's other input: the element before the compaction is still unsettled when the turn is
+// interrupted, so the source's cursor has not reached the compaction's anchor and the held record waits there.
+{
+  const s = await seat();
+  s.list.push(user(s, 1));
+  const streaming = s.id();
+  s.list.push({ id: streaming, type: "assistant", time: { created: 2 }, content: [{ type: "text", text: "still streaming" }] } as unknown as OpenCode2Message);
+  await s.pump();
+  const c = s.feed("session.compaction.started", { reason: "auto" }, undefined, false);
+  await s.quiet();
+  await s.interrupt();
+  const afterInterrupt = flat(s.frames).filter((e) => e.type === "CUSTOM" || e.type === "RUN_STARTED" || e.type === "RUN_FINISHED").map((e) => e.type === "CUSTOM" ? label(e) : e.type);
+  s.list_compaction(c);
+  s.list.push({ id: streaming, type: "assistant", time: { created: 2, streamed: 2, completed: 2 }, content: [{ type: "text", text: "still streaming" }] } as unknown as OpenCode2Message);
+  s.list.push(user(s, 20), step(s, 21, "the next turn"), idle(s));
+  await s.pump();
+  const runs: string[][] = [];
+  for (const e of flat(s.frames)) {
+    if (e.type === "RUN_STARTED") runs.push([]);
+    if (e.type === "CUSTOM") runs.at(-1)?.push(label(e));
+  }
+  check("an interrupted turn with an element still unsettled before the compaction: a start the run closed without is not published in a later run",
+    !runs.slice(1).some((r) => r.length > 0), { afterInterrupt, runs });
+  s.close();
+}
+
 // ---- Across a restart nothing about compaction is stored, so the guarantee is the narrow one.
 {
   const s = await inTurn();
@@ -531,6 +557,6 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
-const EXPECTED = 30;
+const EXPECTED = 31;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
