@@ -6577,12 +6577,13 @@ emitter MUST remove `usage` from every closing event that is not a `RUN_FINISHED
 connector MUST leave out a field it cannot report correctly for the run and MUST NOT publish zero for
 one it does not know, and a run reports only when every model step that began has reported, never as a
 lower bound. A run that reports nothing carries no `usage`, and an object with no member is not
-published. A value of `model` is cut at its last `/`, which drops provider, project, account and
-organisation parts of a path or an ARN, and nothing after it, or an `arn:` value with no `/`, names no
-model. A value that begins `ft:` keeps `ft:` and its base model only. What is left is 1 to 128
+published. A value of `model` is first cut at its last `/`, which drops provider, project, account and
+organisation parts of a path or an ARN, before any other test, so `provider/arn:local` is judged as
+`arn:local`. Nothing after the cut, or a value that then begins `arn:`, names no model. A value that begins `ft:` keeps `ft:` and its base model only. What is left is 1 to 128
 characters of `A-Z a-z 0-9 . _ : @ + -` with at most one `:` and no run of 12 or more digits, and a
 value that fails is left out with the counts kept. The emitter MUST apply this to every closing event
-it writes and MUST NOT halt on it. A reader MUST treat `usage` as display data and MUST NOT require
+it writes and MUST NOT halt on it, and a count is a finite number that is not negative, so a member that
+is not one is dropped. A reader MUST treat `usage` as display data and MUST NOT require
 it: a connector that does not report it, and a version that predates it, publish a closing event
 without it.
 
