@@ -111,7 +111,9 @@ pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|elapsed| elapsed.as_millis() as u64);
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             receipt.handover_until = if receipt.phase == "failed" { None } else { handover_until(modified, now) };
-            fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            // Preserve the original file time for CLI Repair after the one-shot app receipt is taken.
+            // A newer result replaces the previous hand-over, including failure receipts.
+            fs::rename(path, path.with_file_name("desktop-handover.json")).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
             Ok(Some(receipt))
         }
         Ok(None) => Ok(None),
@@ -396,8 +398,12 @@ mod tests {
         let path = root.join("desktop-apply.json");
         let receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "installed".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
         write(&path, &receipt).unwrap();
+        let original_time = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(take_session(&path).unwrap().unwrap().target, "0.164.9");
         assert!(take_session(&path).unwrap().is_none());
+        let handover = path.with_file_name("desktop-handover.json");
+        assert_eq!(read(&handover).unwrap().unwrap().target, "0.164.9");
+        assert_eq!(fs::metadata(&handover).unwrap().modified().unwrap(), original_time);
         fs::write(&path, r#"{"schema":999,"future":true}"#).unwrap();
         assert!(take_session(&path).is_err());
         assert!(take_session(&path).unwrap().is_none());

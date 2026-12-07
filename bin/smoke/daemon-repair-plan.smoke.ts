@@ -2,11 +2,10 @@
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
-import { homedir } from "node:os";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
@@ -423,8 +422,11 @@ await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expi
     assert.equal(refusal.error.native.code, "HANDOVER_PENDING");
     assert.equal(refusal.error.message, `${repairModule.HANDOVER_PENDING_WORDS} Nothing was changed.`);
     assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }]);
+    const consumed = join(config, "ai.cotal.desktop/desktop-handover.json");
+    renameSync(receipt, consumed);
+    assert.deepEqual(plan().steps, [{ step: "service-running", outcome: "unchecked", found: repairModule.HANDOVER_PENDING_WORDS }], "taking the app session receipt does not end the hand-over");
     const expired = new Date(Date.now() - 120_000);
-    utimesSync(receipt, expired, expired);
+    utimesSync(consumed, expired, expired);
     assert.equal(plan().digest, before.digest, "expired hand-over does not prevent ordinary repair");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -34,6 +34,7 @@ import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
+import { readDesktopHandover } from "./desktop-handover.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
@@ -184,7 +185,9 @@ export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
   let probe: RepairProbe;
   try { probe = await readProbe(opts); }
   catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
-  return handoverPending(opts.handover, opts.version, probe.status, Date.now()) ? { ...probe, handoverPending: true } : probe;
+  const now = Date.now();
+  const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
+  return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -440,6 +443,10 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
+  if (probe.handoverPending) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+    return { digest: digestOf([waiting]), steps: [waiting] };
+  }
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
@@ -448,10 +455,6 @@ export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistra
     step: "space-reconnect", outcome: "fix", space,
     found: "This space won't reconnect by itself after a restart, because Cotal couldn't save that.", change: "Make this space reconnect after a restart.",
   }));
-  if (probe.handoverPending && owner.outcome === "ok") {
-    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
-    return { digest: digestOf([waiting]), steps: [waiting] };
-  }
   const steps = [owner, runningStep(status, version, owner), appsStep(status), connectorsStep(status), spacesStep(status), ...staleCleanupSteps(status, onlyHostedRegistrations), ...reconnect, ...accountSteps(status)];
   for (const { space, damaged } of owner.consent === "takeover" ? [] : status?.serviceIdentityRepair ?? []) {
     if (status?.account?.spaces.some(row => row.space === space && (row.observed === "removed on this computer" || (!row.desired && status.account?.mode === "account")))) continue;
