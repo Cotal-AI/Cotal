@@ -200,15 +200,9 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
         .map_err(|_| "The packaged daemon client could not start.")?;
     let watch_pid = child.pid();
     #[cfg(windows)]
-    let _request_job = {
+    let _installer_job = {
         let replacing = matches!(&request, DesktopRequest::AgentAppInstall { replace: Some(true), .. });
-        if request.is_ownership_observation() {
-            let Some(job) = bridge_job::installer(watch_pid) else {
-                let _ = child.kill();
-                return Err("The daemon client could not be tied to the app's lifetime.".into());
-            };
-            Some(job)
-        } else if replacing {
+        if replacing {
             let Some(job) = bridge_job::installer(watch_pid) else {
                 let _ = child.kill();
                 return Ok(serde_json::json!({"v":1,"event":"result","ok":false,"error":{
@@ -219,10 +213,18 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
             };
             Some(job)
         } else {
-            bridge_job::adopt(watch_pid);
+            if !request.is_ownership_observation() { bridge_job::adopt(watch_pid); }
             None
         }
     };
+    #[cfg(windows)]
+    let _ownership_job = if request.is_ownership_observation() {
+        let Some(job) = bridge_job::installer(watch_pid) else {
+            let _ = child.kill();
+            return Err("The daemon client could not be tied to the app's lifetime.".into());
+        };
+        Some(job)
+    } else { None };
     let mut input =
         serde_json::to_vec(&request).map_err(|_| "The request could not be encoded.")?;
     input.push(b'\n');
