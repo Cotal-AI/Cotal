@@ -1,0 +1,44 @@
+name: Verify Windows stop red
+on:
+  push:
+    branches: ["verify/windows-stop-red"]
+permissions:
+  contents: read
+jobs:
+  red:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-latest]
+        shot: [1, 2, 3]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      DO_NOT_TRACK: "1"
+      COTAL_TELEMETRY: "off"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Compile the Windows process binding
+        shell: cmd
+        run: |
+          set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+          if not exist "%VSWHERE%" exit /b 1
+          for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VS=%%i"
+          if not defined VS exit /b 1
+          call "%VS%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64 -host_arch=amd64
+          if errorlevel 1 exit /b 1
+          node packages/workspace/scripts/build-native.mjs
+          if errorlevel 1 exit /b 1
+      - run: pnpm install --frozen-lockfile
+      - name: Stop walk against a denied process with a reused parent id
+        shell: pwsh
+        run: |
+          pwsh -NoLogo -NoProfile -NonInteractive -File ./scripts/windows-stop-process-census.ps1 -RunSmoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
