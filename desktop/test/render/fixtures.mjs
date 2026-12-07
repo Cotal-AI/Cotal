@@ -24,6 +24,18 @@ export function nativeStub(scenario) {
   window.__renderState = state;
   // A cell can model an app that already tried to finish a stopped update once in an earlier session.
   if (state.finishedStoppedUpdate) localStorage.setItem("finished-stopped-update", state.finishedStoppedUpdate);
+  // Every sidebar word and connection title the window painted, in order, from before its first paint: a state that was painted and then gone is still seen.
+  if (state.recordPaints) {
+    window.__paints = [];
+    const note = () => {
+      const word = document.querySelector("#sidebar-status-word")?.textContent ?? null, title = document.querySelector("#connection-title")?.textContent ?? null;
+      if (word === null && title === null) return;
+      const last = window.__paints.at(-1);
+      if (!last || last.word !== word || last.title !== title) window.__paints.push({ word, title });
+    };
+    new MutationObserver(note).observe(document, { subtree: true, childList: true, characterData: true });
+    document.addEventListener("DOMContentLoaded", note);
+  }
   window.__emitTauri = (event, payload) => { const id = state.listeners?.[event]; if (id) callbacks.get(id)?.({ event, payload }); };
   Object.defineProperty(navigator, "clipboard", { value: { writeText: async value => { if (state.copyFailure) throw new Error("Clipboard unavailable"); state.clipboard = value; } }, configurable: true });
   window.__TAURI_INTERNALS__ = {
@@ -245,6 +257,8 @@ export function nativeStub(scenario) {
       if (state.serviceStopped) return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is installed but stopped. Choose Start service to start it.", detail: { installed: true, ...(state.stoppedByYou || state.explicitStop ? { stopped: "by-you" } : {}) } } };
       if (!state.installed) return fail("NOT_RUNNING", "The background service is not running on this computer. Choose Start service to set it up and start it.");
       const statusPayload = () => ({ state: "ready", version: state.version ?? "0.156.0", managers: state.managers ?? (state.accountAction || state.readyAccountSpaces ? state.account.spaces.filter(row => row.desired).map(row => ({ ...manager(), space: row.space })) : state.connected ? [manager()] : []), ...(state.omitAgents ? {} : { agents: state.agents ?? [] }), ...(state.agentTerminal ? { agentTerminal: true } : {}), ...(state.update ? { update: state.update } : {}), ...(state.account && !state.signedOut ? { account: state.account } : {}), ...(state.signedOut ? { account: { mode: "signed-out", hostSupport: "unknown", spaces: [] } } : {}), ...(state.diskFull ? { diskFull: true } : {}), ...(state.generation ? { generation: state.generation } : {}), ...(state.recovery ? { recovery: state.recovery } : {}), ...state.statusFields, ...(!state.recovery && state.serviceOwner && state.appManagement === "other-copy" ? { recovery: { reason: "another-installation", owner: { kind: state.serviceOwner.kind } } } : {}) });
+      // The app's own read limit (150 s) turns a read that never returned into this rejection; the window must count it as a finished read.
+      if (request.op === "status" && state.statusTimesOut) throw "The daemon client timed out. The operation outcome is unknown; check status before retrying.";
       if ((request.op === "status" || request.op === "status-watch") && state.offline) return fail(state.offlineCode ?? "UNREACHABLE", "The background service did not answer. Check the host connection before retrying.");
       if ((request.op === "status" || request.op === "status-watch") && state.statusRefusal) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status") { state.statusRequests = (state.statusRequests ?? 0) + 1; if (state.holdSelectionStatus) await new Promise(resolve => { window.__releaseSelectionStatus = resolve; }); if (state.missingAfterSignIn && state.signedIn && state.statusRequests > 1) state.installed = false; return ok(statusPayload()); }
@@ -1850,6 +1864,26 @@ export const scenarios = [
     assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service is taking longer than usual. Your agents keep running.");
     assert.equal(await page.locator("#recovery-panel").isVisible(), false, "no Repair");
     assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0);
+  } },
+  // A real Windows code 23 receipt while the service is ALREADY answering on the target: Repair needed must never be painted, not only gone at the end.
+  { name: "windows-update-code-23-service-already-answering", state: { installed: true, signedIn: true, connected: true, platform: "win32", recordPaints: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
+    await page.waitForFunction(() => window.__renderState.statusRequests >= 1);
+    await page.waitForTimeout(300);
+    const paints = await page.evaluate(() => window.__paints);
+    assert.ok(paints.length > 0, "the window painted");
+    assert.equal(paints.some(paint => paint.word === "Repair needed"), false, `Repair needed was painted: ${JSON.stringify(paints)}`);
+    assert.equal(paints.some(paint => paint.title === "Cotal couldn't finish updating"), false, "the failed title was painted");
+    assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed");
+  } },
+  // The mirror: the same receipt, and the first read ends by the app's own limit. A read that ended counts as completed, so the verdict shows.
+  { name: "windows-update-code-23-first-read-times-out", state: { installed: true, signedIn: true, connected: true, platform: "win32", statusTimesOut: true, recordPaints: true,
+    appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {
+    await page.waitForFunction(() => document.querySelector("#sidebar-status-word")?.textContent === "Repair needed", undefined, { timeout: 5000 });
+    assert.equal(await page.locator("#connection-description").textContent(), "Cotal 0.156.0 is installed, but its background service has not answered. Repair starts it.");
+    const paints = await page.evaluate(() => window.__paints);
+    const first = paints.findIndex(paint => paint.word === "Repair needed");
+    assert.ok(first > 0 && paints.slice(0, first).every(paint => paint.word !== "Repair needed"), "the verdict follows an earlier state, it is not the first paint");
   } },
   { name: "windows-update-ready-unconfirmed", state: { installed: true, signedIn: true, connected: true, platform: "win32",
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }, expect: async page => {

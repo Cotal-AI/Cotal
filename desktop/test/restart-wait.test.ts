@@ -119,3 +119,21 @@ test("the applied-update line says what Home says for a started-unconfirmed rece
   const ready = { state: "ready", version: "0.198.0", agents: [], managers: [{ state: "answering", instanceId: "fixture", connectors: [{ state: "available" }] }] };
   assert.equal(appliedUpdateSummary(record, "0.198.0", ready), "Updated to Cotal 0.198.0.", "the record clears when the service answers on the target");
 });
+
+// No verdict from the record until one status read has completed (answered, or ended by its own limit): until then the ordinary line.
+// The read limit these cases rely on is the existing one: a status read is cut off after 150 s (lib.rs timeout_seconds, enforced at app.rs run_request),
+// and the cut-off arrives as an error, which counts as completed.
+test("until one status read has completed, a not-confirmed record shows the ordinary restarting line and no verdict", () => {
+  for (const receipt of [windowsUnconfirmed, withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!]) {
+    const shown = restartWaitProgress(receipt, undefined, undefined, false);
+    assert.equal(shown?.text, "Restarting the background service…");
+    assert.notEqual(shown?.failed, true);
+  }
+  assert.equal(restartWaitProgress(windowsUnconfirmed, undefined, undefined, true)?.text, NOT_CONFIRMED, "after the read it is the verdict");
+});
+
+test("the applied-update line follows the same rule before the first status read", () => {
+  const record = withServiceRecord(installed, { target: "0.198.0", outcome: "started-unconfirmed", code: 23 })!;
+  assert.equal(appliedUpdateSummary(record, "0.198.0", undefined, undefined, false), "Restarting the background service…");
+  assert.equal(appliedUpdateSummary(record, "0.198.0", undefined, undefined, true), NOT_CONFIRMED);
+});
