@@ -30,6 +30,8 @@ export const WINDOWS_UNSUPPORTED =
 
 /** Where this user's command sockets live: a private directory. */
 function commandDir(): string {
+  // Only reached where the feed runs: Windows opens no socket (`openCommandFeed`), and its reader exits first.
+  if (process.platform === "win32") throw new Error(WINDOWS_UNSUPPORTED);
   const uid = process.getuid!();
   const dir = join(tmpdir(), `cotal-claude-cmd-${uid}`);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
