@@ -1026,16 +1026,16 @@ export function restoreRolledBackRuns(record: LeftOutRecord): { readonly runs: r
 export function restoreLeftOutReason(record: LeftOutRecord): string | undefined {
   const leftOut = restoreLeftOut(record);
   if (!leftOut) return undefined;
-  if (record.launch?.previousLabelsUnreadable === true && record.restore.previousSource)
-    return `the previous store at ${record.restore.previousSource.identity.path} could not be inspected for display label history`;
+  const uninspected = record.launch?.previousLabelsUnreadable === true && record.restore.previousSource !== undefined;
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
-  if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}`;
+  if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}${uninspected ? " and the previous store could not be inspected for display label history" : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
   if (leftOut.includes("possible display label history")) {
     const restored = record.launch?.restoredStreams;
+    const label = uninspected ? "the previous store could not be inspected for display label history" : "the previous store was not proved to have no additional display label history";
     if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
-      return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), "the previous store was not proved to have no additional display label history"].join(" and ");
-    why.push("did not restore display labels and the previous store was not proved empty of them");
+      return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), label].join(" and ");
+    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : "did not restore display labels and the previous store was not proved empty of them");
   }
   return `this restore's artifact ${why.join(" and ")}`;
 }
