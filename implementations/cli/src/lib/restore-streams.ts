@@ -29,8 +29,8 @@ import {
   presenceBucket,
   recreateConsumerCheckpoint,
   spaceBackupInventory,
+  spacePluginStreams,
   uploadStreamRestoreChunk,
-  validateSpaceBackupInventory,
   validateBackupStreamState,
   validateCanonicalBackupStreamConfig,
   type PersistentConsumerCheckpoint,
@@ -75,12 +75,13 @@ type RestorePass = "quarantine" | "target";
 
 /** Smoke hook: `COTAL_SMOKE_FAIL_RESTORE_STREAM=<stream>` fires on any pass; `<pass>:<stream>`
  *  fires only on that pass (so the target pass is reachable after quarantine succeeded), and
- *  `age:<stream>` as the restore applies that stream's recorded age. */
-function smokeFailRestoreStream(pass: RestorePass | "age", stream: string): boolean {
+ *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>-<extra|missing>:<stream>`
+ *  changes one native stream immediately before that phase checks membership. */
+function smokeFailRestoreStream(pass: RestorePass | "age" | `inventory-${RestorePass}-${"extra" | "missing"}`, stream: string): boolean {
   const spec = process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM;
   if (!spec) return false;
   const separator = spec.indexOf(":");
-  if (separator < 0) return spec === stream;
+  if (separator < 0) return !pass.startsWith("inventory-") && spec === stream;
   return spec.slice(0, separator) === pass && spec.slice(separator + 1) === stream;
 }
 
@@ -323,19 +324,10 @@ async function createOmittedInfrastructure(
     // store the artifact did not hold, through the same production seam as ordinary space setup,
     // which verifies the restored workflow stores.
     await createEndpointStreams(jsm, kvm, space);
-    // The artifact Object Store is EXCLUDED from the backup artifact, which does not mean restore
-    // ignores it: the assertion below covers `excluded` too, so a restored space must come back
-    // with an EMPTY store rather than none. Excluding a stream and forgetting to recreate it is the
-    // failure that only appears at restore - the one moment nobody is watching for a new defect.
-    // Create-or-verify (not a bare create): a restore target that already holds a drifted store must
-    // refuse rather than adopt it, which matters more here than at setup - a restore is exactly when
-    // an operator is least able to tell an inherited config from a fresh one.
+    // Excluded artifact stores still have to be recreated in their canonical shape.
     await ensureArtifactStore(nc, space);
     await ensureArtifactIndexStores(jsm, kvm, space);
     for (const stream of [...create, ...excluded]) await jsm.streams.info(stream);
-    // The normal listener is exposed only over a complete space: assert the exact stream inventory
-    // (restored + created + excluded transient) before the coordinator may write commit intent.
-    validateSpaceBackupInventory(space, await restoredStreamNames(nc), { pluginChannels, displayLabels: true });
   } finally {
     await drainAndClose(nc).catch(() => {});
   }
@@ -362,10 +354,39 @@ async function assertRestoredInventory(broker: IsolatedBroker, wanted: readonly 
   const nc = await connectIsolatedBroker(broker, login);
   try {
     const actual = await restoredStreamNames(nc);
-    const expected = [...wanted].sort();
-    if (JSON.stringify(actual) !== JSON.stringify(expected))
-      throw new Error(`${pass} inventory mismatch: expected [${expected.join(", ")}], observed [${actual.join(", ")}]`);
+    const observed = new Set(actual);
+    const expected = new Set(wanted);
+    const missing = wanted.filter((name) => !observed.has(name));
+    const unexpected = actual.filter((name) => !expected.has(name));
+    const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
+    if (missing.length || unexpected.length || duplicate !== undefined)
+      throw new Error(`${pass} inventory mismatch: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]${duplicate === undefined ? "" : `, duplicate ${duplicate}`}`);
   } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+/** Change one named stream on the disposable restore broker for a native inventory smoke. */
+async function injectSmokeInventoryFault(broker: IsolatedBroker, space: string, pass: RestorePass): Promise<void> {
+  const label = displayLabelStream(space);
+  const extra = pass === "quarantine" ? label : `OBJ_cotal_xfer_${space}_smokefixture`;
+  const add = smokeFailRestoreStream(`inventory-${pass}-extra`, extra);
+  if (!add && !smokeFailRestoreStream(`inventory-${pass}-missing`, label)) return;
+  const stream = add ? extra : label;
+  const login = await broker.addLogin({ profile: "smoke-inventory", action: add ? "CREATE" : "DELETE", stream });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc, { checkAPI: false });
+    if (add) {
+      const created = await manager.streams.add(stream === label ? displayLabelStreamConfig(space) : { name: stream, subjects: ["$O.smokefixture.>"] });
+      if (created.config.name !== stream) throw new Error(`smoke could not create ${stream} before ${pass} inventory`);
+    } else if (!await manager.streams.delete(stream)) throw new Error(`smoke could not remove ${stream} before ${pass} inventory`);
+  } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+export async function assertPreactivationInventory(broker: IsolatedBroker, space: string, restored: readonly string[]): Promise<void> {
+  await injectSmokeInventoryFault(broker, space, "target");
+  const pluginChannels = spacePluginStreams(space).some((stream) => restored.includes(stream));
+  const inventory = spaceBackupInventory(space, pluginChannels, true);
+  await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
 }
 
 /** Seal on the isolated broker, read the persisted config back and prove the data state unchanged. */
@@ -416,6 +437,7 @@ export async function restoreAndValidate(
   }
   for (const name of wanted)
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, 0);
+  if (pass === "quarantine") await injectSmokeInventoryFault(broker, space, pass);
   await assertRestoredInventory(broker, wanted, pass);
   if (pass === "quarantine" && onlyRegistry && staged.manifest.displayLabels === "snapshot") {
     const record = staged.manifest.streams.find((entry) => entry.stream === label)!;

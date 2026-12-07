@@ -248,6 +248,42 @@ function corruptions(full: string): void {
   }
 }
 
+async function nativeInventoryFaults(withLabels: string, withoutLabels: string): Promise<void> {
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const source = lstatSync(ready.source.path, { bigint: true });
+  for (const phase of ["quarantine", "target"] as const) {
+    for (const fault of ["extra", "missing"] as const) {
+      const path = fault === "missing" ? withLabels : withoutLabels;
+      // The backup-source inventory accepts owned transfer stores. A fresh target must not have one.
+      const stream = phase === "target" && fault === "extra" ? `OBJ_cotal_xfer_${space}_smokefixture` : name;
+      const target = join(root, `unwritten-native-${phase}-${fault}`);
+      const result = invoke(["backup", "restore", path, "--store-dir", target, "--json"], `inventory-${phase}-${fault}:${stream}`);
+      const report = result.stdout + result.stderr;
+      assert.notEqual(result.status, 0, report);
+      assert.match(report, new RegExp(`${phase} inventory mismatch.*${fault === "missing" ? "missing" : "unexpected"} \\[${stream}\\]`));
+      assert.equal(readMaintenanceJournal(root)?.state, "ready");
+      assert.equal(existsSync(target), false);
+      const after = lstatSync(ready.source.path, { bigint: true });
+      assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
+      assert.equal(await isReachable(server), false);
+      pass(`${phase} refuses a real ${fault} native stream by name and rolls back before activation`);
+    }
+  }
+  must("up", "--detach");
+  await broker(async (_, manager) => {
+    const restored = await manager.streams.info(name);
+    assert.equal(restored.config.sealed, false);
+    assert.equal(restored.state.messages, bodies.length);
+    for (const [index, bytes] of bodies.entries()) {
+      const row = await manager.streams.getMessage(name, { seq: index + 1 });
+      assert.equal(row?.subject, subject);
+      assert.deepEqual(Buffer.from(row!.data), Buffer.from(bytes));
+    }
+  });
+  stop();
+  pass("the original stopped store reopens with its unchanged fixture rows after all four refusals");
+}
 /** Use real snapshot bytes but pin each old format's original stream/file inventory. */
 function legacyArtifact(absent: string, version: 1 | 2 | 3): string {
   const copy = join(root, `legacy-v${version}`);
@@ -293,6 +329,8 @@ try {
     must("up", "--detach", "--open", "--server", server, "--space", space);
     stop();
     await missingSourceJson(backup("missing-source-registry", true));
+  } else if (process.argv.includes("--inventory-only")) {
+    await inventoryScenarios();
   } else {
     await openSpaceScenarios();
     await trustDrift();
@@ -333,6 +371,7 @@ async function openSpaceScenarios(): Promise<void> {
   assert.deepEqual(manifestAt(registry).streams.map((row) => row.stream), [`KV_cotal_channels_${space}`]);
   pass("registry create contains only channel settings and says it omits label history");
   corruptions(full);
+  await nativeInventoryFaults(full, absent);
   const invalidPhase = { quarantine: empty, target: absent } as const;
   for (const [phase, path] of Object.entries(invalidPhase)) {
     const target = join(root, `unwritten-${phase}`);
@@ -392,4 +431,15 @@ async function openSpaceScenarios(): Promise<void> {
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
   await missingSourceJson(registry);
+}
+
+async function inventoryScenarios(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  stop();
+  const absent = backup("absent");
+  must("up", "--detach");
+  await seed("full");
+  stop();
+  const full = backup("full");
+  await nativeInventoryFaults(full, absent);
 }

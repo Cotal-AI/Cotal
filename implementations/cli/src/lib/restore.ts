@@ -89,7 +89,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPreactivationInventory, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -994,6 +994,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     for (const record of artifact.manifest.streams)
       if (wanted.includes(record.stream)) await applyRecordedAge(broker, journal.space, record);
     const restoredDefault = restoredRuns ? await readRegistryDefault(broker, journal.space) : undefined;
+    await assertPreactivationInventory(broker, journal.space, wanted);
     await broker.stop();
     broker = undefined;
     const labelsOmitted = !wanted.includes(displayLabelStream(journal.space));
