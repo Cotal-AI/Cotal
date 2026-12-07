@@ -1,8 +1,9 @@
 import { dirname, join } from "node:path";
-import type { DaemonRequest, DaemonResponse, DaemonStatus, ServiceConnectionResult } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2];
+export const MANAGER_START_ADMISSION_PROTOCOL = 2;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" }>;
 
@@ -12,9 +13,14 @@ export interface WorkerConnection {
   readonly loginStarted: (attempt: string) => void;
   readonly loginFinished: (attempt: string) => void;
   readonly restartOwner: () => string;
+  readonly admitManagerStart?: () => Promise<boolean>;
 }
 
 export const DAEMON_WORKER_CALL_TIMEOUT_MS = 90_000;
+// Reserve local IPC transit and reply time on either side of the owner's timers.
+export const DAEMON_MANAGER_START_REPLY_MARGIN_MS = 10_000;
+export const DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS = DAEMON_MANAGER_START_READ_TIMEOUT_MS
+  - DAEMON_WORKER_CALL_TIMEOUT_MS - DAEMON_MANAGER_START_REPLY_MARGIN_MS;
 export const AGENT_APP_SIGN_IN_TIMEOUT_MS = 10 * 60_000;
 
 export interface WorkerLaunchTicket {
@@ -27,6 +33,7 @@ export type WorkerToOwner =
   | ({ kind: "hello"; protocols: readonly number[]; invocation: string } & WorkerLaunchTicket)
   | ({ kind: "reject"; error: string; invocation: string } & WorkerLaunchTicket)
   | { kind: "status"; version: number; status: DaemonStatus }
+  | { kind: "manager-start-at-head"; version: number; id: number }
   | { kind: "request-settled"; version: number; id: number }
   | { kind: "reply"; version: number; id: number; frame: DaemonResponse }
   | { kind: "login-started" | "login-finished"; version: number; id: number; attempt: string };
@@ -36,6 +43,7 @@ export type OwnerToWorker =
   | { kind: "welcome"; version: number; services: readonly ServiceConnectionResult[] }
   | { kind: "service-state"; version: number; services: readonly ServiceConnectionResult[] }
   | { kind: "reject"; error: string }
+  | { kind: "manager-start-admission"; version: number; id: number; granted: boolean }
   | { kind: "request"; version: number; id: number; request: WorkerRequest; restartOwner?: string };
 
 export function workerProtocolVersions(value: unknown): readonly number[] {

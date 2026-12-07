@@ -23,6 +23,8 @@ import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
 const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status"] as const;
+
+export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /** The prefix of a hosted Manager's `reason` when its connector setup failed. Repair matches it. */
@@ -118,7 +120,7 @@ export type DaemonRequest =
 
 type ProtocolErrorCode =
   | "BAD_JSON" | "NOT_OBJECT" | "BAD_VERSION" | "UNKNOWN_FIELD" | "BAD_ID" | "UNKNOWN_OP" | "LINE_TOO_LONG"
-  | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL"
+  | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL" | "MANAGER_START_NOT_ADMITTED"
   | "BAD_FIELD" | "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS" | "DEPENDENCY_UNAVAILABLE" | "SPACES_UNAVAILABLE" | "MANAGER_UNAVAILABLE" | "SEATS_ACTIVE" | "AGENTS_RUNNING" | "GENERATION_PENDING";
 
 export interface DaemonUpdateStatus {

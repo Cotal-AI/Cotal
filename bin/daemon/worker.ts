@@ -211,8 +211,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
-    const managerResult = (run: () => ManagerResult | Promise<ManagerResult>) => {
+    const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
+        if (result === undefined) return;
         if (req.op !== "status") notifyStatusWatchers();
         return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
       }, (error: unknown) => {
@@ -222,7 +223,11 @@ function workerRequests(deps: WorkerRequestDependencies) {
       }));
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-      managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
+      managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
+        if (connection.admitManagerStart && !await connection.admitManagerStart()) {
+          counters.requestsRefused++;
+          return;
+        }
         clearCompletedLocalWithdrawal(machineHome, req.space);
         return managers.start(req.space);
       }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
@@ -306,7 +311,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
   };
 }
 
-export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals }: {
+export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals, createManagers = createHostedManagers }: {
   opts: ServeOptions;
   machineHome: string;
   services: ServiceConnections;
@@ -315,6 +320,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   notifyStatusWatchers: () => void;
   control?: ManagerControl;
   deferWithdrawals?: boolean;
+  createManagers?: typeof createHostedManagers;
 }) {
   negotiateDaemonWorkerProtocol(ownerProtocols, DAEMON_WORKER_PROTOCOLS);
   const log = opts.log ?? (() => {});
@@ -327,7 +333,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
+  const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();

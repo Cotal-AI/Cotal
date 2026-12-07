@@ -7063,7 +7063,7 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
                assert.doesNotMatch(output, new RegExp(`kill -TERM ${manager.pid}(?:\\D|$)`));
                if (retainedIncompatibleWorker) {
                  assert.notEqual(code, 0, "an incompatible worker must fail the update");
-                 assert.match(output, /owner supports \[1\]; worker requires one of \[2\]/);
+                 assert.match(output, /owner supports \[1, 2\]; worker requires one of \[99\]/);
                  const current = await probeVerifiedClient(paths);
                  assert.equal(current.version, before.version);
                  assert.equal(current.pid, before.pid);
