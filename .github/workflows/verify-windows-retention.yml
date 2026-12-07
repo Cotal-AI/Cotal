@@ -1,0 +1,50 @@
+name: Verify Windows retention
+on:
+  push:
+    branches:
+      - 'verify/windows-retention-*'
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: 1
+  COTAL_TELEMETRY: 'off'
+jobs:
+  workspace-native:
+    uses: ./.github/workflows/workspace-native.yml
+    with:
+      architectures: '["x64"]'
+  retention:
+    needs: workspace-native
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: workspace-native-x64
+          path: packages/workspace/build/Release/win32-x64
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: seat-native-win32-x64
+          path: packages/seat/build/Release/win32-x64
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm build
+      - name: Writer rule cells
+        if: always()
+        run: pnpm smoke:windows-writer-gap
+      - name: Native writer check
+        if: always()
+        run: pnpm exec tsx packages/workspace/smoke/win32-writer-native.smoke.ts
+      - name: Native connector retention across updates
+        if: always()
+        run: pnpm exec tsx packages/workspace/smoke/connector-retention-win32.smoke.ts
+      - name: Secrets-at-rest ACL hardening
+        if: always()
+        run: pnpm smoke:secret-fs
