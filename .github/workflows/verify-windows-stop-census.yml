@@ -1,0 +1,22 @@
+name: Verify Windows stop census
+on:
+  push:
+    branches: ["verify/windows-stop-census"]
+permissions:
+  contents: read
+jobs:
+  census:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        shot: [1, 2, 3, 4, 5, 6]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Process census
+        shell: pwsh
+        run: |
+          pwsh -NoLogo -NoProfile -NonInteractive -File ./scripts/windows-stop-process-census.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
