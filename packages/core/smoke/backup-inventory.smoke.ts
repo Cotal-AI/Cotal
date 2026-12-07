@@ -32,6 +32,7 @@ import {
   consumerConfigFromCheckpoint,
   createSpaceStreams,
   downloadStreamSnapshot,
+  displayLabelStreamConfig,
   dlvStream,
   eventPayloadStream,
   finalizeStreamRestore,
@@ -264,10 +265,7 @@ async function verifyDisplayLabelInventory(): Promise<void> {
   const nc = await connect({ servers });
   try {
     const manager = await jetstreamManager(nc);
-    const fixture = {
-      ...spaceStreamCreationBase(name, [`$KV.cotal_display_labels_${SPACE}.>`]),
-      discard: DiscardPolicy.New, max_msg_size: 16_384, deny_delete: true, deny_purge: true,
-    };
+    const fixture = displayLabelStreamConfig(SPACE);
     const before = await readBrokerStreams();
     check("a never-created label bucket is absent from full backup and deletion", !validateSpaceBackupInventory(SPACE, before).full.includes(name) && !spaceDeletionStreams(SPACE, before).includes(name));
     await manager.streams.add(fixture);
@@ -276,10 +274,12 @@ async function verifyDisplayLabelInventory(): Promise<void> {
       try {
         const inventory = validateSpaceBackupInventory(SPACE, observed);
         const info = await manager.streams.info(name);
-        assert.deepEqual(validateCanonicalBackupStreamConfig(SPACE, name, { ...info.config }), {
-          ...spaceStreamCreationBase(name, [`$KV.cotal_display_labels_${SPACE}.>`]),
-          discard: DiscardPolicy.New, max_msg_size: 16_384, deny_delete: true, deny_purge: true,
-        });
+        assert.deepEqual(validateCanonicalBackupStreamConfig(SPACE, name, { ...info.config }), displayLabelStreamConfig(SPACE));
+        assert.deepEqual(
+          [info.config.discard, info.config.max_msg_size, info.config.deny_delete, info.config.deny_purge, info.config.subjects],
+          [DiscardPolicy.New, 16_384, true, true, [`$KV.cotal_display_labels_${SPACE}.>`]],
+          "the broker holds the label bucket with discard new, a 16 KiB value cap and no delete or purge",
+        );
         assert.deepEqual(inventory.backedUp.find((stream) => stream.name === name), { name, class: "display-labels" });
         assert.ok(!inventory.registry.includes(name) && spaceDeletionStreams(SPACE, observed).includes(name));
         assert.equal(info.state.messages, count);
