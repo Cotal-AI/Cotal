@@ -91,6 +91,27 @@ async function ownerQuota(broker: HostedAuthFixture, account: HostedAuthAccount)
 
 const child = { kind: "agent", id: `ag_${"b".repeat(26)}` } as const;
 
+type SaveWire = { id: string | undefined; expectedSeq: string | undefined; expectedLastId: string | undefined; seq: number | undefined; code: number | undefined };
+
+async function saveWire(f: Fixture, whileFirstIsPending: () => Promise<void>) {
+  const connections = [f.writer.nc, f.inspector.nc], originals = connections.map(nc => nc.request);
+  const seen: SaveWire[] = [];
+  let started = false;
+  connections.forEach((nc, index) => {
+    nc.request = async function(subject, data, options) {
+      const headers = options?.headers;
+      if (subject !== f.subject || !headers?.get(eventHeader)?.startsWith("save:")) return originals[index]!.call(this, subject, data, options);
+      if (!started) { started = true; await whileFirstIsPending(); }
+      const reply = await originals[index]!.call(this, subject, data, options);
+      const body = reply.json<{ seq?: number; error?: { err_code?: number } }>();
+      seen.push({ id: headers.get("Nats-Msg-Id"), expectedSeq: headers.get("Nats-Expected-Last-Subject-Sequence"),
+        expectedLastId: headers.get("Nats-Expected-Last-Msg-Id"), seq: body.seq, code: body.error?.err_code });
+      return reply;
+    };
+  });
+  return { seen, restore: () => connections.forEach((nc, index) => { nc.request = originals[index]!; }) };
+}
+
 async function saveVsSave(broker: HostedAuthFixture, account: HostedAuthAccount, loserIsSecond: boolean) {
   const rules = [rule("01", { tags: ["team:eng", "team:ops", "missing"] })];
   const { f } = await effectFixture(broker, account, { ...neutralSave, rules });
@@ -108,20 +129,27 @@ async function saveVsSave(broker: HostedAuthFixture, account: HostedAuthAccount,
       { creator: second as Creator, tag: "team:ops", basis: await policyModule.pinChannelTagSpace(secondStore) }];
     const [winner, loser] = loserIsSecond ? contenders as [typeof contenders[0], typeof contenders[0]] : [contenders[1]!, contenders[0]!];
     const before = await f.read();
-    const counter = await saveCounter(f);
-    let started = false, won: unknown;
-    f.placementAuthority.beforeAccept = async cut => {
-      if (cut.kind !== "save" || started) return;
-      started = true;
+    let won: unknown, lost;
+    // STAND-IN: the drain certificate lets the winner read past the loser's pending slot. The loser's publish is still to come,
+    // so only the broker's expected last message id and sequence can exclude it.
+    const wire = await saveWire(f, async () => {
+      f.placementAuthority.witness.certifyDrained(before.position + 2, f.placementAuthority.read()!.epoch);
       won = await decide(f, winner.creator, winner.basis);
-    };
-    let lost;
+    });
     try { lost = await decide(f, loser.creator, loser.basis); }
-    finally { counter.restore(); f.placementAuthority.beforeAccept = undefined; }
+    finally { wire.restore(); }
     const { saved, terminal } = storedTerminal({ ...before, position: before.position + 1 }, "7", winner.tag, person, 1);
     assert.deepEqual(won, { kind: "stored", terminal, application: appReply(winner.creator.transportId, "stored") });
     assert.deepEqual(lost, { kind: "unresolved", application: reply(loser.creator.transportId, "U") });
-    assert.equal(counter.sends, 1, "only the winner's Save was sent");
+    const messages = await retained(f, 1), id = (seq: number) => messages[seq - 1]!.header!.get("Nats-Msg-Id");
+    const [winnerSave, loserSave] = wire.seen;
+    assert.deepEqual(wire.seen.length, 2, "both Saves are published");
+    assert.deepEqual(winnerSave, { id: id(before.position + 3), expectedSeq: String(before.position + 2), expectedLastId: id(before.position + 2),
+      seq: before.position + 3, code: undefined }, "the winner's Save follows its own marker");
+    assert.deepEqual({ ...loserSave, id: undefined }, { id: undefined, expectedSeq: String(before.position + 1), expectedLastId: id(before.position + 1),
+      seq: 0, code: 10071 }, "the loser's Save still expects its own marker as predecessor and the broker refuses it as a wrong last sequence");
+    assert.notEqual(loserSave!.id, winnerSave!.id);
+    assert(!messages.some(message => message.header!.get("Nats-Msg-Id") === loserSave!.id), "the refused Save is not in the stream");
     const after = await f.read();
     assert.deepEqual(after, { position: before.position + 3, ...afterStored(before, winner.creator.key, terminal) });
     assert.deepEqual(((after.head.policy as { assignments: unknown[] }).assignments), [saved], "the loser left no assignment");
