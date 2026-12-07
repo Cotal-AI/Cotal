@@ -22,6 +22,8 @@ const driver = fileURLToPath(new URL('win-updater-driver.ps1', import.meta.url))
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const installDir = join(process.env.LOCALAPPDATA, 'Cotal');
 const setupHome = join(process.env.LOCALAPPDATA, 'CotalSetup');
+const inflightRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-update-inflight.json');
+const occupiedSetupStep = 'NSIS setup refuses occupied seat with code 20';
 const appExe = join(installDir, 'cotal-desktop.exe');
 const node = join(installDir, 'node.exe');
 const runtime = join(installDir, 'runtime');
@@ -634,9 +636,10 @@ proof: try {
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
   await ui('click', 'restart-update');
   await until('verified update before occupied setup', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  rmSync(inflightRecord, { force: true });
   await ui('click', 'restart-update');
 
-  const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
+  const occupiedSetup = await until(occupiedSetupStep, async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
   assert.equal(occupiedSetup.activeAgents, 1);
   const postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
   assert.equal(installed(), '0.164.8');
@@ -758,6 +761,13 @@ proof: try {
 } catch (error) {
   proofError = error;
   const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
+  if (error.message.startsWith(`${occupiedSetupStep} did not complete:`)) {
+    failure.inFlightOperations = null;
+    try {
+      const names = JSON.parse(readFileSync(inflightRecord, 'utf8'));
+      if (Array.isArray(names) && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) failure.inFlightOperations = names;
+    } catch { /* No readable drain-timeout record. Keep the original proof failure. */ }
+  }
   try {
     const setupCheck = await run(ps, [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',

@@ -102,6 +102,9 @@ async fn daemon_request(
     request: DesktopRequest,
     on_event: Channel<Value>,
 ) -> Result<Value, String> {
+    #[cfg(feature = "updater-e2e")]
+    let activity = app.state::<crate::app_activity::Activity>().request(request.operation_name())?;
+    #[cfg(not(feature = "updater-e2e"))]
     let activity = app.state::<crate::app_activity::Activity>().request()?;
     if request.is_watch() {
         drop(activity);
