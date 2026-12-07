@@ -678,11 +678,18 @@ export class EndpointSubscriptions {
   }
 
   /** Run the retry chain of one watch on the current connection unless one already runs on it. A reconnect
-   *  that lands while the chain runs asks it for another pass, because what the pass armed may be gone. */
+   *  that lands while the chain runs asks it for another pass, because what the pass armed may be gone, and
+   *  ends the pause the chain may be sleeping in so that the pass starts at once. */
   private startMembershipWatchRetry(watch: MembershipFeedWatch, firstAttempt: number): void {
     const nc = this.conn.nc;
     if (!nc || watch.stopped) return;
-    if (watch.reconnectRearm === nc) { watch.recheck = true; return; }
+    if (watch.reconnectRearm === nc) {
+      watch.recheck = true;
+      const woken = watch.retryAbort;
+      watch.retryAbort = new AbortController();
+      woken?.abort();
+      return;
+    }
     watch.retryAbort?.abort();
     watch.reconnectRearm = nc;
     watch.recheck = false;
@@ -692,10 +699,15 @@ export class EndpointSubscriptions {
       .finally(() => { if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined; });
   }
 
+  /** The decision to end the chain and the release of its claim on the connection are one synchronous step,
+   *  so a reconnect cannot land between them and leave its request for another pass unread. */
   private async runMembershipWatchRetry(watch: MembershipFeedWatch, nc: ConnectionState["nc"], firstAttempt: number): Promise<void> {
     for (let first = firstAttempt; ; first = 0) {
       await this.retryMembershipWatchRearm(watch, nc, first);
-      if (!watch.recheck || watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc) return;
+      if (!watch.recheck || watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc) {
+        if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined;
+        return;
+      }
       watch.recheck = false;
     }
   }
