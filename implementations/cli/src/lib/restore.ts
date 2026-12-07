@@ -240,8 +240,9 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
 async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<void> {
   await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
   await coldLabelSealCheck(root, journal, null, undefined);
-  if (journal.state === "degraded") recordEarlierReleaseDegradedLabelSeal(lock);
-  else recordEarlierReleaseLabelSeal(lock, { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path });
+  const sealedFor = { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path };
+  if (journal.state === "degraded") recordEarlierReleaseDegradedLabelSeal(lock, sealedFor);
+  else recordEarlierReleaseLabelSeal(lock, sealedFor);
 }
 
 /** The label storage of a recovered restore, checked after the startup's own liveness checks showed that
@@ -283,7 +284,7 @@ export async function assertActiveRestoreLabels(root: string, journal: RestoreAc
   if (!owed) return recordedSealCheck(root, journal);
   await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
   await coldLabelSealCheck(root, journal, null, undefined);
-  recordOwedLabelSealDone(lock);
+  recordOwedLabelSealDone(lock, { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path });
 }
 
 /** Continue an interrupted restore. Its label storage is checked later, by {@link completeRestoreLabelRecovery},

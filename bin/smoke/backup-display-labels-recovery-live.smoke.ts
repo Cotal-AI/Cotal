@@ -2,7 +2,7 @@
  *  startup's own liveness checks, and cover degraded, active and adopted attempts. REAL broker, REAL CLI. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
@@ -300,6 +300,97 @@ async function adoptedOwesSeal(): Promise<void> {
   pass("the next cold start of that store seals it empty, proves it, records it, and refuses a store that is not exactly absent or sealed empty");
 }
 
+/** Cleanup of the previous store after an earlier release's restore was recovered asks for no
+ *  --discard-history, as on main: an earlier release left no label history to keep. */
+function assertCleanupAsOnMain(): void {
+  const attempt = readMaintenanceJournal(root);
+  assert.ok(attempt?.state === "active");
+  const previous = attempt.restore.previousSource!.identity.path;
+  const preview = JSON.parse(must("backup", "cleanup-fallback", attempt.restore.attemptId, "--dry-run", "--json")) as { warnings?: { code: string }[] };
+  assert.deepEqual((preview.warnings ?? []).map(({ code }) => code), [], "cleanup asks for consent main does not ask for");
+  must("backup", "cleanup-fallback", attempt.restore.attemptId, "--yes", "--json");
+  assert.equal(existsSync(previous), false);
+}
+
+function degradedEarlierRelease(): void {
+  const earlier = interruptAtCommitIntent(absentArtifact());
+  rmSync(labelDirOf(earlier), { recursive: true });
+  asEarlierRelease();
+  degrade();
+}
+
+/** An earlier release's live bound listener is adopted; the journal then owes its seal until a cold start. */
+function adoptedOwingSeal(): Journal {
+  const first = invoke(["up", "--restore", absentArtifact(), "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  must("up");
+  const owing = readMaintenanceJournal(root);
+  assert.ok(owing?.state === "active" && owing.launch.displayLabelSealOwed === true);
+  must("down", "--yes");
+  rmSync(labelDirOf(owing), { recursive: true, force: true });
+  return owing;
+}
+
+async function degradedCleanup(): Promise<void> {
+  degradedEarlierRelease();
+  must("up");
+  await assertSealedEmptyAndRecorded();
+  assertCleanupAsOnMain();
+  pass("cleanup-fallback after a recovered degraded restore of an earlier release needs no --discard-history, as on main");
+}
+
+async function owedCleanup(): Promise<void> {
+  adoptedOwingSeal();
+  must("up", "--detach");
+  await assertSealedEmptyAndRecorded();
+  assertCleanupAsOnMain();
+  pass("cleanup-fallback after the owed label seal was made at a cold start needs no --discard-history, as on main");
+}
+
+/** The journal is replaced by a valid other one after the label stream was sealed and before the seal is recorded. */
+function replacingBeforeRecord(writer: string, change: "attempt" | "revision") {
+  const replaced = join(root, "replaced-journal.json");
+  const edit = change === "attempt" ? "state.restore.attemptId = 'restore-another-attempt';" : "state.revision += 1;";
+  const preload = join(root, "replace-before-seal-record.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const read = fs.readFileSync;
+    let done = false;
+    fs.readFileSync = function (path, ...rest) {
+      if (!done && path === ${JSON.stringify(journalPath)} && new Error().stack.includes(${JSON.stringify(writer)})) {
+        done = true;
+        const state = JSON.parse(read(path, 'utf8'));
+        ${edit}
+        fs.writeFileSync(${JSON.stringify(replaced)}, JSON.stringify(state));
+        fs.writeFileSync(path, JSON.stringify(state));
+      }
+      return read.call(this, path, ...rest);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  return (args: string[]) => {
+    const result = invoke(args, {}, preload);
+    assert.ok(existsSync(replaced), `the seal was never about to be recorded\n${output(result)}`);
+    assert.equal(readFileSync(journalPath, "utf8"), readFileSync(replaced, "utf8"), `the journal that replaced the attempt was rewritten\n${output(result)}`);
+    assert.equal(launchOf(readMaintenanceJournal(root))!.displayLabelCut, undefined);
+    assert.notEqual(result.status, 0, output(result));
+    assert.match(output(result), /no longer holds the restore attempt, revision and target that the display label seal was made for/);
+  };
+}
+
+async function degradedReplaced(): Promise<void> {
+  degradedEarlierRelease();
+  replacingBeforeRecord("recordEarlierReleaseDegradedLabelSeal", "revision")(["up"]);
+  pass("the label seal of a degraded restore is not recorded over a journal whose revision changed after the seal was made");
+}
+
+async function owedReplaced(): Promise<void> {
+  adoptedOwingSeal();
+  replacingBeforeRecord("recordOwedLabelSealDone", "revision")(["up", "--detach"]);
+  pass("the owed label seal is not recorded over a journal whose revision changed after the seal was made");
+}
+
 async function namedFailures(): Promise<void> {
   const artifact = absentArtifact();
   const current = interruptAtCommitIntent(artifact);
@@ -356,6 +447,10 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--named-failures-only": [namedFailures, 2],
   "--adoption-receipt-only": [adoptionReceipt, 1],
   "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
+  "--degraded-cleanup-only": [degradedCleanup, 1],
+  "--owed-cleanup-only": [owedCleanup, 1],
+  "--degraded-replaced-only": [degradedReplaced, 1],
+  "--owed-replaced-only": [owedReplaced, 1],
 };
 
 try {
