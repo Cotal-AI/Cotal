@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -125,6 +125,8 @@ const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let serviceStatus: Record<string, unknown> | undefined;
+/** One status read has completed, answered or failed, which includes the app's own cut-off of a read that never returned. */
+let statusReadDone = false;
 let serviceAvailability: "stopped" | "not-set-up" | undefined;
 let stageBeforeService: Stage | undefined;
 let trayWord: SurfaceState["word"] | undefined;
@@ -134,8 +136,7 @@ let verifiedUpdate: AppUpdateReceipt | undefined;
 function updateProgress(): { text: string; failed?: true; startedAt?: number } | undefined {
   if (continuityLoss(appliedUpdate)) return;
   if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && (appliedUpdate.continuity?.state === "pending" || appliedUpdate.continuity?.state === "unconfirmed")) {
-    if (updateServiceWaitSince !== undefined && Date.now() - updateServiceWaitSince >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
-    return appliedUpdateProgress(appliedUpdate, serviceStatus);
+    return restartWaitProgress(appliedUpdate, serviceStatus, updateServiceWaitSince === undefined ? undefined : Date.now() - updateServiceWaitSince, statusReadDone);
   }
   const failedConnector = Array.isArray(serviceStatus?.managers) && serviceStatus.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch");
   if (failedConnector) return { text: `Couldn't update agent app connectors for ${failedConnector.space}.`, failed: true };
@@ -146,8 +147,7 @@ function updateProgress(): { text: string; failed?: true; startedAt?: number } |
   if (appApplyRunning && autoUpdates === true && appUpdate?.phase === "downloading") return { text: appUpdateSummary(appUpdate, autoUpdates) };
   if (serviceAvailability === "stopped" || appVersion !== appliedUpdate?.target || appliedUpdate === verifiedUpdate) return;
   if (problem && ["DISK_FULL", "ANOTHER_INSTALLATION", "SETUP_INTERRUPTED"].includes(problem)) return;
-  if (updateServiceWaitSince !== undefined && Date.now() - updateServiceWaitSince >= 30_000) return { text: "Couldn't restart the background service.", failed: true as const };
-  return appliedUpdateProgress(appliedUpdate, serviceStatus);
+  return restartWaitProgress(appliedUpdate, serviceStatus, updateServiceWaitSince === undefined ? undefined : Date.now() - updateServiceWaitSince, statusReadDone);
 }
 /** One reading of the status frame for the sidebar word, its dot, and the tray. */
 function readSurface(anyConnected: boolean): SurfaceState {
@@ -411,7 +411,7 @@ function renderSettings(): void {
   el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest || Boolean(updateProgress()) || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates));
+  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
   el("applied-update").hidden = !applied || onCard || Boolean(updateProgress());
@@ -428,8 +428,12 @@ function renderSettings(): void {
   const phase = appUpdate?.phase;
   const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates) : undefined;
   const downloadFailed = downloadFailure !== undefined;
+  // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens. Home shows no
+  // banner in that state, so the row offers Repair only: the install and move buttons are hidden until the record clears, and Check now, which only
+  // reads the update feed again and is not what is wrong, is hidden too. (A failed download hides it the same way.)
+  const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   const canUpdate = !moveRequired && selfUpdating && appUpdate?.version && ["available", "ready", "failed", "download-failed"].includes(appUpdate.phase);
-  el("restart-update").hidden = !canUpdate;
+  el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   text("restart-update", restartLabel);
@@ -439,7 +443,7 @@ function renderSettings(): void {
   // has no step this window can take. Its reason stays on the banner in every case.
   const moveShown = moveRequired && moveNext !== "none";
   const moveLabel = MOVE_LABELS[moveNext];
-  el("move-update").hidden = !moveShown;
+  el("move-update").hidden = !moveShown || repairInRow;
   text("move-update", moveLabel);
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
@@ -456,8 +460,15 @@ function renderSettings(): void {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
   } else if (appUpdaterConfigured()) {
-    if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
-      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates) ?? "");
+    // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
+    // message and raw setup line stay out of it. The raw line remains in Details.
+    if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
+      text("settings-update-summary", restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.text ?? "");
+      el("settings-update-summary").dataset.updateState = "service-not-confirmed";
+      // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
+      if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
+    } else if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
   }
@@ -479,8 +490,10 @@ function renderSettings(): void {
   preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
+  el("update-repair").hidden = !repairInRow || checking;
+  el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
-  el("check-updates").hidden = downloadFailed && Boolean(canUpdate);
+  el("check-updates").hidden = (downloadFailed && Boolean(canUpdate)) || (repairInRow && !checking);
   const available = appVersion && newerVersion(offered, appVersion);
   // The installer list is read only where a download button can be shown.
   const showInstaller = !moveRequired && (!selfUpdating || preparing) && Boolean(available);
@@ -1449,6 +1462,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   if (!current()) return;
   selectionPending = false;
   serviceStatus = status;
+  statusReadDone = true;
   if (appliedUpdate?.phase === "installed" && appVersion === appliedUpdate.target && !appliedUpdateProgress(appliedUpdate, status)) verifiedUpdate = appliedUpdate;
   updateServiceWaitSince = undefined;
   serviceAvailability = undefined;
@@ -1610,6 +1624,7 @@ function observeMissingService(error: unknown): void {
 }
 
 function observeUpdateServiceGap(error: unknown): boolean {
+  statusReadDone = true;
   if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
   if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
   updateServiceWaitSince ??= Date.now();
@@ -2308,6 +2323,7 @@ el("applied-update-retry").addEventListener("click", () => {
 });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
 el("update-move").addEventListener("click", () => void moveForUpdate("update-move"));
+el("update-repair").addEventListener("click", () => { if (!el<HTMLButtonElement>("update-repair").disabled) el("settings-repair").click(); });
 el("check-updates").addEventListener("click", () => void manualUpdateCheck());
 el("update-preference").addEventListener("change", () => {
   const preference = el<HTMLInputElement>("update-preference");
@@ -2430,6 +2446,13 @@ async function start(): Promise<void> {
     const arch = info.platform === "darwin" && info.arch === "arm64" ? "Apple silicon" : ({ x64: "64-bit Intel / AMD", arm64: "ARM64", ia32: "32-bit Intel" } as Record<string, string>)[String(info.arch)] ?? String(info.arch);
     text("machine-details", `${os} · ${arch} · ${Math.round(Number(info.memoryBytes) / 1024 ** 3)} GB`);
     }
+    // The updater's record that it started the new service and it never answered. An event reaches a window that is
+    // listening; the read below reaches one that opened after the record was written, and one that was reloaded.
+    await listen<ServiceRecord>("desktop-update-service", event => {
+      appliedUpdate = withServiceRecord(appliedUpdate, event.payload);
+      renderSettings();
+      showStage(stage);
+    });
     await listen<AppUpdate>("desktop-update", event => {
       appUpdate = event.payload;
       if (appUpdate.phase === "downloading" && appUpdate.total) downloadProgress?.update(progressCopy.downloadUpdate(Math.min(100, Math.floor((appUpdate.downloaded ?? 0) / appUpdate.total * 100))));
@@ -2453,6 +2476,7 @@ async function start(): Promise<void> {
     });
     try {
       appliedUpdate = await invoke<AppUpdateReceipt | undefined>("app_update_receipt") ?? undefined;
+      appliedUpdate = withServiceRecord(appliedUpdate, await invoke<ServiceRecord | null>("app_update_service_record").catch(() => null));
       if (updateStoppedPartway(appliedUpdate)) stoppedUpdate = appliedUpdate;
       if (appliedUpdate?.phase === "failed") nextAppApplyTick = Date.now() + 600_000;
       // Setup stopped partway, so the background service is off: finish the update once by itself, with

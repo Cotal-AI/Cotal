@@ -109,18 +109,28 @@ async fn daemon_request(
     run_request(&app, &slots, request, Some(on_event)).await
 }
 
+/// What a request is refused with when every slot is taken. Nothing was sent to the service.
+pub(crate) const SLOTS_BUSY: &str = "Too many app requests are running. Wait for an operation to finish.";
+/// How long a request that waits for a slot waits before it gives up with `SLOTS_BUSY`.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
+
 pub(crate) async fn run_request(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>) -> Result<Value, String> {
+    run_request_with(app, slots, request, on_event, false).await
+}
+
+/// Like `run_request`, but waits for a slot instead of being refused for lack of one.
+pub(crate) async fn run_request_waiting(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest) -> Result<Value, String> {
+    run_request_with(app, slots, request, None, true).await
+}
+
+async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: DesktopRequest, on_event: Option<Channel<Value>>, wait: bool) -> Result<Value, String> {
     let is_watch = request.is_watch();
     let _permit = if is_watch {
         None
+    } else if wait {
+        Some(tokio::time::timeout(SLOT_WAIT, slots.0.clone().acquire_owned()).await.map_err(|_| SLOTS_BUSY)?.map_err(|_| SLOTS_BUSY)?)
     } else {
-        Some(
-            slots
-                .0
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| "Too many app requests are running. Wait for an operation to finish.")?,
-        )
+        Some(slots.0.clone().try_acquire_owned().map_err(|_| SLOTS_BUSY)?)
     };
     request.validate()?;
     let operation = match &request {
@@ -478,6 +488,7 @@ pub fn run() {
             crate::updater::app_update_download,
             crate::updater::app_update_apply,
             crate::updater::app_update_receipt,
+            crate::updater::app_update_service_record,
             crate::linux_package::linux_package_format
         ])
         .setup(|app| {
@@ -486,6 +497,7 @@ pub fn run() {
                 app.handle().plugin(tauri_plugin_updater::Builder::new()
                     .pubkey(env!("COTAL_UPDATER_PUBLIC_KEY")).build())?;
                 app.manage(crate::updater::load(app.handle()));
+                crate::updater::watch_service(app.handle().clone());
             }
             let window = app.get_webview_window("main").ok_or("The main window is unavailable.")?;
             window.set_background_color(Some(tauri::window::Color(255, 252, 238, 255)))?;

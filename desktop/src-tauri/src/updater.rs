@@ -52,6 +52,10 @@ pub async fn app_update_apply() -> Result<UpdateView, String> { Ok(UpdateView::d
 #[tauri::command]
 pub fn app_update_receipt() -> Result<Option<serde_json::Value>, String> { Ok(None) }
 
+#[cfg(any(not(cotal_updater), target_os = "linux"))]
+#[tauri::command]
+pub fn app_update_service_record() -> Result<Option<serde_json::Value>, String> { Ok(None) }
+
 #[cfg(all(test, any(not(cotal_updater), target_os = "linux")))]
 mod disabled_tests {
     #[test]
@@ -90,12 +94,14 @@ mod configured {
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
     }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
-    pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>> }
+    /// What the start-up wait needs from the receipt it took: the target, and the deadline the guard also uses.
+    struct Watch { target: String, until: Option<u64> }
+    pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>, watch: Mutex<Option<Watch>>, service: Mutex<Option<ServiceRecord>> }
     impl Default for Updates {
         fn default() -> Self {
             Self { gate: AsyncMutex::new(()), pending: Mutex::new(Pending {
                 view: UpdateView { phase: "idle", reason: None, ..UpdateView::disabled() }, update: None, bytes: None,
-            }), receipt: Mutex::new(None) }
+            }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None) }
         }
     }
     #[derive(Deserialize, Serialize)]
@@ -190,6 +196,14 @@ mod configured {
             Ok(None) => None,
             Err(reason) => Some(Err(reason)),
         };
+        // Where the service is started by the updater itself and no setup records the outcome, the start-up
+        // waits for it to answer. Windows setup writes its own record (code 23) into the receipt.
+        #[cfg(not(target_os = "windows"))]
+        if let Some(Ok(receipt)) = &saved {
+            if receipt.phase == "installed" && receipt.target == app.package_info().version.to_string() {
+                *state.watch.lock().expect("new update watch mutex") = Some(Watch { target: receipt.target.clone(), until: receipt.handover_until });
+            }
+        }
         *state.receipt.lock().expect("new update receipt mutex") = saved;
         state
     }
@@ -292,7 +306,8 @@ mod configured {
         publish(&app, &state)
     }
 
-    pub use crate::update_receipt::Receipt;
+    pub use crate::update_receipt::{Receipt, ServiceRecord};
+    use crate::update_receipt::{after_read, not_confirmed, Seen, Step};
 
     pub async fn download_only(app: &AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _gate = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
@@ -306,6 +321,51 @@ mod configured {
     }
     fn write_receipt(app: &AppHandle, receipt: &Receipt) -> Result<(), String> {
         crate::update_receipt::write(&receipt_path(app)?, receipt)
+    }
+    /// The record of a service the updater started that did not answer. Reading it does not take it.
+    pub fn service_record(state: &Updates) -> Result<Option<ServiceRecord>, String> {
+        Ok(state.service.lock().map_err(|_| "The update record is unavailable.")?.clone())
+    }
+    fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+    /// One status read through the app's own request path, and what it showed.
+    async fn read_status(app: &AppHandle, target: &str, wait_for_slot: bool) -> Seen {
+        let slots = app.state::<RequestSlots>();
+        let sent = if wait_for_slot {
+            tokio::time::timeout(Duration::from_secs(30), crate::app::run_request_waiting(app, &slots, DesktopRequest::Status {})).await
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), crate::app::run_request(app, &slots, DesktopRequest::Status {}, None)).await
+        };
+        match sent {
+            Err(_) => Seen::Silent,
+            Ok(Err(reason)) if reason == crate::app::SLOTS_BUSY => Seen::SlotBusy,
+            Ok(Err(_)) => Seen::Silent,
+            Ok(Ok(frame)) if frame["ok"].as_bool() == Some(true) => if frame["result"]["version"].as_str() == Some(target) { Seen::Answered } else { Seen::OtherVersion },
+            Ok(Ok(_)) => Seen::Silent,
+        }
+    }
+    /// After an update this app finished, wait for the new background service to answer. The wait ends at the deadline the
+    /// guard uses, whatever a single read does. At it, a service that never answered is recorded as started but not confirmed.
+    /// A refusal for lack of a request slot is not an unanswered read. One read at a time, a pause between, so the
+    /// window's own requests always find a slot.
+    pub fn watch_service(app: AppHandle) {
+        let Some(Watch { target, until }) = app.state::<Updates>().watch.lock().ok().and_then(|mut watch| watch.take()) else { return };
+        tauri::async_runtime::spawn(async move {
+            let mut waited_for_slot = false;
+            loop {
+                let seen = read_status(&app, &target, waited_for_slot).await;
+                match after_read(seen, now_ms(), until, waited_for_slot) {
+                    Step::Done => return,
+                    Step::ReadAgain => tokio::time::sleep(Duration::from_secs(1)).await,
+                    Step::ReadForSlot => waited_for_slot = true,
+                    Step::Record => {
+                        let record = not_confirmed(&target);
+                        if let Ok(mut held) = app.state::<Updates>().service.lock() { *held = Some(record.clone()); }
+                        let _ = app.emit("desktop-update-service", &record);
+                        return;
+                    }
+                }
+            }
+        });
     }
     pub fn receipt(state: &Updates) -> Result<Option<Receipt>, String> {
         state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose()
@@ -543,6 +603,15 @@ pub async fn app_update_download(app: tauri::AppHandle, state: tauri::State<'_, 
 #[tauri::command]
 pub async fn app_update_apply(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>, explicit: bool) -> Result<UpdateView, String> {
     configured::apply(app, &state, explicit).await
+}
+
+#[cfg(all(cotal_updater, not(target_os = "linux")))]
+pub use configured::watch_service;
+
+#[cfg(all(cotal_updater, not(target_os = "linux")))]
+#[tauri::command]
+pub fn app_update_service_record(state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::ServiceRecord>, String> {
+    configured::service_record(&state)
 }
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
