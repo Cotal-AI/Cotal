@@ -22,6 +22,7 @@ type Service = Awaited<ReturnType<typeof startAuthService>>;
 const channel = "faults.labels";
 const denied = "You are not authorized to use display labels on that channel.";
 type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type CliWith = (extra: Record<string, string>, ...args: string[]) => Promise<{ code: number; out: string }>;
 
 async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, proof: string | { actorToken: string }, knownService?: ResolvedService) {
   const res = await fetch(`${service.url}/exchange`, {
@@ -196,7 +197,7 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
   } finally { writer.request = original; }
 }
 
-async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, server: string, caller: EpCaller, check: Check) {
+async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, server: string, caller: EpCaller, check: Check, cliWith: CliWith, preload: string) {
   const channel = "faults.purge-order";
   const history = chatSubject(a.space, caller.owner, caller.actor, channel);
   const stream = chatStream(a.space);
@@ -249,7 +250,38 @@ async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, 
       /History:\s+1 retained messages purged/.test(complete.out) && !!fence && last?.version === fence.version + 1 &&
       last?.labels.length === 0 && await retained() === 0 &&
       !(await cli("channel", "show", channel, "--space", a.space, "--json")).out.includes("Purge ordering fixture"), { complete, last });
+    writer.request = original;
+    await checkHistoryRemovalFailure({ seed, retained, get, history, fixture: fixture.nc, purge: (extra) => cliWith(extra, "channel", "remove", channel, "--space", a.space, "--purge", "--yes", "--plain"),
+      show: () => cli("channel", "show", channel, "--space", a.space, "--json"), preload, check, channel, previous: last!.version });
   } finally { writer.request = original; await fixture.close(); }
+}
+
+async function checkHistoryRemovalFailure(f: { seed: () => Promise<{ code: number }>; retained: () => Promise<number>; get: () => Promise<{ json<T>(): T } | null>;
+  history: string; fixture: NatsConnection; purge: (extra: Record<string, string>) => Promise<{ code: number; out: string }>;
+  show: () => Promise<{ code: number; out: string }>; preload: string; check: Check; channel: string; previous: number }) {
+  writeFileSync(f.preload, `const { Socket } = require("node:net");
+const write = Socket.prototype.write;
+Socket.prototype.write = function (chunk, ...rest) {
+  if (Buffer.from(chunk).includes("$JS.API.STREAM.PURGE.CHAT_")) { const done = rest.at(-1); if (typeof done === "function") done(); return true; }
+  return write.call(this, chunk, ...rest);
+};
+`);
+  const row = async () => (await f.get())?.json<{ labels: string[]; version: number; generation: number }>();
+  assert.equal((await f.seed()).code, 0);
+  await f.fixture.request(f.history, new TextEncoder().encode("{}"), { timeout: 3000 });
+  const failed = await f.purge({ NODE_OPTIONS: `--require ${f.preload}` });
+  const afterFailure = await row();
+  const card = await f.show();
+  f.check("CLI history removal that is not confirmed after the label clear exits 4 with the partial lines and leaves history and metadata", failed.code === 4 &&
+    failed.out.includes("Display labels: cleared. History removal was not confirmed. Channel metadata was not removed.") &&
+    afterFailure?.version === f.previous + 1 && afterFailure.generation === afterFailure.version && afterFailure.labels.length === 0 &&
+    await f.retained() === 1 && card.code === 0 && card.out.includes("Purge ordering fixture"), { failed, afterFailure, card });
+  const again = await f.purge({});
+  const last = await row();
+  f.check("the same purge run again finishes: exit 0, history and metadata gone and the fence advanced once more", again.code === 0 &&
+    again.out.includes("Display labels: cleared.") && /Metadata:\s+removed/.test(again.out) && /History:\s+1 retained messages purged/.test(again.out) &&
+    last?.version === afterFailure!.version + 1 && last.labels.length === 0 && await f.retained() === 0 &&
+    !(await f.show()).out.includes("Purge ordering fixture"), { again, last });
 }
 
 async function checkHeldEditDuringPurge(writer: NatsConnection, a: Account, editor: Caller, admin: Caller, check: Check) {
@@ -276,7 +308,7 @@ async function checkHeldEditDuringPurge(writer: NatsConnection, a: Account, edit
   } finally { gap.release(); writer.request = original; }
 }
 
-export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check, home: string, cli: Cli) {
+export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check, home: string, cli: Cli, cliWith: CliWith) {
   const fixture = await startHostedAuthFixture("tags-fault", 1, { maxPayload: 65_536 });
   const a = fixture.accounts[0]!;
   const root = join(fixture.dir, "cli-project");
@@ -337,7 +369,7 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
         userAuth: { provider: "cotal", idp: { url: `${idpOrigin}/api/auth`, issuer: idpOrigin, audience: idpOrigin } } });
       await checkCliFaults(cli, writer, a.space, check);
       grant(alphaToken, ["admin", "tags"], alpha.uid);
-      await checkCliPurgeOrder(cli, writer, a, fixture.servers, alpha, check);
+      await checkCliPurgeOrder(cli, writer, a, fixture.servers, alpha, check, cliWith, join(fixture.dir, "drop-history-purge.cjs"));
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);

@@ -45,10 +45,13 @@ const commands = ["label-add", "label-remove", "label-set", "label-list", "label
 const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 const backupCase = process.env.COTAL_SMOKE_DISPLAY_LABEL_BACKUP;
 
-async function cli(...args: string[]) {
-  assertSmokeSandboxDown(sandbox, args, { cwd: root, env });
+const cli = (...args: string[]) => cliWith({}, ...args);
+
+async function cliWith(extra: Record<string, string>, ...args: string[]) {
+  const childEnv = { ...env, ...extra };
+  assertSmokeSandboxDown(sandbox, args, { cwd: root, env: childEnv });
   try {
-    const result = await run(process.execPath, [bin, ...args], { cwd: root, env, timeout: backupCase ? 120_000 : 45_000 });
+    const result = await run(process.execPath, [bin, ...args], { cwd: root, env: childEnv, timeout: backupCase ? 120_000 : 45_000 });
     return { code: 0, out: result.stdout + result.stderr };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };
@@ -413,7 +416,7 @@ try {
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
 const expected = backupCase === "paired" ? 26 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 10;
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 12;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -490,7 +493,7 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkPurgeEndpoint(first, await connectAs(beta, grant(beta, "purge_reader", ["tags"], ["purge.endpoint"])),
     await connectAs(beta, grant(beta, "purge_no_read", ["admin"], ["elsewhere"])));
   await checkManagedPurge(first);
-  await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
+  await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli, cliWith);
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
   else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
