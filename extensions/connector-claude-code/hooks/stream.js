@@ -78,7 +78,48 @@ async function send($) {
   }
 }
 
+// An automatic compaction the session runs inside a turn, as `session.compact` wraps it: the seat
+// journals the start before the compaction runs and the one end after it. Its other triggers
+// (manual, plugin, precompute) cannot happen inside a turn and publish nothing. The summary, the
+// instructions and the skip reason are never read.
+let attempts = 0;
+
+// Sends `frame` to the seat through the one-shot helper; whether the seat took it.
+async function relay($, frame) {
+  try {
+    const run = await $.process.run([target.node, $.plugin.root + '/dist/command-reader.cjs', 'answer', target.route], { stdin: JSON.stringify(frame) });
+    return run?.exitCode === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function edge($, attemptId, phase) {
+  if (target === undefined) return;
+  const id = target.id;
+  if (await relay($, { id, op: 'compaction', attemptId, phase, reason: 'auto' })) return;
+  // The seat did not hear this edge, so what it holds open for the compaction can no longer be ended from
+  // here. It is told once; a notice that fails too leaves the seat knowing nothing more than before.
+  await relay($, { id, op: 'lost' });
+}
+
+async function compact($, e, next) {
+  if (e.trigger !== 'auto' || e.agentId !== undefined || target === undefined) return next(e);
+  const attemptId = `compact-${Date.now().toString(36)}-${++attempts}`;
+  await edge($, attemptId, 'started');
+  let result;
+  try {
+    result = await next(e);
+  } catch (error) {
+    await edge($, attemptId, 'failed');
+    throw error;
+  }
+  await edge($, attemptId, result?.skip === undefined ? 'completed' : 'skipped');
+  return result;
+}
+
 export function register(on) {
+  on('session.compact', compact);
   on('classic.MessageDisplay', async ($, e, next) => {
     const shown = await next(e);
     collect($, e);
