@@ -224,7 +224,10 @@ function workerRequests(deps: WorkerRequestDependencies) {
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
       managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
-        if (connection.admitManagerStart && !await connection.admitManagerStart()) {
+        // The owner decides remote admission. An in-process request has no permit
+        // exchange, so check its socket as it reaches the same queue boundary.
+        const admitted = connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed();
+        if (!admitted) {
           counters.requestsRefused++;
           return;
         }

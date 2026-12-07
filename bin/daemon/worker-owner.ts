@@ -27,7 +27,7 @@ type Pending = {
   statusOnDisconnect?: () => DaemonStatus;
   login?: string;
   replied?: boolean;
-  managerStart?: { state: "queued"; deadlinePassed: () => boolean } | { state: "admitted" | "expired" };
+  managerStart?: { state: "queued"; deadlinePassed: () => boolean; stopWatchingDisconnect?: () => void } | { state: "admitted" | "expired" | "withdrawn" };
 };
 
 const WORKER_DEADLINE = "the daemon worker did not confirm the request before its deadline";
@@ -66,6 +66,7 @@ function finish(peer: Peer, id: number, error?: string): void {
   if (!pending) return;
   peer.pending.delete(id);
   clearTimeout(pending.timer);
+  if (pending.managerStart?.state === "queued") pending.managerStart.stopWatchingDisconnect?.();
   if (pending.login) pending.connection.loginFinished(pending.login);
   if (error && !pending.replied) {
     const base = { v: DAEMON_PROTOCOL_VERSION, id: pending.requestId } as const;
@@ -82,10 +83,12 @@ function admitManagerStart(peer: Peer, id: number): void {
   const pending = peer.pending.get(id);
   let granted = false;
   if (pending?.managerStart?.state === "queued") {
-    // The channel may deliver admission before a due timer gets its turn.
-    if (pending.managerStart.deadlinePassed()) expireManagerStart(peer, id);
+    // Admission may be dispatched before a due timer or the socket's close listener.
+    if (pending.connection.disconnect?.closed()) withdrawManagerStart(peer, id);
+    else if (pending.managerStart.deadlinePassed()) expireManagerStart(peer, id);
     else {
       clearTimeout(pending.timer);
+      pending.managerStart.stopWatchingDisconnect?.();
       // The prior start may still be marked admitted until its settlement frame is received.
       // The worker's reconciler still serializes the start callbacks.
       pending.managerStart = { state: "admitted" };
@@ -100,7 +103,7 @@ export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, 
   if (message.kind === "manager-start-at-head") { admitManagerStart(peer, message.id); return; }
   const pending = peer.pending.get(message.id);
   if (!pending) return;
-  if (pending.managerStart?.state === "expired" && message.kind !== "request-settled") return;
+  if ((pending.managerStart?.state === "expired" || pending.managerStart?.state === "withdrawn") && message.kind !== "request-settled") return;
   if (message.kind === "reply") {
     pending.replied ||= !("event" in message.frame) || message.frame.event === "login-result";
     const frame = message.frame;
@@ -118,12 +121,25 @@ export function receiveRequestFrame(peer: Peer, message: Extract<WorkerToOwner, 
 function expireManagerStart(peer: Peer, id: number): void {
   const pending = peer.pending.get(id);
   if (pending?.managerStart?.state !== "queued") return;
+  if (pending.connection.disconnect?.closed()) { withdrawManagerStart(peer, id); return; }
   // Keep the entry until the worker drops it so the in-flight limit still counts it.
   clearTimeout(pending.timer);
+  pending.managerStart.stopWatchingDisconnect?.();
   pending.managerStart = { state: "expired" };
   pending.replied = true;
   void pending.connection.write({ v: DAEMON_PROTOCOL_VERSION, id: pending.requestId, ok: false,
     error: { code: "MANAGER_START_NOT_ADMITTED", outcome: "refused", message: MANAGER_START_QUEUE_EXPIRED } });
+  pending.resolve();
+}
+
+function withdrawManagerStart(peer: Peer, id: number): void {
+  const pending = peer.pending.get(id);
+  if (pending?.managerStart?.state !== "queued") return;
+  clearTimeout(pending.timer);
+  pending.managerStart.stopWatchingDisconnect?.();
+  // Keep the request counted until the worker reaches the head and settles after denial.
+  pending.managerStart = { state: "withdrawn" };
+  pending.replied = true;
   pending.resolve();
 }
 
@@ -312,6 +328,11 @@ export function routeRequests({ active, fenced, ready, retiring, services, statu
       timer: waitForAdmission ? setTimeout(() => expireManagerStart(peer, id), DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS)
         : setTimeout(() => finish(peer, id, WORKER_DEADLINE), timeout) }));
     if (!login) connection.replyTask(settled);
+    const queued = peer.pending.get(id)?.managerStart;
+    if (queued?.state === "queued" && connection.disconnect) {
+      if (connection.disconnect.closed()) { finish(peer, id); return; }
+      queued.stopWatchingDisconnect = connection.disconnect.watch(() => withdrawManagerStart(peer, id));
+    }
     if (!peer.channel.send({ kind: "request", version: peer.version, id, request, restartOwner: owner })) finish(peer, id, "the daemon worker channel closed");
   };
 }
