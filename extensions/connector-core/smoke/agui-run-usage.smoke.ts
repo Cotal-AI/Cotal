@@ -193,6 +193,10 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   const otherBad = OTHER_JOINED.filter((n) => { const u = policed2(n); return usageModel(n) !== undefined || u === undefined || "model" in u || u.inputTokens !== 1; });
   check("model: no account, project or organisation part rides on the model value for a provider without ARNs: a part joined with anything but / gives no model and keeps the counts, also through the egress policy",
     otherBad.length === 0, otherBad);
+  const lastPrivate = runUsageMeta([{ input: 10, output: 5, model: "claude-sonnet-5-5" }, { input: 4, output: 2, model: "acme-private-deploy" }]);
+  check("model: when the last step's model is not one the rule emits, the block names none, not an earlier step's", same(lastPrivate, { usage: { inputTokens: 14, outputTokens: 7 } }), lastPrivate);
+  const lastNamed = runUsageMeta([{ input: 10, output: 5, model: "acme-private-deploy" }, { input: 4, output: 2, model: "claude-sonnet-5-5" }]);
+  check("model: a private earlier step does not hide the last step's model when that one is emitted", same(lastNamed, { usage: { inputTokens: 14, outputTokens: 7, model: "claude-sonnet-5-5" } }), lastNamed);
   const noName = runUsageMeta([{ input: 10, output: 5, model: "arn:local" }]);
   check("model: an arn: value with no / keeps the counts and names no model", same(noName, { usage: { inputTokens: 10, outputTokens: 5 } }), noName);
   const bad = runUsageMeta([{ input: 10, output: 5, model: "my-gpt4-prod" }]);
