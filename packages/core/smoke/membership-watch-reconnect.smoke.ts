@@ -490,6 +490,96 @@ try {
     await ep.stop();
   }
 
+  // Three reconnect triggers. Trigger 1 is the reconnect after the first restart and starts a pass. Trigger 2 is
+  // delivered synchronously as that pass's runner ends, and its pass is made to replace the watch. That
+  // replacement is held after its consumer was created on the broker, the broker restarts a second time (trigger 3
+  // is the reconnect after it), and the replacement is released: it installs a consumer the second restart already
+  // removed. The watch must end armed on a consumer that exists and deliver a later change.
+  {
+    const space = await newSpace("three");
+    const { ep } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = Record<string, (...a: unknown[]) => Promise<unknown>> & { rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const runner = ["runMembershipWatchRetry", "runMembershipWatch"].find((n) => typeof subs[n] === "function");
+    if (!runner) throw new Error("three: no retry runner found on the subscriptions part");
+    let triggers = 0, ended = 0, forceReplace = false, hold = false, held = false;
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const rearm = subs.rearmMembershipWatchesAfterReconnect.bind(subs);
+    subs.rearmMembershipWatchesAfterReconnect = () => { triggers++; rearm(); };
+    const run = subs[runner].bind(subs);
+    subs[runner] = async (...args) => {
+      const result = await run(...args);
+      if (++ended === 1) { forceReplace = true; hold = true; subs.rearmMembershipWatchesAfterReconnect(); }
+      return result;
+    };
+    const intact = subs.membershipWatchIntact.bind(subs);
+    subs.membershipWatchIntact = async (...args) => {
+      if (forceReplace) { forceReplace = false; return false; }
+      return intact(...args);
+    };
+    const feed = (ep as unknown as { conn: { membershipFeedKv: { js: { consumers: { getPushConsumer: (...a: unknown[]) => Promise<unknown> } } } } }).conn.membershipFeedKv.js.consumers;
+    const getPushConsumer = feed.getPushConsumer.bind(feed);
+    feed.getPushConsumer = async (...args) => {
+      const made = await getPushConsumer(...args);
+      if (hold) { hold = false; held = true; await gate; }
+      return made;
+    };
+    const intents = () => [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ consumer?: unknown }> } }).conn.membershipFeedWatches];
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const isHeld = await until(() => held, 30_000);
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const third = await until(() => triggers >= 3, 15_000);
+    await wait(200);
+    const noConsumerYet = intents().every((w) => w.consumer === undefined);
+    release();
+    await wait(1_500);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 10_000);
+    check("three: the second pass was holding a replacement with no consumer installed when the third trigger landed", isHeld && third && noConsumerYet, { isHeld, third, noConsumerYet, triggers });
+    check("three: the watch ends armed on a consumer that exists and delivers a change made after the third trigger", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
+    await handle.stop();
+    await ep.stop();
+  }
+
+  // A trigger that arrives during a running pass whose attempt then rejects: the next attempt starts at once, not
+  // after the pause. The first attempt is held until the trigger has landed, then rejected.
+  {
+    const space = await newSpace("rejecttrigger");
+    const { ep } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { reviveMembershipWatch: (...a: unknown[]) => Promise<void>; rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const revive = subs.reviveMembershipWatch.bind(subs);
+    const startedAt: number[] = [];
+    let rejected = false;
+    subs.reviveMembershipWatch = async (...args) => {
+      startedAt.push(Date.now());
+      if (!rejected) {
+        rejected = true;
+        subs.rearmMembershipWatchesAfterReconnect();
+        await wait(200);
+        throw new Error("the attempt failed after the trigger landed");
+      }
+      return revive(...args);
+    };
+    subs.rearmMembershipWatchesAfterReconnect();
+    await until(() => startedAt.length >= 2, 5_000);
+    subs.reviveMembershipWatch = revive;
+    const gap = startedAt.length >= 2 ? startedAt[1] - startedAt[0] : undefined;
+    check("rejecttrigger: the attempt after a trigger that landed during a failing attempt starts within 1 s, not after the 1 s pause", gap !== undefined && gap < 900, { gap, startedAt: startedAt.length });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
