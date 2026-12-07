@@ -35,6 +35,7 @@ const bodies = [
   '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
 ];
 let cells = 0;
+const counted = () => cells;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
 function invoke(args: string[], fault?: string, cwd = root, anchor = sandbox, preload?: string) {
@@ -550,8 +551,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--receipts-only"], 11],
 ];
 
-function runFocusedModes(): number {
-  let total = 0;
+function runFocusedModes(): void {
   for (const [flags, expected] of FOCUSED_MODES) {
     const child = spawnSync(process.execPath, [...process.execArgv, process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
     const output = `${child.stdout}${child.stderr}`;
@@ -560,9 +560,8 @@ function runFocusedModes(): number {
     assert.ok(reported && reported[1] === reported[2], `${flags.join(" ")} printed no sentinel\n${output}`);
     assert.equal(Number(reported[1]), expected, `${flags.join(" ")} ran ${reported[1]} cells`);
     for (const line of output.split("\n")) if (!line.startsWith("COTAL_SMOKE_SENTINEL")) console.log(line);
-    total += expected;
+    cells += expected;
   }
-  return total;
 }
 
 try {
@@ -672,8 +671,8 @@ try {
     assert.equal(cells, 57);
     await trustDrift();
     assert.equal(cells, 59);
-    cells += runFocusedModes();
-    assert.equal(cells, 59 + FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0));
+    runFocusedModes();
+    assert.equal(counted(), 59 + FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0));
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
