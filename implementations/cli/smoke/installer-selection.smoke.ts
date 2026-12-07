@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 const output = (result: ReturnType<typeof spawnSync>): string => `${result.stdout ?? ""}${result.stderr ?? ""}`;
 
@@ -159,7 +159,7 @@ function checkLinuxDesktopLauncher(): number {
     const installed = install();
     assert.equal(installed.status, 0, output(installed));
     assert.equal(readlinkSync(launcher), app);
-    const direct = spawnSync(launcher, ["--version"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 10_000 });
+    const direct = spawnSync(launcher, ["--version"], { env: { PATH: "/usr/bin:/bin", ...smokeTelemetryOff }, encoding: "utf8", timeout: 10_000 });
     assert.equal(direct.status, 0, output(direct));
     assert.equal(direct.stdout.trim(), "cotal-ai 0.194.0");
     assert.ok(!existsSync(join(home, ".local/share/cotal")));

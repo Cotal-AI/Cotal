@@ -73,6 +73,8 @@ From the space's project folder, list the models the space's manager can use:
 cotal models --harness opencode
 ```
 
+If OpenCode takes too long to list its models, the catalog reports a read error. The Manager can still answer status requests while the read is in progress.
+
 Copy the full model ID, including the provider name before the slash. If a model lists a variant, such as a reasoning level, copy that value too. Replace `PROVIDER/MODEL` and `VARIANT` with values from the list:
 
 ```bash

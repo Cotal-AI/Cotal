@@ -26,7 +26,7 @@ import { notifySystemd, notifySystemdStartup } from "./systemd-notify.js";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { registry, type Command, type FlagSpec, type ParsedArgs } from "@cotal-ai/core";
-import { systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, logicalExecutionEntry, codeSpan, homeCotalDir, keptCatalogCredentials, jsonFlag, plainFlag, presentationOf, recordOperationContext, renderReport, writeResult, type Report } from "@cotal-ai/workspace";
 import { cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, isDiscoveryName, resolveDiscoveryLogin } from "@cotal-ai/workspace";
 import { chooseAccountChoice, IdpConfigurationError, normalizeIdpUrl } from "@cotal-ai/auth";
@@ -301,7 +301,7 @@ async function status(args: ParsedArgs): Promise<void> {
       });
       throw new CommandFailure("refused", "TARGET_UNAVAILABLE", e.message, {
         remedy: recorded
-          ? `if the recorded task is still registered, start it with ${windowsDaemonRemedy("start", home)}. Read ${nativeDaemonLog(paths.state)} for its last launch output. If no log was created, inspect the task's state and last result in Task Scheduler`
+          ? `start the recorded service with ${windowsDaemonRemedy("start", home)}. Read ${nativeDaemonLog(paths.state)} for its last launch output. If no log was created, inspect the task's state and last result in Task Scheduler`
           : `no scheduled task installation is recorded for this daemon. To start it, ${windowsDaemonFirstStart(home)}`,
         native: { code: e.code },
       });
@@ -1017,7 +1017,7 @@ async function run(args: ParsedArgs): Promise<void> {
   }
   if (mode === "start") {
     const { paths, home } = resolveTarget(args);
-    const result = await startInstalled(paths, home, undefined, undefined, true);
+    const result = await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true);
     writeResult(presentationOf(args.values), { command: "daemon start", target: { unit: result.unit }, result }, () => ({ sections: [
       { title: "Start requested", blocks: [{ kind: "lines", lines: [{ text: `The background service is set to start on its own again, and it received the start request. Check ${codeSpan(daemonCommandCopy("status", home))} for readiness; no connection is assumed.`, tone: "hint" }] }] },
     ] }));

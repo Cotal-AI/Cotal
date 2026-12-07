@@ -12,6 +12,7 @@ import { serveDaemon } from "../daemon/server.js";
 import { daemonStartedByOwnedService } from "../daemon/install.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
+import { printsWaitLine } from "./_wait-line.js";
 
 if (process.platform !== "linux") skipSuite("daemon update path: Linux recording supervisor only");
 if (process.argv.includes("--fixture-occupied")) {
@@ -282,7 +283,7 @@ try {
   let output = "";
   let transition: Promise<void> | undefined;
   child.stdout.on("data", chunk => {
-    if (generationRace && String(chunk).includes("waiting up to 120s") && !transition) transition = (async () => {
+    if (generationRace && printsWaitLine(String(chunk)) && !transition) transition = (async () => {
       if (output.includes("Built-in connectors")) throw new Error("connector writes preceded generation readiness");
       await old.close();
       await new Promise(resolve => setTimeout(resolve, 1500));

@@ -51,7 +51,7 @@ fn bundle() -> Result<PathBuf, String> {
 }
 
 #[cfg(all(cotal_updater, target_os = "macos"))]
-pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn updater_location(app: &AppHandle, _explicit: bool) -> Result<PathBuf, String> {
     let source = bundle()?;
     if update_needs_move(app)? {
         return Err("Move Cotal to Applications before updating it. Disk image and Downloads copies cannot update themselves.".into());
@@ -72,16 +72,16 @@ pub(crate) fn update_needs_move(app: &AppHandle) -> Result<bool, String> {
 }
 
 #[cfg(all(cotal_updater, target_os = "windows"))]
-pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn updater_location(app: &AppHandle, explicit: bool) -> Result<PathBuf, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let directory = executable.parent().ok_or_else(|| "Run the installed Cotal application to update it.".to_string())?;
     if !directory.join("uninstall.exe").is_file() || !directory.join("runtime").join("desktop-runtime.json").is_file() {
         return Err("Run the installed Cotal application to update it.".into());
     }
-    // Unattended updates also encounter this gate when reading policy through
-    // the packaged client. Explicit updates must not depend on a policy read.
+    // An explicit retry may hand a verified installer back to NSIS recovery,
+    // but never while another setup owns the handover.
     let install = app.path().resource_dir().map_err(|_| "The packaged installation is unavailable.")?;
-    if crate::setup_state::interrupted(&install)? {
+    if crate::setup_state::running() || (crate::setup_state::interrupted(&install)? && !explicit) {
         return Err("Setup was interrupted. Run the installer again to finish updating Cotal.".into());
     }
     Ok(directory.to_path_buf())
@@ -293,6 +293,9 @@ pub async fn desktop_presence(app: AppHandle) -> Result<PresenceView, String> {
 
 #[tauri::command]
 pub fn set_login_preference(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("set-login-preference")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     let state = app.state::<Presence>();
     let mut p = state.0.lock().map_err(|_| "Desktop preferences are busy.")?;
@@ -309,6 +312,9 @@ pub fn set_login_preference(app: AppHandle, enabled: bool) -> Result<(), String>
 
 #[tauri::command]
 pub fn dismiss_presence_offer(app: AppHandle, offer: String) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("dismiss-presence-offer")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     let state = app.state::<Presence>();
     let mut p = state.0.lock().map_err(|_| "Desktop preferences are busy.")?;
@@ -325,6 +331,9 @@ pub fn dismiss_presence_offer(app: AppHandle, offer: String) -> Result<(), Strin
 /// reopened copy continue that setup, through a one-shot record; `--relocated` alone never does.
 #[tauri::command]
 pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_setup: Option<String>) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("move-to-applications")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     #[cfg(target_os = "macos")]
     {

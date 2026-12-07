@@ -327,7 +327,12 @@ cotal models --harness opencode            # ids + variants, from the manager
 cotal models --harness opencode --refresh  # 1.x: refresh the provider cache first
 ```
 
-On 1.x the catalog comes from `opencode models --pure --verbose`. On 2.x it comes from
+The connector allows up to 5 seconds for `opencode --version` and up to 10 seconds for the 1.x
+catalog command, `opencode models --pure --verbose`. Both run without blocking the Manager. If
+either exceeds its limit, the connector stops the child and reports a read error. A shorter
+Manager request budget can report the error before the connector reaches its own limit.
+
+On 2.x the catalog comes from
 `opencode serve --stdio GET /api/model`. The connector starts a private OpenCode server on loopback
 and stops it with its process group when the read ends. OpenCode answers the model list empty or
 partial until its plugins load, so the connector waits until `GET /api/plugin` lists them, as

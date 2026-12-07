@@ -482,7 +482,10 @@ exit $LASTEXITCODE`;
   const intake = await openTelemetryIntake();
   const partial = await json(FULL("claudespace", dir, "claude"), home, {
     DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
-  }).finally(() => new Promise<void>(resolve => intake.server.close(() => resolve())));
+  }).finally(async () => {
+    await intake.waitForCommand();
+    await new Promise<void>(resolve => intake.server.close(() => resolve()));
+  });
   const events = intake.received.filter(row => row.event === "command"), [event] = events;
   check("an unavailable setup application sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" &&
     event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
@@ -556,6 +559,7 @@ if (process.platform !== "win32") {
   try {
     const marker = "fixture-folder-marker", wrongRoot = project(`other ${marker}`);
     const wrong = await json(hosted("team", wrongRoot), notTeam, { DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+    await intake.waitForCommand();
     const event = intake.received.find(row => row.event === "command");
     check("a hosted project mismatch names the requested folder only locally", refused(wrong, 2, "CONFLICT") && wrong.stdout.includes(marker) &&
       event?.errorCode === "CONFLICT" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes(marker), shown(wrong));
@@ -783,6 +787,7 @@ if (process.platform !== "win32") {
       t.write("\x03");
       const exited = await t.exited(), after = setupFiles();
       check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", exited && t.s.code === 130 && JSON.stringify(after) === JSON.stringify(before), { code: t.s.code, added: after.filter(f => !before.includes(f)), removed: before.filter(f => !after.includes(f)) });
+      await intake.waitForCommand();
       const events = intake.received.filter(event => event.event === "command"), [event] = events;
       check("cancelling the setup prompt sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" && event.exitCode === 130 &&
         event.outcome === "error" && event.errorCode === null && event.errorMessage === "a guided prompt was cancelled" &&

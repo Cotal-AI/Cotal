@@ -25,6 +25,7 @@ export type ArtifactsValues = FlagValues<typeof artifactsFlags>;
 export const artifactsSubcommands = [
   {
     name: "store",
+    flagNames: ["space", "yes", "json", "plain"],
     summary: "show or unbind the space's artifact store; run it from the space's root on the broker host",
     usage: "cotal artifacts store [show] | store unbind [-y]",
     outputs: ["json", "plain"],

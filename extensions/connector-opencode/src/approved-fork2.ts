@@ -6,7 +6,7 @@ import { object } from "./native-rows2.js";
 import { qualifiedOpenCode2Version } from "./opencode-line.js";
 import type { OpenCodeApi } from "./opencode2-http.js";
 import { lookupSession } from "./session-continuation.js";
-import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 
 const ID = /^ses[a-zA-Z0-9_-]+$/;
 const DIGEST = /^[a-f0-9]{64}$/;
@@ -42,10 +42,10 @@ export function approvedForkLaunch(opts: LaunchOpts): { text: string; revision: 
 
 /** Read and consume the one-shot private artifact. The expected digest is carried separately. */
 export function takeApprovedForkSource() {
-  const path = process.env[FORK_FILE_ENV];
-  const revision = process.env[FORK_REVISION_ENV];
-  delete process.env[FORK_FILE_ENV];
-  delete process.env[FORK_REVISION_ENV];
+  const path = process.env[OPENCODE_FORK_FILE_ENV];
+  const revision = process.env[OPENCODE_FORK_REVISION_ENV];
+  delete process.env[OPENCODE_FORK_FILE_ENV];
+  delete process.env[OPENCODE_FORK_REVISION_ENV];
   if (path === undefined && revision === undefined) return undefined;
   if (!path || !isAbsolute(path) || basename(path) !== FORK_FILE_NAME || !revision || process.platform !== "linux" ||
     !qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION)) throw new Error(INVALID);

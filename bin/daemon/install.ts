@@ -23,7 +23,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
 import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
-import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
 import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
@@ -32,7 +32,7 @@ import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
 import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
-import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
+import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
 import { recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram } from "./install-service-node.js";
@@ -40,6 +40,7 @@ import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
 export { pinnedPath } from "./desktop-path.js";
+export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
@@ -316,7 +317,7 @@ function refuseInstalled(paths: DaemonPaths, daemonHome: string | undefined): vo
   });
 }
 
-function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime, allowLiveStartupRecovery = false): boolean {
+function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime, startupRecovery: boolean | "observe" = false): boolean {
   if (process.platform !== "darwin" && process.platform !== "linux") return false;
   const held = inspectLock(join(paths.state, "service-repair.lock"));
   const otherOwner = held.state === "active" && held.owner.pid !== process.pid;
@@ -325,7 +326,8 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
     && (process.platform === "linux" ? held.owner.start === stopPeer.birth
       : held.owner.start === processStartToken(stopPeer.pid) && processBirth(stopPeer.pid) === stopPeer.birth);
   if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || readSourceEdit(paths.state) || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
-  if (!otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, allowLiveStartupRecovery);
+  if (startupRecovery === "observe" && process.platform === "linux" && lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false })) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+  if (startupRecovery !== "observe" && !otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, startupRecovery);
   return peerOwnsLock;
 }
 
@@ -539,8 +541,8 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
-  if (!repairing) assertNoServiceRepair(paths);
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+  if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
   const receipt = saved ?? (recover ? recoveredLinuxUnit(daemonHome) : undefined);
@@ -574,7 +576,6 @@ function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: 
   try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the unit this daemon installed; nothing was removed`); }
 }
-
 /** The exact recorded unit `uninstall` would remove, refusing a receipt that no longer matches. */
 export function planUninstall(paths: DaemonPaths, daemonHome: string | undefined, missingReceipt?: () => CommandFailure): UninstallPlan {
   return recordedUnit(paths, daemonHome, nativeRun, true, false, missingReceipt).plan;
@@ -760,8 +761,8 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
 }
 
 /** The executable and entry pinned by the verified native source, compared with this CLI. */
-export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
-  const recorded = recordedUnit(paths, daemonHome);
+export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
+  const recorded = recordedUnit(paths, daemonHome, nativeRun, false, mode);
   const identity = recordedDaemonIdentity(recorded, expectedArgv);
   return { ...identity, receiptKey: `${recorded.receipt.installedAt}:${recorded.receipt.unitSha256}` };
 }
@@ -1073,23 +1074,9 @@ export async function requestInstalledDaemon(socket: Awaited<ReturnType<typeof o
   return reply.result;
 }
 
-/** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
- *  that was not proven ends disabled, and the marker stays because nothing started. */
-export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt): boolean {
-  try { task.prepareStop(receipt); return true; }
-  catch { return false; }
-}
-
-/** A pre-start refusal does not own any Scheduler mutation to roll back. */
-export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
-  if (!attempted) return error;
-  const disabled = rollback();
-  const native = error instanceof CommandFailure ? error.native : undefined;
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
-}
-
 /** Run only while the caller holds the service lock. */
-export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false): Promise<UninstallPlan> {
+export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false, restoreRegistration = false): Promise<UninstallPlan> {
+  restoreRegistration = startOnly && resume && restoreRegistration;
   const recorded = () => recordedUnit(paths, daemonHome, nativeRun, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
   const { receipt, plan } = recorded();
   if (process.platform !== "win32" || plan.mechanism !== "scheduled-task") throw new CommandFailure("refused", "UNSUPPORTED", "Windows daemon restart requires the recorded scheduled task");
@@ -1122,6 +1109,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
       const currentTask = task.inspect(receipt);
+      if (restoreRegistration && !currentTask.present) return plan;
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
@@ -1166,8 +1154,8 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       const current = recorded().receipt;
       if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error("the installation changed during shutdown");
       const native = task.inspect(receipt);
-      if (!native.present) throw new Error("the owned task is absent or still has native instances");
-      if (native.instances === 0) {
+      if (!native.present && !restoreRegistration) throw new Error("the owned task is absent or still has native instances");
+      if (!native.present || native.instances === 0) {
         exclusion = excludeLifetime(paths.lock);
         try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
         catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
@@ -1176,7 +1164,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
         if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume, () => { startAttempted = true; });
+        else task.start(receipt, resume, () => { startAttempted = true; }, restoreRegistration && !native.present);
       } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }

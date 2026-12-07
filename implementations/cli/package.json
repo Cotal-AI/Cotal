@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/cli",
   "description": "Cotal mesh CLI: up, join, watch, console, spawn, mint, channels, history, ext.",
-  "version": "0.198.0",
+  "version": "0.199.0",
   "homepage": "https://cotal.ai",
   "license": "Apache-2.0",
   "repository": {
@@ -12,10 +12,17 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#telemetry-sender": "./dist/telemetry-sender.js"
+  },
   "exports": {
     "./app-identity": {
       "types": "./dist/commands/app-identity.d.ts",
       "import": "./dist/commands/app-identity.js"
+    },
+    "./app-user-identity": {
+      "types": "./dist/lib/conversation-sign-out.d.ts",
+      "import": "./dist/lib/conversation-sign-out.js"
     },
     "./default-persona": {
       "types": "./dist/lib/default-persona.d.ts",
@@ -44,6 +51,18 @@
     "./version": {
       "types": "./dist/lib/version.d.ts",
       "import": "./dist/lib/version.js"
+    },
+    "./service-systemd-files": {
+      "types": "./dist/lib/service-systemd-files.d.ts",
+      "import": "./dist/lib/service-systemd-files.js"
+    },
+    "./service-systemd": {
+      "types": "./dist/lib/service-systemd.d.ts",
+      "import": "./dist/lib/service-systemd.js"
+    },
+    "./space-catalog": {
+      "types": "./dist/lib/daemon-space-catalog.d.ts",
+      "import": "./dist/lib/daemon-space-catalog.js"
     },
     "./service-unit": {
       "types": "./dist/service-unit.d.ts",

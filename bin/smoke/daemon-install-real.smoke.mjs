@@ -3,9 +3,11 @@
  * Uses the built CLI and its ownership checks. Never signs in, connects, or force-removes a job.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
@@ -88,6 +90,119 @@ function desktop(op) {
   report.calls.push({ verb: `desktop ${op.op}`, exit: child.status, ok: frame.ok, code: frame.error?.code });
   check(`desktop ${op.op} completes on the isolated installation`, child.status === 0 && frame.ok === true);
   return frame.result;
+}
+
+function recordDesktopBridge(fault) {
+  const preload = join(root, "record-bridge-launches.mjs");
+  const launches = join(root, "bridge-launches.jsonl");
+  writeFileSync(preload, `
+import childProcess from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+const fault = ${JSON.stringify(fault ?? null)};
+appendFileSync(${JSON.stringify(launches)}, "recording\\n");
+for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const original = childProcess[method];
+  childProcess[method] = function (file, ...args) {
+    const program = method === "exec" || method === "execSync" ? "shell" : basename(String(file));
+    appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ method, program }) + "\\n");
+    if (method === "spawnSync" && fault === "read" && program.toLowerCase() === "powershell.exe" && args[1]?.env?.COTAL_DAEMON_TASK) {
+      return { status: 1, signal: null, stdout: "", stderr: "test task read refused" };
+    }
+    return original.call(this, file, ...args);
+  };
+}
+syncBuiltinESMExports();
+`);
+  const args = [cli, "daemon", "desktop", "--daemon-home", home];
+  const env = smokeTelemetryEnv();
+  const options = { env: { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`].filter(Boolean).join(" ") }, windowsHide: true };
+  const instrumented = request => {
+    writeFileSync(launches, "");
+    const child = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 120_000, input: `${JSON.stringify(request)}\n` });
+    if (child.error) throw child.error;
+    const frame = JSON.parse(child.stdout.trim());
+    assert.equal(child.status, 0);
+    return { ...frame, launches: readFileSync(launches, "utf8").trim() };
+  };
+  return { args, options, launches, instrumented };
+}
+
+async function checkDesktopStatusLaunches(pid) {
+  const { args, options, launches, instrumented } = recordDesktopBridge();
+  const status = instrumented({ op: "status" });
+  check("desktop status answers from the installed daemon", status.ok === true && status.result.pid === pid);
+  writeFileSync(launches, "");
+
+  const watch = spawn(process.execPath, args, { ...options, stdio: ["pipe", "pipe", "ignore"] });
+  const closed = once(watch, "close");
+  const lines = createInterface({ input: watch.stdout });
+  const deadline = setTimeout(() => watch.kill(), 120_000);
+  try {
+    watch.stdin.end('{"op":"status-watch"}\n');
+    let updated = false;
+    let first = true;
+    const name = "Desktop status launch smoke";
+    for await (const line of lines) {
+      const pushed = JSON.parse(line);
+      assert.equal(pushed.ok, true, `status-watch refused: ${pushed.error?.code}`);
+      assert.equal(pushed.event, "status");
+      assert.equal(pushed.result.pid, pid);
+      if (first) {
+        first = false;
+        assert.equal(desktop({ op: "name", name }).computer, name);
+      } else if (pushed.result.computer === name) {
+        updated = true;
+        break;
+      }
+    }
+    check("desktop status-watch forwards the initial and changed status", updated);
+  } finally {
+    clearTimeout(deadline);
+    lines.close();
+    watch.kill();
+    await closed;
+  }
+  const watchLaunches = readFileSync(launches, "utf8").trim();
+  assert.deepEqual({ status: status.launches, watch: watchLaunches }, { status: "recording", watch: "recording" },
+    "desktop status and status-watch must launch no child processes");
+  const about = instrumented({ op: "about" });
+  assert.equal(about.ok, true, `about refused: ${about.error?.code}`);
+  assert.equal(about.result.ownership, undefined);
+  if (process.platform === "darwin") {
+    const recorded = about.launches.split("\n");
+    const lookup = JSON.stringify({ method: "execFileSync", program: "scutil" });
+    // The existing name lookup can try LocalHostName if ComputerName is unavailable.
+    assert.deepEqual(recorded, recorded.length === 2 ? ["recording", lookup] : ["recording", lookup, lookup],
+      "plain about may only run the macOS computer-name lookup");
+  } else {
+    assert.equal(about.launches, "recording", "plain about must launch no child processes");
+  }
+  const observed = instrumented({ op: "about", ownership: true });
+  assert.equal(observed.ok, true, `ownership refused: ${observed.error?.code}`);
+  assert.deepEqual(observed.result.ownership, { state: "same-installation" });
+  const recorded = observed.launches.split("\n");
+  assert.equal(recorded.shift(), "recording");
+  const programs = recorded.map(line => JSON.parse(line).program.toLowerCase());
+  const expected = process.platform === "win32" ? ["whoami.exe", "powershell.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
+  assert.deepEqual(programs, expected, "the ownership observation checks the recorded service once");
+}
+
+async function checkStoppedDesktopStatusLaunches() {
+  const { instrumented } = recordDesktopBridge();
+  check("desktop stops the installed service for the status probe", desktop({ op: "stop", confirm: true, agents: [] }).state === "stopped");
+  await statusUntil(false);
+  const status = instrumented({ op: "status" });
+  const watch = instrumented({ op: "status-watch" });
+  for (const [op, frame] of [["status", status], ["status-watch", watch]]) {
+    check(`desktop ${op} reports an installed service stopped by the user`, frame.ok === false && frame.error?.code === "NOT_RUNNING"
+      && frame.error.detail?.installed === true && frame.error.detail.stopped === "by-you");
+  }
+  assert.deepEqual({ status: status.launches, watch: watch.launches }, { status: "recording", watch: "recording" },
+    "desktop status and status-watch must launch no child processes for a stopped service");
+  check("desktop resumes the installed service after the status probe", desktop({ op: "start" }).state === "start-requested");
+  await statusUntil(true);
 }
 
 async function checkDesktopControls() {
@@ -209,6 +324,7 @@ try {
     && recorded.unitSha256 === plan.sha256 && recorded.unitPath === plan.unitPath && recorded.daemonHome === home);
   const first = (await statusUntil(true)).body.result;
   check("installed service answers with a PID and start time", Number.isInteger(first.pid) && first.pid > 0 && typeof first.startedAt === "string");
+  await checkDesktopStatusLaunches(first.pid);
   if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
@@ -272,6 +388,7 @@ try {
     await statusUntil(true);
     check("healthy daemon becomes ready again after the hang is removed", native("show", plan.unit, "--property=ActiveState", "--value") === "active");
   }
+  await checkStoppedDesktopStatusLaunches();
   const beforeStart = (await statusUntil(true)).body.result;
   ok("start");
   const second = (await statusUntil(true)).body.result;
@@ -352,6 +469,90 @@ try {
       encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
     });
     check("owned installed task can be ended before uninstall", ended.status === 0 && !ended.error && !ended.signal);
+    await statusUntil(false);
+    const receiptBefore = readFileSync(receipt);
+    const sourceBefore = readFileSync(plan.unitPath);
+    const { scheduledTaskService } = await import(installedImport("install-win32.js"));
+    const { nativeRun } = await import(installedImport("install-native-run.js"));
+    const inspect = () => scheduledTaskService(nativeRun).inspect(JSON.parse(receiptBefore));
+    const deleted = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Delete", "/TN", plan.unit, "/F"], {
+      encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    check("owned stopped task registration can be removed independently", deleted.status === 0 && !deleted.error && !deleted.signal);
+    check("lost task registration leaves the record and definition intact", readFileSync(receipt).equals(receiptBefore) && readFileSync(plan.unitPath).equals(sourceBefore));
+    check("native read confirms the registration absent", inspect().present === false);
+    const { instrumented } = recordDesktopBridge();
+    const stopped = instrumented({ op: "status" });
+    check("desktop still reports the recorded service stopped", stopped.ok === false && stopped.error?.code === "NOT_RUNNING" && stopped.error.detail?.installed === true);
+    check("status leaves the stopped service's registration absent", inspect().present === false);
+    writeFileSync(plan.unitPath, Buffer.concat([sourceBefore, Buffer.from([0, 0])]));
+    try {
+      const changed = instrumented({ op: "start" });
+      check("changed task definition refuses before registration", changed.ok === false && changed.error?.code === "CONFLICT" && !changed.launches.includes('"program":"schtasks.exe"'));
+    } finally { writeFileSync(plan.unitPath, sourceBefore); }
+    check("changed definition refusal leaves registration absent", inspect().present === false);
+    const unreadable = recordDesktopBridge("read").instrumented({ op: "start" });
+    check("unreadable task registration refuses before registration", unreadable.ok === false && unreadable.error?.code === "TARGET_UNAVAILABLE" && !unreadable.launches.includes('"program":"schtasks.exe"'));
+    check("unreadable registration refusal leaves registration absent", inspect().present === false);
+    const start = recordDesktopBridge().instrumented({ op: "start" });
+    check(`desktop starts the service with a missing task (got ${start.error?.code})`, start.ok === true && start.result?.state === "start-requested");
+    await statusUntil(true);
+    const restored = inspect();
+    check("restored task is enabled with one instance", restored.present && restored.enabled === true && restored.instances === 1);
+    check("registration recovery preserves the exact record and definition", readFileSync(receipt).equals(receiptBefore) && readFileSync(plan.unitPath).equals(sourceBefore));
+    for (const entry of ["repair", "cli"]) {
+      desktop({ op: "stop", confirm: true, agents: [] });
+      await statusUntil(false);
+      ok("uninstall", "--dry-run");
+      const removedTask = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Delete", "/TN", plan.unit, "/F"], {
+        encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      });
+      check(`${entry}: owned stopped registration removed`, removedTask.status === 0 && !removedTask.error && !removedTask.signal);
+      if (entry === "repair") {
+        const repair = desktop({ op: "repair-plan" });
+        check("Repair asks consent to start the recorded service", repair.steps.some(step => step.step === "service-running" && step.outcome === "fix" && step.consent === "start-stopped"));
+        const applied = desktop({ op: "repair-apply", digest: repair.digest, consent: ["start-stopped"] });
+        check("Repair starts the service with a missing task", !!applied.steps.find(step => step.step === "service-running")?.changed);
+      } else ok("start");
+      await statusUntil(true);
+      const restored = inspect();
+      check(`${entry}: restored task is enabled with one instance`, restored.present && restored.enabled === true && restored.instances === 1);
+      check(`${entry}: recovery retains the record and definition`, readFileSync(receipt).equals(receiptBefore) && readFileSync(plan.unitPath).equals(sourceBefore));
+    }
+    const running = (await statusUntil(true)).body.result;
+    ok("uninstall", "--dry-run");
+    const lostRunning = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Delete", "/TN", plan.unit, "/F"], {
+      encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    });
+    check("owned running task registration removed", lostRunning.status === 0 && !lostRunning.error && !lostRunning.signal);
+    const afterDelete = (await statusUntil(true)).body.result;
+    check("removing the registration leaves the service running", afterDelete.pid === running.pid && afterDelete.startedAt === running.startedAt);
+    const runningBridge = recordDesktopBridge();
+    const runningStatus = runningBridge.instrumented({ op: "status" });
+    check("status of running service launches nothing", runningStatus.ok === true && runningStatus.launches === "recording");
+    check("status leaves the running service's registration absent", inspect().present === false);
+    const repairWhileRunning = desktop({ op: "repair-plan" });
+    check("Repair sees the background service running", repairWhileRunning.steps.some(step => step.step === "service-running" && step.outcome === "ok"));
+    desktop({ op: "repair-apply", digest: repairWhileRunning.digest, consent: [] });
+    check("Repair leaves the running service's registration absent", inspect().present === false);
+    const restartScript = `process.argv=[process.execPath,${JSON.stringify(cli)}]; process.execArgv=[]; const {restartInstalled}=await import(${JSON.stringify(installedImport("install.js"))}); const {daemonPathsFor}=await import(${JSON.stringify(installedImport("endpoint.js"))}); await restartInstalled(daemonPathsFor(${JSON.stringify(home)}),${JSON.stringify(home)});`;
+    const refusedRestart = spawnSync(process.execPath, ["--input-type=module", "-e", restartScript], { encoding: "utf8", timeout: 240_000, maxBuffer: 256 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    check("automatic restart refuses the missing registration", refusedRestart.status === 1 && !refusedRestart.error && !refusedRestart.signal && refusedRestart.stderr.includes("the owned scheduled task is absent or disabled"));
+    check("automatic restart leaves the registration absent", inspect().present === false);
+    const afterRestart = (await statusUntil(true)).body.result;
+    check("automatic restart leaves the same daemon running", afterRestart.pid === running.pid && afterRestart.startedAt === running.startedAt);
+    const runningStart = runningBridge.instrumented({ op: "start" });
+    const afterStart = (await statusUntil(true)).body.result;
+    check("Start leaves the running service and missing registration alone", runningStart.ok === true && afterStart.pid === running.pid && afterStart.startedAt === running.startedAt && !runningStart.launches.includes('"program":"schtasks.exe"'));
+    check("running Start leaves the native registration absent", inspect().present === false);
+    uninstallAttempted = true;
+    check("uninstall removes the service with missing registration", ok("uninstall", "--yes").state === "removed");
+    await verifyRemoved();
+    clean = false;
+    uninstallAttempted = false;
+    ok("install");
+    await statusUntil(true);
+    desktop({ op: "stop", confirm: true, agents: [] });
     await statusUntil(false);
     uninstallAttempted = true;
     check("installed stopped daemon uninstall succeeds", ok("uninstall", "--yes").state === "removed");

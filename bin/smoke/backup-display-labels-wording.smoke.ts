@@ -346,6 +346,24 @@ async function installRelease(): Promise<string> {
   return binary;
 }
 
+/** What the earlier release printed, with the parts that differ per run matched by their fixed part: the root
+ *  folder is `<root>`, a restore attempt id `<id>` and a journal revision number `<rev>`. */
+type Printed = { status: number | null; stdout: string; stderr: string };
+const LABEL_CLEANUP_REFUSED: Printed = { status: 2, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"attemptId\":\"<id>\"},\"outcome\":\"refused\",\"completeness\":\"not-checked\",\"result\":null,\"warnings\":[],\"error\":{\"code\":\"LIFECYCLE_BLOCKED\",\"message\":\"the local root has no safely readable single-space maintenance record; no recovery or cleanup was attempted\"}}\n", stderr: "" };
+const LABEL_CLEAN_REFUSED: Printed = { status: 1, stdout: "", stderr: "✗ unsupported maintenance journal version\n" };
+const ORDINARY_REFUSED: Printed = { status: 1, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"revision\":<rev>},\"outcome\":\"refused\",\"completeness\":\"not-checked\",\"result\":null,\"warnings\":[],\"error\":{\"code\":\"USAGE_INVALID\",\"message\":\"this restore was registry-only, so the previous store at <root>/.cotal/.cotal-restore-fallback-<id> holds the only copy of the chat and DM history and workflow runs it left out, and cleanup deletes it only with --discard-history; nothing was deleted\",\"remedy\":\"keep that store, or delete it and the chat and DM history and workflow runs it holds with `cotal backup cleanup-fallback <id> --yes --discard-history`\"}}\n", stderr: "" };
+const NO_REASON_CLEANED: Printed = { status: 0, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"revision\":<rev>},\"outcome\":\"ok\",\"completeness\":\"complete\",\"result\":{\"kind\":\"backup-fallback-cleaned\",\"operation\":\"cleanup-fallback\",\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"state\":\"completed-restore-journal-retired\",\"preservedSource\":\"<root>/.cotal/nats\",\"activeTarget\":\"<root>/.cotal/nats\",\"restoreMethod\":\"same-path\",\"historyDiscarded\":false,\"originalRevision\":<rev>,\"processSignals\":false},\"warnings\":[]}\n", stderr: "" };
+function printed(result: ReturnType<typeof invoke>): Printed {
+  const fixed = (output: string) => output.replaceAll(root, "<root>").replace(/restore-[0-9a-f]{8}-[0-9a-f-]{27}/g, "<id>").replace(/([rR]evision":)\d+/g, "$1<rev>");
+  return { status: result.status, stdout: fixed(result.stdout), stderr: fixed(result.stderr) };
+}
+
+function asserted(label: string, result: ReturnType<typeof invoke>, expected: Printed): void {
+  const got = printed(result);
+  console.log(`  ${label}: exit ${got.status}\n${JSON.stringify({ stdout: got.stdout, stderr: got.stderr })}`);
+  assert.deepEqual(got, expected, `${RELEASED} ${label} printed something else`);
+}
+
 /** The earlier release's own commands over journals this release wrote. */
 async function downgrade(): Promise<void> {
   const released = await installRelease();
@@ -358,9 +376,12 @@ async function downgrade(): Promise<void> {
   const labels = JSON.parse(must("backup", "restore", absent, "--json")) as { result: { attemptId: string; previousStore: string } };
   const before = readFileSync(journalPath, "utf8");
   assert.equal(rawJournal().version, 2, "a journal that keeps a previous store only for its label history is not version 1");
-  for (const args of [["backup", "cleanup-fallback", labels.result.attemptId, "--yes", "--json"], ["clean", "restore-fallback", "--attempt", labels.result.attemptId, "--force"]]) {
-    const refused = invoke(args, undefined, released);
-    assert.notEqual(refused.status, 0, `${RELEASED} ${args.slice(0, 2).join(" ")} accepted a journal it cannot read the label reason of\n${text(refused)}`);
+  const cleanups: [string[], Printed][] = [
+    [["backup", "cleanup-fallback", labels.result.attemptId, "--yes", "--json"], LABEL_CLEANUP_REFUSED],
+    [["clean", "restore-fallback", "--attempt", labels.result.attemptId, "--force"], LABEL_CLEAN_REFUSED],
+  ];
+  for (const [args, expected] of cleanups) {
+    asserted(args.slice(0, 2).join(" "), invoke(args, undefined, released), expected);
     assert.ok(existsSync(labels.result.previousStore), "the earlier release removed the previous store");
     assert.equal(readFileSync(journalPath, "utf8"), before);
   }
@@ -370,9 +391,7 @@ async function downgrade(): Promise<void> {
 
   const registry = JSON.parse(must("backup", "restore", absent, "--only", "registry", "--json")) as { result: { attemptId: string; previousStore: string } };
   assert.equal(rawJournal().version, 1, "a journal with an ordinary reason keeps version 1");
-  const ordinary = invoke(["backup", "cleanup-fallback", registry.result.attemptId, "--yes", "--json"], undefined, released);
-  assert.notEqual(ordinary.status, 0);
-  assert.match(text(ordinary), /holds the only copy of the chat and DM history and workflow runs/);
+  asserted("ordinary reason", invoke(["backup", "cleanup-fallback", registry.result.attemptId, "--yes", "--json"], undefined, released), ORDINARY_REFUSED);
   assert.ok(existsSync(registry.result.previousStore));
   pass(`a journal with an ordinary reason keeps version 1 and ${RELEASED} refuses it for that reason`);
   retire();
@@ -383,8 +402,7 @@ async function downgrade(): Promise<void> {
   laterThanCut(absent);
   const empty = JSON.parse(must("backup", "restore", absent, "--json")) as { result: { attemptId: string; previousStore: string } };
   assert.equal(rawJournal().version, 1);
-  const cleaned = invoke(["backup", "cleanup-fallback", empty.result.attemptId, "--yes", "--json"], undefined, released);
-  assert.equal(cleaned.status, 0, text(cleaned));
+  asserted("no reason", invoke(["backup", "cleanup-fallback", empty.result.attemptId, "--yes", "--json"], undefined, released), NO_REASON_CLEANED);
   assert.equal(existsSync(empty.result.previousStore), false);
   pass(`a journal with no reason keeps version 1 and ${RELEASED} cleans it as before`);
   stop();

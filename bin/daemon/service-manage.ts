@@ -9,7 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { acquireLockAsync, inspectLock } from "@cotal-ai/core";
-import { submitSystemdUnitRegistration } from "@cotal-ai/cli";
+import { submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure, findMesh, isCommandFailure } from "@cotal-ai/workspace";
 import { tryServiceAdmission, withAppMutation } from "./agent-app-admission.js";
 import { openVerified, queryDaemon, readLine, type QueryOptions } from "./client.js";

@@ -255,6 +255,7 @@ try {
   check("the chat ends itself after losing its inbox and confirms its connection close",
     lost.child.exitCode === 5 && end?.close?.connectionClosed === "confirmed" && end.close.lost?.includes("its inbox is gone") === true,
     { exit: lost.child.exitCode, lost: Boolean(end?.close?.lost), closed: end?.close?.connectionClosed });
+  await intake.waitForCommand();
   const events = intake.received.filter(event => event.event === "command"), [event] = events;
   check("confirmed session loss reports a fixed failure without private close details",
     events.length === 1 && event?.command === "chat" && event.exitCode === 5 && event.outcome === "error" &&

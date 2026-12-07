@@ -16,7 +16,8 @@ import { brokerUnavailable } from "../daemon/broker-reachability.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
-import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { daemonWaitLine, waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { printsWaitLine } from "./_wait-line.js";
 import { installedDaemonIdentity, preflightInstalledDaemon, reconcileMissingShellRuntime, unitReceiptFile } from "../daemon/install.js";
 import { currentParentWaits } from "../daemon/update-entry.js";
 import { executeUpdate, update, updateRuntime, type UpdateRuntime } from "@cotal-ai/cli/update";
@@ -351,12 +352,13 @@ if (process.platform === "linux") {
         return { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version: v, dist: { tarball: "https://registry.example/p.tgz", integrity: "sha512-x" }, dependencies: {} }), stderr: "" };
       },
       spawnGlobal: async (_r, op, _f, _a, env) => op === "reconcile" && env.COTAL_UPDATE_PARENT ? child(env) : { status: 0, stdout: "", stderr: "" },
-      waitForInstalledGeneration: async () => { say("machine daemon: waiting up to 120s"); },
+      waitForInstalledGeneration: async () => { say(daemonWaitLine("0.13.2", 120, true)); },
       out: say, err: say,
     };
     await update({ values: { self: true }, positionals: [] } as never, rt);
-    if (rt.generationWaited !== true) say("machine daemon: waiting up to 120s");
+    if (rt.generationWaited !== true) say(daemonWaitLine("0.13.2", 120, true));
      assert.equal(lines.filter(line => line.includes("machine daemon: waiting")).length, 1, newer ? "parent and child print the wait once" : "a current install prints the wait once");
+    assert.ok(lines.filter(line => line.includes("machine daemon: waiting")).every(line => line.startsWith("machine daemon: waiting for Cotal ")), "the test double prints the line the product prints");
   }
 }
 
@@ -641,6 +643,42 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
     if (priorCotal === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = priorCotal;
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = priorXdg;
   }
+}
+
+// The wait line the product prints, against every smoke check that looks for it, each written as it stands. A trigger or a presence check must
+// recognise the line the product really prints, and an absence check must fail when that line is printed: an absence check that cannot fail guards nothing.
+{
+  const lines: string[] = [];
+  const prior = console.log;
+  console.log = (line?: unknown) => { lines.push(String(line)); };
+  try {
+    await waitForInstalledDaemonGeneration("0.13.2", {
+      installed: () => true, timeoutMs: 120_000,
+      query: (async () => status("0.13.2")) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
+    });
+  } finally { console.log = prior; }
+  const printed = lines.filter(line => line.startsWith("machine daemon: waiting"));
+  assert.equal(printed.length, 1, "the product prints one wait line");
+  const real = printed[0]!;
+  assert.equal(real, daemonWaitLine("0.13.2", 120, true), "the builder is the line the product prints");
+  // Each check below uses the one shared matcher, so what is put to the real line is what the checks run.
+  const sites: { site: string; kind: "trigger" | "presence" | "absence" }[] = [
+    { site: "daemon-update-path.smoke.ts, the --generation-race trigger", kind: "trigger" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with preparedRestart", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with deferred admission", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, foreground daemon serve child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, cotal update parent child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, interrupted upgrade restore", kind: "absence" },
+  ];
+  // Every check is put to the real line before any is reported, so one run names all the stale ones.
+  const stale: string[] = [];
+  for (const { site, kind } of sites) {
+    if (kind === "absence" && !printsWaitLine(real)) stale.push(`${site}: the absence check cannot fail, it passes with the real wait line printed`);
+    if (kind !== "absence" && !printsWaitLine(real)) stale.push(`${site}: the ${kind} check does not recognise the real wait line`);
+  }
+  assert.deepEqual(stale, [], `checks that do not match the wait line the product prints ("${real}")`);
+  assert.equal(printsWaitLine(daemonWaitLine("9.9.9", 1, false)), true, "the matcher holds for any version, bound and form of the line");
+  assert.equal(printsWaitLine("cotal-daemon.service: service is disabled; not started\n"), false, "it matches nothing but the wait line");
 }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });

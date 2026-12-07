@@ -486,6 +486,7 @@ if (process.platform === "linux" || process.platform === "darwin") {
     const [status] = await once(child, "close");
     const records = stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
     const [error, end] = records;
+    await intake.waitForCommand();
     const events = intake.received.filter(event => event.event === "command"), [event] = events;
     check("watch reports an incomplete observation without sending broker details",
       status === 4 && records.length === 2 && error?.type === "error" && error.data?.code === "OPERATION_PARTIAL" &&
