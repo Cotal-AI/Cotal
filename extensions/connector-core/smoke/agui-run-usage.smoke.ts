@@ -185,6 +185,15 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("model: through the egress policy, a path is cut at the last / and the model is published", policyCut.length === 0, policyCut);
   const policyNone = Object.values(NONE).flat().filter((n) => { const u = policed2(n); return u === undefined || "model" in u || u.inputTokens !== 1; });
   check("model: through the egress policy, every name that names no model loses the model and keeps the counts", policyNone.length === 0, policyNone);
+  const ADDRESS_SHAPED = ["gpt-10.24.88.199", "gpt-123456.789012", "gpt-123456-789012", "qwen2.5.1.7", "claude-sonnet-123456-789012"];
+  const addressBad = ADDRESS_SHAPED.filter((n) => usageModel(n) !== undefined || (policed2(n) !== undefined && "model" in policed2(n)!));
+  check("model: a number with more than two dotted groups, or two adjacent groups of 6 or more digits, is not a model version, also through the egress policy",
+    addressBad.length === 0, addressBad);
+  const REAL_SHAPES = ["claude-opus-4-1-20250805", "claude-3-5-sonnet-20241022", "gpt-4.1", "llama-3.3-70b-instruct", "gemini-2.5-flash-lite", "qwen2.5-coder:32b", "us.anthropic.claude-sonnet-4-20250514-v1:0", "gpt-1234567"];
+  check("model: the two address-shape rules refuse no name the lists and the dated forms accept", REAL_SHAPES.every((n) => usageModel(n) === n), REAL_SHAPES.filter((n) => usageModel(n) !== n));
+  const STILL_PASS = ["o12345678", "org/o482910", "claude-v12345678az", "claude-sonnet-4@12345678", "private-org/claude"];
+  check("model: limits the PR states, pinned: a name that has the public shape of a model passes whatever it really is (a single-letter family with a long number, a version token with 8 digits and 2 letters, any 8 digits after @, a bare family after a path)",
+    STILL_PASS.every((n) => usageModel(n) !== undefined), STILL_PASS.filter((n) => usageModel(n) === undefined));
   const SLASH_JOINED: [string, string][] = [["acme-corp/gpt-4o", "gpt-4o"], ["org-123/proj-9/gpt-4o", "gpt-4o"]];
   const OTHER_JOINED = ["acme-corp.gpt-4o", "acme-corp:gpt-4o", "acme-corp@gpt-4o", "gpt-4o@acme-corp", "gpt-4o:acme-corp", "gpt-4o-acme-corp", "us.acme.claude-sonnet-4", "openai.acme.gpt-4o"];
   const slashBad = SLASH_JOINED.filter(([input, out]) => usageModel(input) !== out || policed2(input)?.model !== out || policed2(input)?.inputTokens !== 1);
