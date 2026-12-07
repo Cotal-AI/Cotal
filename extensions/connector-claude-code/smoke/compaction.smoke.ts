@@ -606,6 +606,25 @@ console.log("\nthe reviewed claims: overlap, restart, failure paths");
   rmSync(root, { recursive: true, force: true });
 }
 
+console.log("\nthe command feed where it cannot run");
+{
+  // Fifth round, point 4: `commandSocketPath` reads the user id with `process.getuid`, which Windows does not have.
+  // It must answer with the platform's own refusal, not a TypeError from a missing function.
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const getuid = Object.getOwnPropertyDescriptor(process, "getuid");
+  let said = "";
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    Object.defineProperty(process, "getuid", { value: undefined, configurable: true });
+    try { commandSocketPath(process.pid); } catch (e) { said = (e as Error).message; }
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    if (getuid) Object.defineProperty(process, "getuid", getuid);
+  }
+  check("commandSocketPath on a platform with no user id says the command feed does not run there, and does not throw a TypeError",
+    said.includes("do not run on Windows") && !/not a function|undefined/.test(said), said);
+}
+
 console.log("\nthe seat's frame check");
 {
   const refused = (f: Record<string, unknown>): boolean => {
@@ -617,7 +636,7 @@ console.log("\nthe seat's frame check");
     [{ ...ok, phase: "interrupted" }, { ...ok, reason: "plugin" }, { ...ok, summary: SUMMARY }, { ...ok, attemptId: `a ${SUMMARY}` }, { ...ok, id: "short" }].every(refused));
 }
 
-const EXPECTED = 36;
+const EXPECTED = 37;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 rmSync(scratch, { recursive: true, force: true });
 finish();
