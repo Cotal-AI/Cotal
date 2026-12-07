@@ -14,7 +14,7 @@ on:
         description: Native fixture cell
         required: true
         type: choice
-        options: [startup-closure, continuity, executor-death-idle, executor-death-occupied]
+        options: [startup-closure, boot-claude, boot-claude-refused, continuity, executor-death-idle, executor-death-occupied]
 permissions:
   contents: read
 env:
@@ -96,6 +96,8 @@ jobs:
           args=("$CELL" --real-systemd --expect-executor)
           if [[ "$CELL" == continuity ]]; then args=(occupied --real-systemd --expect-executor --native-continuity); fi
           if [[ "$CELL" == startup-closure ]]; then args=(idle --real-systemd --expect-executor --startup-closure); fi
+          if [[ "$CELL" == boot-claude ]]; then args=(idle --real-systemd --expect-executor --boot-claude); fi
+          if [[ "$CELL" == boot-claude-refused ]]; then args=(idle --real-systemd --expect-executor --boot-claude --refuse-claude); fi
           if [[ -n "$STOCK_TARGET_SHA" ]]; then args+=(--stock-successor); fi
           scratch="$RUNNER_TEMP/native-cell-scratch"
           evidence="$RUNNER_TEMP/native-cell"

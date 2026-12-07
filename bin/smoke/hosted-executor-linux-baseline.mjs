@@ -33,12 +33,16 @@ const expectExecutor = process.argv.includes('--expect-executor');
 const nativeContinuity = process.argv.includes('--native-continuity');
 const startupClosure = process.argv.includes('--startup-closure');
 const stockSuccessor = process.argv.includes('--stock-successor');
+const bootClaude = process.argv.includes('--boot-claude');
+const refuseClaude = process.argv.includes('--refuse-claude');
 const watchListings = nativeContinuity || process.argv.includes('--watch-listings');
 assert(occupied || cell === 'idle' || gap || failure);
 assert(!watchListings || cell === 'occupied', '--watch-listings requires the occupied update cell');
 assert(!nativeContinuity || expectExecutor, '--native-continuity requires --expect-executor');
 assert(!startupClosure || (cell === 'idle' && expectExecutor), '--startup-closure requires idle and --expect-executor');
 assert(!stockSuccessor || startupClosure, '--stock-successor requires --startup-closure');
+assert(!bootClaude || (cell === 'idle' && expectExecutor && !startupClosure), '--boot-claude requires the idle executor cell');
+assert(!refuseClaude || bootClaude, '--refuse-claude requires --boot-claude');
 const A = '0.151.2', B = '0.151.3';
 const home = userInfo().homedir, cotalHome = join(home, '.cotal'), project = join(work, 'project');
 const prefix = join(work, 'prefix'), connector = join(work, 'connector');
@@ -74,7 +78,7 @@ for (const path of [cotalHome, join(config, 'cotal'), unitFile]) {
   assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
 }
 const claudeConfig = [join(home, '.claude'), join(home, '.claude.json'), join(home, '.cotal-setup.lock')];
-if (startupClosure) for (const path of claudeConfig) assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
+if (startupClosure || bootClaude) for (const path of claudeConfig) assert(!lstatSync(path, {throwIfNoEntry: false}), `disposable user already has ${path}`);
 for (const dir of [project, prefix, connector, env.TMPDIR]) mkdirSync(dir, {recursive: true, mode: 0o700});
 const registry = await registryFromUpgradeFixtures(fixtures, A, B);
 env.npm_config_registry = registry.url;
@@ -222,6 +226,11 @@ async function proveExecutor(manager, live) {
   assert.equal(executorVersion, frontVersion);
   const info = await exec('ps', ['-o', 'ppid=', '-p', executor]);
   assert.equal(Number(info.stdout.trim()), manager.pid);
+  if (startupClosure || bootClaude) {
+    const keys = readFileSync(`/proc/${executor}/environ`, 'utf8').split('\0').map(value => value.split('=', 1)[0]);
+    assert(!keys.some(key => /^COTAL_(UPDATE_CLOSURE_|DAEMON_WORKER_|DAEMON_NATIVE_SERVICE$)/.test(key)),
+      'the hosted executor must never inherit closure or native-owner authority');
+  }
   if (live) {
     const parents = await exec('ps', ['-o', 'ppid=', '-p', String(live.pid)]);
     assert.equal(Number(parents.stdout.trim()), Number(executor), 'the Linux executor owns the seat process');
@@ -472,13 +481,24 @@ if(family==='plugin'){
   return;
 }
 if(family==='mcp'&&group==='add'){
+  if (${refuseClaude}) { console.error('fixture refused wake registration'); process.exitCode=2; return; }
   const [command,...argv]=args.slice(args.indexOf('--')+1);
   writeFileSync(${JSON.stringify(join(home, '.claude.json'))},JSON.stringify({mcpServers:{cotal:{command,args:argv}}}),{mode:0o600});
   writeFileSync(marker,JSON.stringify({at:Date.now()}),{mode:0o600});
   return;
 }
+
 process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
   return marker;
+}
+
+function proveOrdinaryClaude(before) {
+  const calls = readFileSync(join(work, 'claude-calls.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  const writes = calls.filter(call => call.family === 'mcp' && call.group === 'add');
+  assert.equal(writes.length, 1, 'boot attempts Claude wake registration once');
+  assert.equal(writes[0].parent, before.manager.pid, 'boot Claude wake registration runs from the front');
+  assert.equal(existsSync(join(work, 'claude-wake.json')), !refuseClaude);
+  console.log(cell, 'ORDINARY CLAUDE BOOT', JSON.stringify({front: before.manager.pid, registrations: writes.length, refused: refuseClaude}));
 }
 
 async function observeStartupClosure(before) {
@@ -804,6 +824,7 @@ try {
   await run('npm', ['install', '-g', '--ignore-scripts', '--no-audit', '--no-fund', join(fixtures, `cotal-ai-${A}.tgz`)]);
   assert.equal((await cli('--version')).split('\n')[0], `cotal-ai ${A}`);
   await cli('ext', 'seed');
+  if (bootClaude) exposeClaudeStub();
   closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report,
     label: `hosted-executor-${cell}`, sessionLifetimeSeconds: nativeContinuity ? 7200 : undefined,
     observePeerBearer: () => { peerBearerAt = Date.now(); },
@@ -839,7 +860,12 @@ try {
   assert.equal(before.workers.length, 1);
   if (occupied) assert.equal(before.seat.core, A);
   console.log(cell, 'BEFORE', JSON.stringify(before));
-  if (failure) await observeExecutorDeath(before);
+  if (bootClaude) {
+    const claude = setup.manager.connectors?.find(connector => connector.agent === 'claude');
+    assert.equal(claude?.state, refuseClaude ? 'unavailable' : 'available');
+    if (refuseClaude) assert.match(claude?.reason ?? '', /Claude wake channel setup failed/);
+    proveOrdinaryClaude(before);
+  } else if (failure) await observeExecutorDeath(before);
   else if (gap) await observeGap(before);
   else await observeUpdate(before);
 } finally {
@@ -881,7 +907,7 @@ try {
     if (process.env.HOSTED_EXECUTOR_KEEP_CELL !== '1') rmSync(work, {recursive: true});
     rmSync(join(config, 'cotal'), {recursive: true, force: true});
     rmSync(cotalHome, {recursive: true, force: true});
-    if (startupClosure) for (const path of claudeConfig) rmSync(path, {recursive: true, force: true});
+    if (startupClosure || bootClaude) for (const path of claudeConfig) rmSync(path, {recursive: true, force: true});
     console.log(cell, 'REMOVED', cotalHome, join(config, 'cotal'));
   } finally {
     if (ownsEnvironment) await ctl('unset-environment', ...keys);
