@@ -6588,7 +6588,7 @@ or `global.`) and then a vendor (`anthropic.`, `amazon.`, `meta.`, `mistral.`, `
 `openai.`). What remains is split on `-` into 1 to 8 tokens, none empty. The first is a family name
 from the family list, optionally followed directly by a version, and `o` counts only with a version. Each
 later token is a word from the word list or a version token: an optional letter from the letter list,
-1 to 8 digits with optional `.digits` groups, and up to two letters. A value that passes is emitted
+a number, and up to two letters. A number is groups of 1 to 8 digits joined by `.`, and the same holds for the version directly after a family. A value that passes is emitted
 as the text after the cut, unchanged. The family list, the word list, the letter list and these steps are
 written in one module of the reference implementation, `usage-model.ts` in `@cotal-ai/connector-core`,
 and this paragraph refers to it so that it does not change with each model release. The rule
