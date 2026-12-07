@@ -12,6 +12,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TimeoutError, type NatsConnection } from "@nats-io/transport-node";
 import { CotalEndpoint, isReachable, membershipBucket, setupSpaceStreams, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -62,11 +63,14 @@ const newSpace = async (label: string): Promise<string> => {
   return space;
 };
 
+const replays = (rows: MembershipChange[]): number => rows.filter((c) => c.type === "replayed").length;
+
 const endpoints: CotalEndpoint[] = [];
-const newEndpoint = async (space: string): Promise<{ ep: CotalEndpoint; transportUp: () => boolean }> => {
+const newEndpoint = async (space: string): Promise<{ ep: CotalEndpoint; transportUp: () => boolean; nc: () => NatsConnection }> => {
+  let conn: NatsConnection | undefined;
   const ep = new CotalEndpoint({
     space, servers: SERVERS, consume: false, watchPresence: false, registerPresence: false,
-    card: { name: `watcher-${endpoints.length}`, kind: "endpoint" },
+    card: { name: `watcher-${endpoints.length}`, kind: "endpoint" }, onConnection: (nc) => { conn = nc; },
   });
   ep.on("error", () => { /* the outage's errors are expected; the cells grade the recovery */ });
   ep.on("warning", () => {});
@@ -74,7 +78,7 @@ const newEndpoint = async (space: string): Promise<{ ep: CotalEndpoint; transpor
   ep.on("transport", (state) => { up = state.connected; });
   endpoints.push(ep);
   await ep.start();
-  return { ep, transportUp: () => up };
+  return { ep, transportUp: () => up, nc: () => conn as NatsConnection };
 };
 
 try {
@@ -103,6 +107,35 @@ try {
     check("armfail: the watch resumes once the caller stops failing", resumed, { accepted });
     check("armfail: the stream holds exactly the resumed watch's consumer", consumers.length === 1, consumers);
     await handle.stop();
+  }
+
+  // A transport reconnect on a broker that kept its stream: the retired consumer's delete times out once.
+  // Whatever the code does with the old consumer, once the watch stops the broker must hold none of it.
+  {
+    const space = await newSpace("retire");
+    const { ep, transportUp, nc } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const before = await consumersOf(space);
+    const request = nc().request.bind(nc());
+    const refusedDeletes: string[] = [];
+    let refuse = true;
+    nc().request = async (subject, ...rest) => {
+      if (refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.KV_${membershipBucket(space)}.`)) { refusedDeletes.push(subject.split(".").pop() as string); throw new TimeoutError(); }
+      return request(subject, ...rest);
+    };
+    await nc().reconnect();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 10_000);
+    await wait(3_000);
+    refuse = false;
+    await handle.stop().catch(() => {});
+    await wait(500);
+    const left = await consumersOf(space);
+    check("retire: the watch held one consumer before the reconnect", before.length === 1, before);
+    check("retire: once the watch is stopped the broker holds none of its consumers", left.length === 0, { before, left, refusedDeletes });
+    await ep.stop();
   }
 
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
