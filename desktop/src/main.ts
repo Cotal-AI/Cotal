@@ -2426,6 +2426,7 @@ async function start(): Promise<void> {
       if (initialized) schedulePoll();
     }
   };
+  let interrupted: DaemonRefusal | undefined;
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(progressCopy.planRepair, openRepair); } } });
     await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
@@ -2435,7 +2436,6 @@ async function start(): Promise<void> {
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     // While setup is incomplete every bridge request is refused, about included. The updater does not
     // use a bridge and is the fix there, so a refused about must not stop the update path below.
-    let interrupted: DaemonRefusal | undefined;
     let info: Record<string, unknown> | undefined;
     try { info = await request({ op: "about" }); }
     catch (error) {
