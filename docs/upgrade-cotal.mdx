@@ -484,6 +484,7 @@ after that version reaches the registry.
 Each npm call of the release archive check is also stopped if it runs for more than 60 seconds (a package's
 metadata) or 10 minutes (a group of archives). The command then names what npm was reading, leaves the installation
 unchanged and exits with status 1. Run it again.
+This limit applies on Linux and macOS. On Windows the check can still wait without end.
 If npm's install reports `ETARGET` for the selected latest `cotal-ai` version, the command
 reports that the release is still arriving and exits 0 without replacing packages or rolling back.
 This is a deferred update, not confirmation that the new version was installed. The next automatic
