@@ -383,15 +383,14 @@ await cell("apply refuses with its own code while the hand-over is pending, and 
   assert.equal(guard.handoverRefusal(waiting({ status: undefined })), "HANDOVER_PENDING");
   assert.equal(guard.handoverRefusal({ status: undefined, statusUnknown: false, service: { kind: "this" } }), undefined);
 });
-await cell("pending hand-over preserves ownership diagnostics but refuses apply", () => {
-  const probe = waiting({ service: other("2.3.0") });
-  const owner = step(probe, "service-owner");
-  assert.equal(owner.outcome, "fix");
-  assert.equal(owner.consent, "takeover");
-  assert.equal(guard.handoverRefusal(probe), "HANDOVER_PENDING");
-  const damaged = waiting({ service: { kind: "record", digest: "a".repeat(64) } });
-  assert.equal(step(damaged, "service-owner").outcome, "fix");
-  assert.equal(guard.handoverRefusal(damaged), "HANDOVER_PENDING");
+await cell("pending hand-over supersedes ownership diagnostics in the app plan and refuses apply", () => {
+  const digest = "a".repeat(64);
+  const services: RepairProbe["service"][] = [other("2.3.0"), other("2.5.0"), { kind: "none" }, { kind: "record", digest }, { kind: "source-edit", digest }, { kind: "lifetime", digest }, { kind: "service-removal", digest }, { kind: "service-install", digest }, { kind: "socket-in-use" }, { kind: "unverified" }];
+  for (const service of services) {
+    const probe = waiting({ service });
+    assert.deepEqual(planFrom(probe, VERSION, true).steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }]);
+    assert.equal(guard.handoverRefusal(probe), "HANDOVER_PENDING");
+  }
 });
 await cell("the app's request may carry the hand-over fact on the plan and the apply, and nothing else with it", () => {
   const fact = { target: "2.4.0", until: NOW };
@@ -444,7 +443,7 @@ await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expi
     const now = new Date();
     utimesSync(consumed, now, now);
     const takeover = plan();
-    assert.ok(takeover.steps.some((step: RepairStep) => step.consent === "takeover"), "pending hand-over retains the ownership finding");
+    assert.deepEqual(takeover.steps, [{ step: "service-running", outcome: "unchecked", found: PENDING_WORDS }], "pending hand-over suppresses the takeover offer");
     const blocked = run("--apply", takeover.digest, "--yes");
     assert.notEqual(blocked.status, 0);
     assert.equal(JSON.parse(blocked.stdout).error.native.code, "HANDOVER_PENDING");

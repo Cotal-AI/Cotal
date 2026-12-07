@@ -112,8 +112,18 @@ pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
             receipt.handover_until = if receipt.phase == "failed" { None } else { handover_until(modified, now) };
             // Preserve the original file time for CLI Repair after the one-shot app receipt is taken.
-            // A newer result replaces the previous hand-over, including failure receipts.
-            fs::rename(path, path.with_file_name("desktop-handover.json")).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            let handover = path.with_file_name("desktop-handover.json");
+            if receipt.phase == "installed" {
+                fs::rename(path, handover).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            } else {
+                // A failed or unfinished update supersedes any previous hand-over.
+                match fs::remove_file(handover) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(format!("Desktop update result could not be cleared: {error}")),
+                }
+                fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
+            }
             Ok(Some(receipt))
         }
         Ok(None) => Ok(None),
@@ -404,6 +414,19 @@ mod tests {
         let handover = path.with_file_name("desktop-handover.json");
         assert_eq!(read(&handover).unwrap().unwrap().target, "0.164.9");
         assert_eq!(fs::metadata(&handover).unwrap().modified().unwrap(), original_time);
+        assert!(take_session(&path).unwrap().is_none(), "the retained hand-over is never a second app session receipt");
+        for phase in ["installing", "failed"] {
+            write(&path, &receipt).unwrap();
+            take_session(&path).unwrap();
+            let mut unsuccessful = receipt.clone();
+            unsuccessful.phase = phase.into();
+            unsuccessful.reason = Some("test process name and pid".into());
+            write(&path, &unsuccessful).unwrap();
+            assert_eq!(take_session(&path).unwrap().unwrap().phase, phase);
+            assert!(!path.exists());
+            assert!(!handover.exists());
+            assert!(take_session(&path).unwrap().is_none());
+        }
         fs::write(&path, r#"{"schema":999,"future":true}"#).unwrap();
         assert!(take_session(&path).is_err());
         assert!(take_session(&path).unwrap().is_none());
