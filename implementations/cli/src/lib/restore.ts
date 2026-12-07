@@ -557,6 +557,7 @@ function readDisplayLabelReceipt(root: string, attemptId: string): { restored: t
   if (cut !== null && (typeof cut !== "string" || !Number.isFinite(Date.parse(cut)))) throw new Error("restore journal has an invalid display label cut");
   const names = journaledRestoredStreams(journal.launch, journal.space, journal.mode);
   const sourceNote = journal.restore.method === "disaster" && journal.restore.selection !== "registry" ? ["No previous store was retained."] : [];
+  if (journal.mode === "open") sourceNote.push("This space runs without authentication: any client can replace the display label store.");
   if (!names.includes(displayLabelStream(journal.space)))
     return { restored: true, readOnly: true, history: "empty", cut: null, notes: ["Display label history starts empty.", "The display label store is read-only.", ...sourceNote] };
   const note = cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`;

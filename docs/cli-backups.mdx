@@ -407,6 +407,8 @@ one of these three outcomes:
 - `Cotal restored display labels; read-only; snapshot cut not recorded` for an undated snapshot.
 - `Cotal restored display labels; read-only; history started empty at restore` when no snapshot was restored.
 
+This space runs without authentication: any client can replace the display label store.
+
 A restored label is the value in the restored space, and cannot create a channel or grant access.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.

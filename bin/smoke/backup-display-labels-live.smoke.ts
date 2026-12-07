@@ -30,6 +30,7 @@ const bodies = [
   '{ "version": 2, "labels": ["edited"], "generation": 0 }',
   '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
 ];
+const OPEN_LABEL_WARNING = "This space runs without authentication: any client can replace the display label store.";
 const staleCas = headers();
 staleCas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
 let cells = 0;
@@ -148,6 +149,7 @@ function restore(path: string, empty: boolean, ...flags: string[]): string | nul
     ? ["Display label history starts empty.", "The display label store is read-only."]
     : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
   if (flags.includes("--accept-missing-source") && manifest.selection !== "registry" && !flags.includes("--only")) notes.push("No previous store was retained.");
+  notes.push(OPEN_LABEL_WARNING);
   console.log(`  ${path.split("/").at(-1)} JSON displayLabels: ${JSON.stringify(row.displayLabels)}`);
   assert.equal(row.displayLabels.cut, cut, "a label cut is never the artifact creation time or an unrelated registry cut");
   assert.deepEqual(row.displayLabels, { restored: true, readOnly: true, history: empty ? "empty" : "snapshot", cut, notes });
@@ -180,6 +182,7 @@ function readReceipt(path: string, cut: string | null, empty: boolean, ...flags:
     ? ["Display label history starts empty.", "The display label store is read-only."]
     : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
   if (flags.includes("--accept-missing-source") && manifestAt(path).selection !== "registry" && !flags.includes("--only")) expected.push("No previous store was retained.");
+  expected.push(OPEN_LABEL_WARNING);
   const start = lines.indexOf(expected[0]!);
   assert.notEqual(start, -1, receipt);
   assert.deepEqual(lines.slice(start, start + expected.length), expected, receipt);
@@ -418,6 +421,9 @@ try {
   } else if (process.argv.includes("--operator-output-only")) {
     await labelOperatorOutput(legacySource());
     assert.equal(cells, 3);
+  } else if (process.argv.includes("--open-receipt-only")) {
+    await openLabelReceipt(legacySource());
+    assert.equal(cells, 2);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -548,6 +554,18 @@ async function labelOperatorOutput(absent: string): Promise<void> {
   ] as const) {
     if (!pattern.test(output)) console.error(`${label} missing:\n${output}`);
     else pass(label);
+  }
+}
+
+async function openLabelReceipt(path: string): Promise<void> {
+  for (const format of ["--json", "--plain"]) {
+    const output = must("backup", "restore", path, format);
+    await assertSealed([], null, "empty");
+    const notes = format === "--json" ? JSON.parse(output).result.displayLabels.notes.join(" ") : output.replace(/\s+/g, " ");
+    if (notes.includes(OPEN_LABEL_WARNING)) pass(`open restore gives the replacement warning in ${format}`);
+    else console.error(`missing open-mode warning in ${format}: ${notes}`);
+    retireRestore();
+    stop();
   }
 }
 
@@ -684,8 +702,16 @@ async function openSpaceScenarios(): Promise<void> {
   stop();
   await adaptedLegacyScenarios(absent, [1, 2]);
   must("up", "--detach");
-  await broker(async (_, manager) => { assert.equal(await manager.streams.delete(name), true); });
-  pass("the broker permits deleting the whole sealed stream");
+  await broker(async (nc, manager) => {
+    assert.equal((await manager.streams.info(name)).config.sealed, true);
+    assert.equal(await manager.streams.delete(name), true);
+    await manager.streams.add(displayLabelStreamConfig(space));
+    assert.equal((await jetstream(nc).publish(subject, Buffer.from(bodies[0]))).seq, 1);
+    assert.equal((await manager.streams.info(name)).state.messages, 1);
+    await assertLabelRows(manager, [bodies[0]!]);
+    assert.equal(await manager.streams.delete(name), true);
+  });
+  pass("an unauthenticated client can delete the sealed store and write to its replacement");
   await seed("wrong");
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
