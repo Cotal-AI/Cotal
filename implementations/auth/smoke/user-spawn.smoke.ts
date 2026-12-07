@@ -1062,6 +1062,9 @@ try {
       check(`${label} is refused PERMISSION_DENIED, not a bare exit 1`,
         !result.timedOut && result.status === 2 && parseHistory(result)?.error?.code === "PERMISSION_DENIED", result);
       check(`…and the telemetry event for ${label} carries that code`, event?.outcome === "refused" && event.errorCode === "PERMISSION_DENIED", event);
+      // The refusal names the owner and prints the whole re-grant line for the operator. Neither is telemetry.
+      check(`…and that event carries neither the owner nor the re-grant line`,
+        event !== undefined && !JSON.stringify(event).includes(OWNER) && !JSON.stringify(event).includes("actor grant"), event);
     }
   } finally {
     sink.server.close();
@@ -2120,7 +2123,8 @@ try {
   // 148 -> 151: D2's spawn and admin views also read ps.
   // Eight hosted-enrollment checks include uncommitted attempts, changed authority and refused replay.
   // 76/165 -> 80/169: B1g's four channel view refusal cells. Measured in focus mode, inferred for the full run.
-  const EXPECTED = endpointCliFocus ? 80 : 169;
+  // 80/169 -> 82/171: their two telemetry privacy cells.
+  const EXPECTED = endpointCliFocus ? 82 : 171;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
