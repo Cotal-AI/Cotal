@@ -8204,14 +8204,14 @@ reports `stored` or `unchanged`. Adding an existing label and removing an absent
 unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
 again under the same name shows its labels. On a user-auth space, the Auth service checks the
-signed-in caller's live `admin` purge right and clears labels before history or registry removal.
+signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both.
 The channel-purger credential has no label-store permission. The purge writes a fence, including
 for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
 audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
 label set before any removal; an empty or absent set can proceed without a label write. The success
 reply member `result` is `cleared` or `restored-empty`. A space without Auth checks the
 native store before either deletion and follows the same restored rules. If label clearing is
-unconfirmed, a user-auth purge MUST leave history and registry alone and report the uncertainty.
+unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
 Neither operation modifies access assignments.
 Deleting a space removes its display label store, including its purge fences.
 

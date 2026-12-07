@@ -13,6 +13,7 @@ import { openAuthorityClient } from "../src/authority-client.js";
 import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
+import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Caller = Awaited<ReturnType<typeof connectPerson>>;
@@ -245,9 +246,9 @@ async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, 
       { unknown, card, fence, writes });
     const complete = await purge();
     const last = (await get())?.json<{ labels: string[]; version: number }>();
-    check("CLI confirms a second fence, one message and the saved card removed", complete.code === 0 &&
+    check("CLI confirms a final fence, one message and the saved card removed", complete.code === 0 &&
       complete.out.includes("Display labels: cleared.") && /Metadata:\s+removed/.test(complete.out) &&
-      /History:\s+1 retained messages purged/.test(complete.out) && !!fence && last?.version === fence.version + 1 &&
+      /History:\s+1 retained messages purged/.test(complete.out) && !!fence && last?.version === fence.version + 2 &&
       last?.labels.length === 0 && await retained() === 0 &&
       !(await cli("channel", "show", channel, "--space", a.space, "--json")).out.includes("Purge ordering fixture"), { complete, last });
     writer.request = original;
@@ -278,9 +279,9 @@ Socket.prototype.write = function (chunk, ...rest) {
     await f.retained() === 1 && card.code === 0 && card.out.includes("Purge ordering fixture"), { failed, afterFailure, card });
   const again = await f.purge({});
   const last = await row();
-  f.check("the same purge run again finishes: exit 0, history and metadata gone and the fence advanced once more", again.code === 0 &&
+  f.check("the same purge run again finishes: exit 0, history and metadata gone and the fence advanced twice more", again.code === 0 &&
     again.out.includes("Display labels: cleared.") && /Metadata:\s+removed/.test(again.out) && /History:\s+1 retained messages purged/.test(again.out) &&
-    last?.version === afterFailure!.version + 1 && last.labels.length === 0 && await f.retained() === 0 &&
+    last?.version === afterFailure!.version + 2 && last.labels.length === 0 && await f.retained() === 0 &&
     !(await f.show()).out.includes("Purge ordering fixture"), { again, last });
 }
 
@@ -370,6 +371,12 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       await checkCliFaults(cli, writer, a.space, check);
       grant(alphaToken, ["admin", "tags"], alpha.uid);
       await checkCliPurgeOrder(cli, writer, a, fixture.servers, alpha, check, cliWith, join(fixture.dir, "drop-history-purge.cjs"));
+      grant(betaToken, ["tags"], beta.uid, [">"]);
+      grant(alphaToken, ["admin", "tags"], alpha.uid, [">"]);
+      await checkEditInPurgeWindow({ space: a.space, server: fixture.servers, dataAccount, caller: alpha, directory: fixture.dir, cliWith, writer, check,
+        edit: async (name, tag) => (await invokeCommand(broad.nc, a.space, broad.resolved, "label-add", { channel: name, tag },
+          { caller: broad.issued, noInstanceRepair: true, deadlineMs: 8000 })).reply as { ok: boolean; data?: unknown },
+        setAdmin: enabled => { grant(alphaToken, enabled ? ["admin", "tags"] : ["tags"], alpha.uid, [">"]); } });
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);

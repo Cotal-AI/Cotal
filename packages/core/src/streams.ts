@@ -1089,8 +1089,9 @@ export class ChannelHistoryRemovalFailed extends Error {
 
 /** The history and registry steps finished, but the display label fence was not confirmed. */
 export class ChannelLabelCleanupUnconfirmed extends Error {
-  constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown) {
-    super(`The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, { cause });
+  constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown,
+    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`) {
+    super(message, { cause });
   }
 }
 
@@ -1111,7 +1112,7 @@ export class ChannelLabelStoreUnavailable extends Error {
  *  A missing channel registry bucket/key is a no-op. Any other
  *  failure of the registry step throws {@link ChannelRegistryRemovalFailed}, because the purge has
  *  already happened. `removed` says whether this call deleted the channel's registry entry.
- *  The Auth service fences a user-auth channel's labels before either deletion. */
+ *  The Auth service fences a user-auth channel's labels before either deletion and again after both. */
 export async function clearChannel(opts: {
   servers: string;
   space: string;
@@ -1178,6 +1179,13 @@ export async function clearChannel(opts: {
       if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared");
     }
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    // An edit admitted between the first fence and the deletions can still commit. Nothing was there to
+    // edit when discovery found no card and no history, so that purge has no window to close.
+    if (labels === "cleared" && !existingOnly && servicePurge)
+      await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId!).catch(error => {
+        throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error,
+          "History and any saved channel metadata were removed. The final display label clearing was not confirmed.");
+      });
     if (labels === "restored-empty") return { channel: opts.channel, purged, removed, displayLabels: labels };
     if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
     if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };

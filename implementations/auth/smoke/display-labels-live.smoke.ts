@@ -416,7 +416,7 @@ try {
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
 const expected = backupCase === "paired" ? 26 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 12;
+  : (process.argv[2] ? 115 : 112) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 12;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

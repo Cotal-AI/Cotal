@@ -189,9 +189,12 @@ export async function channels(args: ParsedArgs): Promise<void> {
     if (error instanceof ChannelLabelStoreUnavailable)
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
     if (error instanceof ChannelLabelCleanupUnconfirmed) {
-      const { channel, purged, removed } = error;
-      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target,
-        changed: [{ kind: "channel-history", channel, purged }, ...(removed ? [{ kind: "channel-registry", channel, removed }] : [])],
+      const { channel, purged, removed, cause } = error;
+      const changed = [{ kind: "channel-history", channel, purged }, ...(removed ? [{ kind: "channel-registry", channel, removed }] : [])];
+      if (cause instanceof ChannelLabelPurgeError)
+        throw new CommandFailure(cause.outcome === "unknown" ? "unknown" : "partial", cause.outcome === "unknown" ? "OPERATION_UNKNOWN" : "OPERATION_PARTIAL",
+          error.message, { target, changed, remedy: labelListCommand({ space: connection.space, channel }, values.server), remedyIsCommand: true });
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed,
         remedy: "Verify the display labels and channel state before reusing this name." });
     }
     if (error instanceof Error && error.cause instanceof Error && error.cause.message === "server does not support 'tls'") {
@@ -232,13 +235,15 @@ export async function channels(args: ParsedArgs): Promise<void> {
   ] }));
 }
 
+function labelListCommand(target: { space: string; channel: string }, server?: string): string {
+  const channel = shellWord(target.channel.startsWith("-") ? `#${target.channel}` : target.channel);
+  return `cotal tags list ${channel}${targetWords({ space: target.space, server })}`;
+}
+
 function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: string; channel: string }, server?: string): CommandFailure {
   const native = { code: error.code, outcome: error.outcome };
-  if (error.outcome === "unknown") {
-    const channel = shellWord(target.channel.startsWith("-") ? `#${target.channel}` : target.channel);
-    return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native,
-      remedy: `cotal tags list ${channel}${targetWords({ space: target.space, server })}`, remedyIsCommand: true });
-  }
+  if (error.outcome === "unknown")
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native, remedy: labelListCommand(target, server), remedyIsCommand: true });
   const unreadable = error.message.startsWith("The display label record for #");
   const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : error.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
   return new CommandFailure("refused", code, error.message, { target, native,
