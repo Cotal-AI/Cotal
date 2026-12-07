@@ -6090,9 +6090,11 @@ An issued credential without that row has no listing generation either. A client
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
 For channel display labels (§13.24), an ordinary user-auth credential with `tags` also holds the
-five `auth` label request rows on that listing generation. The generation binds the exact actor
+five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`
+on that listing generation. A credential of an interactive grant with `admin` also holds the sixth
+row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
-Static credentials and elevated user-auth views do not receive the label request rows.
+Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
 
 **Platform-owned user supervisor.** A trusted host composition MAY issue the closed manager-service
 registration material for one ordinary derived owner without that owner's IdP proof. This is an
@@ -8215,8 +8217,11 @@ unconfirmed before the removal, a user-auth purge MUST leave history and registr
 Neither operation modifies access assignments.
 Deleting a space removes its display label store, including its purge fences.
 
-The ordinary user-auth callout grants the five request subjects on the credential's issued
-listing generation (§13.15) when its signed scope includes `tags`. The handler checks that the
+The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
+`label-set`, `label-list` and `label-list-many` on the credential's issued
+listing generation (§13.15) when its signed scope includes `tags`. It grants the sixth, `label-purge`,
+when the credential belongs to an interactive grant whose signed scope includes `admin`; the
+`channel-purger` view holds only that one. The handler checks that the
 broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
 A person may use these commands from their own signed-in web or terminal session. Started agents
 and connected chats cannot use these commands in this release, even if granted `tags`.
