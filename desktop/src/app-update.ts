@@ -125,6 +125,9 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
   const loss = continuityLoss(receipt);
   if (loss) return loss;
+  // The updater's own record shows the one sentence Home shows, never the ordinary restarting line beside Repair needed.
+  const notConfirmed = restartWaitProgress(receipt, status, undefined);
+  if (notConfirmed?.failed && serviceNotConfirmed(receipt)) return notConfirmed.text;
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
 
@@ -138,6 +141,7 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
 const RESTARTING = "Restarting the background service…";
 const RESTARTING_KEPT = "Restarting the background service… Your agents keep running.";
 const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
+const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
 
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed") return;
@@ -175,7 +179,11 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
 export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined): { text: string; failed?: true } | undefined {
   const progress = appliedUpdateProgress(receipt, status);
   if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
-  if (progress && !progress.failed && progress.text === RESTARTING && waitedMs !== undefined && waitedMs >= 30_000) return { text: RESTARTING_SLOWLY };
+  if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
+    if (progress.text === RESTARTING) return { text: RESTARTING_SLOWLY };
+    // The agents sentence stays only where the ordinary line already says it, from the same fact.
+    if (progress.text === RESTARTING_KEPT) return { text: RESTARTING_KEPT_SLOWLY };
+  }
   return progress;
 }
 

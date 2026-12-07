@@ -134,8 +134,7 @@ let verifiedUpdate: AppUpdateReceipt | undefined;
 function updateProgress(): { text: string; failed?: true; startedAt?: number } | undefined {
   if (continuityLoss(appliedUpdate)) return;
   if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && (appliedUpdate.continuity?.state === "pending" || appliedUpdate.continuity?.state === "unconfirmed")) {
-    if (updateServiceWaitSince !== undefined && Date.now() - updateServiceWaitSince >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
-    return appliedUpdateProgress(appliedUpdate, serviceStatus);
+    return restartWaitProgress(appliedUpdate, serviceStatus, updateServiceWaitSince === undefined ? undefined : Date.now() - updateServiceWaitSince);
   }
   const failedConnector = Array.isArray(serviceStatus?.managers) && serviceStatus.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch");
   if (failedConnector) return { text: `Couldn't update agent app connectors for ${failedConnector.space}.`, failed: true };
