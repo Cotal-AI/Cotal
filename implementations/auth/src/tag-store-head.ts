@@ -11,17 +11,6 @@ export type TagHead = {
   change: { operationRef: string; entries: TagAuditEntry[]; terminal: { status: "stored"; assignmentIndex: number | null } } | null;
 };
 
-export type TagStored = { status: "stored"; revision: number; assignment: TagAssignment | null; removed: TagAssignment[] };
-
-export function storedTerminal(head: TagHead, change: NonNullable<TagHead["change"]>): TagStored {
-  const { status, assignmentIndex } = change.terminal;
-  return {
-    status, revision: head.revision,
-    assignment: assignmentIndex === null ? null : head.assignments[assignmentIndex]!,
-    removed: change.entries.flatMap(entry => entry.op === "remove" && entry.before !== null ? [entry.before] : []),
-  };
-}
-
 export const MAX_TAGS_PER_OWNER = 64;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
