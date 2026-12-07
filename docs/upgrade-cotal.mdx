@@ -402,9 +402,15 @@ requires a custody reply.
 If attribution remains uncertain, update refuses with the process ID, numeric user ID and stop
 command before contacting an unselected remote Manager.
 On Windows, a signed-in remote space with no Manager of this installation on this computer is not
-custody here, and the update goes on. Update lists the processes with Windows PowerShell and counts a
-`supervise` Manager or a Manager the machine service hosts. If it cannot list them, or cannot read the
-command line of a Node process, it refuses and says so. It cannot read another account's processes.
+custody here, and the update goes on. Update lists the processes with Windows PowerShell. A process
+whose command line holds `supervise`, `__daemon-manager`, `__service-manager` or `__machine-manager`
+is a Manager of this computer, whether it was started with `manager start`, `service start manager`
+or `up`, or hosted by the machine service. It counts as custody when its entry is this installation's
+and not when its entry is another installation's. If the entry can be proved to be neither, the
+update refuses and names the process. If Windows cannot list the processes, the update refuses and
+says so. A Node process whose command line it cannot read also makes it refuse; another account's
+processes are like that without elevation, and an elevated update can read them. That refusal looks
+only at processes named `node.exe`, `cotal.exe` or the updater's own executable name.
 From 0.167.1, an update run inside another account's controller project leaves that project's
 records and processes untouched and reports that continuity was not checked. It does not borrow
 the account's credentials or reconcile its configuration. Explicit space, server, credential and
