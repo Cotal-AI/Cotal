@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
+import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -132,6 +132,11 @@ let updateServiceWaitSince: number | undefined;
 let updateWaitStarted: number | undefined;
 let verifiedUpdate: AppUpdateReceipt | undefined;
 function updateProgress(): { text: string; failed?: true; startedAt?: number } | undefined {
+  if (continuityLoss(appliedUpdate)) return;
+  if (appliedUpdate?.phase === "installed" && appliedUpdate !== verifiedUpdate && appVersion === appliedUpdate.target && (appliedUpdate.continuity?.state === "pending" || appliedUpdate.continuity?.state === "unconfirmed")) {
+    if (updateServiceWaitSince !== undefined && Date.now() - updateServiceWaitSince >= 30_000) return { text: "Couldn't restart the background service.", failed: true };
+    return appliedUpdateProgress(appliedUpdate, serviceStatus);
+  }
   const failedConnector = Array.isArray(serviceStatus?.managers) && serviceStatus.managers.find(manager => manager?.hostingIntent !== false && manager?.state === "refused" && manager.startupFailure === "connector-generation-mismatch");
   if (failedConnector) return { text: `Couldn't update agent app connectors for ${failedConnector.space}.`, failed: true };
   const repair = connectorRepairProgress(serviceStatus);
@@ -406,7 +411,7 @@ function renderSettings(): void {
   el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest || Boolean(updateProgress()) || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
-  const applied = appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus);
+  const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
   el("applied-update").hidden = !applied || onCard || Boolean(updateProgress());
@@ -450,7 +455,12 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
-  } else if (appUpdaterConfigured()) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
+  } else if (appUpdaterConfigured()) {
+    if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+      text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates) ?? "");
+      el("settings-update-summary").dataset.updateState = appUpdate!.phase;
+    } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
+  }
   else {
     text("settings-update-summary", releaseRow?.summary ?? (updateStatus ? updateSummary(updateStatus, appVersion ?? "") : appVersion ? `Version ${appVersion}` : ""));
     delete el("settings-update-summary").dataset.updateState;
@@ -1598,6 +1608,20 @@ function observeMissingService(error: unknown): void {
     computerAccount = { idpUrl: detailIdp, ...(detailLabel ? { label: detailLabel } : {}), mode: "account", hostSupport: "unknown", spaces: [] };
   }
 }
+
+function observeUpdateServiceGap(error: unknown): boolean {
+  if (appliedUpdate?.phase !== "installed" || appliedUpdate === verifiedUpdate || appVersion !== appliedUpdate.target || continuityLoss(appliedUpdate)) return false;
+  if (!(error instanceof DaemonRefusal) || !["NOT_RUNNING", "SERVICE_STOPPED", "NOT_ANSWERING", "DAEMON_LOST"].includes(error.native ?? error.code)) return false;
+  updateServiceWaitSince ??= Date.now();
+  serviceAvailability = undefined;
+  ready = false;
+  serviceStatus = undefined;
+  clearDetails();
+  notice("");
+  showStage(stage);
+  buttons();
+  return true;
+}
 /** The window already knows a removed service is gone, so the pill says Not set up before the next status read. */
 function markServiceRemoved(): void {
   serviceAvailability = "not-set-up";
@@ -1669,6 +1693,7 @@ function startStatusWatch(): void {
       return;
     }
     if (!busy && !loginActive && !setupActive) {
+      if (observeUpdateServiceGap(error)) return;
       observeMissingService(error);
       ready = false; serviceStatus = undefined; renderSettings();
       if (showServiceWord()) { statusProblem = false; problem = undefined; upgradeNeeded = false; if (!listOpened) stageBeforeService = stage; listOpened = true; showStage("finished"); buttons(); return; }
@@ -1696,6 +1721,7 @@ async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   } catch (error) {
     if (!current()) return;
     if (error instanceof DaemonRefusal && error.code === "SETUP_RUNNING") { problem = "SETUP_RUNNING"; showStage(stage); return; }
+    if (observeUpdateServiceGap(error)) return;
     observeMissingService(error);
     selectionPending = false;
     ready = false; serviceStatus = undefined; renderSettings();
