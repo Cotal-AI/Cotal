@@ -1308,6 +1308,7 @@
     "smoke:seed-verify-platform": "tsx implementations/cli/smoke/seed-verify-platform.smoke.ts",
     "smoke:seed-shared-files": "tsx implementations/cli/smoke/seed-shared-files.smoke.ts",
     "smoke:ext-install-copies": "tsx implementations/cli/smoke/ext-install-copies.smoke.ts",
+    "smoke:update-archive-check": "tsx implementations/cli/smoke/update-archive-check.smoke.ts",
     "smoke:ext-add-interrupt": "tsx implementations/cli/smoke/ext-add-interrupt.smoke.ts",
     "smoke:seed-migration-provenance": "pnpm --filter cotal-ai... build && pnpm --dir bin seeded-connectors && tsx implementations/cli/smoke/seed-migration-provenance.smoke.ts",
     "smoke:seed-tarball:live": "pnpm --filter cotal-ai... build && tsx bin/smoke/seed-tarball-live.smoke.ts",

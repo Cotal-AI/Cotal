@@ -1,0 +1,274 @@
+/** The release archive check reads and downloads the first-party packages with a bounded number of npm processes at once, and
+ * stays exactly as strict as when it ran them one batch after another: every package is read, every package's archive is
+ * requested through npm with its own digest check, and the failure reported is the first in discovery order. Drives the real
+ * checkReleaseArchives with an injected npm; starts no process and reaches no registry. Run: pnpm smoke:update-archive-check
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { updateStep, withUpdateTiming } from "@cotal-ai/workspace";
+import { checkReleaseArchives, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck } from "../src/commands/update-release.js";
+import type { CommandResult } from "../src/commands/update-process.js";
+import type { UpdateRuntime } from "../src/commands/update.js";
+
+const VERSION = "9.9.9";
+let passed = 0;
+const check = (name: string, ok: boolean, detail?: unknown): void => {
+  if (!ok) console.error(`  ✗ ${name}`, detail ?? "");
+  assert.ok(ok, name);
+  passed++;
+  console.log(`  ✓ ${name}`);
+};
+
+const NAMES = ["cotal-ai", ...Array.from({ length: 11 }, (_, i) => `@cotal-ai/p${i + 1}`), "@cotal-ai/core"];
+/** cotal-ai needs eleven packages; the first of those needs core. Thirteen in all: levels of 1, 11 and 1. */
+const dependencies = (name: string, version: string): Record<string, string> =>
+  name === "cotal-ai" ? Object.fromEntries(NAMES.slice(1, 12).map(dep => [dep, version])) : name === "@cotal-ai/p1" ? { "@cotal-ai/core": version } : {};
+const ok = (stdout: string): CommandResult => ({ status: 0, signal: null, stdout, stderr: "" });
+const failed = (stderr: string): CommandResult => ({ status: 1, signal: null, stdout: "", stderr });
+/** npm's own JSON error, as `--json` prints it on stdout, with its text on stderr. */
+const npmJsonError = (code: string, summary: string): CommandResult => ({ status: 1, signal: null, stdout: JSON.stringify({ error: { code, summary } }), stderr: `npm error code ${code}\nnpm error ${summary}\n` });
+const sleep = (ms: number) => new Promise(done => setTimeout(done, ms));
+/** The package specs of a `cache add` call: the operands that name a first-party package, not its flags or their values. */
+const specOperands = (args: readonly string[]): string[] => args.slice(2).filter(word => /^(?:@cotal-ai\/[a-z0-9]+|cotal-ai)@/.test(word));
+
+interface Fake {
+  readonly rt: UpdateRuntime;
+  readonly calls: { readonly args: readonly string[]; readonly cache: string | undefined }[];
+  readonly peak: { view: number; cache: number };
+  active(): number;
+}
+
+/** Npm processes running now and the most there were at once, across every fake that was given the same gauge. */
+interface Gauge { now: number; peak: number }
+
+function fake(options: { view?: (name: string) => Promise<CommandResult | undefined>; cache?: (specs: readonly string[]) => Promise<CommandResult | undefined>; gauge?: Gauge } = {}): Fake {
+  const calls: Fake["calls"][number][] = [];
+  const peak = { view: 0, cache: 0 };
+  let active = 0, views = 0, caches = 0;
+  const track = async <T>(kind: "view" | "cache", work: () => Promise<T>): Promise<T> => {
+    active++;
+    if (options.gauge) options.gauge.peak = Math.max(options.gauge.peak, ++options.gauge.now);
+    if (kind === "view") peak.view = Math.max(peak.view, ++views); else peak.cache = Math.max(peak.cache, ++caches);
+    try { return await work(); } finally { active--; if (options.gauge) options.gauge.now--; if (kind === "view") views--; else caches--; }
+  };
+  const rt = {
+    npmAsync: async (args: string[], cache?: string): Promise<CommandResult> => {
+      calls.push({ args: [...args], cache });
+      if (args[0] === "view") {
+        const spec = args[1]!, name = spec.slice(0, spec.lastIndexOf("@")), version = spec.slice(spec.lastIndexOf("@") + 1);
+        return track("view", async () => {
+          await sleep(25);
+          const override = await options.view?.(name);
+          if (override) return override;
+          return ok(JSON.stringify({ name, version, dist: { tarball: `http://registry.invalid/${name}.tgz`, integrity: "sha512-AA==" }, dependencies: dependencies(name, version) }));
+        });
+      }
+      assert.equal(args[0], "cache");
+      assert.equal(args[1], "add");
+      const named = specOperands(args);
+      return track("cache", async () => {
+        await sleep(25);
+        return (await options.cache?.(named)) ?? ok("[]");
+      });
+    },
+  } as unknown as UpdateRuntime;
+  return { rt, calls, peak, active: () => active };
+}
+
+const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.args[0] === "cache").map(call => specOperands(call.args));
+
+// A clean check: every package is read once, every archive is requested once, and the work overlaps but stays bounded.
+{
+  const run = fake();
+  const pending = await checkReleaseArchives(VERSION, run.rt);
+  check("clean check: the closure is every one of the thirteen packages", [...pending].sort().join() === [...NAMES].sort().join(), [...pending]);
+  const viewed = run.calls.filter(call => call.args[0] === "view").map(call => call.args[1]);
+  check("clean check: every package's metadata is read exactly once", viewed.length === NAMES.length && new Set(viewed).size === NAMES.length && NAMES.every(name => viewed.includes(`${name}@${VERSION}`)), viewed);
+  const requested = specsOf(run.calls).flat();
+  check("clean check: every package's archive is requested through npm exactly once, none skipped", requested.length === NAMES.length && NAMES.every(name => requested.includes(`${name}@${VERSION}`)), requested);
+  check("clean check: archives go to npm in groups of at most six specs", specsOf(run.calls).every(group => group.length <= 6) && specsOf(run.calls).length === 3, specsOf(run.calls).map(group => group.length));
+  check("clean check: more than one metadata read runs at once", run.peak.view > 1, run.peak);
+  check("clean check: more than one archive group runs at once", run.peak.cache > 1, run.peak);
+  check("clean check: no more than four npm processes of a kind run at once", run.peak.view <= 4 && run.peak.cache <= 4, run.peak);
+  const caches = new Set(run.calls.map(call => call.cache));
+  check("clean check: every npm call uses the one private cache, and the same digest-checking options", caches.size === 1 && !caches.has(undefined) && run.calls.every(call => call.args.includes("--prefer-online") && call.args.includes("--cache")), [...caches]);
+  check("clean check: archive downloads run with scripts off, as before", run.calls.filter(call => call.args[0] === "cache").every(call => call.args.includes("--ignore-scripts") && call.args.includes("--json")));
+}
+
+// The first failure in discovery order is the one reported, whichever request failed first, and nothing is left running.
+{
+  let leaked = -1;
+  const run = fake({ view: async name => name === "@cotal-ai/p2" ? (await sleep(80), failed("slow failure")) : name === "@cotal-ai/p3" ? failed("quick failure") : undefined });
+  await assert.rejects(checkReleaseArchives(VERSION, run.rt).catch(error => { leaked = run.active(); throw error; }), (error: Error) => {
+    check("metadata failure: the failing package earliest in discovery order is named", error.message.includes("@cotal-ai/p2@") && !error.message.includes("@cotal-ai/p3@"), error.message);
+    return true;
+  });
+  check("metadata failure: no npm process is left running when the check refuses", leaked === 0, leaked);
+  check("metadata failure: no archive was requested after the metadata refused", run.calls.every(call => call.args[0] === "view"));
+}
+{
+  const run = fake({ view: async name => name === "@cotal-ai/p4" ? ok("{ not json") : undefined });
+  await assert.rejects(checkReleaseArchives(VERSION, run.rt), /metadata for @cotal-ai\/p4@9\.9\.9 is incomplete or invalid/);
+  check("invalid metadata is refused as before", true);
+}
+{
+  const run = fake({ view: async name => name === "@cotal-ai/p5" ? ok(JSON.stringify({ name, version: VERSION, dist: { tarball: "http://registry.invalid/x.tgz", integrity: "sha512-AA==" }, dependencies: { "@cotal-ai/core": "1.0.0" } })) : undefined });
+  await assert.rejects(checkReleaseArchives(VERSION, run.rt), /invalid first-party dependency in @cotal-ai\/p5@9\.9\.9/);
+  check("a first-party dependency that is not at the release version is refused as before", true);
+}
+
+// An archive group that fails: the first failing group in order is named, all groups settle first, and the check refuses.
+{
+  let leaked = -1;
+  let calls = 0;
+  const run = fake({ cache: async specs => (calls++, specs.includes("cotal-ai@9.9.9") ? failed("group failure") : specs.includes("@cotal-ai/core@9.9.9") ? failed("later group failure") : undefined) });
+  await assert.rejects(checkReleaseArchives(VERSION, run.rt).catch(error => { leaked = run.active(); throw error; }), (error: Error) => {
+    const first = specsOf(run.calls).find(group => group.includes("cotal-ai@9.9.9"))!;
+    check("archive failure: the failing group first in order is named, with its specs", first.every(spec => error.message.includes(spec)), error.message);
+    check("archive failure: the message does not name a later failing group", !error.message.includes("@cotal-ai/core@9.9.9"), error.message);
+    check("archive failure: every group was started before the check refused", calls === 3, calls);
+    return true;
+  });
+  check("archive failure: no npm process is left running when the check refuses", leaked === 0, leaked);
+}
+{
+  const run = fake({ cache: async specs => specs.includes("@cotal-ai/p9@9.9.9") ? failed("npm error code ECONNRESET\nnpm error request to http://registry.invalid failed, reason: read ECONNRESET") : undefined });
+  await assert.rejects(checkReleaseArchives(VERSION, run.rt), (error: Error) => {
+    check("a network failure of an archive group is still reported as the registry being unreachable", error.constructor.name === "RegistryUnavailable", error.constructor.name);
+    return true;
+  });
+}
+{
+  const calls: string[] = [];
+  const rt = { npmAsync: async (args: string[]): Promise<CommandResult> => { calls.push(args[0]!); throw new Error("spawn failed"); } } as unknown as UpdateRuntime;
+  await assert.rejects(checkReleaseArchives(VERSION, rt), /metadata for cotal-ai@9\.9\.9 is unavailable/);
+  check("an npm call that rejects is reported as unavailable metadata, as before", calls.length === 1 && calls[0] === "view");
+}
+
+// The check of the release being left starts when the target's does and is waited for afterwards. It uses its own private cache,
+// reads the same way, and cannot change which refusal is reported or leave an npm process running.
+{
+  const slowTarget = fake();
+  const recoveryRun = fake();
+  const recovery = startRecoveryArchiveCheck("8.8.8", recoveryRun.rt);
+  const target = checkReleaseArchives(VERSION, slowTarget.rt);
+  await sleep(10);
+  check("recovery check: it is already reading before anything waits for it, alongside the target's check", recoveryRun.calls.length > 0 && slowTarget.calls.length > 0 && recoveryRun.active() + slowTarget.active() > 1);
+  await target;
+  await recovery.wait();
+  const recoveryViews = recoveryRun.calls.filter(call => call.args[0] === "view");
+  check("recovery check: it read the previous release's packages, at its own version", recoveryViews.length > 0 && recoveryViews.every(call => call.args[1]!.endsWith("@8.8.8")), recoveryViews.map(call => call.args[1]));
+  const targetCaches = new Set(slowTarget.calls.map(call => call.cache)), recoveryCaches = new Set(recoveryRun.calls.map(call => call.cache));
+  check("recovery check: it never shares a cache with the target's check", [...targetCaches].every(cache => !recoveryCaches.has(cache)), { targetCaches: [...targetCaches], recoveryCaches: [...recoveryCaches] });
+  check("recovery check: the target's check made no call at the previous version", slowTarget.calls.every(call => !call.args.some(word => word.endsWith("@8.8.8"))));
+}
+{
+  // Both checks fail: waiting for the recovery check is only done after the target's was accepted, so the target's refusal is the one seen.
+  const targetRun = fake({ view: async name => name === "cotal-ai" ? failed("target refusal") : undefined });
+  const recoveryRun = fake({ view: async name => name === "cotal-ai" ? (await sleep(40), failed("recovery refusal")) : undefined });
+  const recovery = startRecoveryArchiveCheck("8.8.8", recoveryRun.rt);
+  let reported = "";
+  try { await checkReleaseArchives(VERSION, targetRun.rt); } catch (error) { reported = (error as Error).message; }
+  await recovery.settle();
+  check("recovery check: when both fail, the target's refusal is the one reported", reported.includes("cotal-ai@9.9.9") && !reported.includes("8.8.8"), reported);
+  check("recovery check: settle() waits for the check and does not throw", recoveryRun.active() === 0);
+}
+{
+  const recoveryRun = fake({ view: async name => name === "@cotal-ai/p3" ? failed("recovery failure") : undefined });
+  const recovery = startRecoveryArchiveCheck("8.8.8", recoveryRun.rt);
+  await assert.rejects(recovery.wait(), /metadata for @cotal-ai\/p3@8\.8\.8 is unavailable/);
+  check("recovery check: its own failure is reported by wait(), with its own version", true);
+  await recovery.settle();
+  check("recovery check: no npm process is left running after a failure", recoveryRun.active() === 0);
+}
+
+// What the registry's metadata for a package must carry, and each way it can be wrong. Each is refused while the metadata is read,
+// so no archive is requested, with the package named and without being taken for a registry that is unreachable.
+{
+  const dist = { tarball: "http://registry.invalid/x.tgz", integrity: "sha512-AA==" };
+  const wrongMetadata: [string, (name: string) => Record<string, unknown>, RegExp][] = [
+    ["a different package name", () => ({ name: "@cotal-ai/other", version: VERSION, dist }), /metadata for @cotal-ai\/p6@9\.9\.9 is incomplete or invalid/],
+    ["a different version", name => ({ name, version: "9.9.8", dist }), /metadata for @cotal-ai\/p6@9\.9\.9 is incomplete or invalid/],
+    ["an empty tarball address", name => ({ name, version: VERSION, dist: { ...dist, tarball: "" } }), /metadata for @cotal-ai\/p6@9\.9\.9 is incomplete or invalid/],
+    ["an empty integrity value", name => ({ name, version: VERSION, dist: { ...dist, integrity: "" } }), /metadata for @cotal-ai\/p6@9\.9\.9 is incomplete or invalid/],
+    ["no dist at all", name => ({ name, version: VERSION }), /metadata for @cotal-ai\/p6@9\.9\.9 is incomplete or invalid/],
+    ["a first-party optional dependency that is not pinned to the release", name => ({ name, version: VERSION, dist, optionalDependencies: { "@cotal-ai/core": "^9.0.0" } }), /invalid first-party dependency in @cotal-ai\/p6@9\.9\.9/],
+    ["a first-party dependency with a name that is not a package name", name => ({ name, version: VERSION, dist, dependencies: { "@cotal-ai/Bad Name": VERSION } }), /invalid first-party dependency in @cotal-ai\/p6@9\.9\.9/],
+    ["a first-party dependency that climbs out of the scope", name => ({ name, version: VERSION, dist, dependencies: { "@cotal-ai/../core": VERSION } }), /invalid first-party dependency in @cotal-ai\/p6@9\.9\.9/],
+  ];
+  for (const [what, metadata, expected] of wrongMetadata) {
+    const run = fake({ view: async name => name === "@cotal-ai/p6" ? ok(JSON.stringify(metadata(name))) : undefined });
+    const error = await checkReleaseArchives(VERSION, run.rt).then(() => undefined, (caught: Error) => caught);
+    check(`wrong metadata, ${what}: refused with the package named`, error !== undefined && expected.test(error.message), error?.message);
+    check(`wrong metadata, ${what}: no archive was requested, and it is not read as an unreachable registry`, run.calls.every(call => call.args[0] === "view") && error?.constructor.name === "Error", error?.constructor.name);
+  }
+}
+
+// What npm reports, and how the check reads it. These pin the classification that was already there, so a later change to how the
+// reads run cannot turn one kind of refusal into another.
+{
+  const classes: [string, (name: string) => Promise<CommandResult | undefined>, (specs: readonly string[]) => Promise<CommandResult | undefined>, (error: Error) => boolean][] = [
+    ["a first-party archive whose digest differs from the registry's (EINTEGRITY from the download)", async () => undefined,
+      async specs => specs.includes("@cotal-ai/p7@9.9.9") ? npmJsonError("EINTEGRITY", "sha512-AAAA integrity checksum failed when using sha512: wanted sha512-AAAA but got sha512-BBBB") : undefined,
+      error => error.constructor === Error && error.message.includes("@cotal-ai/p7@9.9.9") && error.message.includes("could not be downloaded and verified") && error.message.includes("npm EINTEGRITY")],
+    ["an archive the registry does not serve yet (E404 from the download)", async () => undefined,
+      async specs => specs.includes("@cotal-ai/p8@9.9.9") ? npmJsonError("E404", "404 Not Found - GET http://registry.invalid/@cotal-ai/p8/-/p8-9.9.9.tgz") : undefined,
+      error => error instanceof ReleaseNotAvailable],
+    ["a version the registry does not list yet (ETARGET from the metadata read)", async name => name === "@cotal-ai/p2" ? npmJsonError("ETARGET", "No matching version found for @cotal-ai/p2@9.9.9.") : undefined, async () => undefined,
+      error => error instanceof ReleaseNotAvailable],
+    ["a release a date filter excludes (ETARGET naming a date)", async name => name === "cotal-ai" ? npmJsonError("ETARGET", "No matching version found for cotal-ai@9.9.9 with a date before 2020-01-01.") : undefined, async () => undefined,
+      error => error instanceof ReleaseDateExcluded],
+  ];
+  for (const [what, view, cache, expected] of classes) {
+    const run = fake({ view, cache });
+    const error = await checkReleaseArchives(VERSION, run.rt).then(() => undefined, (caught: Error) => caught);
+    check(`npm reports ${what}: refused and read as it was`, error !== undefined && expected(error), error ? `${error.constructor.name}: ${error.message}` : "passed");
+    check(`npm reports ${what}: no npm process is left running`, run.active() === 0);
+  }
+}
+
+// The check of the release being left runs beside the target's, and the two share the limit of four npm processes. Together they
+// never have more than four running, and each still reads and requests every one of its packages.
+{
+  const gauge: Gauge = { now: 0, peak: 0 };
+  const targetRun = fake({ gauge }), recoveryRun = fake({ gauge });
+  const recovery = startRecoveryArchiveCheck("8.8.8", recoveryRun.rt);
+  await checkReleaseArchives(VERSION, targetRun.rt);
+  await recovery.wait();
+  check("both checks together: no more than four npm processes run at once", gauge.peak > 1 && gauge.peak <= 4, gauge);
+  check("both checks together: the target's check read and requested every package", targetRun.calls.filter(call => call.args[0] === "view").length === NAMES.length && specsOf(targetRun.calls).flat().length === NAMES.length);
+  check("both checks together: so did the check of the release being left", recoveryRun.calls.filter(call => call.args[0] === "view").length === NAMES.length && specsOf(recoveryRun.calls).flat().length === NAMES.length);
+  check("both checks together: nothing is left running", gauge.now === 0 && targetRun.active() === 0 && recoveryRun.active() === 0, gauge);
+}
+
+// The parts of the update record time the target's check. The check beside it runs partly after the archives step has ended, so
+// charging it too would put more time in the parts than the step holds, which the packed-update script asserts it does not.
+{
+  const home = mkdtempSync(join(tmpdir(), "update-archive-check-home-"));
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  const recorded = async (work: () => Promise<void>) => {
+    await withUpdateTiming(async () => { updateStep("archives"); await work(); });
+    return JSON.parse(readFileSync(join(home, "update-attempt.json"), "utf8")).lastAttemptTiming as { stepsMs: Record<string, number>; partsMs: Record<string, number> };
+  };
+  try {
+    const both = await recorded(async () => {
+      const recovery = startRecoveryArchiveCheck("8.8.8", fake().rt);
+      await checkReleaseArchives(VERSION, fake().rt);
+      await recovery.wait();
+    });
+    check("record: the target's check is charged to the archive parts", both.partsMs["archives-view"]! > 0 && both.partsMs["archives-cache"]! > 0, both.partsMs);
+    check("record: with both checks running, the archive parts lie inside the archives step", both.partsMs["archives-view"]! + both.partsMs["archives-cache"]! <= both.stepsMs["archives"]! + 1, { parts: both.partsMs, archives: both.stepsMs["archives"] });
+    const alone = await recorded(async () => { await startRecoveryArchiveCheck("8.8.8", fake().rt).wait(); });
+    check("record: the check of the release being left charges no part", alone.partsMs["archives-view"] === 0 && alone.partsMs["archives-cache"] === 0, alone.partsMs);
+  } finally {
+    if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+console.log(`\n${passed} passed, 0 failed`);
+emitSentinel({ passed, failed: 0 });
