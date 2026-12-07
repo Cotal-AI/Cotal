@@ -468,7 +468,7 @@ export async function serveReadyListener(l: {
   }, l.isStopping);
   const registered = findMesh(space);
   if (registered) recordOurMesh(registered, "refresh", true);
-  seedPersonaAfterUp(cotalRoot(), l.quietBoot, true);
+  seedPersonaAfterUp(cotalRoot(), l.quietBoot, setup?.prepared !== undefined);
   return { authService: svc.ok, controlPlane };
 }
 
