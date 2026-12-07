@@ -137,6 +137,21 @@ check("step: a response with no usage record is not a report", claudeStep(undefi
   check("classic: a sidechain entry in a run that is already over does not change the next run", drive([prompt("p1"), r1, prompt("p2"), r2]).mapper.runMeta("run-2") !== undefined);
 }
 
+// classic: a user interrupt ends the run without a hook, so the ledger forgets it; an entry with no visible content has no output figure
+{
+  let n = 0;
+  const mapper = createClaudeMapper({ threadId: "t", mintRunId: () => `run-${++n}`, now: () => 0 });
+  mapper.map(prompt("p1"));
+  mapper.map(block("a1", "msg_1", "claude-sonnet-5-5", usage(4, 96, 0, 12), [text("hi")]));
+  check("classic: before an interrupt the open run holds a block", mapper.runMeta("run-1") !== undefined);
+  mapper.map({ type: "user", uuid: "i1", timestamp: TS, message: { content: [{ type: "text", text: "[Request interrupted by user]" }] } } as ClaudeEntry);
+  check("classic: a user interrupt makes the mapper forget the run it ended", mapper.runMeta("run-1") === undefined, mapper.runMeta("run-1"));
+  const hidden = (types: string[]) => drive([prompt("p1"), block("a1", "msg_1", "claude-sonnet-5-5", usage(5, 0, 0, 0), types.map((type) => ({ type })))]).mapper.runMeta("run-1")?.usage;
+  check("classic: a response of only redacted_thinking or server_tool_use blocks, recorded with 0 output, omits the output total",
+    [["redacted_thinking"], ["server_tool_use"], ["redacted_thinking", "server_tool_use"]].every((types) => { const u = hidden(types); return u !== undefined && !("outputTokens" in u) && u.inputTokens === 5; }),
+    [hidden(["redacted_thinking"]), hidden(["server_tool_use"])]);
+}
+
 // classic: a compaction inside a run is a model call the transcript records no tokens for, so the run reports none
 {
   const summary = { type: "user", uuid: "c1", timestamp: TS, isCompactSummary: true, message: { content: "the conversation so far" } } as ClaudeEntry;
@@ -232,6 +247,6 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   check("seat: a turn whose child frames carry a parent tool use reports no block", cotalOf(delegated) === undefined, delegated);
 }
 
-const EXPECTED = 42;
+const EXPECTED = 45;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
