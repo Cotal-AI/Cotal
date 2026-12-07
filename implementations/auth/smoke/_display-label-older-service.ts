@@ -85,9 +85,10 @@ async function qualifyReleasedDaemon(f: Fixture, opts: { space: string; server: 
       const card = await jsm.streams.getMessage(`KV_${registry}`, { last_by_subj: `$KV.${registry}.${channel}` });
       const messages = (await jsm.streams.info(chatStream(space))).state.messages;
       f.check("purge on release 0.198.0 names the missing feature and preserves history and metadata", purge.code === 2 &&
-        failure.error?.code === "UNSUPPORTED" && /does not offer display labels/.test(failure.error.message) &&
-        /Update the auth service/.test(purge.out) && (card?.json() as { description?: string })?.description === "Released service fixture" &&
-        messages === 1, { purge, messages, operation: card?.header?.get("KV-Operation") });
+        failure.error?.code === "UNSUPPORTED" && failure.error.message === "The auth service does not offer display labels. Nothing was removed." &&
+        failure.error.remedy === "Update the auth service before purging a channel." && (card?.json() as { description?: string })?.description === "Released service fixture" &&
+        card?.header?.get("KV-Operation") !== "DEL" && messages === 1, { purge, messages, operation: card?.header?.get("KV-Operation") });
+    console.log(`  released 0.198.0 purge: exit ${purge.code}; ${purge.out.trim()}; retained posts ${messages}`);
     } finally { await reader.close(); }
   } catch (error) {
     throw new Error(`Released cotal-ai 0.198.0 fixture: ${String(error)}\n${diagnostics}`, { cause: error });
