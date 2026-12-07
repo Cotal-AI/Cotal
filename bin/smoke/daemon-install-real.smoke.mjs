@@ -321,7 +321,6 @@ try {
   const first = (await statusUntil(true)).body.result;
   check("installed service answers with a PID and start time", Number.isInteger(first.pid) && first.pid > 0 && typeof first.startedAt === "string");
   await checkDesktopStatusLaunches(first.pid);
-  await checkStoppedDesktopStatusLaunches();
   if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
@@ -385,6 +384,7 @@ try {
     await statusUntil(true);
     check("healthy daemon becomes ready again after the hang is removed", native("show", plan.unit, "--property=ActiveState", "--value") === "active");
   }
+  await checkStoppedDesktopStatusLaunches();
   const beforeStart = (await statusUntil(true)).body.result;
   ok("start");
   const second = (await statusUntil(true)).body.result;
