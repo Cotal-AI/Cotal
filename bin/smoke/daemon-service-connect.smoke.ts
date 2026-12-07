@@ -5830,7 +5830,7 @@ process.exit(result.status ?? 93);
               // If the watcher already finished, the plain update can just report its version.
               // Tie the final status to the same replacement whose pinned count we read above.
               const verified = answeringReplacement && (alreadyActivated
-                ? replacement.pid === released.managerPid && replacement.instanceId === released.managerInstance && !daemon.generation && empty?.ok && (empty.data as any)?.agentCount === 0
+                ? replacement.pid === released.managerPid && replacement.instanceId === released.managerInstance && !daemon.generation && empty?.ok === true && (empty.data as any)?.agentCount === 0
                 : activation.text.includes(`instance ${replacement.instanceId} answered; 0 seat(s)`));
               check("Plain update checks the answering replacement under its own instance", verified, { alreadyActivated, beforeUpdate: released, previous: manager.instanceId, replacement: replacement?.instanceId, state: replacement?.state, code: activation.code, output: activation.text });
             }
