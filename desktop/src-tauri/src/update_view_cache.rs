@@ -14,8 +14,10 @@ impl Cache {
     pub fn restored_reason(&self) -> Option<String> { self.reason.clone() }
     pub fn saved_reason(reason: Option<String>) -> Option<String> { reason }
 }
-pub(crate) fn setup_view_reason(_receipt: &Receipt, reason: String) -> Option<String> { Some(reason) }
-pub(crate) fn save_before_install(_save: impl FnOnce() -> Result<(), String>) -> Result<(), String> { Ok(()) }
+pub(crate) fn setup_view_reason(receipt: &Receipt, reason: String) -> Option<String> {
+    (receipt.code == Some(23)).then_some(reason)
+}
+pub(crate) fn save_before_install(save: impl FnOnce() -> Result<(), String>) -> Result<(), String> { save() }
 
 #[cfg(test)]
 mod tests {

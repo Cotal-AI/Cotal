@@ -548,9 +548,9 @@ mod configured {
                 clear_setup_result();
                 update.restart_after_install(!quit)
             };
-            write_receipt(&app, &receipt)?;
             with_pending(state, |pending| { pending.view.reason = None; })?;
             save_before_install(|| save(&app, state))?;
+            write_receipt(&app, &receipt)?;
             with_pending(state, |pending| { pending.view.phase = "installing"; })?;
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
