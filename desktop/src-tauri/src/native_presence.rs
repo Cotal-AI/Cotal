@@ -293,6 +293,9 @@ pub async fn desktop_presence(app: AppHandle) -> Result<PresenceView, String> {
 
 #[tauri::command]
 pub fn set_login_preference(app: AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("set-login-preference")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     let state = app.state::<Presence>();
     let mut p = state.0.lock().map_err(|_| "Desktop preferences are busy.")?;
@@ -309,6 +312,9 @@ pub fn set_login_preference(app: AppHandle, enabled: bool) -> Result<(), String>
 
 #[tauri::command]
 pub fn dismiss_presence_offer(app: AppHandle, offer: String) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("dismiss-presence-offer")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     let state = app.state::<Presence>();
     let mut p = state.0.lock().map_err(|_| "Desktop preferences are busy.")?;
@@ -325,6 +331,9 @@ pub fn dismiss_presence_offer(app: AppHandle, offer: String) -> Result<(), Strin
 /// reopened copy continue that setup, through a one-shot record; `--relocated` alone never does.
 #[tauri::command]
 pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_setup: Option<String>) -> Result<(), String> {
+    #[cfg(feature = "updater-e2e")]
+    let _activity = app.state::<crate::app_activity::Activity>().request("move-to-applications")?;
+    #[cfg(not(feature = "updater-e2e"))]
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     #[cfg(target_os = "macos")]
     {
