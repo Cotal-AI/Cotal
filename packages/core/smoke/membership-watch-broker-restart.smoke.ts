@@ -7,6 +7,9 @@
  * must then deliver again within a bound the transport reconnect can meet, not after the ordered
  * consumer has missed two 30 s idle heartbeats.
  *
+ * Also graded across the same restart: a change is delivered once, the watch holds one broker consumer,
+ * and a watch the caller closed before the restart is not armed again.
+ *
  * Run: pnpm smoke:membership-watch-broker-restart   (needs `nats-server` on PATH; auth/JetStream, local-only)
  */
 import { randomUUID } from "node:crypto";
@@ -14,9 +17,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { connect } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
 import {
-  CotalEndpoint, createSpaceAuth, isReachable, mintCreds, mintMembershipObserverCreds, newIdentity, serverConfig,
-  setupSpaceStreams, startMembershipFeed, type MembershipChange, type MembershipFeedHandle,
+  CotalEndpoint, createSpaceAuth, isReachable, membershipBucket, mintCreds, mintMembershipObserverCreds, newIdentity,
+  serverConfig, setupSpaceStreams, standaloneConnectOpts, startMembershipFeed, type MembershipChange, type MembershipFeedHandle,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -37,11 +42,14 @@ const BOUND_S = 15;
 const GIVE_UP_MS = 90_000;
 
 const PORT = await pickFreePort();
+const MON = await pickFreePort();
 const SERVERS = `nats://127.0.0.1:${PORT}`;
 const space = `watchrestart-${randomUUID().slice(0, 8)}`;
 const auth = await createSpaceAuth(space);
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
-writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js") }));
+writeFileSync(join(dir, "server.conf"), serverConfig(auth, [auth], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js") }) + `
+http: "127.0.0.1:${MON}"
+`);
 let releaseBroker = (): void => {};
 const startBroker = (): ChildProcess => {
   releaseBroker();
@@ -50,6 +58,22 @@ const startBroker = (): ChildProcess => {
   return p;
 };
 const reachable = async () => { for (let i = 0; i < 100; i++) { if (await isReachable(SERVERS)) return true; await wait(100); } return false; };
+
+const rwCreds = await mintCreds(auth, newIdentity(), "membership-rw");
+const putFeedKey = async (key: string): Promise<void> => {
+  const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: rwCreds, tls: false }) });
+  try {
+    await (await new Kvm(nc).open(membershipBucket(space))).put(key, JSON.stringify({ live: ["ops"], durable: [], observedAt: Date.now() }));
+  } finally { await nc.drain(); }
+};
+const consumerCount = async (): Promise<number> => {
+  const jsz = await (await fetch(`http://127.0.0.1:${MON}/jsz?consumers=true&streams=true&accounts=true`)).json() as
+    { account_details?: { stream_detail?: { name: string; consumer_detail?: unknown[] }[] }[] };
+  return (jsz.account_details ?? []).flatMap((a) => a.stream_detail ?? [])
+    .filter((st) => st.name === `KV_${membershipBucket(space)}`).reduce((n, st) => n + (st.consumer_detail?.length ?? 0), 0);
+};
+const puts = (rows: { change: MembershipChange }[], id: string) =>
+  rows.filter(({ change }) => change.type === "member" && change.id === id && change.update).length;
 
 let broker = startBroker();
 let endpoint: CotalEndpoint | undefined;
@@ -61,7 +85,7 @@ try {
   feed = await startMembershipFeed({
     servers: SERVERS, tls: false, space, accountId: auth.account.pub,
     observerCreds: await mintMembershipObserverCreds(auth, newIdentity()),
-    rwCreds: await mintCreds(auth, newIdentity(), "membership-rw"), log: () => undefined,
+    rwCreds, log: () => undefined,
   });
   const watcher = newIdentity();
   endpoint = new CotalEndpoint({
@@ -73,7 +97,13 @@ try {
   await endpoint.start();
   const deliveries: { at: number; change: MembershipChange }[] = [];
   await endpoint.watchMembership((change) => { deliveries.push({ at: Date.now(), change }); });
-  check("before the restart the watch delivers its replay", await until(() => deliveries.length > 0, 5_000), deliveries.length);
+  const closed: { at: number; change: MembershipChange }[] = [];
+  const closedWatch = await endpoint.watchMembership((change) => { closed.push({ at: Date.now(), change }); });
+  check("before the restart the watch delivers its replay", await until(() => deliveries.length > 0 && closed.length > 0, 5_000), deliveries.length);
+  await putFeedKey("probe-before");
+  check("a change made before the restart is delivered once", await until(() => puts(deliveries, "probe-before") > 0, 5_000) && (await wait(500), puts(deliveries, "probe-before") === 1), puts(deliveries, "probe-before"));
+  await closedWatch.stop();
+  const closedAtStop = closed.length;
 
   await killAndAwaitExit(broker, "SIGTERM");
   await wait(1_500);
@@ -87,6 +117,13 @@ try {
   const seconds = first ? Number(((first.at - restartedAt) / 1000).toFixed(1)) : undefined;
   console.log(`  first watch delivery after the restart: ${seconds === undefined ? `none in ${GIVE_UP_MS / 1000} s` : `${seconds} s`} (bound ${BOUND_S} s)`);
   check(`the first watch delivery after the restart arrives within ${BOUND_S} s`, delivered && seconds !== undefined && seconds <= BOUND_S, { seconds });
+
+  await putFeedKey("probe-after");
+  check("a change made after the restart is delivered once", await until(() => puts(deliveries, "probe-after") > 0, 5_000) && (await wait(1_000), puts(deliveries, "probe-after") === 1), puts(deliveries, "probe-after"));
+  check("the change made before the restart is not delivered again", puts(deliveries, "probe-before") === 1, puts(deliveries, "probe-before"));
+  const consumers = await consumerCount();
+  check("the re-armed watch holds one broker consumer and the closed one holds none", consumers === 1, consumers);
+  check("a watch closed before the restart delivers nothing after it", closed.length === closedAtStop, { closedAtStop, now: closed.length });
 
   console.log(`\nMEMBERSHIP-WATCH-BROKER-RESTART SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {

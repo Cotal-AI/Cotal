@@ -593,6 +593,9 @@ export class EndpointConnection {
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
           if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
+          // A broker that restarted takes its consumers with it, and the client notices only after
+          // two missed idle heartbeats. Bind the membership watches again now.
+          void this.parts.subscriptions.rearmMembershipWatches();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
