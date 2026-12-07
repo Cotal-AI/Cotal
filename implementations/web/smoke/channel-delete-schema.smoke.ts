@@ -46,7 +46,7 @@ try {
   };
   for (const [name, expectedPurged] of [["a channel with a retained message", 1], ["a channel that is already gone", 0]] as const) {
     const { status, body } = await remove();
-    suite.check(`${name}: the 200 reply conforms to ChannelDeleted`, status === 200 && body.purged === expectedPurged && valid(body),
+    suite.check(`${name}: the 200 reply conforms to ChannelDeleted`, status === 200 && body.purged === expectedPurged && valid(JSON.parse(JSON.stringify(body))),
       { status, body, errors: valid.errors });
   }
   const listed = schema.properties.displayLabels?.enum;
