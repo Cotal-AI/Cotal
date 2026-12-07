@@ -16,6 +16,11 @@
  *   without claiming it succeeded. A stop someone pressed is not a failure. An execution that a
  *   rejected permission or a dismissed question interrupted records no `idle` (measured on 2.0.24),
  *   so `plugin2.ts` closes that run out of band and this mapper forgets it.
+ * - `compaction` -> nothing at its message. The session's `session.compaction.*` events are journaled
+ *   by `compaction2.ts` as records of the connector's own, and a journal line's compaction records
+ *   map to `cotal.context.compaction` markers only while a run is open: a compaction between turns
+ *   publishes nothing and opens no run. A run that closes with a compaction still open ends it as
+ *   `skipped` first.
  * - every other message kind -> nothing, and it closes nothing.
  *
  * An `idle` closes a turn even if it ends before its first assistant element. When an `idle` ends a
@@ -45,6 +50,7 @@ import {
   toolCallEnd,
   toolCallResult,
   toolResultMarker,
+  CompactionAttempts,
   reasoningMessageStart,
   reasoningMessageContent,
   reasoningMessageEnd,
@@ -65,6 +71,8 @@ export interface OpenCode2MapperOptions {
   reasoning?: boolean;
   /** The stream state {@link streamSeed} rebuilt for a restarted emitter. */
   seed?: StreamSeed;
+  /** Whether the connector lost this compaction attempt's end, so how it ended is not known. */
+  lostCompactionEnd?: (attemptId: string) => boolean;
 }
 
 /** An element's own start time. A text element carries none, so it takes its message's. */
@@ -87,6 +95,9 @@ export interface OpenCode2Mapper {
   /** Forget a run the emitter closed out of band. Keyed on the id, as 1.x's `forgetOpenRun` is, so a
    *  newer run opened before the report arrives stays open. */
   forgetOpenRun: (runId: string) => void;
+  /** The `skipped` markers for the compactions still open in the run the holder is about to close out of
+   *  band. Leaves the state as it is; {@link forgetOpenRun} lets go once the close went through. */
+  pendingEnds: (runId: string, timestamp: number) => AguiEvent[];
 }
 
 /** A saved text or reasoning element as a message of its own, under its position id. */
@@ -106,6 +117,7 @@ function wholeElement(kind: "text" | "reasoning", messageId: string, text: strin
 
 export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Mapper {
   const streams = new StreamedParts(opts.seed);
+  const attempts = new CompactionAttempts(opts.lostCompactionEnd);
   let open: string | null = opts.resumeRunId ?? null;
   /** The timestamp of a prompt steered into a running turn. */
   let begunAt: number | undefined;
@@ -129,7 +141,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       const runId = open;
       open = null;
       const failed = message.type === "idle" && message.outcome === "failed";
-      events.push(...streams.endAll(timestamp));
+      events.push(...streams.endAll(timestamp), ...attempts.skipOpen(timestamp));
       events.push(failed
         ? runError({ message: message.error?.message || "opencode turn failed", timestamp, ...(message.error?.type ? { code: message.error.type } : {}) })
         : runFinished({ threadId: opts.threadId, runId, timestamp }));
@@ -183,20 +195,24 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
   const mapDeltas = (line: Extract<Merged<OpenCode2Record>, { deltas: unknown }>): ReturnType<RecordMapper<OpenCode2Record>> => {
     const events = line.deltas.flatMap((d) => (d.kind === "reasoning" && !opts.reasoning ? [] : streams.delta(d, line.timestamp)));
     events.push(...streams.end(line.ends ?? [], line.timestamp));
-    if (events.length === 0) return null;
-    if (open === null) {
+    if (events.length > 0 && open === null) {
       open = opts.mintRunId();
       begunAt = undefined;
       events.unshift(runStarted({ threadId: opts.threadId, runId: open, timestamp: line.timestamp, cotal: { runIdSource: "connector" } }));
     }
-    return { runId: open, events };
+    // A compaction outside a run publishes nothing and opens no run.
+    if (open !== null) events.push(...attempts.markers(line.records ?? []));
+    return open === null || events.length === 0 ? null : { runId: open, events };
   };
 
   return {
     map,
     mapMerged: (r) => ("deltas" in r ? mapDeltas(r) : map(r.harness)),
     forgetOpenRun: (runId) => {
-      if (open === runId) open = null;
+      if (open !== runId) return;
+      open = null;
+      attempts.reset();
     },
+    pendingEnds: (runId, timestamp) => (open === runId ? attempts.pendingEnds(timestamp) : []),
   };
 }

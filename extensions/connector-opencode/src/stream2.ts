@@ -42,16 +42,40 @@ export class OpenCode2DeltaStream {
   /** The session's end while the turn's end is journaled. */
   private endedAt: string | undefined;
   private anchor = "";
+  /** The position a record of the connector's own is written at, while it is written. */
+  private recordAt: string | undefined;
 
   /** @param reasoning Whether reasoning is published, and so streamed. */
   constructor(private readonly reasoning: boolean) {}
 
+  /** The session this stream journals, once opened. */
+  get session(): string | undefined {
+    return this.journal ? this.sessionID : undefined;
+  }
+
+  /** When the journal opened, in milliseconds since the epoch. An event created before it is a replay. */
+  get since(): number {
+    return this.openedAt;
+  }
+
   /** Journal the elements of this session from now on. A written line wakes the emitter. */
   open(sessionID: string, opts: Omit<DeltaJournalOptions, "anchor">): void {
     if (this.journal) return;
-    this.journal = DeltaJournal.open({ ...opts, anchor: () => this.endedAt ?? this.anchor });
+    this.journal = DeltaJournal.open({ ...opts, anchor: () => this.recordAt ?? this.endedAt ?? this.anchor });
     this.sessionID = sessionID;
     this.openedAt = Date.now();
+  }
+
+  /** Write a record of the connector's own, placed in the session's list at `anchor`. False when the
+   *  journal is not open or refused the line. */
+  record(value: unknown, anchor: string): boolean {
+    if (!this.journal) return false;
+    this.recordAt = anchor;
+    try {
+      return this.journal.record(value);
+    } finally {
+      this.recordAt = undefined;
+    }
   }
 
   /** Follow one event of the session's event stream. */
