@@ -1,0 +1,52 @@
+use serde::{Deserialize, Serialize};
+use crate::update_receipt::Receipt;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cache {
+    pub v: u8,
+    pub checked_at: u64,
+    pub phase: String,
+    pub reason: Option<String>,
+    pub release: Option<serde_json::Value>,
+}
+impl Cache {
+    pub fn restored_reason(&self) -> Option<String> { self.reason.clone() }
+    pub fn saved_reason(reason: Option<String>) -> Option<String> { reason }
+}
+pub(crate) fn setup_view_reason(_receipt: &Receipt, reason: String) -> Option<String> { Some(reason) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update_receipt::reconcile_setup;
+    const WAITING: &str = "Automatic updates are off. No app files were changed.";
+    fn receipt() -> Receipt {
+        serde_json::from_value(serde_json::json!({"schema":1,"from":"0.156.0","target":"0.161.0","phase":"installing","reopen":true,"reason":null})).unwrap()
+    }
+    #[test]
+    fn installer_result_reason_stays_on_receipt() {
+        for code in [20, 21, 24, 25] {
+            let result = serde_json::json!({"schema":1,"toVersion":"0.161.0","code":code,"message":"installer diagnostic","activeAgents":2});
+            check_result(Ok(Some(&result)));
+        }
+        check_result(Err("Setup result is invalid JSON: expected value"));
+        check_result(Ok(None));
+    }
+    fn check_result(result: Result<Option<&serde_json::Value>, &str>) {
+        let (receipt, reason) = reconcile_setup(receipt(), "0.156.0", result);
+        let reason = reason.unwrap();
+        assert_eq!(receipt.reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(setup_view_reason(&receipt, reason), None);
+    }
+    #[test]
+    fn installer_cache_reason_does_not_survive_restart() {
+        for reason in ["Setup result is invalid JSON: expected value", "The installer did not report a result for 0.161.0", "2 agents are running from this installation.", "Setup code 21: Close programs using this installation: node.exe (5724).", "Setup code 24: Programs still running: node.exe (5724).", "Setup code 25: Setup could not replace a file and stopped partway.", WAITING] {
+            let expected = (reason == WAITING).then(|| reason.to_string());
+            let cache = Cache { v: 2, checked_at: 1, phase: "available".into(), reason: Some(reason.into()), release: None };
+            let restored: Cache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
+            assert_eq!(restored.restored_reason(), expected, "restored: {reason}");
+            assert_eq!(Cache::saved_reason(cache.reason), expected, "saved: {reason}");
+        }
+    }
+}

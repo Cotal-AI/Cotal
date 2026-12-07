@@ -81,7 +81,7 @@ mod configured {
     use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
-    use serde::{Deserialize, Serialize};
+    use crate::update_view_cache::{Cache, setup_view_reason};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
@@ -104,9 +104,6 @@ mod configured {
             }), receipt: Mutex::new(None), watch: Mutex::new(None), service: Mutex::new(None) }
         }
     }
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct Cache { v: u8, checked_at: u64, phase: String, reason: Option<String>, release: Option<serde_json::Value> }
     fn read_cache(app: &AppHandle) -> Result<Updates, String> {
         let state = Updates::default();
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
@@ -121,6 +118,7 @@ mod configured {
         let cache: Cache = serde_json::from_slice(&bytes).map_err(|_| "Desktop update cache is invalid.")?;
         if !matches!(cache.v, 1 | 2) || cache.checked_at > now() { return Err("Desktop update cache is unsupported.".into()); }
         let updater = updater_builder(app).and_then(|builder| builder.build()).map_err(|error| error.to_string())?;
+        let reason = cache.restored_reason();
         let restored = cache.release.map(|release| updater.restore_update(release)).transpose().map_err(|error| error.to_string())?.flatten();
         with_pending(&state, |pending| {
             pending.view.phase = match cache.phase.as_str() {
@@ -130,7 +128,7 @@ mod configured {
                 "failed" => "failed",
                 _ => "idle",
             };
-            pending.view.reason = cache.reason;
+            pending.view.reason = reason;
             pending.view.version = restored.as_ref().map(|update| update.version.clone());
             pending.view.checked_at = cached_success(cache.v, &cache.phase, cache.checked_at);
             pending.update = restored;
@@ -177,7 +175,7 @@ mod configured {
                                 pending.update = None;
                                 pending.bytes = None;
                             }
-                            pending.view.reason = Some(reason);
+                            pending.view.reason = setup_view_reason(&receipt, reason);
                         }
                         if let Err(save_error) = save(app, &state) {
                             if let Ok(mut pending) = state.pending.lock() {
@@ -208,7 +206,7 @@ mod configured {
         state
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
-        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
+        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: Cache::saved_reason(pending.view.reason.clone()), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
         fs::create_dir_all(path.parent().ok_or("Desktop update cache directory is unavailable.")?).map_err(|error| error.to_string())?;
         let temporary = path.with_extension(format!("{}.{}.new", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos()));

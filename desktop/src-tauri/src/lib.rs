@@ -16,6 +16,8 @@ pub mod command_line;
 #[cfg(any(feature = "desktop", test))]
 mod terminal;
 pub mod update_receipt;
+#[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
+mod update_view_cache;
 pub mod presence;
 pub mod first_paint;
 pub mod setup_state;
