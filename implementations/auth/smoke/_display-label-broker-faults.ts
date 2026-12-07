@@ -197,6 +197,7 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
 }
 
 async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, server: string, caller: EpCaller, check: Check) {
+  const channel = "faults.purge-order";
   const history = chatSubject(a.space, caller.owner, caller.actor, channel);
   const stream = chatStream(a.space);
   const labelStream = displayLabelStream(a.space);

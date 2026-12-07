@@ -447,13 +447,10 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
   };
 }
 
-/** CHANNEL-PURGER: filtered history purge, channel registry delete and a label fence in this space.
- *  Neither store can be created or destroyed by this credential. */
+/** CHANNEL-PURGER: filtered history purge, registry deletion and one Auth command on a user view. */
 export function channelPurgerPermissions(space: string, pr: MintPrincipal, listing?: ListingBinding): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
-  const labels = displayLabelBucket(space);
   const caller = listing && { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid ?? ""), generation: listing.generation };
-  // KV operations share the publish subject; only the trusted purger constructs the empty CAS row.
   return {
     pub: {
       allow: [
@@ -463,9 +460,6 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages
-        `$JS.API.STREAM.INFO.${displayLabelStream(space)}`, // verify the label bucket without creating it
-        `$JS.API.STREAM.MSG.GET.${displayLabelStream(space)}`, // leader read for the purge's revision CAS
-        `$KV.${labels}.${DISPLAY_LABEL_KEY_PREFIX}>`, // append a channel-local empty generation
         ...(caller && listing ? [acceptedReadGrant(space, listing.acceptedToken),
           ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: "describe" }, caller),
           ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: DISPLAY_LABEL_PURGE }, caller)] : []),
@@ -473,6 +467,13 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
     },
     sub: { allow: [`_INBOX_${pr.connId}.>`, ...(caller ? [epCallerReplyFilter(space, caller)] : [])] },
   };
+}
+
+/** Static-space operator material for the direct purge path, separate from the history purger. */
+export function staticLabelPurgePermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+  const stream = displayLabelStream(space);
+  return { pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.STREAM.MSG.GET.${stream}`,
+    `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}>`] }, sub: { allow: [`_INBOX_${pr.connId}.>`] } };
 }
 
 /** TEARDOWN — `cotal down -f` space teardown. The space-wide cred that keeps `STREAM.DELETE` (the

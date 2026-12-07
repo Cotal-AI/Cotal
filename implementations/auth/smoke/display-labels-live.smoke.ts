@@ -12,8 +12,8 @@ import { memoryAdapter } from "better-auth/adapters/memory";
 import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
-import { jetstream, jetstreamManager, JetStreamApiCodes } from "@nats-io/jetstream";
-import { chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, importNativeSubjectPermissions, invokeCommand, issuedPermitsSubject, isPublishPermissionDenied, mintLifecycleUid, newIdentity, permissionsFor, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -24,7 +24,7 @@ import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/st
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
-import { checkLabelPurgeCommand } from "./_display-label-purge.js";
+import { callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 
 const suite = createSuite();
 const run = promisify(execFile);
@@ -154,7 +154,7 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
   }
 }
 
-async function checkPurgerNamespace(person: Awaited<ReturnType<typeof signUp>>, caller: EpCaller) {
+async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: () => void) {
   const info = loadAuthServiceInfo(dir)!;
   const exchange = await fetch(`${info.url}/exchange`, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
@@ -170,33 +170,42 @@ async function checkPurgerNamespace(person: Awaited<ReturnType<typeof signUp>>, 
     const bucket = `cotal_display_labels_${space}`;
     const stream = `KV_${bucket}`;
     const rowSubject = `$KV.${bucket}.channel.${channel}`;
-    const jsm = await jetstreamManager(nc);
-    const row = await jsm.streams.getMessage(stream, { last_by_subj: rowSubject });
-    suite.check("the admin-only purger can read the stored revision used by purge CAS",
-      row?.json<{ version: number }>().version === 4, row?.seq);
-    // The wrong expectation proves the broker reaches CAS without modifying the row.
-    const wrongRevision = await jetstream(nc).publish(rowSubject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } })
-      .then(() => undefined, (error: unknown) => error);
-    suite.check("the admin-only purger reaches label CAS on a channel outside its read grant",
-      (wrongRevision as { code?: number })?.code === JetStreamApiCodes.StreamWrongLastSequence, wrongRevision);
-    const permissions = importNativeSubjectPermissions(permissionsFor("channel-purger", space,
-      { owner: caller.owner, actor: caller.actor, connId: String(opts.name) }, {}));
-    suite.check("the purger permission snapshot confines its label API to this space",
-      issuedPermitsSubject(permissions.publish, `$JS.API.STREAM.INFO.${stream}`) &&
-      issuedPermitsSubject(permissions.publish, `$JS.API.STREAM.MSG.GET.${stream}`) &&
-      issuedPermitsSubject(permissions.publish, rowSubject) &&
-      !issuedPermitsSubject(permissions.publish, `$JS.API.DIRECT.GET.${stream}.${rowSubject}`) &&
-      !issuedPermitsSubject(permissions.publish, `$KV.${bucket}_other.channel.${channel}`));
-    if (process.env.COTAL_SMOKE_RESTORED_LABELS === "edits") {
+    const invalid = await Promise.all([
+      nc.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 2000 }).then(() => false, isPublishPermissionDenied),
+      nc.request(`$JS.API.STREAM.MSG.GET.${stream}`, new TextEncoder().encode(JSON.stringify({ last_by_subj: rowSubject })), { timeout: 2000 })
+        .then(() => false, isPublishPermissionDenied),
+      jetstream(nc).publish(rowSubject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } }).then(() => false, isPublishPermissionDenied),
+    ]);
+    for (const [index, verb] of ["INFO", "MSG.GET", "KV publish"].entries())
+      suite.check(`the real channel-purger cannot use label ${verb}`, invalid[index] === true, invalid);
+    const keys = (await loadServiceKeys(store, space))!;
+    const reader = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
+      label: "smoke:label-purger-observer", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`,
+        `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+    try {
+      const jsm = await jetstreamManager(reader.nc);
       const state = (await jsm.streams.info(stream)).state;
       const denied = await Promise.all(["DELETE", "UPDATE", "PURGE"].map(verb => nc.request(`$JS.API.STREAM.${verb}.${stream}`, undefined, { timeout: 2000 })
         .then(() => false, isPublishPermissionDenied)));
       const after = (await jsm.streams.info(stream)).state;
-      const current = await jsm.streams.getMessage(stream, { last_by_subj: rowSubject });
       suite.check("the real purger lacks all three label stream mutation verbs", denied.length === 3 && denied.every(Boolean) &&
-        state.messages === after.messages && state.bytes === after.bytes && state.last_seq === after.last_seq &&
-        row?.seq === current?.seq && Buffer.from(row!.data).equals(Buffer.from(current!.data)), { denied, state, after });
-    }
+        state.messages === after.messages && state.bytes === after.bytes && state.last_seq === after.last_seq, { denied, state, after });
+      const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
+      assert.ok(issued);
+      const { answer, responder } = await describeEndpoint(nc, space, "auth", issued, { deadlineMs });
+      const c = { nc, issued, service: { endpoint: "auth", owner: answer.descriptor.owner, caller, responder, commands: new Map() } };
+      const name = "purge.permission-cell";
+      const subject = `$KV.${bucket}.channel.${name}`;
+      const success = await callLabelPurge(space, c, name);
+      const entry = await jsm.streams.getMessage(stream, { last_by_subj: subject });
+      withdraw();
+      const refusal = await callLabelPurge(space, c, name);
+      const unchanged = await jsm.streams.getMessage(stream, { last_by_subj: subject });
+      suite.check("the same channel-purger credential clears one channel under live admin and is refused after withdrawal", success.ok &&
+        JSON.stringify(success.data) === JSON.stringify({ channel: name }) && !refusal.ok &&
+        JSON.stringify(refusal.error) === JSON.stringify({ code: "permission-denied", message: "You are not authorized to purge that channel.", outcome: "not-executed" }) &&
+        !!entry && unchanged?.seq === entry.seq && Buffer.from(unchanged.data).equals(Buffer.from(entry.data)), { success, refusal });
+    } finally { await reader.close(); }
   } finally { await nc.close(); }
 }
 
@@ -400,7 +409,7 @@ try {
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
 const expected = backupCase === "paired" ? 17 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 31 : restoredCase ? 13 : 0) + 5;
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 0) + 7;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -436,7 +445,8 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkEdits(first, second);
   await checkHistory([a, a, b, b]);
   await checkPrivateNamespace(first.nc);
-  await checkPurgerNamespace(beta, grant(beta, "purge_admin", ["admin"], ["elsewhere"]));
+  const purger = grant(beta, "purge_admin", ["admin"], ["elsewhere"]);
+  await checkPurgerNamespace(beta, purger, () => { grant(beta, "purge_admin", [], ["elsewhere"], purger.uid); });
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
   await checkManaged(a, first);

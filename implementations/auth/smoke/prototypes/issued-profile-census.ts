@@ -62,6 +62,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     delivery: () => one("delivery"), "membership-rw": () => one("membership-rw"),
     "space-quiescence-reader": () => one("space-quiescence-reader"),
     probe: () => one("probe"), "channel-writer": () => one("channel-writer"), "channel-purger": () => one("channel-purger"),
+    "static-label-purger": () => one("static-label-purger"),
     teardown: () => one("teardown"), "issued-store-recreate": () => one("issued-store-recreate"),
     "membership-store-recreate": () => one("membership-store-recreate"),
     "control-caller-privileged": () => one("control-caller-privileged"),
@@ -270,7 +271,7 @@ export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   // The delivery daemon's artifacts store and sweep credentials: a write plus a body-selected read
   // on the index buckets, so never a peer's.
   "artifact-data", "artifact-sweeper",
-  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "membership-rw", "deployer", "goal-writer",
+  "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "static-label-purger", "membership-rw", "deployer", "goal-writer",
   "session-ledger", "session-serving", "run-mediator", "run-operator", "remote-manager",
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
   "control-caller-admin", "backup", "restore", "endpoint-evictor", "retirement-requester",

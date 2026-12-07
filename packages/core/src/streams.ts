@@ -1124,6 +1124,8 @@ export async function clearChannel(opts: {
   sentinelCreds?: string;
   /** The signed-in session used to discover older Auth services that cannot issue a purge caller. */
   labelDiscoveryBearer?: string;
+  /** Separate direct label-store credential minted from the static space's local trust. */
+  staticLabelCreds?: string;
   /** Discovery found no card or history. Avoid creating a fence if all three stores are empty. */
   absentFromDiscovery?: boolean;
 }): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" }> {
@@ -1133,6 +1135,7 @@ export async function clearChannel(opts: {
   const principal = opts.bearer && decodeBearerPrincipal(opts.bearer);
   const userConnId = principal ? userInboxConnId(principal.owner, principal.actor) : undefined;
   const nc = await connectOperation(opts.servers, { ...opts, userConnId });
+  let staticLabels: NatsConnection | undefined;
   try {
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {
@@ -1142,6 +1145,7 @@ export async function clearChannel(opts: {
     }
     const servicePurge = opts.bearer !== undefined && userConnId !== undefined;
     if (servicePurge) await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId);
+    else if (opts.staticLabelCreds) staticLabels = await connectOperation(opts.servers, { ...opts, creds: opts.staticLabelCreds });
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
@@ -1169,13 +1173,14 @@ export async function clearChannel(opts: {
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
     if (servicePurge) return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
     const displayLabels = await (async () => {
-      const store = await prepareDisplayLabelPurge(nc, opts.space, false);
+      const store = await prepareDisplayLabelPurge(staticLabels ?? nc, opts.space, false);
       if (!store) return "not-present" as const;
       await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
       return existingOnly ? "checked" as const : "cleared" as const;
     })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     return { channel: opts.channel, purged, removed, displayLabels };
   } finally {
-    await drainAndClose(nc);
+    try { if (staticLabels) await drainAndClose(staticLabels); }
+    finally { await drainAndClose(nc); }
   }
 }

@@ -391,6 +391,7 @@ async function connectWithoutSeed(
   user: UserViewAuth | undefined;
   pidPath: string | undefined;
   purgeCreds: string | undefined;
+  staticLabelCreds: string | undefined;
   post: PostCapability;
   poster: OperatorPoster | undefined;
 } | undefined> {
@@ -411,13 +412,14 @@ async function connectWithoutSeed(
     process.once("exit", () => releasePid(pidPath));
   }
   const purgeCreds = !user && auth ? await mintCreds(auth, newIdentity(), "channel-purger") : conn.creds;
+  const staticLabelCreds = !user && auth ? await mintCreds(auth, newIdentity(), "static-label-purger") : undefined;
   const post = postCapability(values.creds, user !== undefined);
   const operator = post.mode === "participant" && auth ? await mintOperatorCred(auth) : undefined;
   // The operator the dashboard posts as. Built here so its credential never enters `web()`'s scope,
   // where the request handlers are, and so its id is fixed for the process. It starts on the first
   // post, so it is not on the roster before then.
   const poster = post.mode === "participant" ? operatorPoster({ space: conn.space, server: conn.server, tls: conn.tls }, operator) : undefined;
-  return { conn, user, pidPath, purgeCreds, post, poster };
+  return { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster };
 }
 
 /** Trusted native service embedding. The supplied connection is explicitly scoped by its
@@ -450,10 +452,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
   // `cotal actor revoke` kills the dashboard live (eviction) while a scope edit bites at the next
   // refresh.
   const started = lifecycle
-    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
+    ? { conn: lifecycle.connection, user: undefined, pidPath: undefined, purgeCreds: undefined, staticLabelCreds: undefined, post: (lifecycle.posting ? { mode: "participant" } : { mode: "off", reason: POST_OFF_SERVICE }) as PostCapability, poster: lifecycle.posting ? operatorPoster(lifecycle.connection, { ...lifecycle.posting, lifecycleUid: mintLifecycleUid() }) : undefined }
     : await connectWithoutSeed(args.raw, values, host, port);
   if (!started) return;
-  const { conn, user, pidPath, purgeCreds, post, poster } = started;
+  const { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster } = started;
   const { server, space } = conn;
   const sessionPath = !lifecycle && conn.root ? localProcessPath(WEB_SESSION_FILE, { root: conn.root, space }) : undefined;
 
@@ -833,7 +835,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
           ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
               clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
             )
-          : await clearChannel({ ...target, creds: purgeCreds });
+          : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
         return json(res, { ok: true, ...result });
       } catch (e) {
         res.writeHead(400, { "content-type": "application/json" });

@@ -131,6 +131,7 @@ const PRODUCERS: Record<Profile, () => string[]> = {
   probe: via("probe"),
   "channel-writer": via("channel-writer"),
   "channel-purger": via("channel-purger"),
+  "static-label-purger": via("static-label-purger"),
   teardown: via("teardown"),
   "membership-store-recreate": via("membership-store-recreate"),
   "issued-store-recreate": via("issued-store-recreate"),

@@ -5,7 +5,7 @@ import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
   ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
-  channelBucket, isConcreteChannel, isPublishPermissionDenied,
+  channelBucket, isConcreteChannel, isPublishPermissionDenied, mintCreds, newIdentity,
   readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
 } from "@cotal-ai/core";
@@ -169,7 +169,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
   try {
     if (action === "remove") {
       if (values.purge) {
-        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery, labelDiscoveryBearer: connection.bearer }));
+        const staticLabelCreds = connection.auth && await mintCreds(connection.auth, newIdentity(), "static-label-purger");
+        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery, labelDiscoveryBearer: connection.bearer, staticLabelCreds }));
       }
       else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;
     } else {
