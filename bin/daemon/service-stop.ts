@@ -20,14 +20,14 @@ import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./sta
 /** Start only the recorded, unchanged service. This does not restart an already-running daemon.
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
  *  so a service the person stopped starts again and stays set to start on its own. */
-export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windows?: true; windowsFailure?: unknown }, resumeAccountInstall?: boolean): Promise<DaemonStartPlan> {
+export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windows?: true; windowsFailure?: unknown }, resumeAccountInstall?: boolean, restoreRegistration = false): Promise<DaemonStartPlan> {
   const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
   if (process.platform === "win32" || probe?.windowsFailure !== undefined || probe?.windows) {
     try {
       if (probe?.windowsFailure !== undefined) throw probe.windowsFailure;
-      const started = await restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, resume);
+      const started = await restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, resume, restoreRegistration);
       if (resume) clearPersonStop(paths);
       return started;
     } catch (error) {

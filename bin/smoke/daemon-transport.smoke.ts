@@ -298,7 +298,7 @@ try {
       const advice = recorded.stdout + recorded.stderr;
       const next = /`(?:pnpm )?cotal (daemon start [^`]+)`/.exec(advice)?.[1];
       check("W5 status distinguishes a recorded task without asserting that it is registered", recorded.status === 2
-        && advice.includes("NOT_RUNNING") && advice.includes("if the recorded task is still registered") && next === `daemon start --daemon-home "${home}"`
+        && advice.includes("NOT_RUNNING") && advice.includes("start the recorded service with") && next === `daemon start --daemon-home "${home}"`
         && advice.includes("daemon.log") && advice.includes("Task Scheduler"), advice);
       if (next) {
         const pasted = spawnSync(`"${process.execPath}" "${bin}" ${next}`, { shell: true, cwd: root, env, encoding: "utf8", timeout: 60_000 });

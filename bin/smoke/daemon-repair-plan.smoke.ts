@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { parseDesktopRequest } from "../daemon/desktop.js";
 import { repairStaleCleanup } from "../daemon/manager-stale-cleanup.js";
 import { failedCopy, pickupOutcome, planFrom, probeFailure, runSteps, startSpaces, type RepairProbe, type RepairStep } from "../daemon/repair.js";
@@ -51,6 +52,36 @@ await cell("finding 4: a stopped service needs the start-stopped consent", () =>
   const stopped = step({ status: undefined, statusUnknown: false, service: { kind: "this" } }, "service-running");
   assert.equal(stopped.outcome, "fix");
   assert.equal(stopped.consent, "start-stopped", "starting a stopped service asks first");
+});
+
+await cell("only an explicit start caller opts into Windows registration recovery", () => {
+  function calls(file: string, name: string): string[][] {
+    const source = ts.createSourceFile(file, readFileSync(new URL(`../daemon/${file}`, import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
+    const found: string[][] = [];
+    function visit(node: ts.Node): void {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name) {
+        found.push(node.arguments.map(arg => arg.getText(source)));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return found;
+  }
+  const repairStarts = calls("repair.ts", "startInstalled");
+  assert.equal(repairStarts.length, 2);
+  assert.equal(repairStarts[0]!.length, 3, "automatic start after interrupted removal does not opt in");
+  assert.equal(repairStarts[1]![7], 'step.consent === "start-stopped"');
+  assert.deepEqual(calls("desktop.ts", "startInstalled").map(args => args[7]), ["true", undefined]);
+  assert.deepEqual(calls("command.ts", "startInstalled").map(args => args[7]), ["true"]);
+  assert.deepEqual(calls("setup.ts", "startInstalled").map(args => args[7]), [undefined]);
+  const restart = calls("install.ts", "restartWindowsInstalled");
+  assert.equal(restart.length, 1);
+  assert.equal(restart[0]!.length, 4, "the update/version restart cannot restore registration");
+  assert.deepEqual(calls("service-stop.ts", "restartWindowsInstalled").map(args => args[6]), ["restoreRegistration"]);
+  assert.deepEqual(calls("service-manage.ts", "restartWindowsInstalled").map(args => args.length), [6], "Settings Restart does not opt in");
+  assert.equal(calls("repair.ts", "restartInstalled").length, 1, "version mismatch uses the restart entry");
+  assert.equal(calls("update-entry.ts", "restartInstalled").length, 2, "updates use the restart entry");
+  assert.equal(calls("update-deferred-activation.ts", "restartInstalled").length, 1);
 });
 
 await cell("finding 5: a move refuses a newer service and allows an older or equal one", () => {

@@ -32,7 +32,7 @@ import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
 import { refuseTemporaryEntry } from "./temporary-copy.js";
 import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
-import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
+import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
 import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
 import { recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram } from "./install-service-node.js";
@@ -40,6 +40,7 @@ import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
 import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
 export { pinnedPath } from "./desktop-path.js";
+export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
 import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
@@ -1073,23 +1074,9 @@ export async function requestInstalledDaemon(socket: Awaited<ReturnType<typeof o
   return reply.result;
 }
 
-/** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
- *  that was not proven ends disabled, and the marker stays because nothing started. */
-export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt): boolean {
-  try { task.prepareStop(receipt); return true; }
-  catch { return false; }
-}
-
-/** A pre-start refusal does not own any Scheduler mutation to roll back. */
-export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
-  if (!attempted) return error;
-  const disabled = rollback();
-  const native = error instanceof CommandFailure ? error.native : undefined;
-  return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
-}
-
 /** Run only while the caller holds the service lock. */
-export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false): Promise<UninstallPlan> {
+export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false, restoreRegistration = false): Promise<UninstallPlan> {
+  restoreRegistration = startOnly && resume && restoreRegistration;
   const recorded = () => recordedUnit(paths, daemonHome, nativeRun, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
   const { receipt, plan } = recorded();
   if (process.platform !== "win32" || plan.mechanism !== "scheduled-task") throw new CommandFailure("refused", "UNSUPPORTED", "Windows daemon restart requires the recorded scheduled task");
@@ -1122,6 +1109,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
       const currentTask = task.inspect(receipt);
+      if (restoreRegistration && !currentTask.present) return plan;
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
@@ -1166,8 +1154,8 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       const current = recorded().receipt;
       if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error("the installation changed during shutdown");
       const native = task.inspect(receipt);
-      if (!native.present) throw new Error("the owned task is absent or still has native instances");
-      if (native.instances === 0) {
+      if (!native.present && !restoreRegistration) throw new Error("the owned task is absent or still has native instances");
+      if (!native.present || native.instances === 0) {
         exclusion = excludeLifetime(paths.lock);
         try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
         catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
@@ -1176,7 +1164,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
         if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume, () => { startAttempted = true; });
+        else task.start(receipt, resume, () => { startAttempted = true; }, restoreRegistration && !native.present);
       } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
