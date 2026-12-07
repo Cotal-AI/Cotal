@@ -428,8 +428,12 @@ function renderSettings(): void {
   const phase = appUpdate?.phase;
   const downloadFailure = appUpdate?.phase === "download-failed" ? appUpdateSummary(appUpdate, autoUpdates) : undefined;
   const downloadFailed = downloadFailure !== undefined;
+  // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens. Home shows no
+  // banner in that state, so the row offers Repair only: the install and move buttons are hidden until the record clears, and Check now, which only
+  // reads the update feed again and is not what is wrong, is hidden too. (A failed download hides it the same way.)
+  const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   const canUpdate = !moveRequired && selfUpdating && appUpdate?.version && ["available", "ready", "failed", "download-failed"].includes(appUpdate.phase);
-  el("restart-update").hidden = !canUpdate;
+  el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
   text("restart-update", restartLabel);
@@ -439,7 +443,7 @@ function renderSettings(): void {
   // has no step this window can take. Its reason stays on the banner in every case.
   const moveShown = moveRequired && moveNext !== "none";
   const moveLabel = MOVE_LABELS[moveNext];
-  el("move-update").hidden = !moveShown;
+  el("move-update").hidden = !moveShown || repairInRow;
   text("move-update", moveLabel);
   // While the newest release is still being prepared the updater has nothing to install yet, so the banner
   // says what Settings says and offers the installer Settings offers.
@@ -486,9 +490,6 @@ function renderSettings(): void {
   preference.checked = appUpdaterConfigured() ? autoUpdates === true : policy.label === "Install updates automatically" ? updateStatus?.automatic === true : notify !== false;
   preference.disabled = busy || unknownPreference || (installerOnly() && appCheckRunning);
   el("update-preference-switch").hidden = unknownPreference;
-  // The row carries its one action with it when the updater's record says the new service never answered: the Repair Home opens.
-  // Check now only reads the update feed again, which is not what is wrong, so it is hidden while Repair is shown. (A failed download hides it the same way.)
-  const repairInRow = appUpdaterConfigured() && serviceNotConfirmed(appliedUpdate) && restartWaitProgress(appliedUpdate, serviceStatus, undefined, statusReadDone)?.failed === true;
   el("update-repair").hidden = !repairInRow || checking;
   el<HTMLButtonElement>("update-repair").disabled = busy;
   text("check-updates", appUpdaterConfigured() && autoUpdates === "unreadable" ? "Check again" : "Check now");
