@@ -162,6 +162,10 @@ export function nativeStub(scenario) {
         if (state.repairPlanFails) return fail("OPERATION_FAILED", "The background service couldn't be checked.");
         return ok((state.repairPlanAgain && state.repairPlans > 1 ? state.repairPlanAgain : state.repairPlan) ?? { digest: "0".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }] });
       }
+      if (request.op === "repair-apply" && state.repairApplyRefusal) {
+        (state.repairApplies ??= []).push(request);
+        return fail(state.repairApplyRefusal.code, state.repairApplyRefusal.message, state.repairApplyRefusal.native);
+      }
       if (request.op === "repair-apply" && state.repairApply) {
         (state.repairApplies ??= []).push(request);
         const result = state.repairApply;
@@ -1051,6 +1055,29 @@ export const scenarios = [
       assert.equal(await page.locator("#repair-panel").isVisible(), false);
     } };
   }),
+  (() => {
+    // The plan was read just before an update handed the service over, and Repair was pressed during it: the apply is
+    // refused before any step runs. The person reads why, and that nothing changed, in the dialog itself, with one way on.
+    const waiting = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+    const fix = { step: "service-running", outcome: "fix", found: "The background service is not running.", change: "Start the background service." };
+    return { name: "repair-refused-during-update-handover", state: {
+      installed: true, connected: true, signedIn: true,
+      repairPlan: { digest: "e".repeat(64), steps: [{ step: "service-owner", outcome: "ok", found: "This copy of Cotal runs the background service." }, fix] },
+      repairApplyRefusal: { code: "LIFECYCLE_BLOCKED", message: `${waiting} Nothing was changed.`, native: "HANDOVER_PENDING" },
+    }, act: async page => {
+      await page.evaluate(() => window.__emitTauri("desktop-open-repair", null));
+      await page.locator("#repair-apply:visible").click();
+      await page.waitForFunction(() => (window.__renderState.repairApplies ?? []).length === 1);
+      await page.waitForFunction(() => document.querySelector("#repair-panel").hidden);
+    }, expect: async page => {
+      const shown = await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.filter(node => node.offsetParent !== null).map(node => node.textContent).join("\n"));
+      assert.ok(shown.includes(waiting), `the sentence is read outside Details: ${shown}`);
+      assert.ok(shown.includes("Nothing was changed."), "the person is told nothing changed");
+      assert.doesNotMatch(shown, /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code in the dialog");
+      assert.equal(await page.locator("#recovery-panel button:visible, #recovery-panel a:visible").count(), 1, "one way on");
+      assert.equal(await page.evaluate(() => window.__renderState.repairApplies.length), 1, "nothing is applied again");
+    } };
+  })(),
   (() => {
     // Repair again after the computer changed: the fresh plan removes a registration in a space the
     // person never saw. The same kind of change was approved, but not this one, so it is shown first.
