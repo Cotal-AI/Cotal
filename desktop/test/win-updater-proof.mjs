@@ -122,6 +122,16 @@ const ui = async (operation, targetId = '') => {
 };
 // Verification-only: the app can turn a press away with "An app operation is still running" when one of
 // its own reads is in flight. A person presses again; so does the proof, and it records every press turned away.
+// Verification-only: on Windows `cotal stop` can answer OPERATION_UNKNOWN when it cannot prove the process tree exited.
+// Record it and go on; the daemon status wait that follows each stop still requires zero agents.
+async function stopSeat(seat, instanceId) {
+  try { await seat.stop(instanceId); }
+  catch (error) {
+    const text = String(error.message);
+    if (!text.includes('"code":"OPERATION_UNKNOWN"')) throw error;
+    record('seat stop answered an unknown outcome', { message: text.slice(0, 1200) });
+  }
+}
 async function clickUpdate() {
   for (let press = 1; press <= 6; press += 1) {
     await ui('click', 'restart-update');
@@ -366,7 +376,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   assert.equal(await processBirth(occupied.pid), occupiedBirth);
   assert.equal(await processBirth(previous.pid), birth);
   assert.equal((await call('daemon', 'status')).result.pid, before.result.pid);
-  await seat.stop(previous.instanceId); seatStarted = false;
+  await stopSeat(seat, previous.instanceId); seatStarted = false;
   await until('agent cleared', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
   await until('app returned after occupied refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
@@ -691,7 +701,7 @@ proof: try {
     preferenceNode: postOccupiedDump.nodes.find(item => item.id === 'update-preference') ?? null,
   });
 
-  await seat.stop(manager.instanceId);
+  await stopSeat(seat, manager.instanceId);
   seatStarted = false;
   await until('occupied seat cleared in daemon status', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
 
