@@ -54,7 +54,7 @@ test("Updated requires target service, readable agents and ready Manager invento
 
 test("a legacy occupied receipt describes the cause without instructing an agent stop", () => {
   const receipt: AppUpdateReceipt = { schema: 1, from: "0.164.8", target: "0.164.9", phase: "failed", reopen: true, reason: "Setup code 20: 1 agent(s) are running. Stop them and choose Retry." };
-  assert.equal(appliedUpdateSummary(receipt, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because an agent still uses files it replaces. Nothing changed. Choose Restart to update after that agent finishes.");
+  assert.equal(appliedUpdateSummary(receipt, "0.164.8", undefined), "Cotal 0.164.9 wasn't installed because an agent was using files it replaces. Nothing changed. Try again once no agent is running.");
 });
 
 test("a pending retained handover names continuity while the target service is away", () => {
