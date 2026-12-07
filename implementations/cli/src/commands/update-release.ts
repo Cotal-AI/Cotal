@@ -243,6 +243,10 @@ function limitText(ms: number): string {
 /** Run one npm call of the check with its limit. When the limit comes the call and every other call of the check are stopped, and the result
  *  says which call ran out of time. A call that the check's own stop ended returns as stopped without a timeout of its own. */
 async function limitedNpm(rt: UpdateRuntime, args: string[], cache: string, cancel: ArchiveCancel, kind: "view" | "cache", specs: readonly string[], timeouts: { timedOut?: ReleaseCheckTimedOut }): Promise<CommandResult> {
+  // The limits apply on Linux and macOS only. On Windows npm runs as npm.cmd under cmd.exe, so ending the child ends nothing below it: the
+  // real npm keeps running and the call never closes, and a slow healthy call would be refused after it had finished anyway. Windows
+  // therefore behaves as before: no timer and no abort signal, so neither a limit nor the stop of an unwanted check reaches the call.
+  if (process.platform !== "linux" && process.platform !== "darwin") return rt.npmAsync(args, cache);
   const limit = (kind === "view" ? rt.archiveViewLimitMs : rt.archiveCacheLimitMs) ?? (kind === "view" ? ARCHIVE_VIEW_LIMIT_MS : ARCHIVE_CACHE_LIMIT_MS);
   const timer = setTimeout(() => {
     timeouts.timedOut ??= new ReleaseCheckTimedOut(`npm was still reading ${readingDetail(kind, specs)} after ${limitText(limit)}, so the release check was stopped`);

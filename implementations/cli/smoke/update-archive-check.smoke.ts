@@ -276,7 +276,7 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
 // check against a bound of their own, report what they saw, and always release the stand-in and stop its group, so a failing cell leaves no
 // process behind. The limits the check is given are `archiveViewLimitMs` and `archiveCacheLimitMs` on the runtime.
 if (process.platform === "win32") {
-  console.log("  - skipped: hung npm cells (POSIX process groups)");
+  console.log("  - skipped on win32: hung npm cells. The limit on a release archive check's npm calls applies on Linux and macOS only; on Windows the check can still wait without end, so there is nothing to assert there.");
 } else {
   const BOUND_MS = 6000;
   const hangRoot = mkdtempSync(join(tmpdir(), "update-archive-hang-"));
@@ -331,12 +331,15 @@ process.exit(1);
   const within = async <T>(work: Promise<T>): Promise<T | "hung"> => Promise.race([work, sleep(BOUND_MS).then(() => "hung" as const)]);
 
   // The target's check reads cotal-ai and its npm never exits. The check is given a limit of 2 s on each npm call.
+  /** The check's private cache folders in the temporary directory. A folder that was there before the cell started is not the cell's. */
+  const checkFolders = (): string[] => readdirSync(tmpdir()).filter(name => name.startsWith("cotal-release-check-"));
   const alone = await withHungNpm("alone", async dir => {
     const rt = { npmAsync: runNpmAsync, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
+    const foldersBefore = checkFolders();
     const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
     const first = await within(pending);
     const children = hungChildren(dir);
-    return { first, children: children.length, alive: aliveIn(children), pending };
+    return { first, children: children.length, alive: aliveIn(children), left: checkFolders().filter(name => !foldersBefore.includes(name)), pending };
   });
   // The previous release's check has a child that never exits, and the target's preflight refuses. Its limits are far longer than this cell
   // waits, so only abandoning it can end it; the update waits for it with settle() on every path out (update.ts, the finally after the preflight).
@@ -344,6 +347,7 @@ process.exit(1);
     const hungRt = { npmAsync: runNpmAsync, archiveViewLimitMs: 120_000, archiveCacheLimitMs: 120_000 } as unknown as UpdateRuntime;
     const targetRun = fake({ view: async name => name === "cotal-ai" ? failed("target refusal") : undefined });
     const targetRt = { ...targetRun.rt, out: () => {} } as UpdateRuntime;
+    const foldersBefore = checkFolders();
     const recovery = startRecoveryArchiveCheck("8.8.8", hungRt);
     const started = await waitFor(() => hungChildren(dir).length > 0, BOUND_MS);
     let refused: Error | undefined;
@@ -351,7 +355,7 @@ process.exit(1);
     const pending = recovery.settle();
     const settled = await within(pending);
     const children = hungChildren(dir);
-    return { started, refused, settled, children: children.length, alive: aliveIn(children), pending };
+    return { started, refused, settled, children: children.length, alive: aliveIn(children), left: checkFolders().filter(name => !foldersBefore.includes(name)), pending };
   });
 
   try {
@@ -364,6 +368,9 @@ process.exit(1);
     check("hung npm: the refusal is the timeout's own error, not a wait for the release or a registry outage, which would be retried or deferred", refusal instanceof ReleaseCheckTimedOut && !(refusal instanceof ReleaseNotAvailable) && refusal.constructor.name !== "RegistryUnavailable", refusal?.constructor.name);
     check("hung npm: the refusal says which package was being read and for how long, in the agreed words", refusal?.message === "npm was still reading metadata for cotal-ai@9.9.9 after 2 seconds, so the release check was stopped", refusal?.message);
     check("hung npm: no npm process is left running when the check refuses", alone.alive === 0, alone.alive);
+    // These two assertions would pass on a check that never created a folder, and have no red of their own: the cells above are the red.
+    check("hung npm: no cotal-release-check folder is left in the temporary directory after the refusal", alone.left.length === 0, alone.left);
+    check("hung npm, target refused: no cotal-release-check folder is left in the temporary directory once settle() has returned", abandoned.left.length === 0, abandoned.left);
     check("hung npm, target refused: the previous release's check had a child that never exited", abandoned.refused instanceof Error, abandoned.refused?.message);
     check(`hung npm, target refused: settle() returns within ${BOUND_MS} ms, so the update is not held by a check nobody wants`, abandoned.settled !== "hung", "settle() did not return");
     check("hung npm, target refused: no npm process is left running once settle() has returned", abandoned.alive === 0, abandoned.alive);
