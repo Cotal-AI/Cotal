@@ -896,9 +896,9 @@ export class AguiEmitter<T> {
     // Validated on a clone first, exactly as a mapped batch is. The refusal that matters here is a
     // message or tool call still open under this run: either terminal while something it opened is
     // unclosed is a protocol violation, and it must surface as one rather than be published.
-    // `before` goes around `applyAguiEgressPolicy`, as the terminal does. The holder's `endOpen` hook fills it, and
-    // a mapper answers there only the compaction markers that end open attempts, which the policy keeps as they are.
-    const events = [...(o.before ?? []), event];
+    // `before` is what the holder's `endOpen` hook answers: the compaction markers that end open attempts. The
+    // terminal is built here and is already what the policy would leave, so only `before` passes it.
+    const events = [...applyAguiEgressPolicy(o.before ?? []), event];
     const probe = this.brackets.clone();
     try {
       for (const e of events) probe.accept(e);
@@ -1073,10 +1073,9 @@ export class AguiEmitter<T> {
       );
     const error = runError({ message: RUN_ERROR_EGRESS_MESSAGE, timestamp: typeof finish.timestamp === "number" ? finish.timestamp : Date.now(), ...(finish.cotal ? { cotal: finish.cotal } : {}) });
     // What the mapper put ahead of the finish, such as a compaction's end, belongs to the run being closed:
-    // it goes out before the error, inside that run, as it would ahead of a finish. This unit does not pass
-    // `applyAguiEgressPolicy` (the pump applies it to `rest`). A mapper puts only compaction markers and the
-    // stream ends of the turn ahead of a finish, and the policy drops and rewrites neither.
-    return { unit: { runId, events: [...events.slice(0, at), error], cursor: before }, rest: events.slice(at + 1) };
+    // it goes out before the error, inside that run, as it would ahead of a finish. The pump applies the policy to
+    // `rest`, so the events ahead of the error pass it here.
+    return { unit: { runId, events: [...applyAguiEgressPolicy(events.slice(0, at)), error], cursor: before }, rest: events.slice(at + 1) };
   }
 
   /** Measure a candidate frame EXACTLY as the wire will, at an upper bound over id and expectation.
