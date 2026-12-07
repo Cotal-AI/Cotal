@@ -1811,7 +1811,7 @@ export const scenarios = [
     } },
   // The updater started the new service and it never answered. Settings says it in the one sentence Home shows, never in the raw setup
   // line: no "Setup code" and no command outside Details. Windows gets that setup line as the update view's reason, beside the receipt.
-  ...[["windows", "win32", { appUpdate: { phase: "current", reason: "Setup code 23: Cotal 0.156.0 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status." }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed" } }],
+  ...[["windows", "win32", { appUpdate: { phase: "current", reason: "Setup code 23: Cotal 0.156.0 is installed and service startup was requested, but readiness was not confirmed within 60 seconds. Check cotal daemon status." }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true, code: 23, outcome: "started-unconfirmed", continuity: { state: "unconfirmed" } } }],
     ["macos", "darwin", { appUpdate: { phase: "current" }, appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.156.0", outcome: "started-unconfirmed", code: 23 } }]].map(([system, platform, extra]) => ({ name: `settings-service-not-confirmed-${system}`, state: {
     installed: true, signedIn: true, connected: true, platform, statusRefusal: { code: "NOT_RUNNING", message: "The service did not answer." }, ...extra,
   }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
