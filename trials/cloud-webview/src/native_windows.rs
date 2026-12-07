@@ -43,6 +43,9 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> windows::c
 
 pub fn attach(view: &WebView) -> TrialResult {
     let native = view.webview();
+    if std::env::var_os("TRIAL_REFUSALS").is_some() {
+        refusals(&native);
+    }
     if std::env::var_os("TRIAL_FOCUS_BRIDGE").is_some() {
         let result = focus_listener(&view.controller(), "site");
         emit("focus-hook", json!({"from":"site","error":result.err().map(|e| e.to_string())}));
@@ -128,6 +131,26 @@ pub fn attach(view: &WebView) -> TrialResult {
         }
     }
     Ok(())
+}
+
+fn refusals(native: &ICoreWebView2) {
+    unsafe {
+        let auth = native.cast::<ICoreWebView2_10>().and_then(|native| {
+            native.add_BasicAuthenticationRequested(&BasicAuthenticationRequestedEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    args.SetCancel(true)?;
+                    emit("refusal", json!({"signal":"BasicAuthenticationRequested","cancelled":true}));
+                }
+                Ok(())
+            })), &mut 0)
+        });
+        emit("refusal-hook", json!({"signal":"BasicAuthenticationRequested","error":auth.err().map(|e| e.to_string())}));
+        let menu = native.Settings().and_then(|settings| settings.SetAreDefaultContextMenusEnabled(false));
+        emit("refusal-hook", json!({"setting":"AreDefaultContextMenusEnabled","value":false,"error":menu.err().map(|e| e.to_string())}));
+        let region = native.Settings().and_then(|settings| settings.cast::<ICoreWebView2Settings9>())
+            .and_then(|settings| settings.SetIsNonClientRegionSupportEnabled(false));
+        emit("refusal-hook", json!({"setting":"IsNonClientRegionSupportEnabled","value":false,"error":region.err().map(|e| e.to_string())}));
+    }
 }
 
 fn menu_items(items: &ICoreWebView2ContextMenuItemCollection) -> windows::core::Result<serde_json::Value> {

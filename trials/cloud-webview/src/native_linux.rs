@@ -2,9 +2,29 @@ use crate::{emit, TrialResult};
 use serde_json::json;
 use webkit2gtk::{ContextMenuExt, ContextMenuItemExt, SettingsExt, URIResponseExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
+use webkit2gtk::AuthenticationRequestExt;
 
 pub fn attach(view: &WebView) -> TrialResult {
     let view = view.webview();
+    if std::env::var_os("TRIAL_REFUSALS").is_some() {
+        if let Some(settings) = view.settings() {
+            settings.set_enable_fullscreen(false);
+            emit("refusal-hook", json!({"setting":"enable-fullscreen","value":false}));
+        }
+        view.connect_authenticate(|_, request| {
+            request.cancel();
+            emit("refusal", json!({"signal":"authenticate","cancelled":true,"claimed":true}));
+            true
+        });
+        view.connect_enter_fullscreen(|_| {
+            emit("refusal", json!({"signal":"enter-fullscreen","claimed":true}));
+            true
+        });
+        view.connect_context_menu(|_, _, _, _| {
+            emit("refusal", json!({"signal":"context-menu","claimed":true}));
+            true
+        });
+    }
     view.connect_uri_notify(|view| crate::source(json!({"signal":"notify::uri","url":view.uri().map(|uri| uri.to_string())})));
     emit("source-hook", json!({"signal":"notify::uri"}));
     view.connect_load_changed(|view, phase| {

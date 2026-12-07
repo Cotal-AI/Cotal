@@ -100,7 +100,7 @@ def trigger(app, origin, mode, label, action, scope, setting, direct, capture, c
         app.wait('site', lambda d: d['event'] == 'surface-ready' and d['scope'] == scope, mark)
         x, y = coordinates(app)
         click_mark = app.drain()
-        click(app, x, y, 3 if action in ('menu', 'preview') else 1)
+        click(app, x, y, 3 if action in ('menu', 'preview', 'dragRegion') else 1)
         if action == 'shortcut':
             if os_name == 'linux':
                 input_at('press', 'ctrl+p')

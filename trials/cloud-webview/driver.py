@@ -397,6 +397,7 @@ def run(root, result):
         items['E'] = {'done': 'Report paint timing from cold, warm and offline trials'}
         record(items, 'timing', 'Run isolated paint probes', lambda: paint(root, mode, items['E']))
         write_results(result)
+
     for mode in modes:
         items = result['modes'][mode]
         def observe_loads():
@@ -451,6 +452,16 @@ def run(root, result):
             record(items, 'focusBridge', 'Run Windows keyboard focus crossing', lambda: windows_focus_bridge(root, mode, items))
         else:
             items['22'] = unavailable('WebView2 controller focus bridge is Windows-only')
+        write_results(result)
+        def observe_refusals():
+            import refusals
+
+            item = items['23'] = {'done': 'Observe engine refusals with settings switched off', 'observed': {}}
+            requests, reports = [], []
+            with serving(requests, page_reports=reports) as (origin, _):
+                refusals.run(root, mode, origin, item, App, record, capture, click_point, input_at, OS, reports)
+            return {'requests': requests}
+        record(items, 'refusals', 'Run native refusal fixtures', observe_refusals)
         write_results(result)
 
 

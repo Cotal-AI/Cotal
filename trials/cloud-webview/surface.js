@@ -82,6 +82,12 @@ if (params.has('frame')) {
   button.textContent = action ?? 'Probe';
   button.onclick = trigger;
   control.append(button);
+  if (action === 'dragRegion') {
+    button.style.setProperty('app-region', 'drag');
+    button.style.setProperty('-webkit-app-region', 'drag');
+    button.addEventListener('contextmenu', e => send('context-click', { trusted: e.isTrusted,
+      appRegion: getComputedStyle(button).getPropertyValue('app-region') }));
+  }
 }
 addEventListener('fullscreenchange', () => send('fullscreenchange', {
   element: document.fullscreenElement?.id, width: innerWidth, height: innerHeight,
