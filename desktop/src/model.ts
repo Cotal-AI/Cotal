@@ -548,6 +548,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SETUP_INTERRUPTED": return { title: "Setup was interrupted", description: "This copy of Cotal did not finish installing. Download the installer and run it again.", action: "installer", label: "Download installer" };
     // Setup is running now (a window opened during an update): nothing is broken, and setup finishes by itself.
     case "SETUP_RUNNING": return { title: "Cotal is being updated", description: "Setup is still replacing Cotal's files. Check again once it finishes.", action: "refresh", label: "Check again" };
+    // Repair was refused because an update is handing the service over: nothing is broken and nothing was changed.
+    case "HANDOVER_PENDING": return { title: "Cotal is being updated", description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.", action: "refresh", label: "Check again" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
