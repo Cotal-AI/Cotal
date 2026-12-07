@@ -6,7 +6,7 @@ import { delimiter, dirname, join, resolve, toNamespacedPath } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { globalConfigDir, mkSecretDir, writeSecretFileAtomic } from '@cotal-ai/core';
-import { homeCotalDir, spaceSegment, win32ProcessBinding } from '@cotal-ai/workspace';
+import { homeCotalDir, readMeshRegistry, removeMesh, spaceSegment, win32ProcessBinding } from '@cotal-ai/workspace';
 import { createFixtureSpace } from './_fixture-space.mjs';
 import { installFixtureSeat } from './_fixture-seat.mjs';
 import { connectorCopyRegistry, fixtureNpm } from './connector-copy-registry.mjs';
@@ -28,6 +28,8 @@ const releasePath = process.env.PROOF_RELEASE_PATH && process.env.PROOF_RELEASE_
 assert.ok(!releasePath || ['update-self', 'automatic', 'reinstall'].includes(releasePath));
 assert.ok(!published || verdict === 'defer' && (['0.192.0', '0.193.1'].includes(published) || published === '0.198.0' && releasePath));
 assert.ok(!releasePath || published === '0.198.0', 'a release path run starts from published 0.198.0');
+const meshRecord = process.env.PROOF_MESH_RECORD === 'none' ? 'none' : 'keep';
+assert.ok(meshRecord === 'keep' || releasePath, 'dropping the mesh record applies to a release path run');
 const settingsState = process.env.PROOF_SETTINGS_STATE && process.env.PROOF_SETTINGS_STATE !== 'no-set' ? process.env.PROOF_SETTINGS_STATE : undefined;
 assert.ok(!settingsState || settingsState === 'set-then-admin' && releasePath, 'set-then-admin applies to a release path run');
 const scratch = mkdtempSync(join(process.env.LOCALAPPDATA, 'cu-'));
@@ -279,7 +281,14 @@ const releasePathRun = async mode => {
     note('settingsStateSetup', { state: settingsState, ...built });
     if (!built.setExists) { note('releasePathResult', { mode, state: settingsState, outcome: 'P2 not constructed: ext seed made no connector set, so no route was run' }); throw pairComplete; }
   }
-  note('releasePathRun', { mode, state: settingsState ?? 'no-set', source: published, fixedRelease: registry.after, before: { version: installedRelease(), owners: roots() } });
+  // The fixture records a signed-in mesh whose Manager is not running. On Windows the update's Manager check then asks the auth
+  // service for a Manager, finds none and refuses before any owner rule is reached. `none` removes that one record, so the
+  // machine is as one that never joined a mesh; the check then reports no Manager and the route runs.
+  const meshes = () => readMeshRegistry().entries.map(entry => ({ space: entry.space === fixture.space ? '<fixture space>' : '<other>', mode: entry.mode ?? null }));
+  const meshBefore = meshes();
+  if (meshRecord === 'none') removeMesh(fixture.space);
+  note('releasePathMesh', { meshRecord, before: meshBefore, after: meshes() });
+  note('releasePathRun', { mode, state: settingsState ?? 'no-set', meshRecord, source: published, fixedRelease: registry.after, before: { version: installedRelease(), owners: roots() } });
   const rows = [];
   if (mode === 'update-self') rows.push(await releaseStep('update --self', ['update', '--self', '--plain']));
   if (mode === 'reinstall') {
