@@ -264,7 +264,7 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
 
 {
   const P = "msg_2525fcdfe001IGFoExykWn47VA";
-  const s = writeOrderServer(4);
+  const s = writeOrderServer(2);
   const asst = (n: number, marks: { streamed?: number; completed?: number }): OpenCode2Message => step(`${P}_${n}`, [text(`t${n}`)], marks);
   const idle = (n: number): OpenCode2Message => ({ id: `${P}_${n}`, type: "idle", time: { created: 9 }, outcome: "succeeded" });
   // Write order: 1 user, 2 step, 3 idle, 4 user, 5 step, 6 idle, 7 user, 8 step, 9 step that never recorded its end, 10 idle, 11 user, 12 step, 13 idle.
@@ -273,7 +273,7 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   const src = new OpenCode2SessionSource({ page: s.page });
   const read = await src.read(`${P}_7:-1`);
   const got = keys(read.records).split(" ").map((k) => k.slice(P.length + 1)).join(" ");
-  check("copies:a read that resumes at the 7th copy keeps paging past a page whose last id sorts below it as a string, so the 8th and 9th copies on the next page are read",
+  check("copies:a read that resumes at the 7th copy, two to a page, keeps paging past the page that ends at the 10th copy, which sorts below the 7th as a string, so the 8th and 9th copies are read, and the 9th, a step that never recorded its end, is settled by the idle after it",
     got === "8:-2 8:0 9:-2 9:0 10:-1 11:-1 12:-2 12:0 13:-1", got);
 }
 

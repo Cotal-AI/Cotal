@@ -76,12 +76,17 @@ export interface OpenCode2Record {
  *  `_` and n. The copies of one fork share the prefix, and n counts them in the order they were written. */
 const COPY_ID = /^(msg_[0-9a-f]{12}[0-9A-Za-z]{14})_([1-9]\d{0,8})$/;
 
-/** Orders two message ids as strings, except that two copies of one fork are ordered by n, because `_10` sorts
- *  before `_2` as a string. An id that is not a copy, or a copy of another fork, compares as a string. */
+/** Orders two message ids as strings, except among the ids that start with one fork's copy prefix and `_`.
+ *  Those come as one run of the string order, and inside it the ids that are not copies (`<prefix>_1a`) come
+ *  first, as strings, and the copies after them, by n, because `_10` sorts before `_2` as a string. Putting a
+ *  run of the string order in a new order of its own leaves every other pair as it was, so this is one order
+ *  and not a mix of two that can disagree about three ids. */
 function compareIds(a: string, b: string): number {
   const x = COPY_ID.exec(a);
   const y = COPY_ID.exec(b);
   if (x && y && x[1] === y[1]) return Number(x[2]) - Number(y[2]);
+  if (x && b.startsWith(`${x[1]}_`)) return 1;
+  if (y && a.startsWith(`${y[1]}_`)) return -1;
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
@@ -96,6 +101,12 @@ interface Position {
 
 function cursorOf(record: OpenCode2Record): string {
   return `${record.message.id}:${record.index}${record.call ? ":call" : ""}`;
+}
+
+/** The cursor of the last element of a message: where a read that has handed over the message stands. */
+function endOf(message: OpenCode2Message): string {
+  const count = message.type === "assistant" ? (message.content?.length ?? 0) : 0;
+  return `${message.id}:${count - 1}`;
 }
 
 function parseCursor(cursor: string): Position {
@@ -168,8 +179,8 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     for (;;) {
       const page = await this.page(next);
       out.push(...page.data);
-      const oldest = page.data.at(-1);
-      if (oldest === undefined || !page.cursor.next || (from !== undefined && compareIds(oldest.id, from) <= 0)) return out;
+      const oldest = page.data.findLast((m) => m.type !== "synthetic");
+      if (page.data.length === 0 || !page.cursor.next || (from !== undefined && oldest !== undefined && compareIds(oldest.id, from) <= 0)) return out;
       next = page.cursor.next;
     }
   }
@@ -198,22 +209,53 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     return compareCursors2(a, b);
   }
 
+  /** The last message of the session that is not a `synthetic` one, from the newest page that holds one. */
   async end(): Promise<string> {
-    const newest = (await this.page(undefined)).data.find((m) => m.type !== "synthetic");
-    if (newest === undefined) return "";
-    const count = newest.type === "assistant" ? (newest.content?.length ?? 0) : 0;
-    return `${newest.id}:${count - 1}`;
+    for (let next: string | undefined; ; ) {
+      const page = await this.page(next);
+      const real = page.data.filter((m) => m.type !== "synthetic");
+      if (real.length > 0) return endOf(real.reduce((a, b) => (compareIds(a.id, b.id) >= 0 ? a : b)));
+      if (page.data.length === 0 || !page.cursor.next) return "";
+      next = page.cursor.next;
+    }
+  }
+
+  /** Where a cursor saved on a `synthetic` message stands, when it names one: the last message that is not
+   *  synthetic written before it, or the start when there is none. Pages come newest first in the order the
+   *  messages were written, which is the order OpenCode 2.4.3 returned for a fork. `undefined` when no
+   *  synthetic message has that id. */
+  private async beforeNotice(id: string): Promise<{ before?: OpenCode2Message } | undefined> {
+    let found = false;
+    for (let next: string | undefined; ; ) {
+      const page = await this.page(next);
+      for (const m of page.data) {
+        if (!found) found = m.id === id && m.type === "synthetic";
+        else if (m.type !== "synthetic") return { before: m };
+      }
+      if (page.data.length === 0 || !page.cursor.next) return found ? {} : undefined;
+      next = page.cursor.next;
+    }
   }
 
   async read(cursor: string | undefined): Promise<SourceRead<OpenCode2Record>> {
     // A fresh adopt must not rebroadcast the session's history, so it returns the end and nothing else.
     if (cursor === undefined) return { records: [], cursor: await this.end() };
-    const at = cursor === "" ? undefined : parseCursor(cursor);
-    const ordered = await this.ordered(at?.messageId);
-    if (at !== undefined && this.onVanished && this.reportedVanished !== cursor
-        && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
-      this.reportedVanished = cursor;
-      this.onVanished(cursor);
+    let at = cursor === "" ? undefined : parseCursor(cursor);
+    let ordered = await this.ordered(at?.messageId);
+    let healed: string | undefined;
+    if (at !== undefined && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
+      // A seat that ran before a notice stopped being a position saved the notice as its cursor, above every
+      // record written after it. The notice is not a revert: the read goes on from the message before it, and
+      // the cursor it returns replaces the saved one.
+      const notice = await this.beforeNotice(at.messageId);
+      if (notice !== undefined) {
+        healed = notice.before === undefined ? "" : endOf(notice.before);
+        at = healed === "" ? undefined : parseCursor(healed);
+        ordered = await this.ordered(at?.messageId);
+      } else if (this.onVanished && this.reportedVanished !== cursor) {
+        this.reportedVanished = cursor;
+        this.onVanished(cursor);
+      }
     }
     // The settled run from the front, stopping at the first record that is not: emitting around one
     // would publish out of order, and advancing past it would drop it for good.
@@ -223,6 +265,6 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
       if (!isSettled(record, turnEnded)) break;
       records.push({ value: record, cursor: cursorOf(record) });
     }
-    return { records, cursor: records.at(-1)?.cursor ?? cursor };
+    return { records, cursor: records.at(-1)?.cursor ?? healed ?? cursor };
   }
 }
