@@ -1398,20 +1398,26 @@ function withCheckedUsage(e: AguiEvent): AguiEvent {
   return { ...bare, cotal: { ...(bare as WithCotal<AguiEvent>).cotal, usage: next } } as AguiEvent;
 }
 
-/** Whether an event carries `cotal.usage` the emitter would not have written: a `cotal.appEnded` mark,
- *  which is never published, usage on an event that is not a `RUN_FINISHED`, or a block that
- *  {@link checkedUsage} would rebuild into something else (an unfit `model`, a member that is not a count,
- *  an unknown member, or no member at all). */
-function hasUnfitUsage(e: AguiEvent): boolean {
+/** What is wrong with an event's `cotal.usage`, in the words of the halt that refuses it, or `undefined` when nothing is. */
+export type UsageDefect = "mark" | "off-finish" | "not-a-block" | "model" | "count" | "empty";
+
+/** The defect in an event's `cotal.usage` that the emitter would not have written, or `undefined`: a
+ *  `cotal.appEnded` mark, which is never published; usage on an event that is not a `RUN_FINISHED`; a block
+ *  that is not an object; a `model` the rule does not emit; a count that is not a finite non-negative
+ *  number, or a member that is not a count; or a block with no member. */
+export function usageDefect(e: AguiEvent): UsageDefect | undefined {
   const cotal = (e as WithCotal<AguiEvent>).cotal;
-  if (cotal === undefined || cotal === null || typeof cotal !== "object") return false;
-  if ("appEnded" in cotal) return true;
+  if (cotal === undefined || cotal === null || typeof cotal !== "object") return undefined;
+  if ("appEnded" in cotal) return "mark";
   const usage = cotal.usage;
-  if (usage === undefined) return false;
-  if (e.type !== AGUI_EVENT_TYPE.RUN_FINISHED || usage === null || typeof usage !== "object") return true;
+  if (usage === undefined) return undefined;
+  if (e.type !== AGUI_EVENT_TYPE.RUN_FINISHED) return "off-finish";
+  if (usage === null || typeof usage !== "object") return "not-a-block";
   const given = usage as Record<string, unknown>;
+  if (Object.keys(given).length === 0) return "empty";
+  if ("model" in given && usageModel(given.model) !== given.model) return "model";
   const rebuilt = checkedUsage(usage);
-  return rebuilt === undefined || Object.keys(given).length !== Object.keys(rebuilt).length || Object.entries(rebuilt).some(([k, v]) => given[k] !== v);
+  return rebuilt !== undefined && Object.keys(given).length === Object.keys(rebuilt).length && Object.entries(rebuilt).every(([k, v]) => given[k] === v) ? undefined : "count";
 }
 
 /** An event with no `cotal.view`, and with no `cotal` at all when the view was all it held. */
@@ -1519,7 +1525,7 @@ export function frozenBodyEgressVerdict(body: readonly unknown[]): FrozenBodyEgr
           if (e.type === AGUI_EVENT_TYPE.RUN_ERROR && !isEgressRunError(e)) return "run-error-content";
         }
         for (const e of frame.events) {
-          if (hasUnfitUsage(e)) return "usage-model";
+          if (usageDefect(e) !== undefined) return "usage-model";
         }
         // Closed-schema check: refuse any property not in the known set.
         // This is the fix for #1432: the fence previously checked only

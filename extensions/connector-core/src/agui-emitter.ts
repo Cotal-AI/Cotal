@@ -28,10 +28,12 @@ import {
   runFinished,
   parseAguiFrame,
   payloadToolView,
+  usageDefect,
   withoutToolView,
   type AguiEvent,
   type AguiFrame,
   type CotalMeta,
+  type UsageDefect,
 } from "./agui.js";
 import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
 import { WalCorruptError, type EventWal } from "./event-wal.js";
@@ -181,6 +183,16 @@ export class AguiBracketStateLost extends AguiVocabularyError {
     this.name = "AguiBracketStateLost";
   }
 }
+
+/** What each defect in a frozen frame's `cotal.usage` says, as the rest of the halt's sentence. */
+const USAGE_DEFECT_TEXT: Record<UsageDefect, string> = {
+  mark: "events carry `cotal.appEnded`, a mark that is never published.",
+  "off-finish": "`cotal.usage` rides on an event that is not a RUN_FINISHED, and usage is published only on the RUN_FINISHED of a run the app ended.",
+  "not-a-block": "`cotal.usage` is not an object, so it holds no counts.",
+  model: "`cotal.usage.model` is not a name this version publishes: only a name built from the public model families in usage-model.ts is, and anything else is left out.",
+  count: "`cotal.usage` holds a member that is not a count, or a count that is not a finite number that is not negative.",
+  empty: "`cotal.usage` is an empty block with no count, which this version never writes.",
+};
 
 /**
  * The emitter has stopped and will not publish again without operator action.
@@ -1172,15 +1184,18 @@ export class AguiEmitter<T> {
     );
   }
 
-  /** The halt for a frozen frame whose `cotal.usage.model` this version would not have written. */
-  private usageModelHalt(retry: boolean | undefined): AguiEmitterHalted {
+  /** The halt for a frozen frame whose `cotal.usage` this version would not have written, naming what tripped it. */
+  private usageModelHalt(body: readonly unknown[], retry: boolean | undefined): AguiEmitterHalted {
+    let defect: UsageDefect | undefined;
+    for (const part of body) {
+      if (!isAguiFramePart(part)) continue;
+      for (const e of parseAguiFrame(part).events) defect ??= usageDefect(e);
+    }
     return this.halt(
       "egress-usage-model",
-      `event emitter for ${this.channel}: refusing to ${retry ? "republish a frozen" : "publish a"} ` +
-        `frame whose cotal.usage.model is not an id this version writes onto ${this.channel}. A model id ` +
-        `is 1 to 128 characters of a restricted set with no run of 12 digits, because an id can carry ` +
-        `an account number. The body is not rewritten: the WAL froze it at beginSend. Clear the ` +
-        `pending frame only as an explicit abandonment of this epoch.`,
+      `event emitter for ${this.channel}: refusing to ${retry ? "republish a frozen" : "publish a"} frame whose ` +
+        `${USAGE_DEFECT_TEXT[defect ?? "count"]} The body is not rewritten: the WAL froze it at beginSend. ` +
+        `Clear the pending frame only as an explicit abandonment of this epoch.`,
       this.channel,
     );
   }
@@ -1275,7 +1290,7 @@ export class AguiEmitter<T> {
         this.channel,
       );
     }
-    if (egress === "usage-model") throw this.usageModelHalt(o.retry);
+    if (egress === "usage-model") throw this.usageModelHalt(o.body, o.retry);
     if (egress === "extra-property") throw this.extraPropertyHalt(o.body, o.retry);
     let ack: { seq: number; duplicate: boolean };
     try {
