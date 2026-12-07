@@ -32,7 +32,7 @@ const awaitExit = (p: ChildProcess, ms = 5000): Promise<void> =>
 const home = mkdtempSync(join(tmpdir(), "cotal-readiness-home-"));
 process.env.COTAL_HOME = home;
 
-const { probeConnect, registry, CotalEndpoint, EpEnvelopeError, GOAL_ENTITY_RUNNING_DETAIL_KIND } = await import("@cotal-ai/core");
+const { probeConnect, registry, CotalEndpoint, EpEnvelopeError, GOAL_ENTITY_RUNNING_DETAIL_KIND, EP_BIND_REFUSED, EP_UNANSWERED, BIND_SPLIT_REISSUES } = await import("@cotal-ai/core");
 const { clearCurrent, getCurrent, recordMesh, setCurrent } = await import("@cotal-ai/workspace");
 const { launchAgent, START_TIMEOUT_MS } = await import("@cotal-ai/cli");
 const { MeshAgent, SPAWN_TIMEOUT_MS, cotalToolSpecs } = await import("@cotal-ai/connector-core");
@@ -182,6 +182,17 @@ const operatorCon: Connector = {
   buildLaunch: (o) => ({ command: "node", args: ["-e", o.launchOptions?.exit === "" ? "process.exit(3)" : "setInterval(()=>{},1000)"], env: { PATH: process.env.PATH ?? "" } }),
 };
 registry.register(operatorCon);
+
+/** A Manager that does not take class-queue spawn or launch while it still answers describe and serves its own instance rail. The
+ *  product's own trigger for that is an inventory with no available agent application (SeatLaunch.classSpawnEnabled), which both Managers
+ *  in this process would share, since they read one connector registry. So the cell overrides the two members that decide it, the status
+ *  report and the class subscription, and shows first that the override took effect before it relies on it. The real trigger is covered
+ *  elsewhere: harness-boot.smoke.ts ("missing-only inventory skips class spawn" and the discovery cells after it) for the inventory, and
+ *  no-execution-participant.smoke.ts for a control instance that holds no class spawn row on the broker. Nothing in shipped source changes. */
+class NoClassSpawnManager extends Manager {
+  protected override classSpawnEnabled(): boolean { return false; }
+  protected override omitClassCommands(): readonly string[] | undefined { return ["spawn", "launch"]; }
+}
 
 class AuditRefusingManager extends Manager {
   private refuseAudit = true;
@@ -441,8 +452,10 @@ try {
     mkdirSync(join(secondRoot, ".cotal", "agents"), { recursive: true });
     for (const root of [workspaceRoot, secondRoot])
       writeFileSync(join(root, ".cotal", "agents", "toolpending.md"), "---\nname: toolpending\n---\nLate tool join.\n");
-    otherManager = new Manager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: secondRoot });
+    otherManager = new NoClassSpawnManager({ space: SPACE, servers: SERVER, runtime: "pty", workspaceRoot: secondRoot });
     await otherManager.start();
+    const mgrInstance = (mgr as unknown as { managerInstanceId: string }).managerInstanceId;
+    const otherInstance = (otherManager as unknown as { managerInstanceId: string }).managerInstanceId;
     const config = { space: SPACE, name: "tool-caller", servers: SERVER, kind: "agent" as const, tls: false, subscribe: [], allowSubscribe: [], allowPublish: [] };
     const tool = cotalToolSpecs(config).find(t => t.name === "cotal_spawn")!;
     const caller = new MeshAgent(config);
@@ -474,21 +487,64 @@ try {
       }
       for (const host of [mgr, otherManager])
         (host as unknown as { config: { readinessTimeoutMs: number } }).config.readinessTimeoutMs = 2_000;
+      // The second Manager takes no class spawn, so every unpinned spawn is won by the first, whichever Manager answered the describe. The
+      // class fence cell does not depend on which member the queue picks for a request: its describe is filtered to the second Manager.
+      // The unfiltered cell after it keeps one small dependence on that pick: when describe was answered by the second Manager the call is
+      // fenced and re-issued, and it fails only if all re-issues were again bound to the second Manager (under an independent pick, one
+      // in 2^16 for such an attempt).
+      const reply = (r: { reply: unknown }) => r.reply as { ok: boolean; data?: unknown; error?: { code?: string; outcome?: string; details?: Array<{ kind: string } & Record<string, unknown>> } };
+      const statusOf = async (instanceId: string) => (reply(await ep!.invokeService("manager", "status", undefined, { instanceId })).data as { classSpawn?: boolean } | undefined)?.classSpawn;
+      /** Seats whose name starts with `name` on one Manager, or -1 when the census could not be read, so a failed read never counts as none. */
+      const seatsNamed = async (instanceId: string, name: string): Promise<number> => {
+        const census = reply(await ep!.invokeService("manager", "ps", undefined, { instanceId }));
+        return census.ok && Array.isArray(census.data) ? (census.data as Array<{ name: string }>).filter(row => row.name.startsWith(name)).length : -1;
+      };
+      const [firstTakes, secondTakes] = [await statusOf(mgrInstance), await statusOf(otherInstance)];
+      ok("seam: the first Manager reports that it takes class spawn and the second that it does not", firstTakes === true && secondTakes === false, { firstTakes, secondTakes });
+      let secondAnsweredDescribe = false;
+      for (let i = 0; i < 40 && !secondAnsweredDescribe; i++)
+        secondAnsweredDescribe = (await ep.describeService("manager", { refresh: true })).responder.instanceId === otherInstance;
+      ok("seam: the second Manager still answers describe on the class rail", secondAnsweredDescribe);
+
+      // B: a class request is won by a Manager other than the one that answered describe. The describe is filtered to the second Manager
+      // through the class-responder selector, and the spawn is sent bound to it on the class rail. Only the first Manager takes it, and
+      // its fence refuses before any effect, naming who served it and who the call was bound to. Every re-issue is resolved against the
+      // second Manager again, so each is refused the same way, and the refusal is what comes back.
+      const fenced = "classfence";
+      for (const root of [workspaceRoot, secondRoot])
+        writeFileSync(join(root, ".cotal", "agents", `${fenced}.md`), `---\nname: ${fenced}\n---\nClass fence probe.\n`);
+      const splitsBefore = ep.splitRecoveryCount;
+      const refusedCall = await ep.invokeService("manager", "spawn", { name: fenced, agent: "slow-e2e", events: false }, { classInstanceId: otherInstance, deadlineMs: 30_000 });
+      const refusal = reply(refusedCall).error;
+      const detail = (refusal?.details ?? []).find(d => d.kind === EP_BIND_REFUSED) as { servedBy?: { instanceId?: string }; boundTo?: { instanceId?: string } } | undefined;
+      console.log(`class fence: ${JSON.stringify({ ok: reply(refusedCall).ok, code: refusal?.code, outcome: refusal?.outcome, servedBy: detail?.servedBy?.instanceId, boundTo: detail?.boundTo?.instanceId, answeredBy: refusedCall.responder.instanceId })}`);
+      ok("class fence: the spawn bound to the second Manager was refused, not accepted", reply(refusedCall).ok === false, reply(refusedCall));
+      ok("class fence: it was the bind fence that refused it: the first Manager served it and the call was bound to the second", detail?.servedBy?.instanceId === mgrInstance && detail?.boundTo?.instanceId === otherInstance, refusal);
+      ok("class fence: refused before any effect, as a failed precondition marked not executed, and not as a timeout or a missing responder", refusal?.code === "failed-precondition" && refusal.outcome === "not-executed" && !(refusal.details ?? []).some(d => d.kind === EP_UNANSWERED), refusal);
+      ok("class fence: the refusal came from the first Manager", refusedCall.responder.instanceId === mgrInstance, refusedCall.responder);
+      ok(`class fence: it was re-issued ${BIND_SPLIT_REISSUES} times and refused each time`, ep.splitRecoveryCount - splitsBefore === BIND_SPLIT_REISSUES, ep.splitRecoveryCount - splitsBefore);
+      ok("class fence: no seat was started on either Manager", (await seatsNamed(mgrInstance, fenced)) === 0 && (await seatsNamed(otherInstance, fenced)) === 0);
+
+      // A: the unpinned tool, with describe answered by whichever Manager the queue picks. The spawn lands on the first Manager every
+      // time. When describe was answered by the second, the call was bound to it, fenced, and re-issued until the describe and the spawn
+      // agreed. The attempts that were such splits are printed; none is required.
       const unpinned = { name: "toolpending", agent: "slow-e2e", events: false };
-      let splitObserved = false;
-      for (let attempt = 0; attempt < 8 && !splitObserved; attempt++) {
+      const splitAttempts: number[] = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
         const described = await caller.ep.describeService("manager", { refresh: true });
         const input = { ...unpinned, name: `classpending${attempt}` };
         for (const root of [workspaceRoot, secondRoot])
           writeFileSync(join(root, ".cotal", "agents", `${input.name}.md`), `---\nname: ${input.name}\n---\nClass queue probe.\n`);
         const anycast = await tool.run(caller, config, input);
         const anycastRetry = await tool.run(caller, config, input);
-        console.log(`class describe ${described.responder.instanceId}; tool: ${JSON.stringify(anycast)}`);
+        if (described.responder.instanceId !== mgrInstance) splitAttempts.push(attempt);
+        console.log(`class attempt ${attempt}: describe answered by the ${described.responder.instanceId === mgrInstance ? "first" : "second"} Manager; tool: ${JSON.stringify(anycast)}`);
         ok("an unpinned tool returns its accepting Manager and reuses its claim on retry",
           !anycast.isError && typeof anycast.structured?.manager === "string" && anycastRetry.structured?.goalId === anycast.structured?.goalId, { anycast, anycastRetry });
-        splitObserved = anycast.structured?.manager !== described.responder.instanceId;
+        ok(`class attempt ${attempt}: the reported Manager is the first, whichever Manager answered describe`, anycast.structured?.manager === mgrInstance, { reported: anycast.structured?.manager, first: mgrInstance, describedBy: described.responder.instanceId });
+        ok(`class attempt ${attempt}: the seat is on the first Manager, once, and on no other`, (await seatsNamed(mgrInstance, input.name)) === 1 && (await seatsNamed(otherInstance, input.name)) === 0);
       }
-      ok("a different real Manager won a class request than answered describe", splitObserved);
+      console.log(`class attempts where describe was answered by the second Manager (a split): ${JSON.stringify(splitAttempts)} of 4`);
     } finally { await caller.stop(); }
     await otherManager.stop();
     otherManager = undefined;
