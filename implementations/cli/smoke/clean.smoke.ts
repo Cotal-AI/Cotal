@@ -113,14 +113,34 @@ function checkCleanStoreCli(): void {
     const loopA = join(root, "loop-a"), loopB = join(root, "loop-b");
     symlinkSync("loop-b", loopA);
     symlinkSync("loop-a", loopB);
-    for (const target of ["store", "all"]) {
-      const preview = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run"], options);
-      const both = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run", "--force"], options);
+    // `clean` takes its root from the first folder at or above the working folder that holds a `.cotal`,
+    // so each run below gets a folder of its own with one, and whether the root holds space trust is
+    // decided here and never by a folder above the temp directory.
+    const backupWarning = "! full backups taken before this clean would no longer restore into this root: each is bound to the space trust it removes. Only their registry would restore, with backup restore <dir> --only registry, and chat and DM history would start empty\n";
+    const forceCells = [
+      { target: "store", trust: false, name: "clean store" },
+      { target: "all", trust: false, name: "clean all with no space trust" },
+      { target: "all", trust: true, name: "clean all with space trust" },
+    ];
+    for (const { target, trust, name } of forceCells) {
+      const folder = join(root, `force-${target}-${trust}`);
+      const folderStore = join(folder, fixture);
+      mkdirSync(join(folderStore, "jetstream"), { recursive: true });
+      mkdirSync(join(folder, ".cotal"), { recursive: true });
+      if (trust) {
+        mkdirSync(join(folder, ".cotal", "auth"));
+        writeFileSync(join(folder, ".cotal", "auth", "auth.json"), JSON.stringify({ space: "demo" }));
+      }
+      const here = { ...options, cwd: folder };
+      const preview = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run"], here);
+      const both = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run", "--force"], here);
       const warning = both.stderr.replace(/\s+/g, " ");
-      check(`clean ${target} previews and warns that --force is ignored when both flags are set`,
-        preview.status === 0 && preview.stderr === "" && both.status === 0 && both.stdout === preview.stdout
-          && both.stdout.includes(`would remove ${store}`) && warning.includes("--force is ignored when --dry-run is set")
-          && warning.includes("Use --force without --dry-run to apply") && existsSync(data), both);
+      check(`${name} previews and warns that --force is ignored when both flags are set`,
+        preview.status === 0 && preview.stderr === (trust ? backupWarning : "") && both.status === 0 && both.stdout === preview.stdout
+          && both.stdout.includes(`would remove ${folderStore}`) && warning.includes("--force is ignored when --dry-run is set")
+          && warning.includes("Use --force without --dry-run to apply") && existsSync(join(folderStore, "jetstream")), both);
+    }
+    for (const target of ["store", "all"]) {
       for (const mode of ["--dry-run", "--force"]) {
         const badPath = mode === "--dry-run" ? "./not-folder/child" : "./not-folder/nested/child";
         const invalid = spawnSync(process.execPath, [cli, "clean", target, mode, "--store-dir", badPath], options);
