@@ -365,6 +365,8 @@ try {
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   const seed = await cli("channel", "set", channel, "--desc", "Shared display labels", "--plain");
   assert.equal(seed.code, 0, seed.out);
+  const other = await cli("channel", "set", "labels.other", "--desc", "Another channel", "--plain");
+  assert.equal(other.code, 0, other.out);
   const add = await cli("tags", "add", `#${channel}`, "triage", "--plain");
   const list = await cli("tags", "list", channel, "--plain");
   const duplicate = await cli("tags", "add", channel, "triage", "--json");
@@ -427,7 +429,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = process.argv[2] ? 103 : 100;
+const expected = process.argv[2] ? 105 : 102;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

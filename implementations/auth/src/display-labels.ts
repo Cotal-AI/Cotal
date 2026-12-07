@@ -18,7 +18,7 @@ export type DisplayLabelAccess = { readonly mode: "open" | "static" } | Readonly
  * Revocation and the label CAS are independent operations. */
 export type DisplayLabelAuthority = <T>(request: DisplayLabelBoundary, use: (access: DisplayLabelAccess) => T | Promise<T>) => Promise<T>;
 
-type Refusal = "unsupported-target" | "invalid-channel" | "invalid-label" | "category-value-required" | "invalid-operation" |
+type Refusal = "unsupported-target" | "invalid-channel" | "invalid-label" | "category-value-required" | "invalid-operation" | "channel-not-found" | "channel-discovery-failed" |
   "user-auth-required" | "authentication-required" | "tags-required" | "channel-read-required" | "invalid-label-record" |
   "foreign-record-kind" | "label-count-limit" | "label-byte-limit" | "label-version-limit";
 type DisplayLabelResult = { kind: "refused"; reason: Refusal } | { kind: "unknown" | "conflict" } |
@@ -53,7 +53,8 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
   const store = await openDisplayLabelBucket(nc, space, true);
   return {
     read: (channel: string) => readDisplayLabels(store, space, channel),
-    async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelOperation, authority = defaultAuthority): Promise<DisplayLabelResult> {
+    async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelOperation, authority = defaultAuthority,
+      exists?: (channel: string) => Promise<boolean>): Promise<DisplayLabelResult> {
       if (!authority) throw new Error("display labels: missing authority");
       if (target.kind !== "channel") return refused("unsupported-target");
       const channel = displayLabelChannel(target);
@@ -76,11 +77,17 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
       let generation: number | undefined;
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
         const before = await authorizeBoundary(authority, request, "inspect", () => readDisplayLabels(store, space, channel), denied);
+        if (typeof before !== "string" && "refused" in before) return refused(before.refused);
+        if (op.kind === "list") return release(typeof before === "string" ? refused(before)
+          : { kind: "listed", version: before.version, labels: before.labels });
+        if (typeof before !== "string" && generation !== undefined && before.generation !== generation)
+          return release({ kind: "conflict" });
+        if (exists) {
+          const found = await exists(channel).catch(() => undefined);
+          if (found !== true) return release(refused(found === false ? "channel-not-found" : "channel-discovery-failed"));
+        }
         if (typeof before === "string") return release(refused(before));
-        if ("refused" in before) return refused(before.refused);
-        if (op.kind === "list") return release({ kind: "listed", version: before.version, labels: before.labels });
         generation ??= before.generation;
-        if (before.generation !== generation) return release({ kind: "conflict" });
         const labels = nextLabels(before.labels, op);
         if (labels.length === before.labels.length && labels.every((label, i) => label === before.labels[i]))
           return release({ kind: "unchanged", version: before.version, labels });

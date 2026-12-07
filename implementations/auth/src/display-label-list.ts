@@ -11,7 +11,7 @@ import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
 type Store = Awaited<ReturnType<typeof openDisplayLabels>>;
 type LabelRow = { channel: string; labelVersion: number; labels: string[] };
 
-async function channelExists(jsm: JetStreamManager, space: string, channel: string): Promise<boolean> {
+export async function channelExists(jsm: JetStreamManager, space: string, channel: string): Promise<boolean> {
   const bucket = channelBucket(space);
   try {
     const entry = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${channel}` });
@@ -38,6 +38,10 @@ async function channelExists(jsm: JetStreamManager, space: string, channel: stri
     if (isStreamNotFound(error)) return false;
     throw error;
   }
+}
+
+export function labelChannelNotFound(): EpEnvelopeError {
+  return new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
 }
 
 function denied(): EpEnvelopeError {
@@ -114,7 +118,7 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
         // whole live ledger again in the publish turn, including for a size or read refusal.
         assertReadAtRelease(deps, caller, releaseNames);
         if (failed) throw failed.error;
-        if (!data) throw new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
+        if (!data) throw labelChannelNotFound();
         if (!replyFits(data, many ? Number.MAX_SAFE_INTEGER : 16_384))
           throw new EpEnvelopeError("resource-exhausted", many ? "The display label batch would exceed the broker limit. Ask for fewer channels."
             : "The display label reply would exceed the broker limit.", many ? [{ kind: DISPLAY_LABEL_BATCH_LIMIT_DETAIL }] : undefined, "not-executed");

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { chatSubject, channelBucket, epReplySubject, epRequestSubject, invokeCommand, parseEndpointReply, recordsBucket,
+import { chatSubject, channelBucket, epReplySubject, epRequestSubject, invokeCommand, isJetStreamMissing, parseEndpointReply, recordsBucket,
   type EndpointReply, type EpCaller, type IssuedCaller, type ResolvedService } from "@cotal-ai/core";
+import { JetStreamApiCodes, jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { openAuthorityClient } from "../src/authority-client.js";
 
@@ -106,6 +107,23 @@ function observe(f: Fixture) {
     hold: () => (gate = f.hold()), failAuthority: () => { routeUnavailable = true; } };
 }
 
+async function checkAbsentEdits(f: Fixture, observer: ReturnType<typeof observe>) {
+  const jsm = await jetstreamManager(f.writer);
+  const bucket = `cotal_display_labels_${f.space}`;
+  for (const [caller, channel, readable] of [[f.broad, "batch.invented", true], [f.narrow, "batch.unreadable", false]] as const) {
+    observer.seen.length = 0;
+    const listed = await ask(f, caller, "label-list", { channel });
+    const edited = await ask(f, caller, "label-add", { channel, tag: "triage" });
+    const reads = observer.seen.slice();
+    const row = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.channel.${channel}` })
+      .catch(error => { if (!isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error; });
+    f.check(`an absent ${readable ? "readable" : "unreadable"} name refuses edits and stores no label row`,
+      !edited.ok && edited.error.outcome === "not-executed" &&
+      edited.error.code === (readable ? "not-found" : "permission-denied") &&
+      JSON.stringify(edited.error) === JSON.stringify(listed.error) && !row && (readable || reads.length === 0), { listed, edited, reads, stored: !!row });
+  }
+}
+
 async function checkRevokedBatch(f: Fixture, observer: ReturnType<typeof observe>) {
   const gate = observer.hold();
   const pending = ask(f, f.broad, batch, { channels: [f.channel, hidden[0]] });
@@ -124,6 +142,7 @@ export async function checkDisplayLabelBatch(f: Fixture) {
   const { check, channel, narrow, broad } = f;
   const observer = observe(f);
   try {
+    await checkAbsentEdits(f, observer);
     const names = [hidden[0]!, channel, ...hidden.slice(1), brokenName];
     const single = await ask(f, narrow, "label-list", { channel });
     observer.seen.length = 0;
