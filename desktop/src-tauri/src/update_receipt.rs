@@ -427,8 +427,11 @@ mod tests {
             assert!(!handover.exists());
             assert!(take_session(&path).unwrap().is_none());
         }
+        write(&path, &receipt).unwrap();
+        take_session(&path).unwrap();
         fs::write(&path, r#"{"schema":999,"future":true}"#).unwrap();
         assert!(take_session(&path).is_err());
+        assert!(!handover.exists(), "an invalid newer receipt supersedes the old hand-over");
         assert!(take_session(&path).unwrap().is_none());
         assert_eq!(fs::read_dir(&root).unwrap().filter(|file| file.as_ref().unwrap().path().extension().unwrap() == "invalid").count(), 1);
         fs::remove_dir_all(root).unwrap();
@@ -439,7 +442,14 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("desktop-apply.json");
         let mut receipt = Receipt { schema: 1, from: "0.164.8".into(), target: "0.164.9".into(), phase: "failed".into(), reopen: false, relaunch_pending: false, reason: Some("test".into()), code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        receipt.phase = "installed".into();
+        write(&path, &receipt).unwrap();
+        take_session(&path).unwrap();
+        let handover = path.with_file_name("desktop-handover.json");
+        assert!(handover.exists());
+        receipt.phase = "failed".into();
         write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(!path.exists());
+        assert!(!handover.exists(), "clearing a newer failure cannot revive the old hand-over");
         receipt.phase = "installed".into(); write(&path, &receipt).unwrap(); clear_failed(&path).unwrap(); assert!(path.exists());
         fs::remove_dir_all(root).unwrap();
     }
