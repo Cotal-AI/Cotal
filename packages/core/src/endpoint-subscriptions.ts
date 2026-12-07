@@ -51,6 +51,7 @@ export type MembershipFeedWatch = {
   consumerName?: string;
   stopped: boolean;
   arm: Promise<void>;
+  reconnectRearm?: object;
   stopPromise?: Promise<void>;
   resolveStop?: () => void;
   rejectStop?: (err: unknown) => void;
@@ -75,7 +76,7 @@ export class EndpointSubscriptions {
   private readonly replays = new Map<string, RuntimeReplay>();
   private readonly confirmedJoins = new Set<string>();
 
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly channelRegistry: Readonly<ChannelRegistryState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointSubscriptionsDeps, private readonly parts: Pick<EndpointParts, "bootMemberships" | "channelDiscovery" | "connection" | "consumers" | "durable" | "durableBackstop" | "history" | "presence">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly channelRegistry: Readonly<ChannelRegistryState>, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointSubscriptionsDeps, private readonly parts: Pick<EndpointParts, "bootMemberships" | "channelDiscovery" | "connection" | "consumers" | "durable" | "durableBackstop" | "history" | "presence" | "reconnection">) {}
 
   private get authed() { return this.deps.authed(); }
   private notLiveMsg() { return this.deps.notLiveMsg(); }
@@ -652,6 +653,52 @@ export class EndpointSubscriptions {
         this.finishMembershipWatchStop(watch);
       } catch (err) { this.emit("error", err as Error); }
     }));
+  }
+
+  /** Bind every membership watch again after the transport reconnected on the same connection. A
+   *  broker that restarted took the membership bucket and the watches' consumers with it, and the
+   *  bucket is back only once the space boot has run. Each watch keeps its current consumer until a
+   *  replacement is armed, so a failed attempt leaves the client's own recovery in place. A failed
+   *  attempt repeats on the reconnection pause until it succeeds, the watch or endpoint stops, or the
+   *  connection is replaced (the rebuild re-arms the watches itself). One chain runs per watch and connection. */
+  rearmMembershipWatchesAfterReconnect(): void {
+    const nc = this.conn.nc;
+    if (!nc) return;
+    for (const watch of this.conn.membershipFeedWatches) {
+      if (watch.reconnectRearm === nc) continue;
+      watch.reconnectRearm = nc;
+      void this.retryMembershipWatchRearm(watch, nc).finally(() => { if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined; });
+    }
+  }
+
+  private async retryMembershipWatchRearm(watch: MembershipFeedWatch, nc: ConnectionState["nc"]): Promise<void> {
+    const replaced = watch.consumer;
+    for (let attempt = 0; ; attempt++) {
+      if (attempt > 0) await this.parts.reconnection.membershipPause(attempt - 1);
+      if (watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc || watch.consumer !== replaced) return;
+      try { await this.replaceMembershipWatch(watch, replaced); return; }
+      catch (err) {
+        if (attempt === 0) this.emit("warning", new Error(`membership watch not re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
+      }
+    }
+  }
+
+  private async replaceMembershipWatch(watch: MembershipFeedWatch, replaced: PushConsumer | undefined): Promise<void> {
+    watch.arm = watch.arm.catch(() => {}).then(async () => {
+      if (watch.stopped || watch.consumer !== replaced) return;
+      const previous = { iter: watch.iter, consumer: watch.consumer, consumerStream: watch.consumerStream, consumerName: watch.consumerName };
+      watch.iter = watch.consumer = watch.consumerStream = watch.consumerName = undefined;
+      try { await this.armMembershipWatch(watch); }
+      catch (err) {
+        Object.assign(watch, previous);
+        throw err;
+      }
+      const retired: MembershipFeedWatch = { ...watch, ...previous };
+      await this.disarmMembershipWatch(retired)
+        .then(() => this.deleteRetainedMembershipConsumer(retired))
+        .catch((err) => { this.emit("warning", err as Error); });
+    });
+    await watch.arm;
   }
 }
 
