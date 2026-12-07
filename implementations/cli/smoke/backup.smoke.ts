@@ -64,6 +64,38 @@ async function checkLabelReadReceipt(root: string): Promise<void> {
   }
   assert.equal(observed, 4);
   assert.deepEqual(readFileSync(join(path, "manifest.json")), original);
+  const read = (directory: string, presentation: "json" | "plain") => {
+    let output = "";
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string) => { output += chunk; return true; }) as typeof write;
+    try { backupRead({ positionals: ["inspect", directory], values: { [presentation]: true }, raw: [] }); }
+    finally { process.stdout.write = write; }
+    return presentation === "json" ? JSON.parse(output).result : output;
+  };
+  const variant = (name: string, change: (m: BackupManifest) => void): string => {
+    const copy = join(root, `read-${name}`);
+    mkdirSync(copy, { mode: 0o700 });
+    const edited: BackupManifest = structuredClone(manifest);
+    change(edited);
+    for (const file of edited.files) writeFileSync(join(copy, file.path), readFileSync(join(path, file.path)), { mode: 0o600 });
+    writeFileSync(join(copy, "manifest.json"), JSON.stringify(edited), { mode: 0o600 });
+    return copy;
+  };
+  const noFile = (m: BackupManifest) => { m.streams = []; m.files = m.files.filter(({ kind }) => kind !== "snapshot"); delete m.displayLabelCutAt; };
+  const absent = variant("absent", (m) => { m.displayLabels = "absent"; noFile(m); });
+  assert.equal(read(absent, "json").displayLabels, "absent");
+  assert.equal(read(absent, "json").displayLabelCutAt, undefined);
+  assert.match(read(absent, "plain"), /Display labels:\s+absent/);
+  const omitted = variant("omitted", (m) => { m.selection = "registry"; m.displayLabels = "omitted"; noFile(m); });
+  assert.equal(read(omitted, "json").displayLabels, "omitted");
+  assert.match(read(omitted, "plain"), /Display labels:\s+omitted/);
+  const undated = variant("undated", (m) => { delete m.displayLabelCutAt; delete m.sourceCutAt; });
+  assert.equal(read(undated, "json").displayLabelCutAt, null);
+  assert.match(read(undated, "plain"), /Display labels:\s+snapshot; cut not recorded/);
+  const v3 = variant("v3", (m) => { m.format = "cotal-space-backup/v3"; delete m.displayLabels; delete m.displayLabelCutAt; delete m.sourceCutAt; noFile(m); });
+  const v3Json = read(v3, "json");
+  assert.ok(!("displayLabels" in v3Json) && !("displayLabelCutAt" in v3Json) && !("sourceCutAt" in v3Json));
+  assert.doesNotMatch(read(v3, "plain"), /Display labels/);
 }
 
 function checkNoncanonicalCuts(root: string): void {
@@ -74,19 +106,19 @@ function checkNoncanonicalCuts(root: string): void {
   let observed = 0;
   try {
     for (const field of ["sourceCutAt", "displayLabelCutAt"] as const) {
-      for (const cut of ["1", "2026", "March 3"]) {
+      for (const cut of ["1", "2026", "March 3", "2026-03-05T00:00:00Z", "2026-03-05T00:00:00.000+01:00", ...(field === "sourceCutAt" ? [null] : [])]) {
         const archive = JSON.stringify({ ...JSON.parse(bytes.toString()), [field]: cut });
         writeFileSync(file, archive);
-        try { inspectBackupArtifact(path, false); accepted.push(`${field}=${cut}`); }
+        try { inspectBackupArtifact(path, false); accepted.push(`${field}=${String(cut)}`); }
         catch (error) {
-          assert.ok(error instanceof ArtifactFileFault && error.file === "manifest.json" && error.message.includes(`invalid ${field}`));
+          assert.ok(error instanceof ArtifactFileFault && error.file === "manifest.json" && error.message.includes(`invalid ${field}`), `${field}=${cut}`);
         }
         assert.equal(readFileSync(file, "utf8"), archive);
         observed++;
       }
     }
   } finally { writeFileSync(file, bytes); }
-  assert.equal(observed, 6);
+  assert.equal(observed, 11);
   assert.deepEqual(accepted, []);
 }
 
@@ -100,6 +132,13 @@ function checkLabelManifestNearMisses(root: string): void {
     ["bad-cut", (m) => { m.displayLabelCutAt = "not a date"; }, /invalid displayLabelCutAt/],
     ["v3-stream", (m) => { m.format = "cotal-space-backup/v3"; delete m.displayLabels; delete m.displayLabelCutAt; delete m.sourceCutAt; }, /KV_cotal_display_labels_demo.*not declared/],
     ["v3-field", (m) => { m.format = "cotal-space-backup/v3"; m.displayLabels = "absent"; delete m.displayLabelCutAt; delete m.sourceCutAt; m.streams = []; m.files = m.files.filter(({ kind }) => kind !== "snapshot"); }, /unknown fields/],
+    ["snapshot-without-file", (m) => { m.files = m.files.filter(({ kind }) => kind !== "snapshot"); }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
+    ["file-but-absent", (m) => { m.displayLabels = "absent"; delete m.displayLabelCutAt; }, /KV_cotal_display_labels_demo.*not declared/],
+    ["registry-absent", (m) => { m.selection = "registry"; m.displayLabels = "absent"; delete m.displayLabelCutAt; }, /displayLabels/],
+    ["full-omitted", (m) => { m.displayLabels = "omitted"; delete m.displayLabelCutAt; }, /displayLabels/],
+    ["other-space-stream", (m) => { m.streams[0]!.stream = "KV_cotal_display_labels_other"; for (const file of m.files) if (file.stream) file.stream = "KV_cotal_display_labels_other"; }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
+    ["v2-stream", (m) => { m.format = "cotal-space-backup/v2"; delete m.displayLabels; delete m.displayLabelCutAt; delete m.sourceCutAt; }, /KV_cotal_display_labels_demo.*not declared/],
+    ["v1-stream", (m) => { m.format = "cotal-space-backup/v1"; delete m.displayLabels; delete m.displayLabelCutAt; delete m.sourceCutAt; }, /KV_cotal_display_labels_demo.*not declared/],
     ["wrong-kind", (m) => { m.files.find(({ path }) => path === label.snapshot)!.kind = "checkpoints"; }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
     ["duplicate-stream", (m) => { m.streams.push({ ...label }); }, /KV_cotal_display_labels_demo.*matching stream and snapshot/],
   ];
@@ -117,7 +156,7 @@ function checkLabelManifestNearMisses(root: string): void {
       error instanceof ArtifactFileFault && error.file === "manifest.json" && reason.test(error.message), fixture);
     assert.equal(readFileSync(file, "utf8"), bytes);
   }
-  assert.equal(cases.length, 8);
+  assert.equal(cases.length, 15);
 }
 
 function checkUnreadableArtifactFile(directory: string, file: string, stagingParent: string): void {
