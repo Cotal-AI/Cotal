@@ -265,8 +265,16 @@ The watch reports state changes. The caller decides whether it still owns the sh
 ## Membership watch
 
 `watchMembership()` replays the latest entries when it starts or rearms, then follows live updates.
-When the transport reconnects, the endpoint checks each watch. A watch whose consumer is still on the broker, on the same store, keeps it and replays nothing. Otherwise the broker restarted and the endpoint rearms the watch at once, so it resumes within a few seconds of a broker restart, about two seconds in the restart test.
-A watch keeps its current consumer until its replacement is armed. If the rearm fails, for example because the membership store is missing until the space boot has created it again, it is retried on the connection's membership pause until it succeeds, the watch is stopped or the endpoint stops. A rearm after a connection rebuild retries the same way. A consumer that could not be deleted when it was retired is deleted by a later pass.
+When the transport reconnects, the endpoint checks each watch. A watch whose consumer is still on the broker, on the same store, keeps it and replays nothing. Otherwise the consumer or the store is gone, because the broker restarted, the consumer expired during a long disconnect, or the store was recreated, and the endpoint rearms the watch at once. In the restart test the watch delivers again about two seconds after the broker is back.
+A watch keeps its current consumer until its replacement is armed. If the rearm fails, it is retried on the connection's membership pause until it succeeds, the watch is stopped, the endpoint stops or the watch is closed. A rearm after a connection rebuild retries the same way.
+A caller sees one of these:
+- The store is missing because the space boot has not created it again yet. The watch resumes with a replay once the store exists.
+- The store stays missing for 60 seconds. The watch is closed through the `onClosed` callback of `watchMembership`, with the missing store as the reason.
+- The broker refuses the rearm for want of a grant, for example after the credential was replaced by a narrower one. The watch is closed through `onClosed` at the first refusal, with the refusal as the reason. The endpoint also emits it as an `error` event.
+- Any other failure is retried.
+
+After `onClosed` the watch delivers nothing more, and `stop()` on its handle resolves. A caller that needs the membership view again calls `watchMembership()` again.
+A consumer that could not be deleted when it was retired is deleted by a later pass when the credential holds the delete grant. A profile without it, such as an observer or admin credential, leaves the consumer to the broker's inactive threshold.
 If the membership store is replaced under the same name, the watch rearms on the replacement when the broker consumer recovers.
 The replacement replay carries `update: false` and ends with a `replayed` change. Revisions belong to one store and can go back when it is replaced.
 A replay is the complete current set. If you apply updates to a local copy, rebuild it from the replay instead of merging the replay into it.

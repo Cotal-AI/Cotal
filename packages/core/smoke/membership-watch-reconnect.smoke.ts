@@ -260,7 +260,7 @@ try {
     const key = memberKey();
     await putMember(space, key);
     const resumed = await until(() => sawPut(keptRows, key), 30_000);
-    check("stopwake: both watches' retries sleep through three pauses while the bucket is absent", slept && stillAsleep, { slept, stillAsleep, sleeping: sleeping() });
+    check("stopwake: both watches' retries are still asleep 3.5 s into the 4 s pause while the bucket is absent", slept && stillAsleep, { slept, stillAsleep, sleeping: sleeping() });
     check("stopwake: stopping one watch wakes its retry within 500 ms and leaves the other's asleep", woke && sleeping() <= 1, sleeping());
     check("stopwake: the stopped watch receives nothing", rows.length === rowsAfterStop, { rowsAfterStop, rows: rows.length });
     check("stopwake: the watch left running resumes once the bucket is back and holds the one consumer", resumed && (await consumersOf(space)).length === 1, { resumed, consumers: await consumersOf(space) });
@@ -355,7 +355,7 @@ try {
     await putMember(space, key);
     await until(() => puts(rows, key) > 0, 10_000);
     await wait(500);
-    check("rebuildwake: the retry of the old connection sleeps through three pauses while the bucket is absent", slept && stillAsleep, { slept, stillAsleep });
+    check("rebuildwake: the retry of the old connection is still asleep 3.5 s into the 4 s pause while the bucket is absent", slept && stillAsleep, { slept, stillAsleep });
     check("rebuildwake: a rebuild releases that sleeping pause within 500 ms", released, sleeping());
     check("rebuildwake: the rebuilt watch delivers a later change once and holds the one consumer", puts(rows, key) === 1 && (await consumersOf(space)).length === 1, { puts: puts(rows, key), consumers: await consumersOf(space) });
     await handle.stop();
