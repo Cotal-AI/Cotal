@@ -345,6 +345,7 @@ async function proveResumeService() {
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, rerun, native }, null, 2));
 }
 const idleManagerProof = process.env.WIN_UPDATER_IDLE_MANAGER === '1';
+const automaticAgentRetryProof = process.env.WIN_UPDATER_AUTOMATIC_AGENT_RETRY === '1';
 async function managerTaskProcesses() {
   const prefix = `${installDir}\\daemon\\mr\\`.replaceAll("'", "''");
   const script = `$rows=@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${prefix}',[StringComparison]::OrdinalIgnoreCase) } | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine); ConvertTo-Json -InputObject $rows -Compress`;
@@ -650,6 +651,15 @@ proof: try {
     }
   }
 
+  if (automaticAgentRetryProof) {
+    // Retire any result from the invalid-installer control before the no-receipt scenario.
+    await quitApp('N exited after download and installer controls');
+    mode = 'publication';
+    launchApp();
+    await until('fresh N app visible before automatic retry proof', () => ui('describe'), value => value.visible);
+    await ui('settings');
+    await until('fresh N app sees publication gap', () => ui('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+  }
   mode = 'valid';
   await ui('click', 'check-updates');
   await until('valid N1 manifest after controls', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
@@ -677,6 +687,46 @@ proof: try {
   await ui('settings');
   await until('Settings shows automatic waiting reason for occupied seat', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.'));
   record('occupied seat automatic apply waits without installer handoff', { app: stillRunningApp, daemonPid: occupiedDaemon.pid, seatPid: started.pid });
+
+  if (automaticAgentRetryProof) {
+    // Installing N1 here consumes the starting state for the explicit code-20 scenario below.
+    const receiptFile = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-apply.json');
+    assert.equal(existsSync(receiptFile), false, 'The automatic agent wait must not write an apply receipt');
+    await ui('close');
+    const hidden = await ui('describe');
+    assert.equal(hidden.visible, false, JSON.stringify(hidden));
+    assert.equal(hidden.pid, stillRunningApp.pid, JSON.stringify(hidden));
+    const firstRequest = requests.length;
+    const stopRequestedAt = Date.now();
+    await seat.stop(manager.instanceId);
+    seatStarted = false;
+
+    // Allow time for service status delivery, verified download and NSIS on a hosted runner.
+    // Three minutes for the whole hop leaves seven minutes between this bound and the old deadline.
+    const boundMs = 180_000;
+    const remaining = () => Math.max(0, stopRequestedAt + boundMs - Date.now());
+    const observe = () => {
+      const download = requests.slice(firstRequest).find(item => item.path === '/update.exe');
+      return {
+        elapsedMs: Date.now() - stopRequestedAt,
+        downloadMs: download ? download.at - stopRequestedAt : null,
+        receipt: existsSync(receiptFile) ? JSON.parse(readFileSync(receiptFile, 'utf8')) : null,
+        setup: readSetupResult(),
+        installed: existsSync(join(runtime, 'package.json')) ? installed() : null,
+      };
+    };
+    const label = `automatic retry within ${boundMs} ms of requesting seat stop`;
+    const began = await until(`${label}: installer handoff`, observe, value =>
+      (value.receipt?.target === '0.164.9' && value.receipt.phase === 'installing') || value.setup?.toVersion === '0.164.9', remaining());
+    const finished = await until(`${label}: setup finished`, observe, value =>
+      value.installed === '0.164.9' && value.setup?.toVersion === '0.164.9' && value.setup.outcome === 'updated' && value.setup.code === 0, remaining());
+    assert.ok(finished.elapsedMs <= boundMs, `${label}: observed ${JSON.stringify({ began, finished })}`);
+    await until('automatic retry relaunched N1 hidden', () => ui('describe'), value => value.pid !== hidden.pid && value.birth !== hidden.birth && value.visible === false);
+    const timing = { boundMs, downloadMs: began.downloadMs, installerHandoffObservedMs: began.elapsedMs, setupFinishedObservedMs: finished.elapsedMs };
+    record('automatic retry after occupied seat ended', timing);
+    writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, automaticAgentRetry: timing }, null, 2));
+    break proof;
+  }
 
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
   await ui('click', 'restart-update');
