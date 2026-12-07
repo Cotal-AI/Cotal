@@ -48,6 +48,18 @@
       "types": "./dist/lib/version.d.ts",
       "import": "./dist/lib/version.js"
     },
+    "./service-systemd-files": {
+      "types": "./dist/lib/service-systemd-files.d.ts",
+      "import": "./dist/lib/service-systemd-files.js"
+    },
+    "./service-systemd": {
+      "types": "./dist/lib/service-systemd.d.ts",
+      "import": "./dist/lib/service-systemd.js"
+    },
+    "./space-catalog": {
+      "types": "./dist/lib/space-catalog.d.ts",
+      "import": "./dist/lib/space-catalog.js"
+    },
     "./service-unit": {
       "types": "./dist/service-unit.d.ts",
       "import": "./dist/service-unit.js"

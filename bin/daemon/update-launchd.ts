@@ -4,7 +4,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
-import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli";
+import { assertSystemdSource, createSystemdSource } from "@cotal-ai/cli/service-systemd-files";
 import { darwinLaunchdJob } from "@cotal-ai/seat";
 import { homeCotalDir, logicalExecutionEntry, readLocalRecordSource, UPDATE_HOUR_MS } from "@cotal-ai/workspace";
 import { daemonStartedByOwnedService } from "./install.js";
