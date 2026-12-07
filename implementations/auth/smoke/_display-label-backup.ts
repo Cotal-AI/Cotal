@@ -75,16 +75,17 @@ type PairedOptions = Parameters<typeof labelBackupFixture>[0] & {
   root: string;
   refused: () => Promise<EndpointReply>;
   caller: EpCaller;
+  idpUrl: string;
 };
 
 export async function checkPairedLabelRestore(opts: PairedOptions) {
-  const { space, server, check } = opts;
+  const { space, check } = opts;
   const fixture = labelBackupFixture(opts);
   const { inspect, stream, subject, command, backup } = fixture;
   const cut = () => command("down", "--preserve-state");
   const stop = () => command("down", "--yes");
-  const start = () => command("up", "--detach");
-  const restore = (path: string) => command("up", "--restore", path, "--detach", "--server", server, "--space", space);
+  const start = () => command("up", "--detach", "--user-auth", "--idp", opts.idpUrl, "--server", opts.server, "--space", space);
+  const restore = (path: string) => command("backup", "restore", path, "--json");
   const retire = async () => {
     const journal = readMaintenanceJournal(opts.root);
     assert.ok(journal?.state === "active");
@@ -97,9 +98,10 @@ export async function checkPairedLabelRestore(opts: PairedOptions) {
   const absent = await backup("labels-absent");
   check("real v4 backup from a space without a bucket records absence", absent.manifest.format === "cotal-space-backup/v4" &&
     absent.manifest.displayLabels === "absent" && !absent.manifest.streams.some(record => record.stream === stream));
-  await start();
+  await command("up", "--detach");
   const { state } = await fixture.checkFirstWrite();
-  await command("send", "--channel", opts.channel, "retained before label restore", "--space", space);
+  if (process.env.COTAL_SMOKE_RESTORED_PURGE === "1")
+    await command("send", "--channel", opts.channel, "retained before label restore", "--space", space);
   const before = await inspect(jsm => readSavedLabels(jsm, stream, subject));
   const oldWrite = await admitOldWrite(opts, fixture, before);
   await cut();
@@ -108,6 +110,7 @@ export async function checkPairedLabelRestore(opts: PairedOptions) {
   assert.equal(registry.manifest.displayLabels, "omitted");
   assert.ok(full.manifest.sourceCutAt);
   const recorded = new Date(full.manifest.sourceCutAt).toISOString();
+  assert.equal(full.manifest.displayLabels, "snapshot");
   assert.equal(full.manifest.streams.find(record => record.stream === stream)?.state.last_seq, state.last_seq);
   await restore(full.path);
   await checkFullRestore(opts, fixture, before, recorded, "full restore");
@@ -170,8 +173,7 @@ async function admitOldWrite(opts: PairedOptions, fixture: ReturnType<typeof lab
   try {
     await assert.rejects(() => jetstream(old).publish(subject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } }),
       (error: unknown) => error instanceof JetStreamApiError && /wrong last sequence/i.test(error.message));
-  }
-  finally { await old.close(); }
+  } finally { await old.close(); }
   assert.ok(before.row);
   const payload = Buffer.from(before.row, "base64");
   const expectedRevision = before.last_seq;

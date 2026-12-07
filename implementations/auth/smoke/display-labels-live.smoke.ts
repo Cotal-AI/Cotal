@@ -373,14 +373,20 @@ try {
   const [alpha, beta] = await Promise.all([signUp("alpha"), signUp("beta")]);
   await establishIdpSession({ dir: home, idpUrl: base, clientId: "cotal-cli", onPrompt: (p) => approveDevice({ base, origin, cookie: alpha.cookie }, p.userCode) });
   const ownerSecret = (await loadOwnerSecret(store, space))!;
-  const grant = (person: typeof alpha, actor: string, scope: string[], allowSubscribe: string[], lifecycleUid?: string) => {
+  const grant = (person: typeof alpha, actor: string, scope: string[], allowSubscribe: string[], lifecycleUid?: string, allowPublish: string[] = []) => {
     const owner = deriveOwnerForIdpSubject(ownerSecret, origin, person.sub);
-    const row = grantActor(dir, { owner, actor, scope, allowSubscribe, allowPublish: [], ...(lifecycleUid ? { lifecycleUid } : {}) });
+    const row = grantActor(dir, { owner, actor, scope, allowSubscribe, allowPublish, ...(lifecycleUid ? { lifecycleUid } : {}) });
     return { owner, actor, uid: row.lifecycleUid! };
   };
   if (backupCase) {
-    grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"]);
-    await checkBackupCase();
+    const caller = grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"], undefined,
+      backupCase === "paired" ? [channel] : []);
+    const limited = backupCase === "paired" ? grant(beta, "limited", ["tags"], ["elsewhere"]) : undefined;
+    await checkBackupCase(caller, limited && (async () => {
+      const person = await connectAs(beta, limited);
+      try { return (await person.call("label-list", { channel })).reply; }
+      finally { await person.nc.close(); }
+    }));
   } else await checkOrdinaryLabels(alpha, beta, grant);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
@@ -392,7 +398,8 @@ try {
   else suite.check("fixture shutdown confirmed", false, stop);
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
-const expected = backupCase ? 4 : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 12 : 0);
+const expected = backupCase === "paired" ? 17 : backupCase ? 4
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 12 : 0);
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -471,12 +478,18 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
 }
 
-async function checkBackupCase() {
-  const { checkDisplayLabelBackup } = await import("./_display-label-backup.js");
+async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import("@cotal-ai/core").EndpointReply>) {
+  const { checkDisplayLabelBackup, checkPairedLabelRestore } = await import("./_display-label-backup.js");
   const seed = await cli("channel", "set", channel, "--desc", "Saved label channel", "--plain");
   assert.equal(seed.code, 0, seed.out);
   const keys = await loadServiceKeys(store, space);
   assert.ok(keys);
-  assert.equal(backupCase, "first-write");
-  await checkDisplayLabelBackup({ server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check });
+  const options = { server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check };
+  if (backupCase === "paired") {
+    assert.ok(refused);
+    await checkPairedLabelRestore({ ...options, root, caller, refused, idpUrl: base });
+  } else {
+    assert.equal(backupCase, "first-write");
+    await checkDisplayLabelBackup(options);
+  }
 }
