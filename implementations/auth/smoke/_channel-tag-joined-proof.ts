@@ -65,23 +65,48 @@ async function clockIsNotSubstituted(broker: HostedAuthFixture, account: HostedA
   } finally { await f.close(); }
 }
 
+type ExternalVariant = "typed" | "legacy" | "predecessor" | "revision" | "legacy-phase";
+const externalRefusals: Record<"predecessor" | "revision" | "legacy-phase", string> = {
+  predecessor: "typed terminal that names a predecessor other than the previous position",
+  revision: "typed terminal that names a policy revision other than the one in the head",
+  "legacy-phase": "legacy stop whose decision phase does not match the stop reason",
+};
+
+async function externalTerminal(broker: HostedAuthFixture, account: HostedAuthAccount, variant: ExternalVariant) {
+  const f = await fixture(broker, account);
+  try {
+    const original = await f.register();
+    const before = await f.read();
+    const edit = (head: typeof before.head, position: number) => {
+      const row = head.registrations[original.key]!, at = head.now!;
+      const projected = { kind: "stop", phase: "projected", reason: "K", ceiling: "cap-2", at, revision, predecessor: position } as const;
+      const changed = variant === "legacy" ? { ...row, stop: "K" as const, decision: { phase: "continuity" as const, at, predecessor: position } }
+        : variant === "legacy-phase" ? { ...row, stop: "K" as const, decision: { phase: "before-target" as const, at, predecessor: position } }
+        : { ...row, terminal: variant === "predecessor" ? { ...projected, predecessor: position - 1 }
+          : variant === "revision" ? { ...projected, revision: nextRevision } : projected };
+      return { ...head, lastTime: at, registrations: { [original.key]: changed } };
+    };
+    const outcome = await f.editHere(edit).then(() => undefined, (error: unknown) => error);
+    const after = await f.read();
+    assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, before.position + 1, "the record is in the stream either way: the broker append is not what refuses it");
+    if (variant === "typed" || variant === "legacy") {
+      assert.equal(outcome, undefined, `${variant}: a well-formed external terminal is accepted`);
+      assert.deepEqual(after, { position: before.position + 1, head: edit(before.head, before.position) });
+      assert.equal((await f.pinnedStore!.read())?.revision, before.position + 1, `${variant}: and read back through the log reader`);
+      return;
+    }
+    assert(outcome instanceof Error, `${variant}: ${externalRefusals[variant]} is refused when the next read replays it`);
+    assert.equal(outcome.name, "ChannelTagStoreUnavailable");
+    assert.match(outcome.message, /invalid retained history transition/);
+    assert.match(String((outcome.cause as Error | undefined)?.message), /invalid typed transition or reservation/);
+    assert.deepEqual(after, { position: before.position + 1, head: edit(before.head, before.position) }, `${variant}: the refused record stays in the stream`);
+    await assert.rejects(() => f.pinnedStore!.read(), /invalid retained history transition/, `${variant}: and every later read refuses it too`);
+  } finally { await f.close(); }
+}
+
 async function externalTerminalNeedsChecks(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  const accepted: string[] = [];
-  for (const variant of ["predecessor", "revision", "legacy-phase"] as const) {
-    const f = await fixture(broker, account);
-    try {
-      await f.register();
-      const refused = await f.editHere((head, position) => {
-        const [key, row] = Object.entries(head.registrations)[0]!;
-        const at = head.now!, projected = { kind: "stop", phase: "projected", reason: "K", ceiling: "cap-2", at } as const;
-        const changed = variant === "legacy-phase" ? { ...row, stop: "K" as const, decision: { phase: "before-target" as const, at, predecessor: position } }
-          : { ...row, terminal: variant === "predecessor" ? { ...projected, revision, predecessor: position - 1 } : { ...projected, revision: nextRevision, predecessor: position } };
-        return { ...head, registrations: { [key]: changed } };
-      }).then(() => false, (error: unknown) => /invalid retained history transition/.test(String(error)));
-      if (!refused) accepted.push(variant);
-    } finally { await f.close(); }
-  }
-  assert.deepEqual(accepted, [], "the log refuses an external terminal that fails the typed or legacy checks");
+  // Each refused variant differs from the accepted typed or legacy control in exactly one field, so that field is the cause.
+  for (const variant of ["typed", "legacy", "predecessor", "revision", "legacy-phase"] as const) await externalTerminal(broker, account, variant);
 }
 
 export function joinedProofCells(broker: HostedAuthFixture, account: HostedAuthAccount) {
