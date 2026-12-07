@@ -6569,9 +6569,11 @@ spent, as one object with these optional fields. `inputTokens` counts every prom
 cached or not. `cacheReadTokens` and `cacheWriteTokens` are parts of `inputTokens`. `outputTokens`
 counts every token the model generated, and `reasoningTokens` is a part of it. `costUsd` is the run's
 cost in US dollars. `model` is the model id the app reported for the run, the last step's when a run
-used several. Every count is for the run and never a running total for the session. Calls made by
+used several, and it is left out when the last step's id fails the rule below, never replaced by an
+earlier step's. Every count is for the run and never a running total for the session. Calls made by
 agents the run started, such as subagents, are not included, and a run that started one carries no
-`usage` where the app's own total could include them. A run that failed, was interrupted, or was
+`usage` where the app's own total could include them. A run that made a model call the app records no
+counts for, such as a compaction, carries no `usage` either. A run that failed, was interrupted, or was
 closed by the connector on its own, such as at shutdown or after a restart, reports nothing, and the
 emitter MUST remove `usage` from every closing event that is not a `RUN_FINISHED` the app ended. A
 connector MUST leave out a field it cannot report correctly for the run and MUST NOT publish zero for
@@ -6588,7 +6590,7 @@ or `global.`) and then a vendor (`anthropic.`, `amazon.`, `meta.`, `mistral.`, `
 `openai.`). What remains is split on `-` into 1 to 8 tokens, none empty. The first is a family name
 from the family list, optionally followed directly by a version, and `o` counts only with a version. Each
 later token is a word from the word list or a version token: an optional letter from the letter list,
-a number, and up to two letters. A number is groups of 1 to 8 digits joined by `.`, and the same holds for the version directly after a family. A value that passes is emitted
+a number, and up to two letters. A number is groups of 1 to 8 digits joined by `.`, and the same holds for the version directly after a family. A name with more than two dotted groups of digits, or with two adjacent groups of 6 or more digits joined by `.` or `-`, names no model. A value that passes is emitted
 as the text after the cut, unchanged. The family list, the word list, the letter list and these steps are
 written in one module of the reference implementation, `usage-model.ts` in `@cotal-ai/connector-core`,
 and this paragraph refers to it so that it does not change with each model release. The rule
