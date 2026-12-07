@@ -1079,7 +1079,7 @@ export const scenarios = [
       const recover = page.locator("#recovery-panel").getByRole("button");
       assert.deepEqual(await recover.allTextContents(), ["Check again"], "one way on");
       assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0, "no Repair button in this view");
-      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed", "the refusal does not turn the sidebar to Repair needed");
+      assert.notEqual(await page.locator("#sidebar-status-word").textContent(), "Repair needed", "with no installed update receipt in the fixture, the refusal alone does not turn the sidebar to Repair needed");
       assert.doesNotMatch(await page.locator("#connection-title, #connection-description, #recovery-panel").evaluateAll(nodes => nodes.map(node => node.textContent).join("\n")), /LIFECYCLE_BLOCKED|HANDOVER_PENDING/, "no raw code outside Details");
       const details = await page.locator("#refusal-detail").textContent();
       assert.match(details, /HANDOVER_PENDING/, "Details keep the raw line");
