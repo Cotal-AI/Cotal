@@ -7,9 +7,10 @@
  *
  * Run: pnpm smoke:claude-run-usage
  */
-import { AGUI_EVENT_TYPE as T, MeshAgent, applyAguiEgressPolicy, type AgentConfig, type AguiEvent, type HookEvent } from "@cotal-ai/connector-core";
+import { AGUI_EVENT_TYPE as T, MeshAgent, StreamedParts, applyAguiEgressPolicy, markAppEnded, runFinished, type AgentConfig, type AguiEvent, type HookEvent } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
+import { ClaudeStreamOrder, claudeStreamKey } from "../src/claude-stream.js";
 import { createClaudeHandle } from "../src/hooks.js";
 import { StructuredRunEvents } from "../src/structured-events.js";
 import { StructuredSeat } from "../src/structured-seat.js";
@@ -98,6 +99,35 @@ check("step: a response with no usage record is not a report", claudeStep(undefi
   check("classic: a user interrupt of an arrival-stamped run keeps tsSource and carries no usage", same(cotalOf(interrupted), { tsSource: "arrival" }), interrupted);
 }
 
+// classic: three things continue a turn after a response that ended it, and the run reports both responses or none
+{
+  /** What the Stop hook publishes for the run: the mapper's report on a finish the app ended, through the egress policy. */
+  const published = (mapper: ReturnType<typeof createClaudeMapper>, runId = "run-1"): unknown => {
+    const cotal = mapper.runMeta(runId);
+    return cotalOf(applyAguiEgressPolicy([markAppEnded(runFinished({ threadId: "t", runId, timestamp: 1, ...(cotal ? { cotal } : {}) }))])[0]);
+  };
+  const first = block("a1", "msg_1", "claude-sonnet-5-5", usage(10, 100, 0, 40), [text("one")]);
+  const second = block("a2", "msg_2", "claude-sonnet-5-5", usage(3, 100, 0, 9), [text("two")]);
+  const both = { usage: { inputTokens: 213, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 49, model: "claude-sonnet-5-5" } };
+  const steerRow = { type: "attachment", uuid: "s1", timestamp: TS, attachment: { type: "plugin_note" }, pluginRow: { plugin: "cotal", name: "cotal.steer", data: { text: "use tabs" } } } as ClaudeEntry;
+  const hookRow = { type: "user", uuid: "h1", timestamp: TS, rowSource: "hook", message: { content: "a Stop hook asks for more" } } as ClaudeEntry;
+  check("classic: a lone response that ended the turn reports its own block", same(published(drive([prompt("p1"), first]).mapper), { usage: { inputTokens: 110, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 40, model: "claude-sonnet-5-5" } }));
+  for (const [what, between] of [["an owner's steer", [steerRow]], ["the feedback of a blocked Stop hook", [hookRow]]] as const)
+    check(`classic: ${what} after a response that ended the turn continues it: both responses when the next was read, no block when it was not`,
+      same(published(drive([prompt("p1"), first, ...between, second]).mapper), both) && published(drive([prompt("p1"), first, ...between]).mapper) === undefined,
+      [published(drive([prompt("p1"), first, ...between, second]).mapper), published(drive([prompt("p1"), first, ...between]).mapper)]);
+  const driveMerged = (records: ({ harness: ClaudeEntry } | { deltas: { key: string; kind: "text"; text: string }[]; timestamp: number })[]) => {
+    let n = 0;
+    const mapper = createClaudeMapper({ threadId: "t", mintRunId: () => `run-${++n}`, now: () => 0, stream: { order: new ClaudeStreamOrder(), parts: new StreamedParts() } });
+    for (const record of records) mapper.mapMerged(record);
+    return mapper;
+  };
+  const streamed = { deltas: [{ key: claudeStreamKey("p1", 2), kind: "text" as const, text: "tw" }], timestamp: 1 };
+  check("classic: a streamed delta of the next response after a response that ended the turn continues it: both responses when its entry was read, no block when it was not",
+    same(published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed, { harness: second }])), both) && published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed])) === undefined,
+    [published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed, { harness: second }])), published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed]))]);
+}
+
 // classic: the Stop hook is the app ending the run, and nothing else asks for usage
 {
   const cfg: AgentConfig = { space: "smoke", name: "seat", servers: "nats://127.0.0.1:1", kind: "agent", tls: false, subscribe: [], allowSubscribe: [], allowPublish: [] };
@@ -183,6 +213,6 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   check("seat: a turn whose child frames carry a parent tool use reports no block", cotalOf(delegated) === undefined, delegated);
 }
 
-const EXPECTED = 34;
+const EXPECTED = 38;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
