@@ -218,7 +218,7 @@ async function capture(service) {
   const live = inventory[0];
   const executor = expectExecutor ? await proveExecutor(manager, live) : undefined;
   return {owner: identity(service.pid), workers: (await workerPids()).map(identity), daemonVersion: service.version,
-    manager: {...identity(manager.pid), version: manager.managerVersion, instance, lease: lease.info.holder, leaseSince: lease.info.since, executor},
+    manager: {...identity(manager.pid), version: manager.managerVersion, instance, lease: lease.info.holder, executor},
     ...(live ? {seat: {...identity(live.pid), id: live.id, lifecycleUid: live.lifecycleUid, core: read(ready(initial)).coreVersion}} : {seats: 0})};
 }
 
@@ -338,6 +338,51 @@ async function observeGap(before) {
 }
 
 async function observeUpdate(before) {
+  if (!nativeContinuity) return runUpdate(before);
+  const leaseWatch = await watchRetainedLease(before.manager);
+  try {
+    const retained = await runUpdate(before);
+    await leaseWatch.finish();
+    await proveSuccessor(retained);
+  } finally { await leaseWatch.close(); }
+}
+
+async function watchRetainedLease(manager) {
+  let last, count = 0, maxGap = 0;
+  const ttl = core.MANAGER_LEASE_TTL_MS;
+  const close = await watchLease(instance, ({operation, revision, created, lease}) => {
+    assert.equal(operation, 'PUT', 'retained lease received a delete or purge');
+    assert.equal(lease.instanceId, instance);
+    assert.equal(lease.holder, manager.lease);
+    assert.equal(lease.pid, manager.pid);
+    assert.equal(processBirth(lease.pid), manager.start, 'lease PID must keep its kernel birth token');
+    assert(Number.isFinite(created), 'lease entry has a broker write timestamp');
+    if (last) {
+      assert(revision > last.revision, 'lease revisions must strictly rise');
+      const gap = created - last.created;
+      assert(gap >= 0 && gap <= ttl, `retained lease write gap ${gap}ms exceeded bucket TTL ${ttl}ms`);
+      maxGap = Math.max(maxGap, gap);
+    }
+    last = {revision, created};
+    count++;
+  });
+  let closed = false;
+  const stop = async () => { if (!closed) { closed = true; await close(); } };
+  try { await until(() => count, value => value > 0, ttl); }
+  catch (error) { await stop(); throw error; }
+  return {
+    close: stop,
+    async finish() {
+      const revision = last.revision;
+      await until(() => last.revision, value => value > revision, ttl);
+      await stop();
+      assert(count > 1, 'lease watch must observe at least one renewal');
+      recordContinuity('lease-continuity', {leaseWrites: count, maxLeaseGapMs: maxGap, leaseTtlMs: ttl});
+    },
+  };
+}
+
+async function runUpdate(before) {
   const attempt = join(cotalHome, 'update-attempt.json');
   if (!nativeContinuity) write(attempt, {version: B, next: Date.now() + 3_600_000, result: 'fixture held', failures: 0});
   let exchanges = 0;
@@ -465,7 +510,7 @@ async function observeUpdate(before) {
   console.log(cell, 'NEW SEAT', JSON.stringify({...newSeat, managerVersion: after.manager.version, managerPid: after.manager.pid}));
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
-  if (nativeContinuity) await proveSuccessor(after.manager);
+  return after.manager;
 }
 
 function safeAttemptState(value) {

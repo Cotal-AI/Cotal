@@ -27,17 +27,17 @@ export interface UpdateParticipantContext {
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
 }
 
-type WatchLease = (instance: string, record: (row: { operation: string; revision: number; lease?: ManagerLeaseInfo }) => void) => Promise<() => Promise<void>>;
+type WatchLease = (instance: string, record: (row: { operation: string; revision: number; created: number; lease?: ManagerLeaseInfo }) => void) => Promise<() => Promise<void>>;
 
 /** Dedicated read-only probe for the test broker. The product deployer only point-reads leases. */
-async function leaseWatchCreds(auth: Parameters<typeof mintCreds>[0], bucket: string): Promise<string> {
+async function leaseWatchCreds(auth: Parameters<typeof mintCreds>[0], bucket: string, lifetimeSeconds: number): Promise<string> {
   const identity = newIdentity();
   const stream = `KV_${bucket}`;
   const jwt = await encodeUser("update-lease-watch", fromPublic(identity.id), fromPublic(auth.account.pub), {
     pub: { allow: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`, `$JS.API.CONSUMER.CREATE.${stream}.>`, `$JS.API.CONSUMER.INFO.${stream}.>`,
       `$JS.API.CONSUMER.DELETE.${stream}.>`, "$JS.FC.>"] },
     sub: { allow: [`_INBOX_${identity.id}.>`] },
-  }, { signer: nativeNkeySigner(new TextEncoder().encode(auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + 3600 });
+  }, { signer: nativeNkeySigner(new TextEncoder().encode(auth.account.signingSeed)), exp: Math.floor(Date.now() / 1000) + lifetimeSeconds });
   return new TextDecoder().decode(fmtCreds(jwt, nativeNkeySigner(new TextEncoder().encode(identity.seed))));
 }
 
@@ -186,19 +186,29 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
       await peer.start();
       const watchLease: WatchLease = async (instance, record) => {
         const bucket = managerBucket(account.space);
-        const watchCreds = await leaseWatchCreds(account.auth, bucket);
-        const nc = await connect({ servers: fixture!.servers, ...standaloneConnectOpts({ creds: watchCreds, tls: false }) });
+        const watchCreds = await leaseWatchCreds(account.auth, bucket, context.sessionLifetimeSeconds ?? 3600);
+        const nc = await connect({ servers: fixture!.servers, ...standaloneConnectOpts({ creds: watchCreds, tls: false }), maxReconnectAttempts: 0 });
         try {
           const kv = await new Kvm(nc).open(bucket);
           const watch = await kv.watch({ key: managerLeaseKey(instance) });
+          let stopping = false;
           const observations = (async () => {
             for await (const row of watch) {
-              record({ operation: row.operation, revision: row.revision,
+              record({ operation: row.operation, revision: row.revision, created: row.created.getTime(),
                 ...(row.operation === "PUT" ? { lease: JSON.parse(row.string()) as ManagerLeaseInfo } : {}) });
             }
+            assert(stopping, "Manager lease watch ended before the fixture closed it");
           })();
           void observations.catch(() => {});
-          return async () => { watch.stop(); try { await observations; } finally { await nc.close(); } };
+          return async () => {
+            const wasOpen = !nc.isClosed();
+            stopping = true;
+            watch.stop();
+            try {
+              await observations;
+              assert(wasOpen, "Manager lease watch connection closed before the fixture finished");
+            } finally { await nc.close(); }
+          };
         } catch (error) { await nc.close(); throw error; }
       };
       observeHostedManager(reader, peer, watchLease);
