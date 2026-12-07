@@ -67,7 +67,10 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
-import { clearDisplayLabels, inspectDisplayLabelPurge, prepareDisplayLabelPurge } from "./display-label-kv.js";
+import { clearDisplayLabels, prepareDisplayLabelPurge } from "./display-label-kv.js";
+import { purgeDisplayLabelsOnAuth } from "./display-label-client.js";
+import { decodeBearerPrincipal } from "./endpoint-dial.js";
+import { userInboxConnId } from "./subject-grammar.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -1070,10 +1073,16 @@ async function purgePluginHistoryFilter(jsm: JetStreamManager, space: string, fi
 export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
-  constructor(channel: string, purged: number, cause: unknown) {
+  constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared = false) {
     super(`purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.channel = channel;
     this.purged = purged;
+  }
+}
+
+export class ChannelHistoryRemovalFailed extends Error {
+  constructor(cause: unknown) {
+    super("Display labels: cleared. History removal was not confirmed. Channel metadata was not removed.", { cause });
   }
 }
 
@@ -1101,8 +1110,7 @@ export class ChannelLabelStoreUnavailable extends Error {
  *  A missing channel registry bucket/key is a no-op. Any other
  *  failure of the registry step throws {@link ChannelRegistryRemovalFailed}, because the purge has
  *  already happened. `removed` says whether this call deleted the channel's registry entry.
- *  An ordinary channel's display labels are fenced after both steps; a user-auth purge requires
- *  the label bucket, and unconfirmed cleanup throws {@link ChannelLabelCleanupUnconfirmed}. */
+ *  The Auth service fences a user-auth channel's labels before either deletion. */
 export async function clearChannel(opts: {
   servers: string;
   space: string;
@@ -1114,13 +1122,17 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
+  /** The signed-in session used to discover older Auth services that cannot issue a purge caller. */
+  labelDiscoveryBearer?: string;
   /** Discovery found no card or history. Avoid creating a fence if all three stores are empty. */
   absentFromDiscovery?: boolean;
 }): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" }> {
   if (!isConcreteChannel(assertValidChannel(opts.channel)))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
-  const nc = await connectOperation(opts.servers, opts);
+  const principal = opts.bearer && decodeBearerPrincipal(opts.bearer);
+  const userConnId = principal ? userInboxConnId(principal.owner, principal.actor) : undefined;
+  const nc = await connectOperation(opts.servers, { ...opts, userConnId });
   try {
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {
@@ -1128,10 +1140,8 @@ export async function clearChannel(opts: {
       // Plugin names are not stored in the ordinary registry. Leave any legacy card untouched.
       return { channel: opts.channel, purged, removed: false, displayLabels: "not-present" };
     }
-    const labels = opts.bearer === undefined ? undefined : await prepareDisplayLabelPurge(nc, opts.space, true)
-      .catch(error => { throw new ChannelLabelStoreUnavailable(error); });
-    if (labels) await inspectDisplayLabelPurge(labels, opts.space, opts.channel)
-      .catch(error => { throw new ChannelLabelStoreUnavailable(error, opts.channel); });
+    const servicePurge = opts.bearer !== undefined && userConnId !== undefined;
+    if (servicePurge) await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId);
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
@@ -1142,7 +1152,7 @@ export async function clearChannel(opts: {
         throw new Error(`unconfirmed history purge on ${chatStream(opts.space)}`);
       purged = reply.purged;
     } catch (error) {
-      if (!isStreamNotFound(error)) throw error;
+      if (!isStreamNotFound(error)) throw servicePurge ? new ChannelHistoryRemovalFailed(error) : error;
     }
     let removed = false;
     try {
@@ -1154,11 +1164,12 @@ export async function clearChannel(opts: {
     } catch (e) {
       // Only a missing registry bucket is a no-op; a refused or failed read or delete leaves the
       // channel listed, so it must not read as a removal that found nothing to remove.
-      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e);
+      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, servicePurge);
     }
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    if (servicePurge) return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
     const displayLabels = await (async () => {
-      const store = labels ?? await prepareDisplayLabelPurge(nc, opts.space, false);
+      const store = await prepareDisplayLabelPurge(nc, opts.space, false);
       if (!store) return "not-present" as const;
       await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
       return existingOnly ? "checked" as const : "cleared" as const;

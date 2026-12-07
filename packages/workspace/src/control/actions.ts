@@ -55,7 +55,7 @@ export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{
     const target = { servers: conn.server, space: conn.space, tls: conn.tls, channel };
     const r = conn.bearer
       ? await userViewAuth(conn, "channel-purger").then((p) =>
-          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
         )
       : await clearChannel({ ...target, creds: conn.creds });
     return { ok: true, purged: r.purged };

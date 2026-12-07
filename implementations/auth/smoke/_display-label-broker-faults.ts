@@ -7,7 +7,7 @@ import type { NatsConnection } from "@nats-io/transport-node";
 import { decodeJwt } from "jose";
 import { recordMesh, removeMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { dialerFor, invokeCommand, mintCreds, mintLifecycleUid, newIdentity, registryListingCaller,
-  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, type EpCaller, type ResolvedService } from "@cotal-ai/core";
+  resolveService, setupSpaceStreams, standaloneConnectOpts, channelBucket, chatStream, chatSubject, displayLabelBucket, displayLabelStream, type EpCaller, type ResolvedService } from "@cotal-ai/core";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../src/index.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
@@ -196,6 +196,49 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
   } finally { writer.request = original; }
 }
 
+async function checkCliPurgeOrder(cli: Cli, writer: NatsConnection, a: Account, server: string, caller: EpCaller, check: Check) {
+  const history = chatSubject(a.space, caller.owner, caller.actor, channel);
+  const stream = chatStream(a.space);
+  const labelStream = displayLabelStream(a.space);
+  const key = `$KV.${displayLabelBucket(a.space)}.channel.${channel}`;
+  const jsm = await jetstreamManager(writer);
+  const get = () => jsm.streams.getMessage(labelStream, { last_by_subj: key });
+  const seed = () => cli("channel", "set", channel, "--desc", "Purge ordering fixture", "--space", a.space, "--plain");
+  const purge = () => cli("channel", "remove", channel, "--space", a.space, "--purge", "--yes", "--plain");
+  const fixture = await openAuthorityClient({ server, space: a.space, dataAccount: { pub: a.accountPublicKey, signingSeed: a.auth.account.signingSeed! },
+    label: "smoke:purge-history", log: console.error, grants: id => ({ publish: ["$JS.API.INFO", history, `$JS.API.STREAM.INFO.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+  const historyReader = await jetstreamManager(fixture.nc);
+  const retained = async () => (await historyReader.streams.info(stream, { subjects_filter: history })).state.subjects?.[history] ?? 0;
+  const original = writer.request;
+  let writes = 0;
+  writer.request = async (subject, payload, options) => {
+    const ack = await original.call(writer, subject, payload, options);
+    if (subject === key && ++writes === 1) throw new Error("fixture withheld the label fence acknowledgement");
+    return ack;
+  };
+  try {
+    assert.equal((await seed()).code, 0);
+    await fixture.nc.request(history, new TextEncoder().encode("{}"), { timeout: 3000 });
+    assert.equal(await retained(), 1);
+    const unknown = await purge();
+    const card = await cli("channel", "show", channel, "--space", a.space, "--json");
+    const fence = (await get())?.json<{ labels: string[]; version: number; generation: number }>();
+    check("CLI observes lost label purge ACK once and leaves history and registry alone", unknown.code === 3 &&
+      unknown.out.includes("Display label clearing could not be confirmed. Nothing else was removed.") &&
+      unknown.out.includes(`cotal tags list ${channel} --space ${a.space}`) && writes === 1 &&
+      fence?.generation === fence?.version && fence?.labels.length === 0 && card.code === 0 && card.out.includes("Purge ordering fixture") &&
+      await retained() === 1,
+      { unknown, card, fence, writes });
+    const complete = await purge();
+    const last = (await get())?.json<{ labels: string[]; version: number }>();
+    check("CLI confirms a second fence, one message and the saved card removed", complete.code === 0 &&
+      complete.out.includes("Display labels: cleared.") && /Metadata:\s+removed/.test(complete.out) &&
+      /History:\s+1 retained messages purged/.test(complete.out) && !!fence && last?.version === fence.version + 1 &&
+      last?.labels.length === 0 && await retained() === 0 &&
+      !(await cli("channel", "show", channel, "--space", a.space, "--json")).out.includes("Purge ordering fixture"), { complete, last });
+  } finally { writer.request = original; await fixture.close(); }
+}
+
 export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToken: string, betaToken: string, check: Check, home: string, cli: Cli) {
   const fixture = await startHostedAuthFixture("tags-fault", 1, { maxPayload: 65_536 });
   const a = fixture.accounts[0]!;
@@ -256,6 +299,9 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       recordMesh({ space: a.space, server: fixture.servers, root, mode: "user", ts: new Date().toISOString(),
         userAuth: { provider: "cotal", idp: { url: `${idpOrigin}/api/auth`, issuer: idpOrigin, audience: idpOrigin } } });
       await checkCliFaults(cli, writer, a.space, check);
+      grant(alphaToken, ["admin", "tags"], alpha.uid);
+      await checkCliPurgeOrder(cli, writer, a, fixture.servers, alpha, check);
+      grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);
       if (priorHome === undefined) delete process.env.COTAL_HOME;

@@ -831,7 +831,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
         const result = user
           ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
             )
           : await clearChannel({ ...target, creds: purgeCreds });
         return json(res, { ok: true, ...result });

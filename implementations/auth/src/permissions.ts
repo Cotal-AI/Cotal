@@ -185,6 +185,9 @@ export function calloutPermissions(
       }
       if (t.act.view === "transfer-writer")
         return permissionsFor("transfer-writer", t.space, principal, { transferWriter: t.act.transferWriter! });
+      if (t.act.view === "channel-purger" && issueListing)
+        return issueListing({ t, connId, mint: listing => permissionsFor("channel-purger", t.space,
+          { ...principal, lifecycleUid: t.act.lifecycleUid }, listing ? { listing } : {}) });
       // #4189: the own-DM reader. Its rows name the lifecycle-keyed `dm_` durable of the CURRENT
       // row, which the equality check above already proved is the bearer's lifecycle.
       if (t.act.view === "dm-reader")

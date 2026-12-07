@@ -4,17 +4,17 @@ import * as prompts from "../lib/prompts.js";
 import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
-  AUTH_ENDPOINT, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
-  channelBucket, describeEndpoint, dialerFor, DISPLAY_LABEL_COMMANDS, isConcreteChannel, isPublishPermissionDenied,
-  readChannelRegistry, seedChannelRegistry, standaloneConnectOpts, UndecodableRegistryEntry, validateChannelConfig,
+  ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
+  channelBucket, isConcreteChannel, isPublishPermissionDenied,
+  readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, plainFlag, presentationOf, recordOperationWarning, targetFlags, writeResult,
+  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, targetFlags, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
-import { connectOrThrow, userViewAuthOrExit, type Connection } from "../lib/connect.js";
+import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
 import { batchedRead } from "../lib/transient.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 import { canPrompt } from "./meshes-wizard.js";
@@ -169,8 +169,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   try {
     if (action === "remove") {
       if (values.purge) {
-        if (user) await requireLabelPurgeSupport(connection, target);
-        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery }));
+        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery, labelDiscoveryBearer: connection.bearer }));
       }
       else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;
     } else {
@@ -179,6 +178,13 @@ export async function channels(args: ParsedArgs): Promise<void> {
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
+    if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);
+    if (error instanceof ChannelHistoryRemovalFailed || (error instanceof ChannelRegistryRemovalFailed && error.labelsCleared)) {
+      const history = error instanceof ChannelRegistryRemovalFailed ? error.purged : undefined;
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", history === undefined ? error.message :
+        `Display labels: cleared. History: ${history} retained messages purged. Channel metadata removal was not confirmed.`, { target,
+        changed: [{ kind: "display-labels", channel: name, status: "cleared" }, ...(history === undefined ? [] : [{ kind: "channel-history", channel: name, purged: history }])] });
+    }
     if (error instanceof ChannelLabelStoreUnavailable)
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
     if (error instanceof ChannelLabelCleanupUnconfirmed) {
@@ -225,20 +231,17 @@ export async function channels(args: ParsedArgs): Promise<void> {
   ] }));
 }
 
-async function requireLabelPurgeSupport(connection: Connection, target: object): Promise<void> {
-  try {
-    const { bearer, sentinelCreds, server, space, tls, epCaller } = connection;
-    if (!epCaller) throw new Error("missing caller");
-    const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ bearer, sentinelCreds, tls }), reconnect: false });
-    try {
-      const { answer } = await describeEndpoint(nc, space, AUTH_ENDPOINT, epCaller);
-      if (answer.descriptor.clusters.some(cluster => cluster.commands.includes(DISPLAY_LABEL_COMMANDS.list))) return;
-    } finally { await nc.close(); }
-  } catch (error) {
-    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Display label support could not be checked. Nothing was removed.", { target, cause: error });
+function labelPurgeFailure(error: ChannelLabelPurgeError, target: { space: string; channel: string }, server?: string): CommandFailure {
+  const native = { code: error.code, outcome: error.outcome };
+  if (error.outcome === "unknown") {
+    const channel = shellWord(target.channel.startsWith("-") ? `#${target.channel}` : target.channel);
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", error.message, { target, native,
+      remedy: `cotal tags list ${channel}${targetWords({ space: target.space, server })}`, remedyIsCommand: true });
   }
-  throw new CommandFailure("refused", "UNSUPPORTED", "The auth service does not offer display labels. Nothing was removed.",
-    { target, remedy: "Update the auth service before purging a channel." });
+  const unreadable = error.message.startsWith("The display label record for #");
+  const code = unreadable ? "DEPENDENCY_UNAVAILABLE" : error.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(error.code) ?? "DEPENDENCY_UNAVAILABLE";
+  return new CommandFailure("refused", code, error.message, { target, native,
+    ...(error.code === "unimplemented" && { remedy: "Update the auth service before purging a channel." }) });
 }
 
 /** Warn when the root's default seed, `.cotal/channels.json`, names what this write changed. A start

@@ -9,7 +9,8 @@ import { epCallerGrantRows, epServeGrantRows, baselineCallerCapabilities, spawnC
 import { assertServeGrantMintable } from "./endpoint-service.js";
 import { effectsBindGrants, poolOwnerBindGrants, epAuthBucket, epcStreamName } from "./endpoint-binding.js";
 import { MANAGER_SET_LIMITS_COMMAND } from "./endpoint-grants.js";
-import { epCallerReplyFilter, assertGeneration, isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
+import { AUTH_ENDPOINT, epCallerReplyFilter, assertGeneration, isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
+import { DISPLAY_LABEL_PURGE } from "./display-label-commands.js";
 import { acceptedReadGrant, issuedStoreStreamNames, type ListingBinding } from "./issued-authority.js";
 import { REGISTRY_ENDPOINTS_GRANT } from "./registry-contract.js";
 import { recordsBucket, recordSpecKey, recordStatusKey, recordAtomicKey, RECORD_KINDS, GOVERN_HEAD } from "./endpoint-records.js";
@@ -448,9 +449,10 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
 
 /** CHANNEL-PURGER: filtered history purge, channel registry delete and a label fence in this space.
  *  Neither store can be created or destroyed by this credential. */
-export function channelPurgerPermissions(space: string, pr: MintPrincipal): Record<string, unknown> {
+export function channelPurgerPermissions(space: string, pr: MintPrincipal, listing?: ListingBinding): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
   const labels = displayLabelBucket(space);
+  const caller = listing && { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid ?? ""), generation: listing.generation };
   // KV operations share the publish subject; only the trusted purger constructs the empty CAS row.
   return {
     pub: {
@@ -464,9 +466,12 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal): Reco
         `$JS.API.STREAM.INFO.${displayLabelStream(space)}`, // verify the label bucket without creating it
         `$JS.API.STREAM.MSG.GET.${displayLabelStream(space)}`, // leader read for the purge's revision CAS
         `$KV.${labels}.${DISPLAY_LABEL_KEY_PREFIX}>`, // append a channel-local empty generation
+        ...(caller && listing ? [acceptedReadGrant(space, listing.acceptedToken),
+          ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: "describe" }, caller),
+          ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: DISPLAY_LABEL_PURGE }, caller)] : []),
       ],
     },
-    sub: { allow: [`_INBOX_${pr.connId}.>`] },
+    sub: { allow: [`_INBOX_${pr.connId}.>`, ...(caller ? [epCallerReplyFilter(space, caller)] : [])] },
   };
 }
 

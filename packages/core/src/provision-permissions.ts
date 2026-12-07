@@ -233,8 +233,8 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   // the generation to, so `issued` on it is a misconfiguration refused here, never dropped.
   if (opts.issued && !ISSUABLE_PROFILES.has(profile))
     throw new Error(`permissionsFor: opts.issued binds caller rails and "${profile}" holds none; only ${[...ISSUABLE_PROFILES].join(", ")} mint issued authority (SPEC 13.15)`);
-  if (opts.listing && profile !== "agent" && profile !== "manager-caller")
-    throw new Error(`permissionsFor: a listing generation rides the agent and manager-caller views only, not "${profile}" (SPEC 13.15)`);
+  if (opts.listing && profile !== "agent" && profile !== "manager-caller" && profile !== "channel-purger")
+    throw new Error(`permissionsFor: a listing generation does not ride the "${profile}" view (SPEC 13.15)`);
   if (opts.listing && opts.issued)
     throw new Error("permissionsFor: an issued credential lists under its own generation; a listing generation beside it is refused (SPEC 13.15)");
   if (opts.displayLabels && (profile !== "agent" || !opts.listing || !opts.ledgerKind || !opts.capabilities?.includes(TAGS_CAPABILITY)))
@@ -377,7 +377,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "operator") return operatorPermissions(space, pr); // human-CLI client (send/dm/ask)
   if (profile === "probe") return probePermissions(pr, opts.pluginChannelsEnabled); // connect-only liveness/auth preflight
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
-  if (profile === "channel-purger") return channelPurgerPermissions(space, pr); // channel-writer + CHAT purge
+  if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing);
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
   if (profile === "membership-store-recreate") return membershipStoreRecreatePermissions(space, pr);
   if (profile === "issued-store-recreate") return issuedStoreRecreatePermissions(space, pr); // the two issued-authority stores only
