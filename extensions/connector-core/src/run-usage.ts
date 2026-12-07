@@ -40,7 +40,7 @@ const reported = (n: unknown): n is number => typeof n === "number" && Number.is
 
 /**
  * The run's `cotal` metadata for its closing event: each count summed over the steps, and the model
- * of the last step that named one. A count is published only when every step reported it, because a
+ * of the last step that named one, which is left out when the rule does not emit it. A count is published only when every step reported it, because a
  * sum over some of the steps is a wrong number. A run whose steps reported nothing has no block, so a
  * reader can tell "none" from "unknown". A cache or reasoning total larger than the total it is a
  * part of contradicts the stated rule, so it is dropped rather than published.
@@ -58,8 +58,7 @@ export function runUsageMeta(steps: Iterable<RunStepUsage>): Pick<CotalMeta, "us
       sum[key] = (sum[key] ?? 0) + value;
       seen[key] = (seen[key] ?? 0) + 1;
     }
-    const named = usageModel(step.model);
-    if (named !== undefined) model = named;
+    if (step.model !== undefined) model = usageModel(step.model);
   }
   for (const [key] of FIELDS) if (seen[key] !== count) delete sum[key];
   if ((sum.cacheRead ?? 0) + (sum.cacheWrite ?? 0) > (sum.input ?? Infinity)) {
