@@ -1816,11 +1816,15 @@ export const scenarios = [
     assert.equal(await page.locator("#applied-update").textContent(), "Updated to Cotal 0.156.0.");
     assert.equal(await page.locator("#notice").textContent(), "");
   } },
-  ...[false, true].map(autoUpdates => ({ name: `windows-update-legacy-${autoUpdates ? "automatic" : "manual"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates,
-    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused", reason: "1 agent is running from this installation." }, appUpdate: { phase: "ready", version: "0.161.0" } }, act: page => page.click("#view-settings"), expect: async page => {
-    assert.equal(await page.locator("#restart-update").isVisible(), true);
-    assert.match(await page.locator("#settings-update-summary").textContent(), autoUpdates ? /Cotal installs it when that agent finishes/ : /Choose Restart to update after that agent finishes/);
-  } })),
+  ...[false, true, "unreadable"].flatMap(preference => [
+    ["legacy", [], "an agent was"],
+    ["one-agent", ["writer"], "writer was"],
+    ["several-agents", ["writer", "reviewer"], "2 agents (writer, reviewer) were"],
+  ].map(([kind, names, cause]) => ({ name: `windows-update-${kind}-${preference === true ? "automatic" : preference === false ? "manual" : "unreadable"}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: preference === true, policyError: preference === "unreadable",
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused", reason: "An agent is running from this installation.", blocking: names.map(name => ({ kind: "agent", name, space: "acme-team" })) }, appUpdate: { phase: "ready", version: "0.161.0" } }, act: page => page.click("#view-settings"), expect: async page => {
+    const tail = preference === true ? "Cotal installs it by itself once no agent is running and this window is closed." : "Try again once no agent is running.";
+    assert.equal(await page.locator("#settings-update-summary").textContent(), `Cotal 0.161.0 wasn't installed because ${cause} using files it replaces. Nothing changed. ${tail}`);
+  } }))),
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
