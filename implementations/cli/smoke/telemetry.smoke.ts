@@ -432,6 +432,15 @@ for (const denied of [false, true]) {
     client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
     hello.result.authMethods[0].args?.join(" ") === "--auth" && refused?.id === 2 && refused.error?.code === -32000 &&
     refused.error.message?.includes("cotal update --self") === true && !existsSync(marker), { ...shown(client), replies });
+
+  // A line that is JSON but not a request is ignored, as a line that is not JSON is: the agent keeps answering.
+  const withNull = await s.run(["acp"], {}, [BIN], [JSON.stringify(requests[0]), "null", JSON.stringify(requests[1])].map((line) => `${line}\n`).join(""));
+  let nullReplies: Body[] = [];
+  try { nullReplies = withNull.stdout.trim().split("\n").map((line) => JSON.parse(line) as Body); } catch { nullReplies = []; }
+  const [nullHello, nullRefused] = nullReplies as unknown as Array<{ id?: number; error?: { code?: number } }>;
+  check("a `null` line from the client is ignored and the next request is still answered",
+    withNull.status === 1 && nullReplies.length === 2 && nullHello?.id === 1 && nullRefused?.id === 2 && nullRefused.error?.code === -32000 &&
+    !withNull.stderr.includes("TypeError"), { ...shown(withNull), nullReplies });
 }
 
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
