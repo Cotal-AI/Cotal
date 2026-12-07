@@ -42,7 +42,7 @@ export async function checkLabelPurgeCommand({ check, space, channel, reader, ad
     check(`label-purge clears and advances the ${step === 1 ? "labelled" : "empty"} channel fence`,
       reply.ok === true && isDeepStrictEqual(reply.data, { channel, result: "cleared" }) && !!stored && stored.seq > revision &&
       value?.version === version + step && value.generation === value.version && isDeepStrictEqual(value.labels, []) &&
-      isDeepStrictEqual(value.audit, { operation: "purge", principal: { kind: "endpoint-caller", ...admin.issued } }),
+      isDeepStrictEqual(value.audit, { operation: "purge", principal: { kind: "person", ...admin.issued } }),
       { reply, value });
     revision = stored!.seq;
   }

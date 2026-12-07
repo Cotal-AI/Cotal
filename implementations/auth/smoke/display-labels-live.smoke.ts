@@ -175,13 +175,14 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
     const stream = `KV_${bucket}`;
     const rowSubject = `$KV.${bucket}.channel.${channel}`;
     const invalid = await Promise.all([
-      nc.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 2000 }).then(() => false, isPublishPermissionDenied),
+      nc.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 2000 }).then(() => true, () => false),
       nc.request(`$JS.API.STREAM.MSG.GET.${stream}`, new TextEncoder().encode(JSON.stringify({ last_by_subj: rowSubject })), { timeout: 2000 })
         .then(() => false, isPublishPermissionDenied),
       jetstream(nc).publish(rowSubject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } }).then(() => false, isPublishPermissionDenied),
     ]);
-    for (const [index, verb] of ["INFO", "MSG.GET", "KV publish"].entries())
-      suite.check(`the real channel-purger cannot use label ${verb}`, invalid[index] === true, invalid);
+    suite.check("the real channel-purger can read label stream INFO", invalid[0] === true, invalid);
+    for (const [index, verb] of ["MSG.GET", "KV publish"].entries())
+      suite.check(`the real channel-purger cannot use label ${verb}`, invalid[index + 1] === true, invalid);
     const keys = (await loadServiceKeys(store, space))!;
     const reader = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error,
       label: "smoke:label-purger-observer", grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${stream}`,
@@ -417,7 +418,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 167;
+const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 172;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

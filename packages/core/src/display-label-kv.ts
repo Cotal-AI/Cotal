@@ -120,8 +120,9 @@ export async function preflightDisplayLabelPurge(nc: NatsConnection, space: stri
 }
 
 export async function inspectDisplayLabelPurge(store: Store, space: string, channel: string) {
-  const before = await readDisplayLabels(store, space, channel);
-  if (typeof before === "string") throw new Error(`The display label record for #${channel} could not be read.`);
+  const unreadable = () => new EpEnvelopeError("unavailable", DISPLAY_LABEL_STATE_UNREADABLE, undefined, "not-executed");
+  const before = await readDisplayLabels(store, space, channel).catch(() => { throw unreadable(); });
+  if (typeof before === "string") throw unreadable();
   if (before.version === Number.MAX_SAFE_INTEGER) throw new Error(`The display label version for #${channel} cannot advance.`);
   return before;
 }
@@ -131,6 +132,7 @@ export async function clearDisplayLabels(store: Store, space: string, channel: s
   principal?: Extract<DisplayLabelRecord["audit"], { operation: "purge" }>["principal"], beforeWrite?: () => Promise<void>): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = await inspectDisplayLabelPurge(store, space, channel).catch(error => {
+      if (error instanceof EpEnvelopeError) throw error;
       throw new EpEnvelopeError("failed-precondition", (error as Error).message, undefined, "not-executed");
     });
     if (existingOnly && before.revision === 0) return;

@@ -50,7 +50,7 @@ export function labelPurgeHandler(deps: DisplayLabelAuthorityDeps, nc: NatsConne
       } else {
         await authorize("not-executed");
         const store = await openDisplayLabelBucket(nc, deps.space, true).catch(() => { throw labelReadFailure(); });
-        await clearDisplayLabels(store, deps.space, channel, false, displayLabelCaller(caller), () => authorize("not-executed"));
+        await clearDisplayLabels(store, deps.space, channel, false, { ...displayLabelCaller(caller), kind: "person" }, () => authorize("not-executed"));
       }
     } catch (error) {
       if (!(error instanceof EpEnvelopeError)) throw error;

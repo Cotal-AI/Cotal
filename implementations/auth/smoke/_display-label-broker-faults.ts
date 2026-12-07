@@ -14,6 +14,7 @@ import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
+import { checkPurgeAuditAndChecks } from "./_display-label-purge-checks.js";
 import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
@@ -396,6 +397,8 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     const admin = await connectPerson(a, fixture.servers, service, beta, betaToken);
     callers.push(admin);
     await checkHeldEditDuringPurge(writer, a, first, admin, check);
+    await checkPurgeAuditAndChecks({ space: a.space, server: fixture.servers, dataAccount, writer, admin, check,
+      setAdmin: enabled => { grant(betaToken, enabled ? ["admin", "tags"] : ["tags"], beta.uid, [">"]); } });
     grant(betaToken, ["tags"], beta.uid, [">"]);
     grant(alphaToken, ["tags"], alpha.uid, [">"]);
     const rebuild = async () => {
