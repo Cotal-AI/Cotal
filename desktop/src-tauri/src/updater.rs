@@ -81,7 +81,7 @@ mod configured {
     use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
-    use crate::update_view_cache::{Cache, setup_view_reason};
+    use crate::update_view_cache::{Cache, setup_view_reason, save_before_install};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
@@ -549,7 +549,9 @@ mod configured {
                 update.restart_after_install(!quit)
             };
             write_receipt(&app, &receipt)?;
-            with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; })?;
+            with_pending(state, |pending| { pending.view.reason = None; })?;
+            save_before_install(|| save(&app, state))?;
+            with_pending(state, |pending| { pending.view.phase = "installing"; })?;
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {

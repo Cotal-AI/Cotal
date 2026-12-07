@@ -15,6 +15,7 @@ impl Cache {
     pub fn saved_reason(reason: Option<String>) -> Option<String> { reason }
 }
 pub(crate) fn setup_view_reason(_receipt: &Receipt, reason: String) -> Option<String> { Some(reason) }
+pub(crate) fn save_before_install(_save: impl FnOnce() -> Result<(), String>) -> Result<(), String> { Ok(()) }
 
 #[cfg(test)]
 mod tests {
@@ -56,5 +57,12 @@ mod tests {
         let cache = Cache { v: 2, checked_at: 1, phase: "available".into(), reason: Cache::saved_reason(reason), release: None };
         let restored: Cache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
         restored.restored_reason()
+    }
+    #[test]
+    fn apply_clears_saved_reason_before_install() {
+        let mut cache = Cache { v: 2, checked_at: 1, phase: "ready".into(), reason: Some(WAITING.into()), release: None };
+        save_before_install(|| { cache.reason = None; Ok(()) }).unwrap();
+        assert_eq!(cache.reason, None);
+        assert_eq!(cache.phase, "ready");
     }
 }
