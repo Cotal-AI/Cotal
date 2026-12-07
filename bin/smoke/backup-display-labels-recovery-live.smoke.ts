@@ -606,6 +606,42 @@ async function owedThenRecovered(): Promise<void> {
   pass("an owed mark does not outlive the earlier-release seal recorded beside it, and later starts succeed");
 }
 
+const attemptsDir = join(root, ".cotal", "maintenance", "attempts");
+
+/** A handshake file that no process wrote to, or that cannot be read, is not proof that nothing runs. */
+async function orphanHandshake(): Promise<void> {
+  const intent = interruptAtCommitIntent(absentArtifact());
+  assert.ok(intent.state === "commit-intent");
+  const labelDir = labelDirOf(intent);
+  const orphan = join(attemptsDir, "restore-orphan.pids");
+  const unreadable = new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${intent.restore.target.path.replaceAll(".", "\\.")}; nothing was started; this release has no command that clears it`);
+  for (const [what, content] of [["empty", ""], ["unparsable", "{\"broker\":"]] as const) {
+    writeFileSync(orphan, content);
+    for (let time = 1; time <= 3; time++) {
+      const refused = invoke(["up"]);
+      assert.notEqual(refused.status, 0, `${what} ${time}: ${output(refused)}`);
+      assert.match(output(refused), unreadable, `${what} ${time}: the sentence says what is true for this record`);
+      assert.doesNotMatch(output(refused), /its watchdog stops it within seconds/, `${what} ${time}`);
+      assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(intent));
+    }
+  }
+  assert.equal(existsSync(labelDir), true, "the label stream of the store was never opened by a second broker");
+  pass("an empty or unparsable handshake record is refused in the words that are true for it, every time");
+
+  rmSync(orphan);
+  const held = await startIsolatedBroker({
+    root, storeDir: intent.restore.target.path, space, mode: "open",
+    deadline: new Date(Date.now() + 600_000), label: "restore", attemptId: intent.restore.attemptId,
+    initialScope: { profile: "restore", scope: { operation: "validate", stream: name } },
+  });
+  try {
+    const refused = invoke(["up"], { COTAL_SMOKE_UNREADABLE_PROCESSES: "1" });
+    assert.notEqual(refused.status, 0, output(refused));
+    assert.match(output(refused), new RegExp(`${name}: a maintenance broker this root started may still hold .*; its watchdog stops it within seconds, then run .*up.* again; nothing was started`));
+    pass("a record that names a live broker keeps the sentence that its watchdog stops it within seconds");
+  } finally { await held.stop(); }
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -620,6 +656,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--owed-replaced-only": [owedReplaced, 1],
   "--active-running-only": [activeRunning, 2],
   "--owed-then-recovered-only": [owedThenRecovered, 1],
+  "--orphan-handshake-only": [orphanHandshake, 2],
 };
 
 try {

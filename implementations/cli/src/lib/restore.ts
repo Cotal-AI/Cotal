@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -229,9 +231,27 @@ async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord
   await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
 }
 
+/** The handshake record of a maintenance broker that is empty, unparsable or names no process. */
+function unreadableBrokerRecord(root: string): string | undefined {
+  const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
+  let names: string[];
+  try { names = readdirSync(attempts); } catch { return attempts; }
+  for (const name of names.filter((entry) => entry.endsWith(".pids"))) {
+    try {
+      const pids = JSON.parse(readFileSync(join(attempts, name), "utf8")) as { broker?: unknown; watchdog?: unknown } | null;
+      if ([pids?.broker, pids?.watchdog].every((pid) => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0)) continue;
+    } catch { /* unreadable */ }
+    return join(attempts, name);
+  }
+  return undefined;
+}
+
 function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord): void {
-  if (!attemptProcessesGone(root))
-    throw new Error(`${displayLabelStream(journal.space)}: a maintenance broker this root started may still hold ${journal.restore.target.path}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
+  if (attemptProcessesGone(root)) return;
+  const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
+  const unreadable = unreadableBrokerRecord(root);
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; this release has no command that clears it`);
+  throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
 
 /** An interrupted restore of an earlier release journaled no label cut. On the stopped target, before any
