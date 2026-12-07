@@ -1060,6 +1060,9 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   return `this restore's artifact ${why.join(" and ")}`;
 }
 
+/** Why cleanup waits while the journal records that the restore's display label store still owes its seal. */
+export const DISPLAY_LABEL_SEAL_OWED_REFUSAL = "the display label store of this restore is not sealed yet. Start this space once with `cotal up`; if it is running, stop it first with `cotal down`. Then run this cleanup again. Nothing was deleted.";
+
 /** Delete the old store a healthy active restore set aside, then retire its journal. When the
  *  restore left something out ({@link restoreLeftOut}), that store holds its only copy and is
  *  deleted only with `discardHistory`. A store that also holds an entry no Cotal store writes
@@ -1071,6 +1074,8 @@ export function cleanupRestoreFallback(lock: MaintenanceLock, attemptId: string,
       root: lock.root, attemptId,
       recourse: [{ action: "repair", description: "Recover the restore to healthy active state before cleanup." }],
     });
+  if (record.launch.displayLabelSealOwed === true)
+    maintenanceError("cleanup-forbidden", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { root: lock.root, attemptId });
   assertStoreIdentity(record.restore.target);
   const previous = record.restore.previousSource;
   // A disaster restore replaced a missing source, so it retains no old store: retiring its journal is

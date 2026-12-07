@@ -2,7 +2,8 @@
  *  startup's own liveness checks, and cover degraded, active and adopted attempts. REAL broker, REAL CLI. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
@@ -340,6 +341,96 @@ async function degradedCleanup(): Promise<void> {
   pass("cleanup-fallback after a recovered degraded restore of an earlier release needs no --discard-history, as on main");
 }
 
+const OWED_REFUSAL = "the display label store of this restore is not sealed yet. Start this space once with `cotal up`; if it is running, stop it first with `cotal down`. Then run this cleanup again. Nothing was deleted.";
+const OWED_LINE = "The display label store is not sealed yet. It is sealed the next time this space starts.";
+const flat = (text: string) => text.replace(/\s+/g, " ");
+
+function treeHash(dir: string): string {
+  const hash = createHash("sha256");
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort();
+  for (const file of files) hash.update(file.slice(dir.length)).update(readFileSync(file));
+  return hash.digest("hex");
+}
+
+/** How the label stream of the listener that is up reads: through the broker, by its stream info. */
+async function labelStreamNow(): Promise<"absent" | "unsealed" | "sealed"> {
+  return broker(async (manager) => {
+    try { return (await manager.streams.info(name)).config.sealed ? "sealed" : "unsealed"; }
+    catch (error) {
+      if (/stream not found/i.test((error as Error).message)) return "absent";
+      throw error;
+    }
+  });
+}
+
+async function assertServes(): Promise<void> {
+  const nc = await connect({ servers: server, reconnect: false });
+  try {
+    const subscription = nc.subscribe("owed.cleanup.probe", { max: 1, timeout: 10_000 });
+    nc.publish("owed.cleanup.probe", "ping");
+    for await (const message of subscription) assert.equal(message.string(), "ping");
+  } finally { await nc.close(); }
+}
+
+/** An earlier release's interrupted restore is adopted by plain `up`; the space then runs or is stopped, and
+ *  the cleanup is tried while the journal still owes the label seal. Every check is made before the first fails. */
+async function owedCleanupEarly(artifact: string, unsealed: string, running: boolean, command: "backup" | "clean"): Promise<void> {
+  const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  const adopted = invoke(["up"]);
+  assert.equal(adopted.status, 0, output(adopted));
+  const owing = readMaintenanceJournal(root);
+  assert.ok(owing?.state === "active" && owing.launch.displayLabelSealOwed === true);
+  const attempt = owing.restore.attemptId, previous = owing.restore.previousSource!.identity.path;
+  if (!running) must("down", "--yes");
+  const failures: string[] = [];
+  const check = (label: string, fn: () => void) => { try { fn(); } catch (error) { failures.push(`${label}: ${(error as Error).message}`); } };
+  const journalBefore = readFileSync(journalPath, "utf8"), storeBefore = treeHash(previous);
+  console.log(`  · ${running ? "running" : "stopped"} space, ${command}; adoption output holds the receipt line: ${flat(adopted.stdout).includes(OWED_LINE)}`);
+  check("the adoption receipt says the seal is owed", () => assert.ok(flat(adopted.stdout).includes(OWED_LINE), flat(adopted.stdout)));
+  const second = command === "backup" ? { label: "backup cleanup-fallback --yes --json", args: ["backup", "cleanup-fallback", attempt, "--yes", "--json"] } : { label: "clean restore-fallback --force", args: ["clean", "restore-fallback", "--attempt", attempt, "--force"] };
+  const attempts: [string, ReturnType<typeof invoke>][] = [
+    ["backup cleanup-fallback --dry-run --json", invoke(["backup", "cleanup-fallback", attempt, "--dry-run", "--json"])],
+    [second.label, invoke(second.args)],
+  ];
+  for (const [label, result] of attempts) {
+    console.log(`  · ${label}: exit ${result.status}: ${flat(output(result)).slice(0, 700)}`);
+    check(label, () => { assert.notEqual(result.status, 0, "it did not refuse"); assert.ok(flat(output(result)).includes(OWED_REFUSAL), "it did not refuse with the sentence"); });
+  }
+  const kept = existsSync(journalPath) && readFileSync(journalPath, "utf8") === journalBefore;
+  console.log(`  · journal file exists: ${existsSync(journalPath)}, unchanged: ${kept}; previous store exists: ${existsSync(previous)}`);
+  check("the journal is unchanged", () => assert.ok(kept, "the journal changed or is gone"));
+  check("the previous store is unchanged", () => assert.equal(existsSync(previous) && treeHash(previous), storeBefore));
+  if (running) await assertServes(); else assert.equal(await isReachable(server), false, "the space was stopped");
+  invoke(["down", "--yes"]);
+  rmSync(labelDirOf(owing), { recursive: true, force: true });
+  cpSync(unsealed, labelDirOf(owing), { recursive: true });
+  const up = invoke(["up", "--detach"]);
+  const label = up.status === 0 ? await labelStreamNow() : `no listener (up exit ${up.status}: ${flat(output(up)).slice(0, 300)})`;
+  const after = readMaintenanceJournal(root);
+  console.log(`  · after down and plain up: label stream ${label} (read through the broker's stream info); journal ${after ? `${after.state}, seal owed: ${launchOf(after)?.displayLabelSealOwed}, cut: ${String(launchOf(after)?.displayLabelCut)}` : "gone"}`);
+  check("the next cold start sealed the label stream", () => assert.equal(label, "sealed"));
+  check("the seal is recorded and the mark is gone", () => {
+    assert.ok(after?.state === "active", "no active journal");
+    assert.equal(launchOf(after)!.displayLabelSealOwed, undefined);
+    assert.equal(launchOf(after)!.displayLabelCut, null);
+  });
+  if (failures.length) throw new Error(`${running ? "running" : "stopped"} space, ${command}:\n  ${failures.join("\n  ")}`);
+  assertCleanupAsOnMain();
+}
+
+/** One state and one command per process: `--stopped` stops the space before the cleanup is tried, `--clean` tries `clean restore-fallback`. */
+async function owedCleanupEarlyAll(): Promise<void> {
+  const running = !process.argv.includes("--stopped"), command = process.argv.includes("--clean") ? "clean" : "backup";
+  const artifact = absentArtifact();
+  const unsealed = join(root, "label-stream-unsealed.saved");
+  await unsealedStream(unsealed);
+  await owedCleanupEarly(artifact, unsealed, running, command);
+  pass(`cleanup of a restore that owes its seal (${command}) is refused while the space ${running ? "runs" : "is stopped"}, and the named commands then let it pass`);
+  stop();
+}
+
 async function owedCleanup(): Promise<void> {
   adoptedOwingSeal();
   must("up", "--detach");
@@ -451,6 +542,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--owed-cleanup-only": [owedCleanup, 1],
   "--degraded-replaced-only": [degradedReplaced, 1],
   "--owed-replaced-only": [owedReplaced, 1],
+  "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 
 try {

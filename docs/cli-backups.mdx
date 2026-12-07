@@ -380,6 +380,11 @@ EVP empty, as they do the other message streams.
 New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
 release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
 An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels. Cleanup after such a recovery asks for the same consent as after any restore that left nothing else out, because the attempt was begun by an earlier release and its previous store was never inspected for labels. A journal that keeps a previous store only because it may hold display label history is written as journal version 2, so an earlier release refuses it instead of cleaning that store; running an earlier release's binary on a journal this release wrote is not supported.
+When plain `cotal up` adopts the listener that an earlier release's interrupted restore left running, the
+display label store is sealed at the next start of that space, and until then the receipt says "The display
+label store is not sealed yet. It is sealed the next time this space starts." Both cleanup commands and the
+cleanup preview refuse with `LIFECYCLE_BLOCKED` until then, delete nothing, and say to start the space once
+with `cotal up`, stopping it first with `cotal down` if it runs, and then to run the cleanup again.
 Resuming an interrupted restore that
 recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
 and refuses by name if it is missing or not sealed. A restore that was already retired is not checked

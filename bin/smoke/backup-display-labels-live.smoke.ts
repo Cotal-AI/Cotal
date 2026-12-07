@@ -595,6 +595,10 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--warning-codes-only", "--plain"], 1, WORDING],
   [["--warning-codes-only", "--newer-cut", "--json"], 1, WORDING],
   [["--warning-codes-only", "--newer-cut", "--plain"], 1, WORDING],
+  [["--owed-cleanup-early-only"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--clean"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--stopped"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--stopped", "--clean"], 1, RECOVERY_SMOKE],
 ];
 
 function runFocusedModes(): void {
@@ -728,9 +732,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 63);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 103);
-    assert.equal(counted(), 58 + 103);
+    assert.equal(FOCUSED_MODES.length, 67);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 107);
+    assert.equal(counted(), 58 + 107);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

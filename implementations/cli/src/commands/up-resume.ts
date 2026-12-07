@@ -91,6 +91,7 @@ import {
   journaledRestoredStreams,
   leftOutNotes,
   restoreComposition,
+  displayLabelSealOwedNote,
   restoreDisplayLabelReceipt,
   restoreHistory,
   restoreNextStep,
@@ -115,6 +116,8 @@ export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: str
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
   for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
+  const owedNote = displayLabelSealOwedNote(restored.root, restored.attemptId);
+  if (owedNote) console.log(c.yellow(owedNote));
   const cleanupRoot = invokedRoot && invokedRoot !== canonicalRoot(restored.root) ? restored.root : undefined;
   const cmd = displayCmd();
   const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(restored.root, restored.attemptId);

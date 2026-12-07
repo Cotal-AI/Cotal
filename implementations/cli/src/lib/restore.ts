@@ -667,6 +667,14 @@ export function restoreDisplayLabelReceipt(root: string, attemptId: string, sele
   }
 }
 
+/** The receipt's note while the journal records that the restore's display label store still owes its seal. */
+export function displayLabelSealOwedNote(root: string, attemptId: string): string | undefined {
+  let journal: ReturnType<typeof readMaintenanceJournal>;
+  try { journal = readMaintenanceJournal(root); } catch { return undefined; }
+  return journal && "launch" in journal && "restore" in journal && journal.restore.attemptId === attemptId && journal.launch.displayLabelSealOwed === true
+    ? "The display label store is not sealed yet. It is sealed the next time this space starts." : undefined;
+}
+
 function readDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
   const journal = readMaintenanceJournal(root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId || !("launch" in journal)) throw new Error("the restore journal does not hold this attempt as an activated restore.");
@@ -694,14 +702,16 @@ export function restoreNextStep(state: string, attemptId: string, journal?: Para
   if (state === "restore-ready") return `roll the pre-commit attempt back with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run`;
   if (state === "active") {
     const leftOut = journal?.restore.previousSource ? restoreLeftOut(journal) : undefined;
-    const cleanup = `${cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : ""}${cmd} backup cleanup-fallback ${attemptId}`;
+    const where = cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : "";
+    const cleanup = `${where}${cmd} backup cleanup-fallback ${attemptId}`;
+    const sealFirst = journal?.launch?.displayLabelSealOwed === true ? `start this space once with ${codeSpan(`${where}${cmd} up`)}, stopping it first with ${codeSpan(`${where}${cmd} down`)} if it runs, then ` : "";
     if (leftOut || previewDiscard) {
       const preview = codeSpan(`${cleanup} --dry-run${previewDiscard ? " --discard-history" : ""}`);
       const history = leftOut ? `. Deleting the previous store requires --discard-history and ${restoreOnlyCopyClause(restoreLeftOutParts(journal!), "remove", { tail: " it left out" })}.` : "";
-      return `the restore completed: preview cleanup with ${preview}${history}`;
+      return `the restore completed: ${sealFirst}preview cleanup with ${preview}${history}`;
     }
     const note = journal?.restore.selection === "registry" ? ". Chat and DM history and workflow runs start empty after a registry-only restore." : "";
-    return `the restore completed: retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
+    return `the restore completed: ${sealFirst}retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
   }
   return `recover forward with bare ${codeSpan(`${cmd} up`)} from this root, which continues attempt ${attemptId}; fallback cleanup follows once it is active`;
 }

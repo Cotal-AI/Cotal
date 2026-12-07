@@ -4,7 +4,7 @@ import type { ParsedArgs } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
   CommandFailure, acquireMaintenanceLock, assertSingleSpaceBroker, assessMaintenanceClaim, assessRestoreClaim, authDir,
-  cleanupRestoreFallback, isCommandFailure, isMaintenanceError, oneLine, presentationOf,
+  cleanupRestoreFallback, DISPLAY_LABEL_SEAL_OWED_REFUSAL, isCommandFailure, isMaintenanceError, oneLine, presentationOf,
   readMaintenanceJournal, recoverStaleMaintenanceClaim, releaseMaintenanceLock, writeResult, type Report,
   restoreLeftOut, restoreLeftOutParts, restoreLeftOutReason, restoreOnlyCopyClause, restoreOtherAccounts, restoreRolledBackRuns,
 } from "@cotal-ai/workspace";
@@ -32,6 +32,7 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
   if (!recorded || !("restore" in recorded) || recorded.restore.attemptId !== attemptId) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no maintenance record at this root names that full restore attempt; no source manifest or prefix was used", { target: { root, attemptId }, remedy: recorded && "restore" in recorded ? `this root holds restore attempt ${recorded.restore.attemptId} (state ${recorded.state}); ${restoreNextStep(recorded.state, recorded.restore.attemptId, recorded, { previewDiscard: discardHistory })}` : mode === "cleanup-fallback" ? "this root holds no restore attempt. Check that you are in the original project folder before retrying" : "this root holds no restore attempt; `cotal status` shows its maintenance state" });
   if (mode === "recover" && recorded.state !== "restore-ready") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "pre-commit recovery requires restore-ready; a committed, active or degraded restore must recover forward instead of rolling back", { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
   if (mode === "cleanup-fallback" && recorded.state !== "active") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "fallback cleanup requires the matching healthy active restore; no stopped or degraded state was promoted", { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
+  if (mode === "cleanup-fallback" && "launch" in recorded && recorded.launch.displayLabelSealOwed === true) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
   const snapshot = recorded as RecoveryRecord;
   const target = { root, space: snapshot.space, attemptId, revision: snapshot.revision };
   const restore = snapshot.restore;

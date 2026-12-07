@@ -229,6 +229,7 @@ export {
   restoreRolledBackRuns,
   restoreLeftOutReason,
   cleanupRestoreFallback,
+  DISPLAY_LABEL_SEAL_OWED_REFUSAL,
 } from "./maintenance-restore.js";
 
 /** Attempt binding persisted BEFORE the manager is fenced, so a crash between manager preparation
