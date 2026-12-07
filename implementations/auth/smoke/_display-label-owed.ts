@@ -15,6 +15,8 @@ type Options = Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space
 
 const off = "Display labels are off for this space: it is still served by a restore that an earlier release began. Stop and start the mesh once; labels are then available read-only.";
 const readOnly = "Display labels are read-only in this restored space.";
+const unreadable = "The display label state could not be read.";
+const listWording = "The display label request did not complete.";
 
 export async function checkOwedLabels(opts: Options) {
   const { space, channel, cli, check, root } = opts;
@@ -72,6 +74,28 @@ export async function checkOwedLabels(opts: Options) {
     purge.result.out.includes(`${off} Nothing was removed.`) && purge.same, purge);
   const unmarked = journal();
   check("the journal still holds the mark after the refusals", unmarked !== undefined && launch()?.displayLabelSealOwed === true, { unmarked });
+
+  const whole = readFileSync(journalPath);
+  writeFileSync(journalPath, whole.subarray(0, Math.floor(whole.length / 2)));
+  let halfWritten: { readable: boolean; edit?: Awaited<ReturnType<typeof refusals>>; list?: Awaited<ReturnType<typeof refusals>>; purge?: Awaited<ReturnType<typeof refusals>> };
+  try {
+    halfWritten = { readable: (() => { try { journal(); return true; } catch { return false; } })() };
+    halfWritten.list = await refusals("list", "tags", "list", channel, "--plain");
+    halfWritten.edit = await refusals("edit", "tags", "add", channel, "unreadable-edit", "--plain");
+    halfWritten.purge = await refusals("purge", "channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  } finally { writeFileSync(journalPath, whole); }
+  const refusedUnread = (name: "list" | "edit" | "purge", extra = "") => {
+    const row = halfWritten[name]!;
+    return !halfWritten.readable && row.result.code !== 0 && row.result.out.includes(`${unreadable}${extra}`) && !row.result.out.includes(off) && row.same;
+  };
+  const listed = halfWritten.list!;
+  check("with the journal cut in half a label read is not executed and answers as a failed read, not as owed and not as empty, and no label stream is created",
+    !halfWritten.readable && listed.result.code === 5 && listed.result.out.includes(listWording) && listed.result.out.includes("Native code:    unavailable") &&
+    listed.result.out.includes("Native outcome: not-executed") && !listed.result.out.includes(off) && !listed.result.out.includes("No display labels.") && listed.same, halfWritten);
+  check("with the journal cut in half a label edit is refused as unreadable and no label stream is created", refusedUnread("edit"), halfWritten);
+  check("with the journal cut in half a purge is refused as unreadable before it removes anything", refusedUnread("purge", " Nothing was removed."), halfWritten);
+  const back = await refusals("list", "tags", "list", channel, "--plain");
+  check("with the journal bytes put back the owed refusal is back and the mark is unchanged", readFileSync(journalPath).equals(whole) && back.result.code === 2 && back.result.out.includes(off) && back.same, back);
 
   await must("down", "--yes");
   await must("up", "--detach", "--user-auth", "--idp", opts.idpUrl, "--server", opts.server, "--space", space);

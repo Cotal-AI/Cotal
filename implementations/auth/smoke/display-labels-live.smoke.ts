@@ -419,7 +419,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 11 : backupCase ? 4 : 187;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 15 : backupCase ? 4 : 187;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
