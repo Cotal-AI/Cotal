@@ -13,4 +13,4 @@ Add shared display labels for channels on user-auth meshes. People can list and 
 A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
 After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
 Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
-A channel-purger credentials file minted by an earlier release must be minted again before it can purge.
+A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.

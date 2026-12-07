@@ -35,6 +35,7 @@ import {
   webBoundUrl as boundUrl,
   readPidfile,
   readWebSession,
+  staticLabelPurgerCreds,
   removePidPair,
   userViewAuth,
   userViewAuthOrExit,
@@ -413,7 +414,7 @@ async function connectWithoutSeed(
     process.once("exit", () => releasePid(pidPath));
   }
   const purgeCreds = !user && auth ? await mintCreds(auth, newIdentity(), "channel-purger") : conn.creds;
-  const staticLabelCreds = !user && auth ? await mintCreds(auth, newIdentity(), "static-label-purger") : undefined;
+  const staticLabelCreds = user ? undefined : await staticLabelPurgerCreds({ ...conn, auth });
   const post = postCapability(values.creds, user !== undefined);
   const operator = post.mode === "participant" && auth ? await mintOperatorCred(auth) : undefined;
   // The operator the dashboard posts as. Built here so its credential never enters `web()`'s scope,

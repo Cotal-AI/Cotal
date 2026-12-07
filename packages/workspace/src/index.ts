@@ -9,6 +9,7 @@ export * from "./codex-selection.js";
 export * from "./cloud-login.js";
 export * from "./colors.js";
 export * from "./connect.js";
+export * from "./static-label-purger.js";
 export * from "./cotal-config.js";
 export * from "./control-target.js";
 export * from "./default-agent.js";

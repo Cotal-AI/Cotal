@@ -5,13 +5,13 @@ import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
   ChannelHistoryRemovalFailed, ChannelLabelPurgeError, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreRefused, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
-  channelBucket, isConcreteChannel, isPublishPermissionDenied, mintCreds, newIdentity,
+  channelBucket, isConcreteChannel, isPublishPermissionDenied,
   readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, targetFlags, writeResult,
+  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf, recordOperationWarning, staticLabelPurgerCreds, targetFlags, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
@@ -169,7 +169,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
   try {
     if (action === "remove") {
       if (values.purge) {
-        const staticLabelCreds = connection.auth && await mintCreds(connection.auth, newIdentity(), "static-label-purger");
+        const staticLabelCreds = await staticLabelPurgerCreds(connection);
         ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name!, absentFromDiscovery, labelDiscoveryBearer: connection.bearer, staticLabelCreds }));
       }
       else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;

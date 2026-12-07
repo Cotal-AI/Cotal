@@ -8,9 +8,10 @@
 // Every refusal comes back as a `{ok:false, error}` the status line can show. The THROWING resolve
 // form is used throughout (`onRefusal: "throw"`): the CLI commands' default prints a sentence and
 // exits the process, which inside a TUI would blank the screen mid-session.
-import { assertValidChannel, clearChannel, isConcreteChannel, mintCreds, newIdentity, purgeFailureText } from "@cotal-ai/core";
+import { assertValidChannel, clearChannel, isConcreteChannel, purgeFailureText } from "@cotal-ai/core";
 import { connectOrThrow, userViewAuth, type ConnectFlags } from "../connect.js";
 import { resolveControlTarget } from "../control-target.js";
+import { staticLabelPurgerCreds } from "../static-label-purger.js";
 import { askManager, scatterManager, START_TIMEOUT_MS, type ControlClient, type ManagerPin, type ManagerReply } from "./manager.js";
 import { locateSeat, seatMissRefusal, seatNotFoundMessage } from "./seat.js";
 
@@ -58,7 +59,7 @@ export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{
           clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
         )
       : await clearChannel({ ...target, creds: conn.creds,
-          staticLabelCreds: conn.auth && await mintCreds(conn.auth, newIdentity(), "static-label-purger") });
+          staticLabelCreds: await staticLabelPurgerCreds(conn) });
     return { ok: true, purged: r.purged };
   } catch (e) {
     return { ok: false, error: purgeFailureText(e) };

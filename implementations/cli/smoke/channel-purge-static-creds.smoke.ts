@@ -137,10 +137,11 @@ try {
 
   await seed();
   const labelled = await label();
+  const heldBefore = (await state()).retained;
   const withMaterial = await purge(await purger(auth, true));
   const afterMaterial = await state();
   suite.check("an explicit file with the space's signing material here clears the labels, then the history and the metadata", withMaterial.code === 0 &&
-    withMaterial.out.includes("Display labels: cleared.") && /History:\s+1 retained messages purged/.test(withMaterial.out) && /Metadata:\s+removed/.test(withMaterial.out) &&
+    withMaterial.out.includes("Display labels: cleared.") && new RegExp(`History:\\s+${heldBefore} retained messages purged`).test(withMaterial.out) && heldBefore > 0 && /Metadata:\s+removed/.test(withMaterial.out) &&
     cleared(labelled, await row()) && afterMaterial.retained === 0 && !afterMaterial.saved, { withMaterial, labelled, row: await row(), afterMaterial });
 
   await seed();
