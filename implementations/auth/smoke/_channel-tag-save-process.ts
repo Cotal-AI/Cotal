@@ -8,11 +8,14 @@ import type { RequestLogPoint } from "../src/channel-tag-log-proof.js";
 import { openChannelTagPolicyStore, pinChannelTagSpace } from "../src/channel-tag-policy.js";
 import { recoverChannelTagEntries } from "../src/channel-tag-store.js";
 import { defaultEvidence, limitsFor, openConnection, operationId, person } from "./_channel-tag-decision-fixture.js";
-import { effectFixtureEvidence, rule } from "./channel-tag-decision-effects.js";
+import { effectFixtureEvidence, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
+import { memberSchedule, native, type nativeProof } from "./channel-tag-decision-guarantee.js";
+import { pathAuthority } from "./channel-tag-decision-staging.js";
 import { RequestFixtureAuthority, type FixtureWitness } from "./_channel-tag-log-proof.js";
 
 export type SaveProcessInput = { mode: "escaped" | "before-send" | "recover"; witnessFile: string; created: string;
-  space: string; incarnation: string; account: string; servers: string; signingSeed: string; advanceAfterRecovery?: true };
+  space: string; incarnation: string; account: string; servers: string; signingSeed: string; advanceAfterRecovery?: true;
+  native: Awaited<ReturnType<typeof nativeProof>> };
 
 export const neutralSave = {
   privateSave: true,
@@ -29,8 +32,20 @@ export const neutralSave = {
   } },
 } as const;
 
+// STAND-IN: the same bounded issuer material and ordered slot facts reach both processes.
+export function processSaveScenario(proof: SaveProcessInput["native"]) {
+  const profile = native("worker", worker);
+  return {
+    privateSave: true as const, rules: [rule("01")], grants: [grant("owner", fact(person))], profiles: [profile],
+    schedules: [memberSchedule()], extraEvidence: { gate6: pathAuthority([], { profiles: [profile] }) },
+    guarantee: (cut: Parameters<typeof neutralSave.guarantee>[0]) => ({ position: cut.snapshot.revision, native: [proof],
+      window: { revision: "1", start: 0, end: 2, spent: 0, carry: 0, unresolved: false },
+      service: { outstanding: [], windows: [{ at: 2, units: 1, spent: 0, reserved: 0 }], offline: [] } }),
+  };
+}
+
 async function run(input: SaveProcessInput) {
-  const { mode, witnessFile, account, signingSeed, advanceAfterRecovery, ...placement } = input;
+  const { mode, witnessFile, account, signingSeed, advanceAfterRecovery, native, ...placement } = input;
   const authority = new RequestFixtureAuthority(limitsFor());
   const { witness } = authority;
   // STAND-IN: outside the publisher and JetStream; persist each pre-send intent before it escapes.
@@ -49,7 +64,7 @@ async function run(input: SaveProcessInput) {
   const connection = await openConnection(placement, { accountPublicKey: account, auth: { account: { signingSeed } } });
   const { nc } = connection;
   try {
-    const { seed } = effectFixtureEvidence(neutralSave);
+    const { seed } = effectFixtureEvidence(processSaveScenario(native));
     const owner = "fixture-owner";
     const store = await openChannelTagPolicyStore({ ...placement, ...connection, account, proofs: { authority, witness },
       historyProved: () => true, withExclusiveSelection: run => run(() => owner), privateSave: true,
