@@ -98,6 +98,11 @@ static NSArray *menuEntries(NSMenu *menu) {
     NSDictionary *env = NSProcessInfo.processInfo.environment;
     NSURL *origin = [NSURL URLWithString:env[@"TRIAL_TLS_ORIGIN"] ?: @""];
     NSURLProtectionSpace *space = challenge.protectionSpace;
+    if (env[@"TRIAL_CLIENT_CERT"] && [space.authenticationMethod isEqualToString:NSURLAuthenticationMethodClientCertificate]) {
+        report("client-certificate", @{ @"signal": @"clientCertificateChallenge", @"cancelled": @YES });
+        handler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+        return;
+    }
     if (origin.host && [space.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
         [space.host isEqualToString:origin.host] && space.port == origin.port.integerValue) {
         SecTrustRef trust = space.serverTrust;

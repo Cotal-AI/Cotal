@@ -68,6 +68,18 @@ pub fn attach(view: &WebView) -> TrialResult {
     }
     let mut token = 0;
     unsafe {
+        if std::env::var_os("TRIAL_CLIENT_CERT").is_some() {
+            let result = native.cast::<ICoreWebView2_5>().and_then(|native| {
+                native.add_ClientCertificateRequested(&ClientCertificateRequestedEventHandler::create(Box::new(|_, args| {
+                    if let Some(args) = args {
+                        args.SetCancel(true)?;
+                        emit("client-certificate", json!({"signal":"ClientCertificateRequested","cancelled":true}));
+                    }
+                    Ok(())
+                })), &mut token)
+            });
+            emit("client-certificate-hook", json!({"error":result.err().map(|e| e.to_string())}));
+        }
         native.add_SourceChanged(&SourceChangedEventHandler::create(Box::new(|sender, args| {
             if let (Some(sender), Some(args)) = (sender, args) {
                 let mut new_document = Default::default();
@@ -111,8 +123,10 @@ pub fn attach(view: &WebView) -> TrialResult {
             }
             Ok(())
         })), &mut token)?;
-        native.add_WindowCloseRequested(&WindowCloseRequestedEventHandler::create(Box::new(|_, _| {
-            emit("native-close", json!({"signal":"WindowCloseRequested"}));
+        let hwnd = view.hwnd();
+        native.add_WindowCloseRequested(&WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
+            let exists = windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool();
+            emit("native-close", json!({"signal":"WindowCloseRequested","childWindowExistsAtCallback":exists}));
             Ok(())
         })), &mut token)?;
     }
@@ -140,6 +154,11 @@ pub fn attach(view: &WebView) -> TrialResult {
         }
     }
     Ok(())
+}
+
+pub fn child_exists(view: &WebView) {
+    let exists = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(view.hwnd())) }.as_bool();
+    emit("child-exists", json!({"nativeWindowExists":exists}));
 }
 
 fn refusals(native: &ICoreWebView2) {

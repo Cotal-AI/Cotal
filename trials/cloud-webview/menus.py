@@ -32,7 +32,7 @@ def processes(os_name):
     return {(row[1].rsplit('/', 1)[-1], int(row[0])) for row in fields if len(row) == 2 and row[0].isdigit()}
 
 
-def run(root, mode, origin, requests, item, App, record, capture, click, input_at, os_name):
+def run(root, mode, origin, requests, item, App, record, capture, click, input_at, os_name, debug=False):
     def episode(kind, action=None):
         with App(root, root / ('menu-' + uuid4().hex), TRIAL_MENU='1') as app:
             app.wait('setup', seconds=20)
@@ -46,6 +46,8 @@ def run(root, mode, origin, requests, item, App, record, capture, click, input_a
             before_processes = processes(os_name) if action else set()
             click(app, x, y, 3)
             name = f'{mode}-menu-{kind}' + (f'-{action}' if action else '')
+            if debug:
+                name += '-debug-off'
             result = {'screenshot': capture(name)}
             app.drain()
             entries = next((e['data'] for e in app.events[mark:] if e['kind'] == 'context-menu'), None)
@@ -72,8 +74,10 @@ def run(root, mode, origin, requests, item, App, record, capture, click, input_a
             return result | {'events': app.events[mark:], 'requests': requests[boundary:]}
 
     steps = item['observed']
-    for kind in ('link', 'image', 'selectedText', 'plain'):
+    for kind in (('plain',) if debug else ('link', 'image', 'selectedText', 'plain')):
         record(steps, kind, f'Right-click the {kind} target and capture the engine menu', lambda: episode(kind))
+    if debug:
+        return
     for kind, action in [('link', 'open'), ('image', 'open'), ('link', 'download'), ('image', 'download'), ('selectedText', 'search')]:
         record(steps, f'{kind}-{action}', f'Right-click {kind} and choose the offered {action} command',
                lambda: episode(kind, action))

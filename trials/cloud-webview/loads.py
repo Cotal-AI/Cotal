@@ -14,6 +14,7 @@ def location(target):
 def cases(origin, other):
     return {
         'page': location('/landing'), 'frame': frame('/frame'), 'redirect': location('/redirect-a'),
+        'frameRedirect': frame('/redirect-a'),
         'aboutBlank': frame('about:blank'),
         'srcdoc': 'Object.assign(document.body.appendChild(document.createElement("iframe")), {srcdoc:"fixture"})',
         'data': frame('data:text/html,fixture'),

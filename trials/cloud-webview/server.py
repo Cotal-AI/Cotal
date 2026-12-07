@@ -23,6 +23,7 @@ ASSETS = {
     '/private-pair': ('private.html', 'text/html'),
     '/private-native': ('private.html', 'text/html'),
     '/private-marker': ('private.html', 'text/html'),
+    '/close-only': ('site.html', 'text/html'),
     '/private.js': ('private.js', 'text/javascript'),
 }
 
@@ -77,7 +78,8 @@ class Fixture(BaseHTTPRequestHandler):
         elif path in ('/ua-subresource', '/ua-fetch', '/ua-worker-fetch'):
             self.reply(b'Fixture', 'text/plain')
         elif path == '/challenge':
-            self.reply(b'Authentication required', status=401, WWW_Authenticate='Basic realm="Fixture"')
+            self.reply(b'<title>Fixture HTTP 401</title><p id="status">Fixture HTTP 401</p><script src="/probe.js"></script>',
+                       status=401, WWW_Authenticate='Basic realm="Fixture"')
         elif path == '/document.pdf':
             self.reply(fixture_pdf(), 'application/pdf')
         elif path == '/menu-image':

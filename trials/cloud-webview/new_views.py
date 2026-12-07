@@ -1,3 +1,5 @@
+import time
+
 from server import serving
 
 
@@ -37,3 +39,5 @@ def run(root, mode, items, App, record):
                         app.cmd('drop')
             record(steps, str(index), 'Make, load until first native commit signal, then drop', cycle, app)
         record(steps, 'memoryAfterTenth', 'Sample RSS after the tenth drop', lambda: memory(app.child.pid))
+        time.sleep(2)
+        record(steps, 'memoryAfterIdle', 'Sample RSS again after two seconds idle', lambda: memory(app.child.pid))

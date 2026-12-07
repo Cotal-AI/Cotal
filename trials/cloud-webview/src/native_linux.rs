@@ -3,9 +3,18 @@ use serde_json::json;
 use webkit2gtk::{ContextMenuExt, ContextMenuItemExt, SettingsExt, URIResponseExt, WebContextExt, WebResourceExt, WebViewExt};
 use wry::{WebView, WebViewExtUnix};
 use webkit2gtk::AuthenticationRequestExt;
+use gtk::prelude::WidgetExt;
 
 pub fn attach(view: &WebView) -> TrialResult {
     let view = view.webview();
+    view.connect_destroy(|_| emit("native-destroy", json!({"signal":"GtkWidget::destroy"})));
+    if std::env::var_os("TRIAL_CLIENT_CERT").is_some() {
+        view.connect_authenticate(|_, request| {
+            emit("client-certificate", json!({"scheme":format!("{:?}", request.scheme())}));
+            request.cancel();
+            true
+        });
+    }
     if std::env::var_os("TRIAL_REFUSALS").is_some() {
         if let Some(settings) = view.settings() {
             settings.set_enable_fullscreen(false);
@@ -36,8 +45,9 @@ pub fn attach(view: &WebView) -> TrialResult {
         }
     });
     view.connect_load_failed(|_, phase, url, error| {
+        let code = unsafe { (*error.as_ptr()).code };
         emit("native-load", json!({"signal":"load-failed","phase":format!("{phase:?}"),
-            "url":url,"domain":error.domain().as_str().to_string(),"error":error.message()}));
+            "url":url,"domain":error.domain().as_str().to_string(),"code":code,"error":error.message()}));
         false
     });
     view.connect_close(|_| emit("native-close", json!({"signal":"close"})));

@@ -9,6 +9,13 @@ const permissions = {
     () => resolve('position returned'), err => reject({ name: 'GeolocationPositionError', code: err.code }), { timeout: 2500 })),
   notifications: () => Notification.requestPermission(),
   clipboard: () => navigator.clipboard.readText().then(() => 'text returned'),
+  share: () => navigator.share({ text: 'Fixture text' }),
+  directory: () => window.showDirectoryPicker(),
+  usb: () => navigator.usb.requestDevice({ filters: [] }),
+  hid: () => navigator.hid.requestDevice({ filters: [] }),
+  serial: () => navigator.serial.requestPort(),
+  bluetooth: () => navigator.bluetooth.requestDevice({ acceptAllDevices: true }),
+  airplay: () => document.querySelector('video').webkitShowPlaybackTargetPicker(),
 };
 
 const actions = {
@@ -52,6 +59,7 @@ async function trigger(e) {
       result = 'stream returned';
     }
     if (action === 'prompt' && typeof result === 'string') result = 'text returned';
+    if (['directory', 'usb', 'hid', 'serial', 'bluetooth'].includes(action) && result) result = 'selection returned';
     send('result', { value: result ?? null });
   } catch (error) {
     send('result', { rejected: error.name, code: error.code });
@@ -92,4 +100,18 @@ if (params.has('frame')) {
 addEventListener('fullscreenchange', () => send('fullscreenchange', {
   element: document.fullscreenElement?.id, width: innerWidth, height: innerHeight,
 }));
+if (action === 'airplay') {
+  const video = document.createElement('video');
+  video.controls = true;
+  document.body.append(video);
+}
+window.reportCapabilities = () => report('capabilities', {
+  secureContext: isSecureContext,
+  share: typeof navigator.share, credentials: typeof navigator.credentials,
+  credentialsGet: typeof navigator.credentials?.get, credentialsCreate: typeof navigator.credentials?.create,
+  directory: typeof window.showDirectoryPicker, usb: typeof navigator.usb?.requestDevice,
+  hid: typeof navigator.hid?.requestDevice, serial: typeof navigator.serial?.requestPort,
+  bluetooth: typeof navigator.bluetooth?.requestDevice,
+  airplay: typeof HTMLVideoElement.prototype.webkitShowPlaybackTargetPicker,
+});
 send('surface-ready', { secureContext: isSecureContext, fullscreenEnabled: document.fullscreenEnabled });

@@ -81,6 +81,8 @@ fn command(window: &WebviewWindow, line: &str) -> TrialResult {
         "load" => child::with_view(|view| Ok(view.load_url(arg)?))?,
         "url" => child::with_view(|view| { emit("url", json!(view.url()?)); Ok(()) })?,
         "read-cookie" => child::read_cookie("outside", arg)?,
+        #[cfg(windows)]
+        "child-exists" => child::with_view(|view| { native::child_exists(view); Ok(()) })?,
         "fullscreen" => child::with_view(|view| native::fullscreen(view, arg == "on"))?,
         "preview" => child::with_view(|view| native::preview(view))?,
         #[cfg(target_os = "macos")]

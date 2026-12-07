@@ -17,6 +17,12 @@ def run(root, mode, origin, item, App, record, capture, click, input_at, os_name
                 try:
                     result = trigger(app, origin, mode, 'refusal-' + action, action, 'page', None, path,
                                      capture, click, input_at, os_name)
+                    if action == 'basic-auth' and os_name == 'windows':
+                        try:
+                            mark = app.cmd("eval document.title = 'trial:' + JSON.stringify({event:'challenge-page', url:location.href, fixture401:document.getElementById('status')?.textContent === 'Fixture HTTP 401'})")
+                            result['remainingDocument'] = app.page('site', 'challenge-page', mark)
+                        except RuntimeError as error:
+                            result['remainingDocument'] = missing(str(error))
                     return result | {'pageBeacons': reports[start:]}
                 finally:
                     steps[action]['events'] = app.events

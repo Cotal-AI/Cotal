@@ -491,6 +491,24 @@ def run(root, result):
             private_isolation.run(root, mode, items, App, record, OS)
         record(items, 'privateIsolation', 'Run private child isolation, native reads, and marker scans', observe_private_isolation)
         write_results(result)
+        def observe_extra_surfaces():
+            import extra_surfaces
+
+            extra_surfaces.run(root, mode, items, App, record, capture, click_point, input_at, OS)
+        record(items, 'extraSurfaces', 'Run single-entry close and chooser fixtures', observe_extra_surfaces)
+        write_results(result)
+    import extra_surfaces
+
+    executable = None
+    def build_debug_trial():
+        nonlocal executable
+        executable = extra_surfaces.build_debug(EXE, OS)
+    record(result, 'debugBuild', 'Build a separate hosted trial binary with Rust debug assertions enabled', build_debug_trial)
+    for mode in modes:
+        items = result['modes'][mode]
+        record(items, 'debugMenu', 'Inspect the default menu with child devtools explicitly off',
+               lambda: extra_surfaces.devtools(root, mode, items, App, record, capture, click_point, input_at, OS, executable))
+        write_results(result)
 
 
 def write_results(result):

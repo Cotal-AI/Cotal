@@ -87,6 +87,10 @@ fn builder(context: Option<&mut WebContext>) -> WebViewBuilder<'_> {
     #[cfg(target_os = "macos")]
     let builder = crate::native::configure(builder);
     let builder = if std::env::var_os("TRIAL_PRIVATE").is_some() { builder.with_incognito(true) } else { builder };
+    let builder = if std::env::var_os("TRIAL_DEVTOOLS_OFF").is_some() {
+        emit("devtools-setting", json!({"enabled":false,"debugAssertions":cfg!(debug_assertions)}));
+        builder.with_devtools(false)
+    } else { builder };
     builder
 }
 

@@ -27,3 +27,7 @@ Items 24–26 use the same local-only HTTPS fixture and a neutral `__Host-fixtur
 29. **`localhost` Secure cookie:** Item 25 `secureControl` reports whether the fixture server received its Secure HttpOnly cookie on a second HTTPS `localhost` request. Both native calls also use `localhost`.
 30. **Ordinary disk control:** Item 26 `ordinaryControl` records the same writes and scans after discard and after quit, with a different marker and a dedicated persistent profile.
 31. **Private mode read-back:** Windows `profile-private-mode` events report the native `IsInPrivateModeEnabled` value or the API error.
+32. **Single-entry close:** Windows and both Linux modes record `history.length`, native close events, and Windows HWND existence or GTK widget destruction before driver cleanup.
+33. **Refused Basic challenge:** Item 23 records Linux `load-failed` domain and numeric code. Windows records whether the original fixture HTTP 401 document remains.
+34. **Browser surfaces:** Records API types, trusted chooser clicks, page outcomes and screenshots, plus TLS client-certificate requests. Credentials are checked for API presence without invoking sign-in. AirPlay is attempted on macOS only.
+35. **Debug Inspect entry:** The hosted driver builds the same trial with Cargo's debug profile, sets Wry devtools off, and records the default right-click menu and screenshot. The native trace prints the debug-assertions setting.
