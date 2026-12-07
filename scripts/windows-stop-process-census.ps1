@@ -1,4 +1,5 @@
 # Run in the same Windows account and elevation context as the stop under investigation.
+param([uint32]$ProbePid, [switch]$RunSmoke)
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell on Windows' }
 
@@ -123,6 +124,18 @@ public static class StopProcessCensus {
         } finally { CloseHandle(token); }
     }
 
+    public static string ProcessDebugPrivilege(uint pid) {
+        const uint TokenQuery = 0x08;
+        IntPtr process = OpenProcess(QueryLimitedInformation, false, pid);
+        if (process == IntPtr.Zero) throw LastError("OpenProcess caller");
+        try {
+            IntPtr token;
+            if (!OpenProcessToken(process, TokenQuery, out token)) throw LastError("OpenProcessToken caller");
+            try { return DebugPrivilege(token); }
+            finally { CloseHandle(token); }
+        } finally { CloseHandle(process); }
+    }
+
     public static Row[] Toolhelp() {
         IntPtr snapshot = CreateToolhelp32Snapshot(SnapshotProcesses, 0);
         if (snapshot == new IntPtr(-1)) throw LastError("CreateToolhelp32Snapshot");
@@ -242,6 +255,24 @@ function Write-CensusPass($pass, [bool]$requireDebugOff) {
             $report | Add-Member -NotePropertyName Pass -NotePropertyValue $pass -PassThru | ConvertTo-Json -Depth 5 -Compress
         }
     } finally { $identity.Dispose() }
+}
+
+if ($RunSmoke) {
+    [StopProcessCensus]::DisableDebugPrivilege()
+    node --import tsx (Join-Path $PSScriptRoot 'windows-stop-stale-parent.smoke.mjs')
+    exit $LASTEXITCODE
+}
+
+if ($ProbePid) {
+    [StopProcessCensus]::DisableDebugPrivilege()
+    $probeState = [StopProcessCensus]::ProcessDebugPrivilege($PID)
+    $callerState = [StopProcessCensus]::ProcessDebugPrivilege($ProbePid)
+    if ($probeState -eq 'enabled' -or $callerState -eq 'enabled') { throw 'The smoke and census must both have debug privilege off' }
+    $report = [StopProcessCensus]::Report('SystemProcessInformation', [StopProcessCensus]::SystemProcesses())
+    if ([StopProcessCensus]::ProcessDebugPrivilege($PID) -ne $probeState -or
+        [StopProcessCensus]::ProcessDebugPrivilege($ProbePid) -ne $callerState) { throw 'SeDebugPrivilege changed during the smoke census' }
+    @{ ProbeDebugPrivilege = $probeState; CallerDebugPrivilege = $callerState; Census = $report } | ConvertTo-Json -Depth 6 -Compress
+    return
 }
 
 Write-CensusPass 'ambient' $false
