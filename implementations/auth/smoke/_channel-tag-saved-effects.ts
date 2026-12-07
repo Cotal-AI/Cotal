@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
+import { tagFactKey } from "../src/channel-tag-effect-domain.js";
 import type { TagSaveWork } from "../src/channel-tag-save-records.js";
 import { decide, decisionModule, person, pin, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assignment as seedAssignment, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
@@ -74,7 +75,14 @@ async function mixed(broker: HostedAuthFixture, account: HostedAuthAccount) {
   try {
     await assertSaved(f, { ...noEffects, gains: [gain], losses: [reader], controls }, "pending", "not-required");
     assert.deepEqual(trace.filter(([step]) => step === "acquire").map(([, control]) => control), controls);
-    assert(!controls.some(({ rights }) => rights.some(right => right === retained)));
+    const stored = Object.values((await f.read()).head.registrations)[0]?.terminal;
+    assert(stored?.kind === "stored");
+    const kept = tagFactKey(retained);
+    assert.notEqual(kept, tagFactKey(gain));
+    assert.notEqual(kept, tagFactKey(reader));
+    assert.deepEqual(stored.work.controls.flatMap(({ rights }) => rights.map(tagFactKey)).sort(), [tagFactKey(reader), tagFactKey(gain), tagFactKey(gain)].sort());
+    assert(!stored.work.controls.some(({ rights }) => rights.some(right => tagFactKey(right) === kept)), "the independently supported right is not touched");
+    assert(!trace.some(([step, control]) => step !== "generations" && control?.rights?.some(right => tagFactKey(right) === kept)));
     assert.equal(trace.some(([step]) => step === "retire"), false);
   } finally { await f.close(); }
 }
@@ -142,20 +150,71 @@ async function controllerAdmission(broker: HostedAuthFixture, account: HostedAut
   }
 }
 
+const privatePath = /(?:^|\/)channel-tag-[^/]+$/;
+
+function nonLiteralLoad(text: string) {
+  const source = ts.createSourceFile("scan.ts", text, ts.ScriptTarget.Latest, true);
+  let found = false;
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+      || ts.isIdentifier(node.expression) && node.expression.text === "require")) {
+      const [target] = node.arguments;
+      if (!target || !ts.isStringLiteralLike(target)) found = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+function manifestTargets(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  return value !== null && typeof value === "object" ? Object.values(value).flatMap(manifestTargets) : [];
+}
+
+export function privateReaches(files: readonly string[], read: (file: string) => string, manifest: { exports: unknown }) {
+  const reaches: string[] = [];
+  let scanned = 0;
+  for (const file of files) {
+    if (file.startsWith("implementations/auth/smoke/") || file.startsWith("implementations/auth/src/channel-tag-")) continue;
+    scanned++;
+    const text = read(file);
+    for (const { fileName } of ts.preProcessFile(text, true, true).importedFiles) if (privatePath.test(fileName)) reaches.push(`${file} -> ${fileName}`);
+    if (file.startsWith("implementations/auth/") && nonLiteralLoad(text)) reaches.push(`${file} -> non-literal load`);
+  }
+  for (const target of manifestTargets(manifest.exports)) if (privatePath.test(target)) reaches.push(`package.json -> ${target}`);
+  return { scanned, reaches };
+}
+
 function composition() {
   const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { exports: Record<string, unknown> };
   assert.deepEqual(Object.keys(manifest.exports).sort(), [".", "./agent-bearer", "./provider"]);
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   const files = execFileSync("git", ["--no-pager", "ls-files", "-co", "--exclude-standard", "-z", "--", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs"],
     { cwd: root, encoding: "utf8" }).split("\0").filter(Boolean);
-  const references = (file: string) => ts.preProcessFile(readFileSync(join(root, file), "utf8"), true, true).importedFiles
-    .map(({ fileName }) => fileName);
-  for (const file of files) {
-    if (file.startsWith("implementations/auth/smoke/")) continue;
-    if (file.startsWith("implementations/auth/src/channel-tag-")) continue;
-    const privateImport = references(file).find(path => /(?:^|\/)channel-tag-[^/]+$/.test(path));
-    assert.equal(privateImport, undefined, `${file} must not reach the private tag composition`);
-  }
+  assert(files.length > 1000, "the scan sees the repository");
+  const found = privateReaches(files, file => readFileSync(join(root, file), "utf8"), manifest);
+  assert(found.scanned > 1000, "the scan reads the repository sources");
+  assert.deepEqual(found.reaches, [], "no service or package export reaches the private tag composition");
+  const samples: Record<string, string> = {
+    "implementations/auth/src/dynamic.ts": 'export const load = () => import("./x/channel-tag-policy.js");',
+    "implementations/auth/src/index.ts": 'export * from "./channel-tag-save-records.js";',
+    "implementations/manager/src/legacy.cjs": 'module.exports = require("./channel-tag-entry");',
+    "implementations/auth/src/computed.ts": "export const load = (name: string) => import(name);",
+    "implementations/auth/src/computed-require.ts": "export const load = (name: string) => require(name);",
+    "implementations/auth/src/clean.ts": 'import { x } from "./store.js"; export const y = x; export const z = import("./store.js");',
+    "implementations/auth/src/channel-tag-own.ts": 'export * from "./channel-tag-policy.js";',
+    "implementations/auth/smoke/own.smoke.ts": 'import "../src/channel-tag-policy.js";',
+  };
+  const manifestSample = { exports: { ".": { import: "./dist/index.js" }, "./provider": { types: "./dist/provider.d.ts", import: "./dist/channel-tag-policy.js" } } };
+  assert.deepEqual(privateReaches(Object.keys(samples), file => samples[file]!, manifestSample), { scanned: 6, reaches: [
+    "implementations/auth/src/dynamic.ts -> ./x/channel-tag-policy.js",
+    "implementations/auth/src/index.ts -> ./channel-tag-save-records.js",
+    "implementations/manager/src/legacy.cjs -> ./channel-tag-entry",
+    "implementations/auth/src/computed.ts -> non-literal load",
+    "implementations/auth/src/computed-require.ts -> non-literal load",
+    "package.json -> ./dist/channel-tag-policy.js",
+  ] });
 }
 
 export const savedEffectCells = [
@@ -165,5 +224,5 @@ export const savedEffectCells = [
   ["Saved held-only coverage retains the exact accepted block and zero charge", heldOnly],
   ["Saved cross-owner support records independently trusted and eligible writers (OWNER CHOICE 4)", crossOwner],
   ["Saved controller admission preserves inherited forbids (OWNER CHOICE 6)", controllerAdmission],
-  ["J17 service compositions and package exports cannot reach private Save", async () => composition()],
+  ["J17 service compositions and package exports cannot reach private Save, including dynamic, re-exported and retargeted reaches", async () => composition()],
 ] as const;
