@@ -294,6 +294,47 @@ try {
     await handle.stop();
   }
 
+  // A rebuild whose retained delete fails (the old connection closed under the watch, and the new one refuses
+  // deletes at first): the retry arms the replacement and must delete the old consumer in the same pass.
+  {
+    const space = await newSpace("retained");
+    const stream = `KV_${membershipBucket(space)}`;
+    const refusal = { on: false, refused: [] as string[] };
+    const { ep, transportUp, nc } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (refusal.on && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) { refusal.refused.push(subject.split(".").pop() as string); throw new TimeoutError(); }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const before = await consumersOf(space);
+    refusal.on = true;
+    await nc().close();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 20_000);
+    const refusedFirst = await until(() => refusal.refused.length > 0, 10_000);
+    const asleep = await until(() => sleeping() === 1, 10_000);
+    refusal.on = false;
+    let held: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      held = await consumersOf(space);
+      if (held.length === 1 && !held.includes(before[0])) break;
+      await wait(100);
+    }
+    const key = memberKey();
+    await putMember(space, key);
+    const delivered = await until(() => sawPut(rows, key), 10_000);
+    check("retained: the rebuild's delete of the old consumer was refused and the retry slept", before.length === 1 && refusedFirst && asleep && refusal.refused.includes(before[0]), { before, refused: refusal.refused, asleep });
+    check("retained: the retry's pass deletes the old consumer along with arming the replacement", held.length === 1 && !held.includes(before[0]), { before, held });
+    check("retained: the replacement delivers a later change", delivered, { rows: rows.length });
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
