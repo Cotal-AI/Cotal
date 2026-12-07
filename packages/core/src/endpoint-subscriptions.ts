@@ -11,7 +11,6 @@ import type { EndpointParts } from "./endpoint-parts.js";
 import type { RuntimeReplay } from "./endpoint-history.js";
 import { CONNECTION_RECOVERY_MS, withDeadline } from "./deadline.js";
 import { ClosedConnectionError, TimeoutError } from "@nats-io/transport-node";
-import { PermissionViolationError } from "@nats-io/nats-core";
 import { jetstreamManager, JetStreamApiCodes, type JetStreamManager, type JsMsg, type PushConsumer } from "@nats-io/jetstream";
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import { Bucket, KvWatchInclude } from "@nats-io/kv/internal";
@@ -43,19 +42,6 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   }
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
-/** How long a missing membership store is waited for after a reconnect before the watch is closed. A broker
- *  that restarted has no store until the space boot creates it again, which is seconds, not a minute. */
-export const MEMBERSHIP_STORE_WAIT_MS = 60_000;
-
-function causes(err: unknown): unknown[] {
-  const out: unknown[] = [];
-  for (let e = err, i = 0; e !== undefined && e !== null && i < 6; i++) { out.push(e); e = (e as { cause?: unknown }).cause; }
-  return out;
-}
-/** The broker refused the request for want of a grant. Waiting does not change that. */
-const refusedByBroker = (err: unknown): boolean => causes(err).some((e) => e instanceof PermissionViolationError);
-const storeMissing = (err: unknown): boolean => causes(err).some((e) => isJetStreamMissing(e, JetStreamApiCodes.StreamNotFound));
-
 export type MembershipFeedWatch = {
   onChange: (change: MembershipChange) => void;
   onClosed?: (err: Error) => void;
@@ -69,7 +55,6 @@ export type MembershipFeedWatch = {
   retired?: { stream: string; name: string }[];
   reconnectRearm?: object;
   recheck?: boolean;
-  storeMissingSince?: number;
   retryAbort?: AbortController;
   stopPromise?: Promise<void>;
   resolveStop?: () => void;
@@ -564,7 +549,6 @@ export class EndpointSubscriptions {
       watch.onClosed?.(err);
       this.emit("error", err);
     }).catch(() => {});
-    watch.storeMissingSince = undefined;
     void this.followMembershipConsumer(watch, kv, created, consumer, iter).catch(() => {});
   }
 
@@ -676,7 +660,6 @@ export class EndpointSubscriptions {
         await watch.arm;
         this.finishMembershipWatchStop(watch);
       } catch (err) {
-        if (await this.closeIfUnhealable(watch, err)) return;
         this.emit("error", err as Error);
         this.startMembershipWatchRetry(watch, 1);
       }
@@ -724,40 +707,9 @@ export class EndpointSubscriptions {
       if (watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc || watch.consumer !== replaced) return;
       try { await this.reviveMembershipWatch(watch, replaced); return; }
       catch (err) {
-        if (await this.closeIfUnhealable(watch, err)) return;
         if (attempt === firstAttempt && !watch.stopped && this.conn.nc === nc) this.warn(new Error(`membership watch not re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
       }
     }
-  }
-
-  /** Close the watch through its caller's `onClosed` when waiting cannot make the re-arm succeed: at the first
-   *  refusal for want of a grant, and once a missing membership store has been missing for
-   *  {@link MEMBERSHIP_STORE_WAIT_MS}. Any other failure is left to the retry. */
-  private async closeIfUnhealable(watch: MembershipFeedWatch, err: unknown): Promise<boolean> {
-    if (watch.stopped) return true;
-    let why: string | undefined;
-    if (refusedByBroker(err)) why = "the broker refused it";
-    else if (storeMissing(err)) {
-      watch.storeMissingSince ??= Date.now();
-      if (Date.now() - watch.storeMissingSince >= MEMBERSHIP_STORE_WAIT_MS) why = `the membership store has been missing for ${MEMBERSHIP_STORE_WAIT_MS / 1000} s`;
-    } else watch.storeMissingSince = undefined;
-    if (why === undefined) return false;
-    await this.closeMembershipWatch(watch, new Error(`membership watch closed, it could not be re-armed after the reconnect (${why}): ${(err as Error).message}`, { cause: err }));
-    return true;
-  }
-
-  private async closeMembershipWatch(watch: MembershipFeedWatch, reason: Error): Promise<void> {
-    if (watch.stopped) return;
-    watch.stopped = true;
-    watch.retryAbort?.abort();
-    this.conn.membershipFeedWatches.delete(watch);
-    try { watch.onClosed?.(reason); } catch { /* the caller's handler must not end the cleanup */ }
-    try { this.emit("error", reason); } catch { /* no error listener: the closed callback was the report */ }
-    watch.arm = watch.arm.catch(() => {}).then(async () => {
-      await this.disarmMembershipWatch(watch);
-      await this.deleteRetainedMembershipConsumer(watch);
-    }).catch((err) => { this.warn(err as Error); });
-    await watch.arm;
   }
 
   private warn(err: Error): void {
@@ -767,7 +719,7 @@ export class EndpointSubscriptions {
   private reviveMembershipWatch(watch: MembershipFeedWatch, replaced: PushConsumer | undefined): Promise<void> {
     watch.arm = watch.arm.catch(() => {}).then(async () => {
       if (watch.stopped || watch.consumer !== replaced) return;
-      if (await this.membershipWatchIntact(watch)) { watch.storeMissingSince = undefined; return; }
+      if (await this.membershipWatchIntact(watch)) return;
       await this.replaceMembershipWatch(watch);
     });
     return watch.arm;
