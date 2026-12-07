@@ -821,8 +821,7 @@ async function dottedSpaceScenario(): Promise<void> {
   if (invalid.status !== 0) {
     assert.equal(await isReachable(server), false);
     assert.equal(readMaintenanceJournal(root), undefined);
-    assert.match(startup, /label\.dot/, "the refusal names the space it refused");
-    assert.match(startup, /(?:safe token|invalid space|not a valid space)/i, "the refusal says why: the name is not a valid space");
+    assert.match(startup, /a space name is 1 to 64 letters, digits, underscores or hyphens.*nothing was started or written/, "the refusal says why: the name is not a valid space");
     console.log(startup);
     pass("an explicit space with a dot is refused before a listener opens");
     return;
@@ -876,7 +875,7 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   const preview = must("backup", "cleanup-fallback", attempt, "--dry-run", "--json");
   const blocked = run("backup", "cleanup-fallback", attempt, "--yes", "--json");
   assert.notEqual(blocked.status, 0);
-  assert.match(blocked.stdout + blocked.stderr, /possible display label history/);
+  assert.match(blocked.stdout + blocked.stderr, /may hold the only copy of any display label history/);
   assert.deepEqual(readFileSync(metadata), invalid);
   assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
   assert.deepEqual(report.warnings.filter(({ message }: { message: string }) => /could not be inspected/.test(message)).map(({ code }: { code: string }) => code), ["DISPLAY_LABEL_HISTORY_NOT_RESTORED"]);
@@ -987,7 +986,7 @@ async function fallbackWithNewerLabels(): Promise<void> {
   assert.ok(before.some((block) => block.includes(extra)));
   const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the only newer label row without --discard-history`);
-  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.match(cleanup.stdout + cleanup.stderr, /may hold the only copy of any display label history/);
   assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
   assert.deepEqual(contents(), before);
   await assertSealed(bodies, cut);
@@ -1336,7 +1335,7 @@ async function unreadableLabelStore(absent: string, captureOnly: boolean): Promi
   const candidate = active.restore.previousSource.identity.path;
   const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the unreadable previous label store without --discard-history`);
-  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.match(cleanup.stdout + cleanup.stderr, /may hold the only copy of any display label history/);
   assert.deepEqual(readFileSync(join(candidate, relative)), invalid);
   pass("cleanup retains an unreadable label store without explicit consent");
   retireRestore();
@@ -1524,7 +1523,7 @@ async function uninspectableReasons(): Promise<void> {
 }
 
 /** The label connection of the previous-store inspection will not close: the restore, which can continue,
- *  continues, names the store as not inspectable and keeps it. */
+ *  continues with the answer the stream gave, which does not prove its history absent, and keeps the store. */
 async function previousInspectionFailure(absent: string): Promise<void> {
   must("up", "--detach");
   await seed("full");
@@ -1539,7 +1538,9 @@ async function previousInspectionFailure(absent: string): Promise<void> {
   const result = invoke(["backup", "restore", absent, "--store-dir", join(root, "inspection-target"), "--json"], undefined, root, sandbox, undefined, { COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION: "close" });
   assert.equal(result.status, 0, `a failed close of the inspection connection stopped a restore that can continue\n${result.stdout}${result.stderr}`);
   const report = JSON.parse(result.stdout);
-  assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i, "the metadata is intact, so only the failed close can make the store uninspectable");
+  const warned = JSON.stringify(report.warnings);
+  assert.match(warned, /previous store.*may hold the only copy of any display label history/i, "the answer the label stream gave stands, and it does not prove the history absent");
+  assert.doesNotMatch(warned, /could not be inspected/i, "a failed close does not make a store with intact metadata uninspectable");
   assert.deepEqual(readFileSync(metadata), intact, "the previous store's label metadata is the bytes it was");
   assert.ok(existsSync(report.result.previousStore), "the previous store is kept");
   const refused = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
@@ -1547,7 +1548,7 @@ async function previousInspectionFailure(absent: string): Promise<void> {
   assert.match(refused.stdout + refused.stderr, /--discard-history/);
   assert.ok(existsSync(report.result.previousStore), "cleanup without consent kept the previous store");
   await assertSealed([], null, "empty");
-  pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
+  pass("a failed close of the previous-store inspection connection leaves the restore running, the answer unchanged and the store kept");
   retireRestore();
 }
 
@@ -1588,14 +1589,14 @@ function assertLabelCleanupConsent(): void {
   assert.equal(active.launch.previousLabelsEmpty, false);
   const cleanup = ["backup", "cleanup-fallback", active.restore.attemptId];
   const preview = must(...cleanup, "--dry-run", "--plain");
-  assert.match(preview, /possible display label history/);
+  assert.match(preview, /may hold the only copy of any display label history/);
   const refused = run(...cleanup, "--yes", "--json");
   assert.equal(refused.status, 1, refused.stdout + refused.stderr);
   const { outcome, error } = JSON.parse(refused.stdout);
   assert.equal(outcome, "refused");
   assert.equal(error.code, "USAGE_INVALID");
   assert.match(error.message, /--discard-history/);
-  assert.match(error.message, /possible display label history/);
+  assert.match(error.message, /may hold the only copy of any display label history/);
   assert.deepEqual(readMaintenanceJournal(root), active);
   const after = lstatSync(previous, { bigint: true });
   assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);
