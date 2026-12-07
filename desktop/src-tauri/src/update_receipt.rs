@@ -117,25 +117,30 @@ pub fn take_session(path: &Path) -> Result<Option<Receipt>, String> {
                 fs::rename(path, handover).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
             } else {
                 // A failed or unfinished update supersedes any previous hand-over.
-                match fs::remove_file(handover) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(error) => return Err(format!("Desktop update result could not be cleared: {error}")),
-                }
+                clear_handover(path)?;
                 fs::remove_file(path).map_err(|error| format!("Desktop update result could not be cleared: {error}"))?;
             }
             Ok(Some(receipt))
         }
         Ok(None) => Ok(None),
         Err(reason) => {
+            clear_handover(path)?;
             fs::rename(path, path.with_extension(format!("{}.invalid", unique())))
                 .map_err(|error| format!("{reason} Could not move it aside: {error}"))?;
             Err(reason)
         }
     }
 }
+fn clear_handover(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path.with_file_name("desktop-handover.json")) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Desktop update result could not be cleared: {error}")),
+    }
+}
 pub fn clear_failed(path: &Path) -> Result<(), String> {
     if read(path)?.is_some_and(|receipt| receipt.phase == "failed" && !stopped_partway(&receipt)) {
+        clear_handover(path)?;
         fs::remove_file(path).map_err(|error| error.to_string())?;
     }
     Ok(())

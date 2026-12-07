@@ -473,6 +473,7 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
+  if (probe.handoverPending) return plan;
   if (opts.repairSpace === undefined) {
     const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
       step: "sign-out-cleanup", outcome: "fix", space,
