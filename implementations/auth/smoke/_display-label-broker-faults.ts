@@ -71,7 +71,8 @@ async function exerciseFaults(writer: NatsConnection, a: Account, alpha: Caller,
   try {
     const lost = (await alpha.call("lost")).reply;
     const readback = (await beta.call()).reply;
-    check("a lost broker acknowledgement is unknown, with no replay", lost.ok === false && lost.error?.outcome === "unknown" && writes === 1, lost);
+    check("a lost broker acknowledgement is unknown, with no replay", lost.ok === false && lost.error?.code === "unavailable" &&
+      lost.error.outcome === "unknown" && lost.error.message === "The display label change could not be confirmed; list the channel's labels before trying again." && writes === 1, lost);
     check("a fresh caller observes the edit after its lost acknowledgement", readback.ok &&
       JSON.stringify(readback.data) === JSON.stringify({ channel, labelVersion: 1, labels: ["lost"] }), readback);
 

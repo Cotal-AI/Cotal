@@ -42,7 +42,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     const result = await labels.execute(caller, { kind: "channel", channel }, { kind: action, tag }, authority);
     if (result.kind === "refused") throw labelRefusal(result.reason, disposition);
     if (result.kind === "unknown")
-      throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed.", undefined, "unknown");
+      throw new EpEnvelopeError("unavailable", "The display label change could not be confirmed; list the channel's labels before trying again.", undefined, "unknown");
     if (result.kind === "conflict")
       throw new EpEnvelopeError("conflict", "Concurrent display label edits prevented the change.", undefined, "not-executed");
     if (!("version" in result)) throw new Error("display labels: invalid edit result");
