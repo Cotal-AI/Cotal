@@ -1,6 +1,6 @@
-import { channelBucket, channelInAllow, chatStream, chatSubject, displayLabelChannel, DISPLAY_LABEL_BATCH_LIMIT,
+import { channelBucket, channelInAllow, chatStream, chatSubject, decodeChannelEntry, displayLabelChannel, DISPLAY_LABEL_BATCH_LIMIT,
   DISPLAY_LABEL_BATCH_LIMIT_DETAIL, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
-  parseSubject, subjectMatches, TAGS_CAPABILITY, validateChannelConfig, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
+  parseSubject, subjectMatches, TAGS_CAPABILITY, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
@@ -17,12 +17,11 @@ export async function channelExists(jsm: JetStreamManager, space: string, channe
     const entry = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${channel}` });
     const op = entry?.header?.get("KV-Operation");
     if (entry && !op) {
-      const data: unknown = entry.json();
-      if (data === null || typeof data !== "object" || Array.isArray(data)) throw new Error("display labels: invalid channel registry entry");
-      validateChannelConfig(data);
-      return true;
+      try {
+        decodeChannelEntry({ key: channel, json: () => entry.json() });
+        return true;
+      } catch { /* Corrupt cards do not make a channel discoverable. */ }
     }
-    if (entry && op !== "DEL" && op !== "PURGE") throw new Error("display labels: invalid channel registry entry");
   } catch (error) {
     if (!isJetStreamMissing(error, JetStreamApiCodes.NoMessageFound)) throw error;
   }

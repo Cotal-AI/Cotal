@@ -28,6 +28,7 @@ const hidden = Array.from({ length: 8 }, (_, index) => `batch.hidden-${index}`);
 const brokenName = "batch.hidden-broken";
 const phantom = "batch.phantom";
 const denied = "You are not authorized to use display labels on that channel.";
+const timingNames = Array.from({ length: 48 }, (_, index) => `batch.timing-${index}`);
 const correlation = { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" };
 
 function ask(f: Fixture, c: Caller, command: string, args: Record<string, unknown>, useIssued = true): Promise<EndpointReply> {
@@ -68,7 +69,9 @@ async function seed(f: Fixture, caller: EpCaller) {
   const visibleHistory = chatSubject(space, caller.owner, caller.actor, "batch.history");
   const client = await openAuthorityClient({ server: f.server, space, dataAccount: f.dataAccount, log: console.error,
     label: "smoke:label-batch-fixture", grants: inbox => ({ publish: [phantomSubject, visibleHistory,
-      ...[...hidden, brokenName].flatMap(name => [registryKey(name), labelKey(name)])], subscribe: [`_INBOX_${inbox}.>`] }) });
+      ...[...hidden, brokenName].flatMap(name => [registryKey(name), labelKey(name)]), registryKey("batch.bad-registry"),
+      ...timingNames.map(registryKey)],
+    subscribe: [`_INBOX_${inbox}.>`] }) });
   const labels = Array.from({ length: 64 }, (_, index) => `${String(index).padStart(2, "0")}${"a".repeat(62)}:${"b".repeat(64)}`);
   assert.ok(Buffer.byteLength(JSON.stringify(labels)) * hidden.length > client.nc.info!.max_payload,
     "hidden label values alone must exceed the actual broker ceiling");
@@ -85,6 +88,8 @@ async function seed(f: Fixture, caller: EpCaller) {
     }
     await put(phantomSubject, {});
     await put(visibleHistory, {});
+    await client.nc.request(registryKey("batch.bad-registry"), new TextEncoder().encode("{"), { timeout: 3000 });
+    for (const name of timingNames) await put(registryKey(name), {});
   } finally { await client.close(); }
 }
 
@@ -179,10 +184,25 @@ export async function checkDisplayLabelBatch(f: Fixture) {
     const phantomBatch = await ask(f, broad, batch, { channels: [phantom] });
     check("stock principal-owner validation rejects phantom retained channel in single and batch", phantomSingle.error?.code === "not-found" &&
       phantomBatch.ok && JSON.stringify(phantomBatch.data) === '{"channels":[]}', { phantomSingle, phantomBatch });
+    const invalidRegistry = await ask(f, broad, "label-list", { channel: "batch.bad-registry" });
+    const invalidRegistryBatch = await ask(f, broad, batch, { channels: ["batch.bad-registry", channel] });
+    check("an undecodable channel card is absent from both single and batch discovery",
+      invalidRegistry.error?.code === "not-found" && invalidRegistry.error.outcome === "not-executed" &&
+      invalidRegistryBatch.ok && JSON.stringify(invalidRegistryBatch.data) === JSON.stringify({ channels: [single.data] }),
+      { invalidRegistry, invalidRegistryBatch });
     const empty = await ask(f, narrow, batch, { channels: [hidden[0]] });
     check("a valid batch with only unreadable names returns an empty result", empty.ok &&
       JSON.stringify(empty.data) === '{"channels":[]}', empty);
     await checkRevokedBatch(f, observer);
+    const request = [channel, "batch.history", ...timingNames];
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const start = performance.now();
+      const measured = await askBatchWire(f, broad, request);
+      const elapsedMs = Math.round(performance.now() - start);
+      console.log(`  50 readable names, batch ${attempt}/3: ${elapsedMs} ms`);
+      check(`50 readable-name batch ${attempt}/3 completes within the deadline`, measured.ok && elapsedMs < 8_000 &&
+        JSON.stringify((measured.data as { channels: Array<{ channel: string }> }).channels.map(row => row.channel)) === JSON.stringify(request), measured);
+    }
     await checkBatchRefusals(f, observer);
   } finally { observer.close(); }
 }

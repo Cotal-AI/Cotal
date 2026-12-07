@@ -260,6 +260,13 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
     }
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));
-    try { await service?.close(); } finally { await fixture.close(); }
+    try {
+      await service?.close();
+      if (service && writer) {
+        const closedOnFirstCall = writer.isClosed();
+        const secondClose = await service.close().then(() => undefined, (error: unknown) => error);
+        check("auth close can be repeated after closing the label connection", closedOnFirstCall && !secondClose && writer.isClosed(), secondClose);
+      }
+    } finally { await fixture.close(); }
   }
 }
