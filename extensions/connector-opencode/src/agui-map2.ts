@@ -56,6 +56,7 @@ import {
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
 import type { OpenCode2Element, OpenCode2Record } from "./agui-source2.js";
+import { recordsOfThisRun } from "./compaction2.js";
 import { streamKey2 } from "./stream2.js";
 import { openCodeViewMeta } from "./tool-views.js";
 
@@ -73,6 +74,9 @@ export interface OpenCode2MapperOptions {
   seed?: StreamSeed;
   /** Whether the connector lost this compaction attempt's end, so how it ended is not known. */
   lostCompactionEnd?: (attemptId: string) => boolean;
+  /** How many runs the holder has closed out of band, which the compaction follower counts. A compaction record
+   *  stamped with fewer was written for a run that is gone, and is not published in this one. */
+  compactionCloses?: () => number;
 }
 
 /** An element's own start time. A text element carries none, so it takes its message's. */
@@ -201,7 +205,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       events.unshift(runStarted({ threadId: opts.threadId, runId: open, timestamp: line.timestamp, cotal: { runIdSource: "connector" } }));
     }
     // A compaction outside a run publishes nothing and opens no run.
-    if (open !== null) events.push(...attempts.markers(line.records ?? []));
+    if (open !== null) events.push(...attempts.markers(recordsOfThisRun(line.records ?? [], opts.compactionCloses?.() ?? 0)));
     return open === null || events.length === 0 ? null : { runId: open, events };
   };
 

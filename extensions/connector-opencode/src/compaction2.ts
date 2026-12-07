@@ -63,13 +63,29 @@ export interface CompactionSeat {
   /** When the journal opened. An event created before it is a replay of an earlier seat's, and is not journaled. */
   since(): number;
   /** Journal `record` at `anchor`. False when the journal is not open. */
-  write(record: CompactionRecord, anchor: string): boolean;
+  write(record: CompactionRecord & { gen: number }, anchor: string): boolean;
   /** The id of the newest `compaction` message in the session's durable list. */
   newest(): Promise<string | undefined>;
   warn(line: string): void;
 }
 
+/** What the journal line of a compaction edge holds: the record, and how many runs the holder had closed out
+ *  of band when it was written. A record read after a later run was closed belongs to a run that is gone. */
+type StampedRecord = CompactionRecord & { gen: number };
+
+/** The records of a journal line that were written in or after the run the mapper has now, given the number of
+ *  runs the holder has closed out of band that it knows of. A record that predates the latest such close was
+ *  held back by the session list and would otherwise be published in a later run. */
+export function recordsOfThisRun(records: readonly unknown[], closes: number): unknown[] {
+  return records.filter((r) => {
+    const gen = (r as { gen?: unknown } | null)?.gen;
+    return typeof gen !== "number" || gen >= closes;
+  });
+}
+
 export class OpenCode2Compaction {
+  /** How many runs the holder has closed out of band, which the next record is stamped with. */
+  private closes = 0;
   /** Starts OpenCode has not settled, oldest first: a terminal that names no input settles the newest. */
   private readonly running: string[] = [];
   private readonly lostEnds = new Set<string>();
@@ -106,12 +122,22 @@ export class OpenCode2Compaction {
     if (attemptId === undefined) throw new Error(`${ev.type} names no message id`);
     if (phase === "started") this.running.push(attemptId);
     else this.running.splice(0, this.running.length, ...this.running.filter((id) => id !== attemptId));
-    const record: CompactionRecord = { type: "compaction", attemptId, phase, ...reasonOf(d.reason), at: ev.created ?? Date.now() };
+    const record: StampedRecord = { type: "compaction", attemptId, phase, ...reasonOf(d.reason), at: ev.created ?? Date.now(), gen: this.closes };
     if (compactionRecordOf(record) === undefined) throw new Error(`${ev.type} is not a compaction record`);
     // Before the compaction's own record for a start, after it for an end.
     const written = this.seat.write(record, `${attemptId}:${phase === "started" ? -2 : -1}`);
     if (!written && phase !== "started") this.lostEnds.add(attemptId);
     if (!written) throw new Error("the event journal did not take the record");
+  }
+
+  /** The holder closed a run out of band: records written before this are not for any run after it. */
+  runClosed(): void {
+    this.closes += 1;
+  }
+
+  /** How many runs the holder has closed out of band. The mapper reads it, so a rebuilt mapper agrees with it. */
+  get closed(): number {
+    return this.closes;
   }
 
   /** Whether the journal refused the end of this attempt, so how it ended is not known. */

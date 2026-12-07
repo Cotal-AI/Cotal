@@ -314,7 +314,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         const seed = await streamSeed(deltaJournalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
         mapper = createOpenCode2Mapper({
           threadId: id, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, seed,
-          lostCompactionEnd: (attemptId) => compaction.lost(attemptId),
+          lostCompactionEnd: (attemptId) => compaction.lost(attemptId), compactionCloses: () => compaction.closed,
         });
         return AguiEmitter.start<Merged<OpenCode2Record>>({
           endpoint: agent.ep,
@@ -338,7 +338,10 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           stream.turnEnded(end);
           return merged.start(end);
         },
-        onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+        onRunClosed: (runId) => {
+          mapper?.forgetOpenRun(runId);
+          compaction.runClosed();
+        },
         endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
       },
     );

@@ -72,7 +72,7 @@ async function seat(opts: { newest?: () => Promise<string | undefined>; httpMs?:
         const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
         // A restarted plane starts with the log's run open and the stream state the journal and the log give, as plugin2 builds it.
         const seed = await streamSeed(journalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
-        mapper = createOpenCode2Mapper({ threadId: S, mintRunId: () => `run-${++minted}`, resumeRunId: brackets?.run, seed, lostCompactionEnd: (id) => follower.lost(id) });
+        mapper = createOpenCode2Mapper({ threadId: S, mintRunId: () => `run-${++minted}`, resumeRunId: brackets?.run, seed, lostCompactionEnd: (id) => follower.lost(id), compactionCloses: () => follower.closed });
         return AguiEmitter.start<Merged<OpenCode2Record>>({
           endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(frames.length), source: afterCompaction(bound, () => follower.settle()), map: mapper.mapMerged,
         });
@@ -80,7 +80,10 @@ async function seat(opts: { newest?: () => Promise<string | undefined>; httpMs?:
       {
         onError: (e) => { throw e; },
         sourceEnd: async () => merged.start(await session.end()),
-        onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+        onRunClosed: (runId) => {
+          mapper?.forgetOpenRun(runId);
+          follower.runClosed();
+        },
         endOpen: (runId, timestamp) => mapper?.pendingEnds(runId, timestamp) ?? [],
       },
     );
