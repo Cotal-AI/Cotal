@@ -23,6 +23,7 @@ import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./br
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
 import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
+import { nodeLabelReplies, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
@@ -41,7 +42,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 39);
+assert.equal(suite.passed() + suite.failed(), 48);
 suite.finish();
 
 function browserExecutable() {
@@ -111,13 +112,15 @@ type BrowserResult = Observation & ReviewResult & {
     batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
+  fixtureReplies?: Observation[] | Observation;
 };
 
-async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string; retirement: Retirement["config"] },
+async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string;
+  retirement: Retirement["config"]; replies: Awaited<ReturnType<typeof startLabelReplyFixture>>["browser"] },
   exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>,
   restartAuth: () => Promise<void>, marker: string): Promise<BrowserResult> {
   assert.ok(process.platform === "linux" || process.platform === "darwin", "browser smoke requires owned process-group observation");
-  const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
+  const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers} ${config.replies.wsServers}; base-uri 'none'; form-action 'none'`;
   let resolve!: (result: BrowserResult) => void;
   let reject!: (error: unknown) => void;
   const promise = new Promise<BrowserResult>((accept, refuse) => { resolve = accept; reject = refuse; });
@@ -347,20 +350,42 @@ async function live() {
         const expected = people.get("allowed")!;
         await checkNodeChannels(fx.servers, space, sentinelCreds, await exchange("allowed"), { ...expected, actor: "web" });
         const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
+        const replies = await startLabelReplyFixture(CHANNEL);
         try {
+          const node = await nodeLabelReplies(replies, CHANNEL);
           const marker = join(fx.dir, "browser-writer-finished");
           const restartAuth = async () => { await service.close(); service = await bootAuth(); };
-          const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config },
+          const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config, replies: replies.browser },
             exchange, principal => seedBatchRows(account, fx.servers, principal), restartAuth, marker);
+          gradeReplies(node, result.fixtureReplies, replies.seen);
           grade(result);
           gradeBatch(result.allowed?.batch, reads);
           await gradeRetirement(result, retirement);
           gradeReview(suite, result, { directStatus: direct.status, wrapperFinished: existsSync(marker), channel: CHANNEL });
           await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
-        } finally { await retirement.close(); }
+        } finally { try { await replies.close(); } finally { await retirement.close(); } }
       } finally { await service.close(); }
     } finally { await fx.close(); }
   } finally { await close(idp); }
+}
+
+function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"], seen: string[]) {
+  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many")];
+  suite.check("the fixture service answered all eight label calls", JSON.stringify(seen.filter(name => name !== "describe")) === JSON.stringify(wanted), seen);
+  for (const [i, action] of ["list", "add"].entries()) {
+    const error = node[i];
+    suite.check(`Node refuses a wrong-channel ${action} reply`, error instanceof EpEnvelopeError && error.code === "internal" &&
+      error.outcome === (action === "add" ? "unknown" : undefined) && error.message.includes("does not match the request"), error);
+  }
+  const observations = Array.isArray(browser) ? browser : [];
+  for (const [i, scenario] of ["wrong-channel list", "wrong-channel add", "unrequested batch", "repeated batch", "reordered batch"].entries()) {
+    const error = observations[i];
+    suite.check(`browser refuses a ${scenario} reply`, error?.thrown === true && error.code === "internal" &&
+      error.outcome === (i === 1 ? "unknown" : undefined) && error.message?.includes("does not match the request") === true, error ?? browser);
+  }
+  const valid = observations[5];
+  suite.check("browser accepts a batch that omits an earlier requested channel", valid?.outcome === "replied" && valid.reply?.ok === true &&
+    JSON.stringify(valid.reply.data) === JSON.stringify({ channels: [{ channel: CHANNEL, labelVersion: 1, labels: [] }] }), valid ?? browser);
 }
 
 async function gradeRetirement(result: BrowserResult, fixture: Retirement) {

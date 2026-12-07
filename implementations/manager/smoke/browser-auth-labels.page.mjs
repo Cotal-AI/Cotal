@@ -56,6 +56,20 @@ async function calls(caller, channel) {
   return result;
 }
 
+async function fixtureReplies(cfg) {
+  const { wsServers, ...options } = cfg.replies;
+  const nc = await wsconnect({ servers: wsServers, maxReconnectAttempts: 0 });
+  try {
+    const caller = await openBrowserEndpointCaller({ ...options, nc, endpoint: "auth", route: "class", contracts });
+    const replies = [];
+    for (const [command, args] of [["label-list", { channel: cfg.channel }], ["label-add", { channel: cfg.channel, tag: "triage" }],
+      ...["unrequested-case", "repeated-case", "reordered-case", "omitted-case"].map(name => ["label-list-many", { channels: [name, cfg.channel] }])]) {
+      replies.push(await observe(() => caller.invoke(command, args)));
+    }
+    return replies;
+  } finally { await nc.close(); }
+}
+
 async function exercise() {
   const cfg = await (await fetch("/config")).json();
   const allowed = await observe(() => session("allowed", cfg, async ({ options, sent }) => {
@@ -95,7 +109,7 @@ async function exercise() {
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
     return checkClassHandoff(caller, options, contracts, cfg.channel, sent, observe);
   }));
-  return { allowed, denied, violations, inbox, release, handoff };
+  return { allowed, denied, violations, inbox, release, handoff, fixtureReplies: await observe(() => fixtureReplies(cfg)) };
 }
 
 const result = await observe(exercise);

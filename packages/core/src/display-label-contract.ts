@@ -1,4 +1,4 @@
-import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, TAGS_CAPABILITY } from "./endpoint-grants.js";
+import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, TAGS_CAPABILITY } from "./display-label-commands.js";
 import { serviceContractTable } from "./schema-profile.js";
 import { MAX_CHANNEL_LENGTH } from "./subject-grammar.js";
 
