@@ -1,5 +1,5 @@
-/** The display label seal step and its cold check, driven as shipped on a private maintenance broker over
- *  real stopped stores. Each mode is one process; the label smoke's table of focused modes runs them. */
+/** Cells of the display label seal, capture and teardown that need a process or a broker of their own. Each mode is one
+ *  process, and the label smoke's table of focused modes runs them. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";

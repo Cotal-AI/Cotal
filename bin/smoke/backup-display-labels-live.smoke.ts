@@ -528,12 +528,12 @@ async function missingSourceJson(path: string): Promise<void> {
 
 /** The default run starts each of these modes in a process of its own, with its own root and broker,
  *  and asserts the cells they print; a flag only selects one of them. */
-const SEAL_CELLS = join(import.meta.dirname, "backup-display-labels-seal.smoke.ts");
+const FAULT_CELLS = join(import.meta.dirname, "backup-display-labels-faults.smoke.ts");
 const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
-  [["--crash-only"], 3, SEAL_CELLS],
-  [["--unlisted-only"], 1, SEAL_CELLS],
-  [["--lost-cold-only"], 1, SEAL_CELLS],
-  [["--unpersisted-seal-only"], 1, SEAL_CELLS],
+  [["--crash-only"], 3, FAULT_CELLS],
+  [["--unlisted-only"], 1, FAULT_CELLS],
+  [["--lost-cold-only"], 1, FAULT_CELLS],
+  [["--unpersisted-seal-only"], 1, FAULT_CELLS],
   [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
