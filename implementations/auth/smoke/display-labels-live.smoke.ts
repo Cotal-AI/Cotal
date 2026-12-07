@@ -13,7 +13,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { channelBucket, chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -413,7 +413,7 @@ try {
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
 const expected = backupCase === "paired" ? 26 : backupCase ? 4
-  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 8;
+  : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 10;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -489,10 +489,53 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkPartialPurge(a);
   await checkPurgeEndpoint(first, await connectAs(beta, grant(beta, "purge_reader", ["tags"], ["purge.endpoint"])),
     await connectAs(beta, grant(beta, "purge_no_read", ["admin"], ["elsewhere"])));
+  await checkManagedPurge(first);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);
   if (process.argv[2]) await checkOlderDisplayLabelService({ releasedBin: process.argv[2], root: join(temp, "released"),
     home, env, idpUrl: base, origin, sub: alpha.sub, cli, check: suite.check });
   else console.log("SKIP: older Auth service (release 0.198.0 binary path was not supplied)");
+}
+
+async function checkManagedPurge(first: Awaited<ReturnType<typeof connectAs>>) {
+  const name = "purge.managed", { owner } = first.issued;
+  const seed = await cli("channel", "set", name, "--desc", "Managed purge fixture");
+  assert.equal(seed.code, 0, seed.out);
+  assert.deepEqual((await first.call("label-add", { channel: name, tag: "kept-by-managed" })).reply.data, { channel: name, labelVersion: 1, status: "stored" });
+  const keys = (await loadServiceKeys(store, space))!;
+  const history = chatSubject(space, owner, "cli", name), labelStream = `KV_cotal_display_labels_${space}`, registry = `KV_${channelBucket(space)}`;
+  const client = await openAuthorityClient({ server, space, dataAccount: keys.dataAccount, log: console.error, label: "smoke:managed-purge",
+    grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${chatStream(space)}`, `$JS.API.STREAM.MSG.GET.${labelStream}`,
+      `$JS.API.STREAM.MSG.GET.${registry}`, history], subscribe: [`_INBOX_${id}.>`] }) });
+  try {
+    await client.nc.request(history, new TextEncoder().encode("{}"), { timeout: 3000 });
+    const jsm = await jetstreamManager(client.nc);
+    const observe = async () => {
+      const row = await jsm.streams.getMessage(labelStream, { last_by_subj: `$KV.cotal_display_labels_${space}.channel.${name}` });
+      const card = await jsm.streams.getMessage(registry, { last_by_subj: `$KV.${channelBucket(space)}.${name}` });
+      return { labelSeq: row?.seq, labelBytes: row && Buffer.from(row.data).toString("base64"), version: row?.json<{ version: number }>().version,
+        posts: (await jsm.streams.info(chatStream(space), { subjects_filter: history })).state.subjects?.[history],
+        card: card && Buffer.from(card.data).toString("base64") };
+    };
+    const actor = newIdentity().id, uid = mintLifecycleUid();
+    const grant = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor, lifecycleUid: uid,
+      scope: ["admin", "tags"], allowSubscribe: [name], allowPublish: [], custody: { kind: "foreground" }, fresh: true });
+    try {
+      const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
+      const before = await observe();
+      const refused = await callLabelPurge(space, managed, name);
+      const refusal = refused.ok ? undefined : refused.error as { code?: string; outcome?: string; message?: string };
+      const after = await observe();
+      suite.check("a managed agent holding admin and tags is refused label-purge and nothing changes", refusal !== undefined &&
+        refusal.code === "permission-denied" && refusal.outcome === "not-executed" && refusal.message === "You are not authorized to purge that channel." &&
+        before.version === 1 && before.posts === 1 && !!before.card && JSON.stringify(after) === JSON.stringify(before), { refused, before, after });
+      const info = loadAuthServiceInfo(dir)!;
+      const view = await fetch(`${info.url}/exchange`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
+        body: JSON.stringify({ owner, actor, actorToken: grant.actorToken, view: "channel-purger" }) });
+      const viewRefusal = await view.json() as { error?: string };
+      suite.check("the same managed agent cannot obtain the channel-purger view", view.status === 400 && viewRefusal.error ===
+        "the managed (agent-secret) exchange never mints elevated views - views ride a signed-in human exchange" && JSON.stringify(await observe()) === JSON.stringify(before), { status: view.status, viewRefusal });
+    } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
+  } finally { await client.close(); }
 }
 
 async function checkPurgeEndpoint(first: Awaited<ReturnType<typeof connectAs>>, readerOnly: typeof first, admin: typeof first) {
