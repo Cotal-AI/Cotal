@@ -27,6 +27,7 @@ const id = "display-label-batch-smoke";
 const hidden = Array.from({ length: 8 }, (_, index) => `batch.hidden-${index}`);
 const brokenName = "batch.hidden-broken";
 const phantom = "batch.phantom";
+const denied = "You are not authorized to use display labels on that channel.";
 const correlation = { traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" };
 
 function ask(f: Fixture, c: Caller, command: string, args: Record<string, unknown>, useIssued = true): Promise<EndpointReply> {
@@ -120,6 +121,7 @@ async function checkAbsentEdits(f: Fixture, observer: ReturnType<typeof observe>
     f.check(`an absent ${readable ? "readable" : "unreadable"} name refuses edits and stores no label row`,
       !edited.ok && edited.error.outcome === "not-executed" &&
       edited.error.code === (readable ? "not-found" : "permission-denied") &&
+      edited.error.message === (readable ? "That channel does not exist." : denied) &&
       JSON.stringify(edited.error) === JSON.stringify(listed.error) && !row && (readable || reads.length === 0), { listed, edited, reads, stored: !!row });
   }
 }
@@ -133,7 +135,8 @@ async function checkRevokedBatch(f: Fixture, observer: ReturnType<typeof observe
   finally { gate.release(); }
   const reply = await pending;
   f.check("read revocation discards a batch with a previously buffered row on the same connection", held &&
-    reply.error?.code === "permission-denied" && reply.data === undefined && !f.broad.nc.isClosed(), reply);
+    reply.error?.code === "permission-denied" && reply.error.outcome === "not-executed" && reply.error.message === denied &&
+    reply.data === undefined && !f.broad.nc.isClosed(), reply);
   f.setBroadRead([">"]);
 }
 
@@ -201,8 +204,10 @@ async function checkBatchRefusals(f: Fixture, observer: ReturnType<typeof observ
   const neverGranted = await ask(f, f.noTags, batch, { channels: [channel] });
   f.setNarrow(false, true);
   const noTags = await ask(f, narrow, batch, { channels: [channel, hidden[0]] });
-  check("legacy, never-granted and withdrawn tags refuse the whole batch without discovery", legacy.error?.code === "permission-denied" &&
-    neverGranted.error?.code === "permission-denied" && noTags.error?.code === "permission-denied" && observer.seen.length === 0,
+  check("broker refuses the legacy and never-granted batch; auth refuses withdrawn tags, without discovery",
+    legacy.error?.code === "permission-denied" && legacy.error.message.includes("REFUSED BY THE BROKER") &&
+    neverGranted.error?.code === "permission-denied" && neverGranted.error.message.includes("REFUSED BY THE BROKER") &&
+    noTags.error?.code === "permission-denied" && noTags.error.outcome === "not-executed" && noTags.error.message === denied && observer.seen.length === 0,
     { legacy, neverGranted, noTags });
   f.setNarrow(true, true);
   observer.failAuthority();
@@ -221,13 +226,12 @@ export async function checkManagedLabelReads(writer: NatsConnection, space: stri
     return original.call(writer, subject, data, opts);
   };
   try {
-    const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
     for (const command of ["label-list", batch]) {
       const args = command === batch ? { channels: [channel, "batch.absent"] } : { channel };
       const reply = await invokeCommand(managed.nc, space, managed.resolved, command, args, { caller: managed.issued, noInstanceRepair: true, deadlineMs: 8000 });
       check(`managed ${command} (${path}) refuses before any store or channel read`, !reply.reply.ok &&
-        reply.reply.error?.code === denial.code && reply.reply.error.outcome === denial.outcome &&
-        reply.reply.error.message === denial.message && seen.length === 0, { reply: reply.reply, reads: seen.slice() });
+        reply.reply.error?.code === "permission-denied" && reply.reply.error.outcome === "not-executed" &&
+        reply.reply.error.message === denied && seen.length === 0, { reply: reply.reply, reads: seen.slice() });
     }
   } finally { writer.request = original; }
 }

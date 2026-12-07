@@ -127,9 +127,18 @@ async function checkEdits(alpha: Awaited<ReturnType<typeof connectAs>>, beta: Aw
     { channel, labelVersion: 4, labels: ["status:new"] });
 }
 
-async function refused(call: ReturnType<Awaited<ReturnType<typeof connectAs>>["call"]>) {
-  try { return (await call).reply.error?.code === "permission-denied"; }
-  catch (error) { return (error as { code?: string }).code === "permission-denied"; }
+type LabelCall = ReturnType<Awaited<ReturnType<typeof connectAs>>["call"]>;
+
+async function brokerRefused(call: LabelCall) {
+  try { await call; return false; }
+  catch (error) {
+    const e = error as { code?: string; outcome?: string; message?: string };
+    return e.code === "permission-denied" && e.outcome === "not-executed" && e.message?.includes("REFUSED BY THE BROKER") === true;
+  }
+}
+
+function serviceRefused(reply: Awaited<LabelCall>["reply"]) {
+  return !reply.ok && reply.error.code === denial.code && reply.error.outcome === denial.outcome && reply.error.message === denial.message;
 }
 
 async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["nc"]) {
@@ -359,7 +368,7 @@ try {
     return { owner, actor, uid: row.lifecycleUid! };
   };
   const a = grant(alpha, "cli", [], [">"]);
-  const old = await connectAs(alpha, a);
+  const beforeTags = await connectAs(alpha, a);
   const upgrade = await cli("tags", "list", channel, "--json");
   suite.check("a freshly exchanged credential without tags is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
@@ -391,17 +400,23 @@ try {
   await checkManaged(a, first);
   for (const command of commands.filter(command => command !== "label-list-many")) {
     const args = { channel, ...(command === "label-list" ? {} : { tag: "test:refused" }) };
-    suite.check(`${command}: no tags, despite a live describe and channel access`, await refused(noTags.call(command, args)));
-    suite.check(`${command}: tags without channel read`, await refused(limited.call(command, args)));
+    suite.check(`${command}: broker refuses a credential minted without tags`, await brokerRefused(noTags.call(command, args)));
+    const { reply } = await limited.call(command, args);
+    suite.check(`${command}: auth service refuses tags without channel read`, serviceRefused(reply), reply);
   }
-  suite.check("an already connected credential does not inherit tags", await refused(old.call("label-list", { channel })) && !old.nc.isClosed());
-  suite.check("legacy rail does not acquire label access", await refused(first.call("label-list", { channel }, false)));
+  suite.check("broker refuses the same credential after its grant gains tags", await brokerRefused(beforeTags.call("label-list", { channel })) && !beforeTags.nc.isClosed());
+  suite.check("broker refuses the legacy rail", await brokerRefused(first.call("label-list", { channel }, false)));
   grant(alpha, "cli", [], [">"], a.uid);
-  suite.check("fresh call is refused after tags withdrawal on the same connection", await refused(first.call("label-list", { channel })) && !first.nc.isClosed());
+  const withoutTags = (await first.call("label-list", { channel })).reply;
+  suite.check("auth service refuses after tags withdrawal on the same connection", serviceRefused(withoutTags) && !first.nc.isClosed(), withoutTags);
   grant(beta, "cli", ["tags"], ["elsewhere"], b.uid);
-  suite.check("fresh call is refused after read withdrawal on the same connection", await refused(second.call("label-add", { channel, tag: "refused" })) && !second.nc.isClosed());
+  const withoutRead = (await second.call("label-add", { channel, tag: "refused" })).reply;
+  suite.check("auth service refuses after read withdrawal on the same connection", serviceRefused(withoutRead) && !second.nc.isClosed(), withoutRead);
+  suite.check("auth service replies identically for live tags and read withdrawals", serviceRefused(withoutTags) && serviceRefused(withoutRead) &&
+    JSON.stringify(withoutTags.error) === JSON.stringify(withoutRead.error), { withoutTags, withoutRead });
   grant(beta, "limited", ["tags"], [">"], limited.issued.uid);
-  suite.check("current widening cannot enlarge the original read ceiling", await refused(limited.call("label-list", { channel })));
+  const widened = (await limited.call("label-list", { channel })).reply;
+  suite.check("auth service applies the original read ceiling after live widening", serviceRefused(widened), widened);
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   const remove = await cli("channel", "remove", channel, "--yes", "--plain");
   assert.equal(remove.code, 0, remove.out);
@@ -429,7 +444,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = process.argv[2] ? 105 : 102;
+const expected = process.argv[2] ? 106 : 103;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

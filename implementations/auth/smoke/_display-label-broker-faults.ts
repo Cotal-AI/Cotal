@@ -20,6 +20,7 @@ type Account = Awaited<ReturnType<typeof startHostedAuthFixture>>["accounts"][nu
 type Service = Awaited<ReturnType<typeof startAuthService>>;
 
 const channel = "faults.labels";
+const denied = "You are not authorized to use display labels on that channel.";
 type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
 
 async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, proof: string | { actorToken: string }, knownService?: ResolvedService) {
@@ -84,7 +85,8 @@ async function exerciseFaults(writer: NatsConnection, a: Account, alpha: Caller,
     afterPublish.release();
     const refusal = (await pending).reply;
     check("post-commit withdrawal replaces the held success reply with a refusal", refusal.ok === false &&
-      refusal.error?.code === "permission-denied" && refusal.error.outcome === "executed" && refusal.data === undefined && !alpha.nc.isClosed(), refusal);
+      refusal.error?.code === "permission-denied" && refusal.error.outcome === "executed" && refusal.error.message === denied &&
+      refusal.data === undefined && !alpha.nc.isClosed(), refusal);
     const committed = (await beta.call()).reply;
     check("the refused reply leaves the second label committed", committed.ok &&
       JSON.stringify(committed.data) === JSON.stringify({ channel, labelVersion: 2, labels: ["committed", "lost"] }), committed);
@@ -106,7 +108,7 @@ async function exerciseFaults(writer: NatsConnection, a: Account, alpha: Caller,
     const admittedRefusal = (await admitted).reply;
     const admittedReadback = (await beta.call()).reply;
     check("a write already admitted may commit after withdrawal; its reply is refused", admittedRefusal.error?.code === "permission-denied" &&
-      admittedRefusal.error.outcome === "executed" && admittedReadback.ok &&
+      admittedRefusal.error.outcome === "executed" && admittedRefusal.error.message === denied && admittedReadback.ok &&
       (admittedReadback.data as { labelVersion?: number }).labelVersion === 3, { admittedRefusal, admittedReadback });
   } finally { beforePublish?.release(); afterPublish.release(); writer.request = original; }
 }
@@ -127,7 +129,7 @@ async function checkBeforeCommit(writer: NatsConnection, a: Account, alpha: Call
     inspect.release();
     const refusal = (await pending).reply;
     check("withdrawal before write admission refuses without a committed edit", refusal.error?.code === "permission-denied" &&
-      refusal.error.outcome === "not-executed", refusal);
+      refusal.error.outcome === "not-executed" && refusal.error.message === denied, refusal);
   } finally { inspect.release(); writer.request = original; }
   const readback = (await beta.call()).reply;
   check("never-admitted edit did not move the version or write an audit", readback.ok &&
@@ -150,7 +152,8 @@ async function checkHeldRead(writer: NatsConnection, a: Account, alpha: Caller, 
     inspect.release();
     const refusal = (await pending).reply;
     check("a held list repeats authorization and releases no label state", refusal.ok === false &&
-      refusal.error?.code === "permission-denied" && refusal.error.outcome === "not-executed" && refusal.data === undefined, refusal);
+      refusal.error?.code === "permission-denied" && refusal.error.outcome === "not-executed" && refusal.error.message === denied &&
+      refusal.data === undefined, refusal);
   } finally { inspect.release(); writer.request = original; }
   const readback = (await beta.call()).reply;
   check("the still-authorized caller can read the original version after the refused list", readback.ok &&
