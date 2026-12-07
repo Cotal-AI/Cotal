@@ -424,9 +424,9 @@ export function validateCanonicalBackupStreamConfig(
   }
   const expected = canonicalBackupStreamConfig(space, stream, limit);
   if (stream === displayLabelStream(space)) {
-    // The native INFO schema omits these two disabled options; other canonical fields, and
-    // allow_msg_ttl, are sent.
-    const required = [...Object.keys(expected).filter((key) => key !== "no_ack" && key !== "discard_new_per_subject"), "allow_msg_ttl"];
+    // The native INFO schema omits these two disabled options; other canonical fields are sent.
+    const required = Object.keys(expected).filter((key) => key !== "no_ack" && key !== "discard_new_per_subject");
+    if (actual.sealed === true) required.push("allow_msg_ttl");
     const missing = required.filter((key) => actual[key] === undefined);
     if (missing.length) throw new Error(`${stream} config is missing ${missing.join(", ")}`);
   }
