@@ -15,6 +15,7 @@ import { startHostedAuthFixture, type HostedAuthFixture } from "../../auth/smoke
 import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService } from "../../auth/src/index.js";
 import { saveIdpSession } from "../../auth/src/login.js";
 import { openAuthorityClient } from "../../auth/src/authority-client.js";
+import { gradeUnreadable, UNREADABLE_CELLS } from "./_tags-cli-unreadable.js";
 
 const suite = createSuite();
 const channel = "labels.shared";
@@ -42,7 +43,7 @@ try {
   try { await checkRefusals(fixture); }
   finally { await fixture.close(); }
 } finally { await new Promise<void>(resolve => idp.close(() => resolve())); }
-assert.equal(suite.passed() + suite.failed(), 15);
+assert.equal(suite.passed() + suite.failed(), 15 + UNREADABLE_CELLS);
 suite.finish();
 
 async function checkRefusals(fixture: HostedAuthFixture) {
@@ -199,4 +200,6 @@ async function gradeFaults(f: { space: string; root: string; env: NodeJS.Process
       unknown.error?.cause?.outcome === "unknown" && unknown.error?.remedy?.includes(readback) &&
       unknown.events.filter(event => event === "label-add").length === 1 && writes === 1, unknown);
   } finally { f.writer.request = request; }
+  await gradeUnreadable({ space: f.space, channel, writer: f.writer, check: suite.check,
+    run: args => runCli(f.root, f.env, [], [...args, ...target]) });
 }
