@@ -497,6 +497,14 @@ function rolledOver(state: RunState): string | null {
   return state.open;
 }
 
+/** A compaction summary: it begins no turn, and the open run holds a model call no transcript entry gives tokens for,
+ *  so that run reports no block. MEASURED on 619 compactions in three transcripts: none has an assistant entry
+ *  between its `compact_boundary` and its summary. Whether the app bills the call elsewhere is not determinable. */
+function compacted(state: RunState, entry: ClaudeEntry): null {
+  if (entry.isCompactSummary === true && state.open !== null) state.ledger.begin(state.open, `${state.open}:compaction`);
+  return null;
+}
+
 /** `unit` as mapped, after the run it belongs to went on past a response that ended the turn. */
 function continued<U extends { runId: string } | null>(state: RunState, unit: U): U {
   const runId = unit?.runId ?? state.open;
@@ -617,7 +625,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       // summary is a string-content `user` entry the harness writes to itself; it is the single
       // non-tool-result `user` entry in a 5938-record session, so anything that selects by absence
       // picks it up. Naming it is what stops it being "the one that got through".
-      if (entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true) return null;
+      if (entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true) return compacted(state, entry);
 
       // RUN-OPENING — "did a turn begin?" — an ENUMERATION, never an inference.
       //
