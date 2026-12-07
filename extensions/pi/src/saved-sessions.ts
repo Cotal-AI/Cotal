@@ -88,7 +88,7 @@ export async function listPiSavedSessions(opts: SavedSessionListOpts): Promise<S
   if (!pkg || !isAbsolute(opts.cwd)) return unsupported();
   try {
     const { stdout } = await exec(process.execPath, ["--input-type=module", "-e", READER, pkg, opts.cwd, String(MAX_SESSIONS), String(MAX_FORK_BYTES)], {
-      cwd: opts.cwd, env: launchEnv({ envAllow: opts.envAllow }), timeout: 10_000, maxBuffer: 256 * 1024,
+      cwd: opts.cwd, env: launchEnv({ envAllow: opts.envAllow }), timeout: 10_000, maxBuffer: 256 * 1024, windowsHide: true,
     });
     return project(JSON.parse(stdout.trim().split("\n").at(-1) ?? ""));
   } catch {

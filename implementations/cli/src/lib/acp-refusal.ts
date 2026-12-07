@@ -27,10 +27,10 @@ export async function acpLoadFailure(pkg: string | undefined, error: unknown, wo
   if (!fix) return undefined;
   process.stderr.write(`Bringing ${pkg} to this Cotal's version with \`cotal ${fix.join(" ")}\`, then signing in.\n`);
   const [node, ...entry] = selfArgv();
-  const fixed = spawnSync(node!, [...entry, ...fix], { stdio: "inherit" });
+  const fixed = spawnSync(node!, [...entry, ...fix], { stdio: "inherit", windowsHide: true });
   if (fixed.error) throw fixed.error;
   if (fixed.status !== 0) return fixed.status ?? 1;
-  const signedIn = spawnSync(node!, [...entry, "acp", ...words], { stdio: "inherit" });
+  const signedIn = spawnSync(node!, [...entry, "acp", ...words], { stdio: "inherit", windowsHide: true });
   if (signedIn.error) throw signedIn.error;
   return signedIn.status ?? 1;
 }
