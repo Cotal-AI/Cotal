@@ -2162,6 +2162,13 @@ export const scenarios = [
       assert.equal(await page.locator("#connected-panel").isVisible(), true);
     },
   })),
+  { name: "agents-per-space-connected", state: { installed: true, signedIn: true, connected: true, account: { mode: "per-space", hostSupport: "unsupported", spaces: [{ space: "acme-team", desired: false, observed: "connected" }] }, agents: [{ space: "acme-team", state: "read", agents: [{ name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" }] }] }, expect: async page => {
+    assert.equal(await page.locator("#running-agents").isVisible(), true);
+    assert.equal(await page.locator("#agents-heading .agent-count").textContent(), "(1)");
+    assert.equal(await page.locator("#agent-list .agent-row").count(), 1);
+    assert.equal(await page.locator("#agent-list .agent-name").textContent(), "writer");
+    assert.equal(await page.locator("#agents-empty").isVisible(), false);
+  } },
   ...["none", "one", "many", "unreadable", "long", "long-last", "spaces"].map(mode => ({
     name: `agents-${mode}`,
     state: { installed: true, signedIn: true, connected: true, agents: mode === "none" ? [] : mode === "unreadable" ? [{ space: "acme-team", state: "unreadable" }] :
