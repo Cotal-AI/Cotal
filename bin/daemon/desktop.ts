@@ -272,7 +272,7 @@ function observeDesktopOwnership({ paths, home }: ReturnType<DesktopBridgeOption
  */
 async function servicePower(req: Extract<DesktopRequest, { op: "stop" | "start" }>, paths: QueryOptions["paths"], home: string | undefined, opts: Pick<DesktopBridgeOptions, "peerUid" | "peerPid">) {
   if (req.op === "start") {
-    const started = await startInstalled(paths, home, undefined, undefined, true);
+    const started = await startInstalled(paths, home, undefined, undefined, true, undefined, undefined, true);
     return { state: "start-requested", unit: started.unit };
   }
   const asked = await runningAgentNames(paths, opts, home);

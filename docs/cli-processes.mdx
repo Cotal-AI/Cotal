@@ -1597,7 +1597,8 @@ publishing. Uninstall holds that same lock through its final endpoint check and 
 the source and receipt, so a delayed updated native child cannot publish after removal.
 
 When the daemon does not answer on Windows and a scheduled task installation is recorded,
-`status` shows how to run `cotal daemon start` if the task is still registered. It names the log and
+`status` shows how to run `cotal daemon start`. If the task registration is missing, an explicit
+start restores it from the unchanged recorded definition before starting the service. It names the log and
 directs you to Task Scheduler for the task's state and last result if no log was created. Without
 an installation record, `status` and `start` direct you to `cotal daemon install` for a scheduled task or
 `cotal daemon serve` to run in a terminal. These remedies keep the selected `--daemon-home` and
