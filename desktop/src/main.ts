@@ -474,7 +474,7 @@ function renderSettings(): void {
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
       // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
       if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
-    } else if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    } else if (canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
