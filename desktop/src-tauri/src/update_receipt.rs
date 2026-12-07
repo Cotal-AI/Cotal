@@ -92,7 +92,18 @@ pub fn stopped_partway(receipt: &Receipt) -> bool {
 
 /// Reconciles an out-of-process Windows NSIS setup result with the pending session receipt.
 pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Result<Option<&serde_json::Value>, &str>) -> (Receipt, Option<String>) {
-    if receipt.phase != "installing" { return (receipt, None); }
+    if receipt.phase != "installing" {
+        // A stopped-partway receipt is written back in the original durable schema.
+        // The matching installer result remains on disk until a new install starts.
+        if stopped_partway(&receipt) {
+            if let Ok(Some(result)) = setup_result {
+                if result["schema"].as_u64() == Some(1) && result["toVersion"].as_str() == Some(receipt.target.as_str()) && result["code"].as_i64() == Some(25) {
+                    read_setup_fields(&mut receipt, result);
+                }
+            }
+        }
+        return (receipt, None);
+    }
     let result = match setup_result {
         Err(error) => {
             let reason = error.to_string();
@@ -111,12 +122,7 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     let code = result["code"].as_i64().unwrap_or(-1);
     let outcome = result["outcome"].as_str().unwrap_or("");
     let message = result["message"].as_str().unwrap_or("Setup did not complete.").trim();
-    receipt.code = Some(code);
-    receipt.outcome = Some(outcome.to_string());
-    receipt.blocking = result.get("blocking").filter(|value| value.is_array()).cloned();
-    if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
-        receipt.continuity = Some(continuity.clone());
-    }
+    read_setup_fields(&mut receipt, result);
     if outcome == "updated" && code == 0 && app_version == receipt.target {
         receipt.phase = "installed".into();
         receipt.reason = None;
@@ -137,6 +143,15 @@ pub fn reconcile_setup(mut receipt: Receipt, app_version: &str, setup_result: Re
     receipt.phase = "failed".into();
     if !stopped_partway(&receipt) || code == 25 { receipt.reason = Some(reason.clone()); }
     (receipt, Some(reason))
+}
+
+fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
+    receipt.code = Some(result["code"].as_i64().unwrap_or(-1));
+    receipt.outcome = Some(result["outcome"].as_str().unwrap_or("").to_string());
+    receipt.blocking = result.get("blocking").filter(|value| value.is_array()).cloned();
+    if let Some(continuity) = result.get("continuity").filter(|value| value.is_object()) {
+        receipt.continuity = Some(continuity.clone());
+    }
 }
 
 /// Checks the daemon's own status frame for held seats before an automatic Windows update handoff.
@@ -173,6 +188,17 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
+    // Keep the durable schema readable by an older app that setup may reopen.
+    // The enriched Receipt is still serialized to the current window over IPC.
+    let durable = serde_json::json!({
+        "schema": receipt.schema,
+        "from": receipt.from,
+        "target": receipt.target,
+        "phase": receipt.phase,
+        "reopen": receipt.reopen,
+        "relaunchPending": receipt.relaunch_pending,
+        "reason": receipt.reason,
+    });
     fs::create_dir_all(path.parent().ok_or("Desktop result directory is unavailable.")?).map_err(|error| error.to_string())?;
     let temporary = path.with_extension(format!("{}.new", unique()));
     let mut options = fs::OpenOptions::new();
@@ -180,7 +206,7 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
     #[cfg(unix)]
     { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
     let mut file = options.open(&temporary).map_err(|error| error.to_string())?;
-    file.write_all(&serde_json::to_vec(receipt).map_err(|error| error.to_string())?).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
+    file.write_all(&serde_json::to_vec(&durable).map_err(|error| error.to_string())?).and_then(|_| file.sync_all()).map_err(|error| error.to_string())?;
     drop(file);
     fs::rename(temporary, path).map_err(|error| error.to_string())
 }
@@ -188,6 +214,64 @@ pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The exact durable field list accepted by the v0.198.0 reader.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct PreviousReceipt {
+        schema: u8,
+        from: String,
+        target: String,
+        phase: String,
+        reopen: bool,
+        #[serde(default)]
+        relaunch_pending: bool,
+        reason: Option<String>,
+    }
+
+    #[test]
+    fn enriched_session_receipt_writes_only_fields_the_previous_app_accepts() {
+        let root = std::env::temp_dir().join(format!("cotal-receipt-compat-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("desktop-apply.json");
+        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "failed".into(), reopen: true, relaunch_pending: true, reason: Some("Setup code 25: Setup stopped partway.".into()), code: Some(25), outcome: Some("refused".into()), blocking: Some(serde_json::json!([])), continuity: Some(serde_json::json!({"state":"pending"})), handover_until: Some(123) };
+        write(&path, &receipt).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let previous: PreviousReceipt = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(previous.reason, receipt.reason);
+        assert_eq!(serde_json::to_value(previous).unwrap(), serde_json::from_slice::<serde_json::Value>(&bytes).unwrap());
+        let session = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(session["code"], 25);
+        assert_eq!(session["outcome"], "refused");
+        assert_eq!(session["continuity"]["state"], "pending");
+        assert_eq!(session["handoverUntil"], 123);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_repersisted_interrupted_setup_keeps_install_again_recovery_on_reload() {
+        let root = std::env::temp_dir().join(format!("cotal-receipt-recovery-{}", unique()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("desktop-apply.json");
+        let receipt = Receipt { schema: 1, from: "0.198.0".into(), target: "0.199.0".into(), phase: "installing".into(), reopen: true, relaunch_pending: true, reason: None, code: None, outcome: None, blocking: None, continuity: None, handover_until: None };
+        let setup = serde_json::json!({"schema":1,"outcome":"refused","code":25,"message":"Setup could not replace a file and stopped partway.","toVersion":"0.199.0","blocking":[],"continuity":{"state":"pending"}});
+        let (reconciled, _) = reconcile_setup(receipt, "0.198.0", Ok(Some(&setup)));
+        assert!(stopped_partway(&reconciled));
+        write(&path, &reconciled).unwrap();
+        let previous: PreviousReceipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(previous.phase, "failed");
+        let restored = take_session(&path).unwrap().unwrap();
+        assert!(stopped_partway(&restored), "the restored reason selects Install again");
+        assert_eq!(restored.reason, reconciled.reason);
+        let (hydrated, _) = reconcile_setup(restored, "0.198.0", Ok(Some(&setup)));
+        assert!(stopped_partway(&hydrated));
+        assert_eq!(hydrated.code, Some(25));
+        assert_eq!(hydrated.outcome, reconciled.outcome);
+        assert_eq!(hydrated.blocking, reconciled.blocking);
+        assert_eq!(hydrated.continuity, reconciled.continuity);
+        assert_eq!(hydrated.reason, reconciled.reason);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn the_handover_deadline_is_the_result_time_plus_the_constant_and_never_later_than_that_from_now() {
         let now = 1_800_000_000_000;
