@@ -163,6 +163,19 @@ function restore(path: string, empty: boolean, ...flags: string[]): string | nul
   return cut;
 }
 
+function readReceipt(path: string, cut: string | null, empty: boolean, ...flags: string[]): void {
+  const receipt = must("backup", "restore", path, ...flags, "--plain");
+  const lines = receipt.split(/\r?\n/).map((line) => line.trim());
+  const expected = empty
+    ? ["Display label history starts empty.", "The display label store is read-only."]
+    : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
+  if (flags.includes("--accept-missing-source")) expected.push("No previous store was retained.");
+  const start = lines.indexOf(expected[0]!);
+  assert.notEqual(start, -1, receipt);
+  assert.deepEqual(lines.slice(start, start + expected.length), expected, receipt);
+  for (const line of expected) console.log(`  ${path.split("/").at(-1)} receipt: ${line}`);
+}
+
 async function trustDrift(): Promise<void> {
   const project = realpathSync(mkdtempSync(join(root, "trust-project-")));
   const anchor = recordSmokeSandbox({ root: project, cotalHome: home, xdgConfigHome: configDir });
@@ -358,6 +371,8 @@ try {
     must("up", "--detach", "--open", "--server", server, "--space", space);
     stop();
     await missingSourceJson(backup("missing-source-registry", true));
+  } else if (process.argv.includes("--receipts-only")) {
+    await receiptScenarios();
   } else if (process.argv.includes("--seals-only")) {
     const { full, registry, empty, absent } = await openSpaceArtifacts();
     await populatedRestoreScenarios(full, absent);
@@ -469,28 +484,43 @@ async function populatedRestoreScenarios(full: string, absent: string): Promise<
   await assertSealed(bodies, cut);
   pass("sealed state and cut survive a broker restart, and sealed sources can be backed up");
   stop();
-  assert.equal(restore(rebackup, false), cut);
+  readReceipt(rebackup, cut, false);
   await assertSealed(bodies, cut);
   pass("repeat full restore stays unwritable and preserves the same rows");
   retireRestore();
 }
 
+function withoutLabelCut(empty: string): string {
+  const undated = join(root, "undated-label-snapshot");
+  cpSync(empty, undated, { recursive: true });
+  const manifest = manifestAt(undated);
+  delete manifest.sourceCutAt;
+  writeFileSync(join(undated, "manifest.json"), JSON.stringify(manifest));
+  return undated;
+}
+
 async function emptyRestoreScenarios(registry: string, full: string, empty: string, absent: string): Promise<void> {
   const legacy = ([1, 2] as const).map((version) => [legacyArtifact(absent, version), []] as const);
-  for (const [path, flags] of [[registry, []], [full, ["--only", "registry"]], [empty, []], [absent, []], ...legacy] as const) {
+  const undated = withoutLabelCut(empty);
+  for (const [path, flags] of [[registry, []], [full, ["--only", "registry"]], [empty, []], [undated, []], [absent, []], ...legacy] as const) {
     stop();
-    const history = path === empty ? "snapshot" : "empty";
+    const history = path === empty || path === undated ? "snapshot" : "empty";
     const cut = restore(path, history === "empty", ...flags);
     await assertSealed([], cut, history);
     assert.match(must("channel", "--space", space), /#team\.ops/);
     pass(`${path.split("/").at(-1)} ${flags.length ? "registry narrowing" : "restore"} is empty, sealed and preserves registry settings`);
     retireRestore();
-    if (path === registry || path === empty || path === absent) {
+    if (path === registry || path === empty || path === undated || path === absent) {
       stop();
+      if (path === undated) {
+        const capturedAgain = manifestAt(backup("undated-snapshot-rebackup"));
+        assert.ok(capturedAgain.sourceCutAt);
+        assert.equal(capturedAgain.displayLabelCutAt, null);
+      }
       must("up", "--detach");
       await assertSealed([], cut, history);
       stop();
-      assert.equal(restore(path, history === "empty", ...flags), cut);
+      readReceipt(path, cut, history === "empty", ...flags);
       await assertSealed([], cut, history);
       pass(`${path.split("/").at(-1)} holds its sealed state across restart and repeat restore`);
       retireRestore();
@@ -507,4 +537,22 @@ async function inventoryScenarios(): Promise<void> {
   stop();
   const full = backup("full");
   await nativeInventoryFaults(full, absent);
+}
+
+async function receiptScenarios(): Promise<void> {
+  const { full, empty } = await openSpaceArtifacts();
+  const undated = withoutLabelCut(empty);
+  for (const [path, history, expected] of [
+    [full, "snapshot", bodies], [empty, "snapshot", []], [undated, "snapshot", []],
+  ] as const) {
+    const cut = restore(path, history === "empty");
+    await assertSealed(expected, cut, history);
+    retireRestore();
+    stop();
+    readReceipt(path, cut, history === "empty");
+    await assertSealed(expected, cut, history);
+    pass(`${path.split("/").at(-1)} standalone human receipt matches JSON and native store`);
+    retireRestore();
+    stop();
+  }
 }
