@@ -944,7 +944,7 @@ test("Settings › Advanced has Repair this computer, which opens the same Repai
   } finally { a.dom.window.close(); }
 });
 
-test("a pushed status frame that reports another installation offers Repair without a manual refresh", async () => {
+test("a watch update without an ownership observation leaves the Repair offer in place", async () => {
   const a = await app({ installed: true, connected: true });
   try {
     await a.click("login"); await a.login();
@@ -957,7 +957,7 @@ test("a pushed status frame that reports another installation offers Repair with
     assert.equal(a.node("recover").textContent, "Repair");
     a.options.recovery = false;
     await a.push();
-    assert.equal(a.node("recovery-panel").hidden, true, "it clears by itself once the next frame no longer reports it");
+    assert.equal(a.node("recovery-panel").hidden, false, "a status update does not replace the ownership observation");
   } finally { a.dom.window.close(); }
 });
 
