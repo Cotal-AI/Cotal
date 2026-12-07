@@ -23,7 +23,7 @@ function reconciliationPending(version: string): boolean {
   }
 }
 
-interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: { step: string; detail: string }; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: { step: string; code?: string }; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
   return rewriteAttempt(state, { result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 });

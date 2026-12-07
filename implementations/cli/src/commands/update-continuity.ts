@@ -41,7 +41,7 @@ import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, sk
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
 import { recordTelemetryFailure } from "../telemetry.js";
-import { message, preflightDetail } from "./update-process.js";
+import { message } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 /** The "no mesh running" target refusal: no recorded mesh on this machine, or every recorded mesh
@@ -110,9 +110,15 @@ export function refusal(e: unknown): string {
   return remedy === undefined ? text : `${text}\n\nNext\n  ${remedy}`;
 }
 
-/** The staged route's own verdict that a running Manager needs a restart that cannot keep its agents. It is the one refusal there that means agents. */
-export class RunningAgentsVerdict extends Error {
-  constructor() { super("running Manager requires a restart that cannot preserve its agents"); }
+/** The stable code of an error that carries one by its type, and nothing for any other error: a code is never read from words. The daemon's endpoint
+ *  refusal sets its own name, and the CLI cannot import its class without a cycle, so that name is the type check for it. */
+export function refusalCode(error: unknown): string | undefined {
+  if (isCommandFailure(error) || isConnectRefusal(error)) return error.code;
+  if (error instanceof Error && error.name === "EndpointRefusal") {
+    const code: unknown = (error as Error & { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
 }
 
 /** The step name the record carries when the Manager continuity check refuses an automatic update. */
@@ -147,7 +153,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStepRefusal(current, continuityStep, preflightDetail(e));
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStepRefusal(current, continuityStep, refusalCode(e));
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);

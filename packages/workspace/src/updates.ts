@@ -196,14 +196,16 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
   saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
-/** Record an automatic attempt that a pre-replacement step refused, with the step and its reason. It is a deferral, so it counts no failure and
- *  retries soon. `words` is how the text names the step when its dashes are not all word breaks. The reason stays in `refusal` after a platform settler rewrites `result`, and describes only this attempt: the next writer drops it. */
-export function recordUpdateStepRefusal(version: string, step: string, detail: string, words = step.replaceAll("-", " ")): void {
+/** Record an automatic attempt that a pre-replacement step refused. It is a deferral, so it counts no failure and retries soon. The record carries
+ *  the step and, when the error was a typed one, its code, and no text from the error: a cleaner for free text can never be shown to be complete,
+ *  and this file is printed by `cotal daemon status`. The sentence names the step in its own words and points to the update log, which holds the
+ *  attempt's output. The refusal stays after a platform settler rewrites `result`, and describes only this attempt: the next writer drops it. */
+export function recordUpdateStepRefusal(version: string, step: string, code?: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
   const failures = previous?.version === version ? previous.failures ?? 0 : 0;
-  const text = `${words} refused: ${detail}`;
-  saveAttempt({ version, failures, deferred: text, result: text, refusal: { step, detail }, next: Date.now() + 60_000 });
+  const text = `${step.replaceAll("-", " ")} refused; see update-attempt.log for the detail`;
+  saveAttempt({ version, failures, deferred: text, result: text, refusal: { step, ...(code === undefined ? {} : { code }) }, next: Date.now() + 60_000 });
 }
 
 /** A refusal explains the deferred text of one attempt, so it lives as long as that text. A rewrite of an attempt record that changes its result
