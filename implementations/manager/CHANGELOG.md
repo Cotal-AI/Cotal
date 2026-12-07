@@ -1,5 +1,16 @@
 # @cotal-ai/manager
 
+## 0.199.1
+
+### Patch Changes
+
+- e164eec: A Manager that starts just as its predecessor's lease row goes away now starts, where it used to exit with "could not acquire the manager lease ... wrong last sequence". When its first claim on the lease is refused and the row is gone by the time it looks, it claims the lease again, at most twice more. A lease a live Manager holds is still refused.
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+- ac88ddf: A slow agent app no longer holds up the other model lists or keeps ACP from loading a seat.
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/seat@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
 ## 0.199.0
 
 ### Patch Changes

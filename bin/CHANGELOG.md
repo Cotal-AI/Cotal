@@ -1,5 +1,36 @@
 # cotal-ai
 
+## 0.199.1
+
+### Patch Changes
+
+- 553e606: Command-line Repair leaves the background service alone while the desktop app finishes an update.
+- 44a161e: The offer to repair because another copy of Cotal runs the background service could stay on screen after that stopped being true, until you reopened the app. Choosing Repair now checks again first.
+- 3b26d9c: In Settings, Try again and Install again now keep their name and show "Installing Cotal…" with a spinner as soon as you press them, and Release notes is no longer shown while the app cannot tell which version it is.
+- fd4d3c5: On Windows, after Restart to update was refused because an agent was running, the desktop app tries again once no agents are left and its window is closed, if automatic updates are on. Before, that could take up to ten minutes.
+- aa6795e: The desktop app checks whether a stopped background service was set up without waiting for the operating system's service manager.
+- c1bfd5d: On Windows, Start service works again when the background service's scheduled task was removed.
+- feffce6: On Windows, Restart to update is no longer turned away while Cotal is still reading its list of agent apps.
+- Updated dependencies [793e9cf]
+- Updated dependencies [e6bc222]
+- Updated dependencies [e164eec]
+- Updated dependencies [e057940]
+- Updated dependencies [ac88ddf]
+- Updated dependencies [b484e95]
+- Updated dependencies [34b3971]
+- Updated dependencies [0c00634]
+  - @cotal-ai/cli@0.199.1
+  - @cotal-ai/manager@0.199.1
+  - @cotal-ai/connector-core@0.199.1
+  - @cotal-ai/auth@0.199.1
+  - @cotal-ai/delivery@0.199.1
+  - @cotal-ai/registry@0.199.1
+  - @cotal-ai/runtime@0.199.1
+  - @cotal-ai/core@0.199.1
+  - @cotal-ai/owner-session@0.199.1
+  - @cotal-ai/seat@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
 ## 0.199.0
 
 ### Patch Changes
