@@ -1,4 +1,4 @@
-use serde::Serialize;
+pub use crate::update_view::UpdateView;
 
 #[cfg(all(feature = "updater-e2e", not(debug_assertions)))]
 compile_error!("The updater-e2e feature requires debug assertions");
@@ -10,30 +10,6 @@ const ENDPOINT: &str = "https://github.com/Cotal-AI/Cotal/releases/latest/downlo
 
 pub fn compiled_config() -> serde_json::Value {
     serde_json::json!({"schema":1,"endpoints":[ENDPOINT],"test":cfg!(feature = "updater-e2e")})
-}
-
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateView {
-    pub phase: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub downloaded: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub move_required: Option<bool>,
-}
-impl UpdateView {
-    pub fn disabled() -> Self {
-        Self { phase: "unconfigured", version: None, checked_at: None, downloaded: None, total: None, move_required: None,
-            reason: Some(if cfg!(target_os = "linux") { "This Linux build cannot update itself because installing a deb or rpm requires administrator rights. Use the matching package installer." } else { "This build cannot update itself. Use the installer to update Cotal." }.into()) }
-    }
 }
 
 #[cfg(any(not(cotal_updater), target_os = "linux"))]
@@ -78,10 +54,12 @@ mod disabled_tests {
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 mod configured {
     use super::UpdateView;
+    use crate::update_view::Cache;
+    #[cfg(target_os = "windows")]
+    use crate::update_view::UpdateReasonCode;
     use crate::update_check_time::{cached_success, last_success};
     use crate::{app::RequestSlots, app_activity::Activity, DesktopRequest};
     use std::{fs, io::{Read, Write}, sync::Mutex, time::{Duration, SystemTime, UNIX_EPOCH}};
-    use serde::{Deserialize, Serialize};
     use tauri::{AppHandle, Emitter, Manager};
     use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
     use tokio::sync::Mutex as AsyncMutex;
@@ -111,9 +89,6 @@ mod configured {
             }
         }
     }
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct Cache { v: u8, checked_at: u64, phase: String, reason: Option<String>, release: Option<serde_json::Value> }
     fn read_cache(app: &AppHandle) -> Result<Updates, String> {
         let state = Updates::default();
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
@@ -218,7 +193,7 @@ mod configured {
         state
     }
     fn save(app: &AppHandle, state: &Updates) -> Result<(), String> {
-        let cache = with_pending(state, |pending| Cache { v: 2, checked_at: pending.view.checked_at.unwrap_or(0), phase: pending.view.phase.into(), reason: pending.view.reason.clone(), release: pending.update.as_ref().map(|update| update.raw_json.clone()) })?;
+        let cache = with_pending(state, |pending| Cache::from_view(&pending.view, pending.update.as_ref().map(|update| update.raw_json.clone())))?;
         let path = app.path().app_config_dir().map_err(|error| error.to_string())?.join("desktop-update.json");
         fs::create_dir_all(path.parent().ok_or("Desktop update cache directory is unavailable.")?).map_err(|error| error.to_string())?;
         let temporary = path.with_extension(format!("{}.{}.new", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos()));
@@ -245,7 +220,7 @@ mod configured {
 
     pub async fn check(app: AppHandle, state: &Updates) -> Result<UpdateView, String> {
         let _guard = state.gate.try_lock().map_err(|_| "A desktop update check or download is already running.")?;
-        with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; })?;
+        with_pending(&state, |pending| { pending.view.phase = "checking"; pending.view.reason = None; pending.view.reason_code = None; })?;
         publish(&app, &state)?;
         let result = match updater_builder(&app).and_then(|builder| builder.timeout(Duration::from_secs(30)).build()) {
             Ok(updater) => updater.check().await,
@@ -475,7 +450,13 @@ mod configured {
     }
 
     fn waiting(app: &AppHandle, state: &Updates, reason: &str) -> Result<UpdateView, String> {
-        with_pending(state, |pending| pending.view.reason = Some(reason.into()))?;
+        with_pending(state, |pending| {
+            if pending.view.reason_code.take().is_some() {
+                // The status timeout leaves the verified bytes in memory.
+                pending.view.phase = "ready";
+            }
+            pending.view.reason = Some(reason.into());
+        })?;
         publish(app, state)
     }
 
@@ -501,6 +482,12 @@ mod configured {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(30) => Ok(false),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    #[cfg(feature = "updater-e2e")]
+    fn record_drain_timeout(app: &AppHandle, names: &[&str]) -> Result<(), String> {
+        let dir = app.path().app_config_dir().map_err(|_| "Updater proof could not locate its diagnostic directory.")?;
+        crate::app_activity::write_drain_timeout_record(&dir, names)
     }
 
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
@@ -537,10 +524,21 @@ mod configured {
         }
         let activity = app.state::<Activity>();
         let replacement = activity.replace()?;
+        #[cfg(target_os = "windows")]
+        let mut reason_code = None;
+        #[cfg(not(target_os = "windows"))]
+        let reason_code = None;
         let result: Result<UpdateView, String> = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             while !activity.drained()? {
                 if tokio::time::Instant::now() >= deadline {
+                    #[cfg(feature = "updater-e2e")]
+                    {
+                        // Requests can finish between the drain check and the snapshot.
+                        // Record that as an empty list without changing the refusal.
+                        let names = activity.request_names()?;
+                        record_drain_timeout(&app, &names)?;
+                    }
                     return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -554,7 +552,10 @@ mod configured {
             #[cfg(target_os = "windows")]
             if !explicit {
                 let reason = tokio::time::timeout(Duration::from_secs(5), windows_active_agents(&app)).await
-                    .map_err(|_| "The background service status did not answer within five seconds. No app files were changed.".to_string())??;
+                    .map_err(|_| {
+                        reason_code = Some(UpdateReasonCode::StatusTimeout);
+                        "The background service status did not answer within five seconds. No app files were changed.".to_string()
+                    })??;
                 if let Some(reason) = reason {
                     return waiting(&app, state, &reason);
                 }
@@ -578,7 +579,7 @@ mod configured {
                 update.restart_after_install(!quit)
             };
             write_receipt(&app, &receipt)?;
-            with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; })?;
+            with_pending(state, |pending| { pending.view.phase = "installing"; pending.view.reason = None; pending.view.reason_code = None; })?;
             publish(&app, state)?;
             let install = tauri::async_runtime::spawn_blocking(move || update.install(&bytes)).await.map_err(|error| error.to_string())?;
             if let Err(error) = install {
@@ -601,7 +602,11 @@ mod configured {
         let quit = activity.finish()?;
         drop(replacement);
         if let Err(reason) = &result {
-            with_pending(state, |pending| { pending.view.phase = "failed"; pending.view.reason = Some(reason.clone()); })?;
+            with_pending(state, |pending| {
+                pending.view.phase = "failed";
+                pending.view.reason = Some(reason.clone());
+                pending.view.reason_code = reason_code;
+            })?;
             let _ = publish(&app, state);
         }
         if quit { app.exit(0); }

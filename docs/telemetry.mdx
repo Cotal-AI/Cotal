@@ -90,6 +90,7 @@ When `run validate`, `run plan` or `run simulate` rejects an invalid cotal-lang 
 When `doctor auth` reports a credential finding with `OPERATION_FAILED`, regular telemetry records the code. The finding, renewal owner and local report stay on the machine.
 When a subscription falls outside `allowSubscribe`, the local diagnostic names the channels. The event
 reports the mismatch without the subscription or the allowed channels.
+When `history` refuses a channel the credential or identity may not read, the local refusal names the space, the channel and the credential's grant. The event reports `PERMISSION_DENIED` with fixed text that names none of them.
 When a service preset has never started, its refusal names the space locally. Telemetry records the
 code without the message or stack, including when `manager logs` names a missing log file.
 If a service exits before readiness and the CLI quotes its last log line, the event keeps the outcome and error code but omits the message and stack. This also applies when a restart reports the failed replacement.
@@ -224,7 +225,7 @@ At `regular` the event also carries:
 | `subcommand` | string or `null` | The registered subcommand the first positional names (`ext add`, `daemon status`), never a user value. |
 | `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped. Unknown flags count by name except on `send` and `run`. |
 | `errorCode` | string or `null` | The typed code of a refusal or failure (`USAGE_INVALID`, `AUTH_REQUIRED`, `OPERATION_PARTIAL`); `null` on success or when the exit carried no code. |
-| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` (including a single folder after `~` or a drive letter, such as `~/notes`) and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
+| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` (including a single folder after `~` or a drive letter, such as `~/notes`) any run of 32 or more token characters `<token>`, and a lifecycle ID such as a Manager instance ID (26 to 31 lowercase letters and digits) `<id>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
 | `errorStack` | string or `null`, at most 2000 characters | At most 12 frames of the failure's stack, each file path cut down to its part inside `node_modules` (the installed package and file, never the directory it is installed under); a frame outside one reads `<path>`. `null` on success, when the failure had no stack, or for a `spawn` failure with a native cause. |
 | `interactive` | boolean | Whether stdout is a terminal. |
 | `shell` | string or `null` | The basename of `SHELL`. |

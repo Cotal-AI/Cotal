@@ -8,6 +8,8 @@ pub mod app;
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
+#[cfg(any(test, feature = "desktop"))]
+mod update_view;
 pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
@@ -47,7 +49,10 @@ pub enum DesktopRequest {
         notify: Option<bool>,
     },
     #[serde(rename = "about")]
-    About {},
+    About {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ownership: Option<bool>,
+    },
     /// On Linux, point the shell installer's own `cotal` launcher at this app's command.
     #[serde(rename = "command-line")]
     CommandLine {},
@@ -178,6 +183,48 @@ where
 }
 
 impl DesktopRequest {
+    #[cfg(all(feature = "updater-e2e", any(test, feature = "desktop")))]
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::UpdatePolicy { .. } => "update-policy",
+            Self::UpdateRelease { .. } => "update-release",
+            Self::UpdateLatest {} => "update-latest",
+            Self::UpdateSettings { .. } => "update-settings",
+            Self::About { .. } => "about",
+            Self::CommandLine {} => "command-line",
+            Self::Status {} => "status",
+            Self::StatusWatch {} => "status-watch",
+            Self::Log {} => "log",
+            Self::Install {} => "install",
+            Self::Start {} => "start",
+            Self::Service {} => "service",
+            Self::Restart { .. } => "restart",
+            Self::RemoveService { .. } => "remove-service",
+            Self::Stop { .. } => "stop",
+            Self::Name { .. } => "name",
+            Self::Spaces { .. } => "spaces",
+            Self::Login { .. } => "login",
+            Self::Logout { .. } => "logout",
+            Self::Setup { .. } => "setup",
+            Self::SpaceRecover { .. } => "space-recover",
+            Self::SpaceIntent { .. } => "space-intent",
+            Self::AgentStop { .. } => "agent-stop",
+            Self::AgentTerminal { .. } => "agent-terminal",
+            Self::ConnectCheck { .. } => "connect-check",
+            Self::Register { .. } => "register",
+            Self::RegisterAgain { .. } => "register-again",
+            Self::Connect { .. } => "service-connect",
+            Self::Disconnect { .. } => "service-disconnect",
+            Self::ServiceStatus { .. } => "service-status",
+            Self::ManagerStart { .. } => "manager-start",
+            Self::AgentApps { .. } => "agent-apps",
+            Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::RepairPlan { .. } => "repair-plan",
+            Self::RepairApply { .. } => "repair-apply",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
@@ -268,6 +315,11 @@ impl DesktopRequest {
 
     pub fn is_watch(&self) -> bool {
         matches!(self, Self::StatusWatch {})
+    }
+
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn is_ownership_observation(&self) -> bool {
+        matches!(self, Self::About { ownership: Some(true) })
     }
 
     pub fn timeout_seconds(&self) -> u64 {

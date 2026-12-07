@@ -863,9 +863,15 @@ the tray menu. One approval names every change it approves. After a step fails, 
 plan again says so and does not offer its apply button again. Agent apps, when another copy runs the
 service, names that copy by kind and offers Fix in Connection, which leads to the same Repair. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
-Its `status` reply and each pushed `status-watch` status frame add `recovery: {reason: "another-installation", owner}`
-while another installation runs the service, so the window offers Repair without a manual refresh.
-`owner` is `{kind: "app" | "cli"}`; the owner's path is never sent.
+The app checks which installation owns the service after the window loads, after install or Repair,
+and when you choose Refresh status. The bridge's private `about` request with `ownership: true` reads the
+native service and its receipt once. The result says whether the service is recorded and, if it is,
+whether it belongs to this installation. Another installation's owner is identified only as `app` or
+`cli`. The window keeps the latest successful answer in memory until a newer observation replaces it
+or the window closes. Status replies and watch updates do not repeat or replace this observation.
+When the daemon does not answer, desktop status and watch use the local service receipt to tell a
+stopped service from one that has not been set up. Start and Repair check the native service when
+you choose them.
 The new service's startup never takes the admission lock, so waiting for it to answer during a move
 cannot deadlock.
 

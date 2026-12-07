@@ -3,9 +3,11 @@
  * Uses the built CLI and its ownership checks. Never signs in, connects, or force-removes a job.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
@@ -88,6 +90,115 @@ function desktop(op) {
   report.calls.push({ verb: `desktop ${op.op}`, exit: child.status, ok: frame.ok, code: frame.error?.code });
   check(`desktop ${op.op} completes on the isolated installation`, child.status === 0 && frame.ok === true);
   return frame.result;
+}
+
+function recordDesktopBridge() {
+  const preload = join(root, "record-bridge-launches.mjs");
+  const launches = join(root, "bridge-launches.jsonl");
+  writeFileSync(preload, `
+import childProcess from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { basename } from "node:path";
+appendFileSync(${JSON.stringify(launches)}, "recording\\n");
+for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const original = childProcess[method];
+  childProcess[method] = function (file, ...args) {
+    const program = method === "exec" || method === "execSync" ? "shell" : basename(String(file));
+    appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ method, program }) + "\\n");
+    return original.call(this, file, ...args);
+  };
+}
+syncBuiltinESMExports();
+`);
+  const args = [cli, "daemon", "desktop", "--daemon-home", home];
+  const env = smokeTelemetryEnv();
+  const options = { env: { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`].filter(Boolean).join(" ") }, windowsHide: true };
+  const instrumented = request => {
+    writeFileSync(launches, "");
+    const child = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 120_000, input: `${JSON.stringify(request)}\n` });
+    if (child.error) throw child.error;
+    const frame = JSON.parse(child.stdout.trim());
+    assert.equal(child.status, 0);
+    return { ...frame, launches: readFileSync(launches, "utf8").trim() };
+  };
+  return { args, options, launches, instrumented };
+}
+
+async function checkDesktopStatusLaunches(pid) {
+  const { args, options, launches, instrumented } = recordDesktopBridge();
+  const status = instrumented({ op: "status" });
+  check("desktop status answers from the installed daemon", status.ok === true && status.result.pid === pid);
+  writeFileSync(launches, "");
+
+  const watch = spawn(process.execPath, args, { ...options, stdio: ["pipe", "pipe", "ignore"] });
+  const closed = once(watch, "close");
+  const lines = createInterface({ input: watch.stdout });
+  const deadline = setTimeout(() => watch.kill(), 120_000);
+  try {
+    watch.stdin.end('{"op":"status-watch"}\n');
+    let updated = false;
+    let first = true;
+    const name = "Desktop status launch smoke";
+    for await (const line of lines) {
+      const pushed = JSON.parse(line);
+      assert.equal(pushed.ok, true, `status-watch refused: ${pushed.error?.code}`);
+      assert.equal(pushed.event, "status");
+      assert.equal(pushed.result.pid, pid);
+      if (first) {
+        first = false;
+        assert.equal(desktop({ op: "name", name }).computer, name);
+      } else if (pushed.result.computer === name) {
+        updated = true;
+        break;
+      }
+    }
+    check("desktop status-watch forwards the initial and changed status", updated);
+  } finally {
+    clearTimeout(deadline);
+    lines.close();
+    watch.kill();
+    await closed;
+  }
+  const watchLaunches = readFileSync(launches, "utf8").trim();
+  assert.deepEqual({ status: status.launches, watch: watchLaunches }, { status: "recording", watch: "recording" },
+    "desktop status and status-watch must launch no child processes");
+  const about = instrumented({ op: "about" });
+  assert.equal(about.ok, true, `about refused: ${about.error?.code}`);
+  assert.equal(about.result.ownership, undefined);
+  if (process.platform === "darwin") {
+    const recorded = about.launches.split("\n");
+    const lookup = JSON.stringify({ method: "execFileSync", program: "scutil" });
+    // The existing name lookup can try LocalHostName if ComputerName is unavailable.
+    assert.deepEqual(recorded, recorded.length === 2 ? ["recording", lookup] : ["recording", lookup, lookup],
+      "plain about may only run the macOS computer-name lookup");
+  } else {
+    assert.equal(about.launches, "recording", "plain about must launch no child processes");
+  }
+  const observed = instrumented({ op: "about", ownership: true });
+  assert.equal(observed.ok, true, `ownership refused: ${observed.error?.code}`);
+  assert.deepEqual(observed.result.ownership, { state: "same-installation" });
+  const recorded = observed.launches.split("\n");
+  assert.equal(recorded.shift(), "recording");
+  const programs = recorded.map(line => JSON.parse(line).program.toLowerCase());
+  const expected = process.platform === "win32" ? ["whoami.exe", "powershell.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
+  assert.deepEqual(programs, expected, "the ownership observation checks the recorded service once");
+}
+
+async function checkStoppedDesktopStatusLaunches() {
+  const { instrumented } = recordDesktopBridge();
+  check("desktop stops the installed service for the status probe", desktop({ op: "stop", confirm: true, agents: [] }).state === "stopped");
+  await statusUntil(false);
+  const status = instrumented({ op: "status" });
+  const watch = instrumented({ op: "status-watch" });
+  for (const [op, frame] of [["status", status], ["status-watch", watch]]) {
+    check(`desktop ${op} reports an installed service stopped by the user`, frame.ok === false && frame.error?.code === "NOT_RUNNING"
+      && frame.error.detail?.installed === true && frame.error.detail.stopped === "by-you");
+  }
+  assert.deepEqual({ status: status.launches, watch: watch.launches }, { status: "recording", watch: "recording" },
+    "desktop status and status-watch must launch no child processes for a stopped service");
+  check("desktop resumes the installed service after the status probe", desktop({ op: "start" }).state === "start-requested");
+  await statusUntil(true);
 }
 
 async function checkDesktopControls() {
@@ -209,6 +320,7 @@ try {
     && recorded.unitSha256 === plan.sha256 && recorded.unitPath === plan.unitPath && recorded.daemonHome === home);
   const first = (await statusUntil(true)).body.result;
   check("installed service answers with a PID and start time", Number.isInteger(first.pid) && first.pid > 0 && typeof first.startedAt === "string");
+  await checkDesktopStatusLaunches(first.pid);
   if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
@@ -272,6 +384,7 @@ try {
     await statusUntil(true);
     check("healthy daemon becomes ready again after the hang is removed", native("show", plan.unit, "--property=ActiveState", "--value") === "active");
   }
+  await checkStoppedDesktopStatusLaunches();
   const beforeStart = (await statusUntil(true)).body.result;
   ok("start");
   const second = (await statusUntil(true)).body.result;

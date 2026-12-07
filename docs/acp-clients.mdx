@@ -26,6 +26,10 @@ After `npm i -g cotal-ai` upgrades Cotal, the extension stays at the older versi
 Until then the client sees an agent that offers only **Sign in to Cotal**, and each new thread fails with the reason.
 That sign-in runs `cotal update --self` in a terminal, then signs in.
 
+When the extension is not installed at all, a client that runs `cotal acp` gets the same agent. Its reason is that Cotal's ACP extension is not installed on this computer, and its sign-in adds the extension with `cotal ext add @cotal-ai/acp`, at Cotal's own version, then signs in.
+If the add fails, the sign-in stops with that command's error.
+Run in a terminal without `--auth`, `cotal acp` prints the refusal and starts no agent.
+
 The agent needs a [running mesh](self-hosted-mesh.mdx#start-the-mesh).
 It finds the space the way other commands do, from the folder the client starts it in.
 A client may start it anywhere, so pin the space with `--space`.

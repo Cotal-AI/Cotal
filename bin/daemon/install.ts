@@ -316,7 +316,7 @@ function refuseInstalled(paths: DaemonPaths, daemonHome: string | undefined): vo
   });
 }
 
-function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime, allowLiveStartupRecovery = false): boolean {
+function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime, startupRecovery: boolean | "observe" = false): boolean {
   if (process.platform !== "darwin" && process.platform !== "linux") return false;
   const held = inspectLock(join(paths.state, "service-repair.lock"));
   const otherOwner = held.state === "active" && held.owner.pid !== process.pid;
@@ -325,7 +325,8 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
     && (process.platform === "linux" ? held.owner.start === stopPeer.birth
       : held.owner.start === processStartToken(stopPeer.pid) && processBirth(stopPeer.pid) === stopPeer.birth);
   if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || readSourceEdit(paths.state) || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
-  if (!otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, allowLiveStartupRecovery);
+  if (startupRecovery === "observe" && process.platform === "linux" && lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false })) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+  if (startupRecovery !== "observe" && !otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, startupRecovery);
   return peerOwnsLock;
 }
 
@@ -539,8 +540,8 @@ export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefin
 }
 
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
-  if (!repairing) assertNoServiceRepair(paths);
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+  if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
   const receipt = saved ?? (recover ? recoveredLinuxUnit(daemonHome) : undefined);
@@ -574,7 +575,6 @@ function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: 
   try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the unit this daemon installed; nothing was removed`); }
 }
-
 /** The exact recorded unit `uninstall` would remove, refusing a receipt that no longer matches. */
 export function planUninstall(paths: DaemonPaths, daemonHome: string | undefined, missingReceipt?: () => CommandFailure): UninstallPlan {
   return recordedUnit(paths, daemonHome, nativeRun, true, false, missingReceipt).plan;
@@ -760,8 +760,8 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
 }
 
 /** The executable and entry pinned by the verified native source, compared with this CLI. */
-export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
-  const recorded = recordedUnit(paths, daemonHome);
+export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
+  const recorded = recordedUnit(paths, daemonHome, nativeRun, false, mode);
   const identity = recordedDaemonIdentity(recorded, expectedArgv);
   return { ...identity, receiptKey: `${recorded.receipt.installedAt}:${recorded.receipt.unitSha256}` };
 }

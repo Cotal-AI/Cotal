@@ -1,4 +1,4 @@
-import { renderAppUpdate, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
+import { renderAppUpdate, appUpdateFailure, appUpdateNotice, appUpdateSummary, appliedUpdateSummary, appliedUpdateProgress, continuityLoss, handoverFact, restartWaitProgress, serviceNotConfirmed, withServiceRecord, connectorRepairProgress, updateStillClosing, updateStoppedPartway, stoppedPartwayRecovery, type AppUpdate, type AppUpdateReceipt, type AutomaticUpdatePreference, type ServiceRecord } from "./app-update";
 import { listen } from "@tauri-apps/api/event";
 import { renderAgents, runningAgentNamesInSpaces, shownAgentName, applicationName, type AgentAction, type LocalAgent } from "./agents";
 import { AgentApps } from "./agent-apps";
@@ -17,6 +17,7 @@ import { bindServiceManagement, clearServiceReview, readServiceLines, renderServ
 import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls } from "./action-progress";
+import { desktopOwnershipReader } from "./desktop-ownership";
 
 trackActionControls();
 
@@ -94,6 +95,7 @@ let appCheckRunning = false;
 let manualCheckRunning = false;
 let acknowledgedCheck = false;
 let appApplyRunning = false;
+let appRetryRunning = false;
 let downloadProgress: ReturnType<typeof beginActionProgress> | undefined;
 // Install again after setup stopped partway: it may check first, so the card stays on its progress.
 let reinstallRunning = false;
@@ -202,19 +204,23 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   if (tick && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
-  if (!explicit && !["available", "ready"].includes(appUpdate.phase)) return;
+  const previous = appUpdate;
+  const retry = !explicit && tick && windowHidden && previous.phase === "failed" && previous.reasonCode === "status-timeout";
+  if (!explicit && !retry && !["available", "ready"].includes(previous.phase)) return;
   const endProgress = explicit && hasPressedControl() ? beginActionProgress(progressCopy.applyUpdate) : undefined;
-  appApplyRunning = true;
+  appApplyRunning = true; appRetryRunning = retry;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
   // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
   const fromBanner = explicit && !settingsOpen;
   try {
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `Desktop update failed: ${appUpdate.reason}. Choose Try again.` : appUpdate.reason, true);
-  }
-  catch (error) { const message = error instanceof Error ? error.message : String(error); text("settings-message", message); if (fromBanner) notice(message, true); }
-  finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; showStage(stage); }
+    if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (previous.reasonCode === "status-timeout" && appUpdate === previous) appUpdate = { ...previous, reason: message, reasonCode: undefined };
+    text("settings-message", message); if (fromBanner) notice(message, true);
+  } finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; appRetryRunning = false; showStage(stage); }
 }
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
@@ -459,7 +465,8 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
-  } else if (appUpdaterConfigured()) {
+  } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
+  else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
     // message and raw setup line stay out of it. The raw line remains in Details.
     if (serviceNotConfirmed(appliedUpdate) && serviceStatus?.version !== appliedUpdate?.target) {
@@ -467,7 +474,7 @@ function renderSettings(): void {
       el("settings-update-summary").dataset.updateState = "service-not-confirmed";
       // Windows puts setup's own line in the update view's reason. It stays readable in Details, closed, and only when Details is free.
       if (appUpdate?.reason && !el("refusal-detail").textContent) { text("refusal-detail", appUpdate.reason); el("details").hidden = false; }
-    } else if (appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
+    } else if (canUpdate && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate) && phase !== "failed") || appliedUpdate?.phase === "failed" && (appliedUpdate.code === 20 || /^Setup code 20:/.test(appliedUpdate.reason ?? ""))) {
       text("settings-update-summary", appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone) ?? "");
       el("settings-update-summary").dataset.updateState = appUpdate!.phase;
     } else renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates);
@@ -1218,7 +1225,7 @@ el("copy-link").addEventListener("click", () => {
   };
   showCopied("copy-link", () => navigator.clipboard.writeText(url), () => report("Approval link copied."), () => report("The link could not be copied. Select the link and copy it manually."));
 });
-async function request(body: Request): Promise<Record<string, unknown>> {
+async function request(body: Request | { op: "about"; ownership: true }): Promise<Record<string, unknown>> {
   const visit = homeVisit;
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
@@ -1250,8 +1257,15 @@ async function request(body: Request): Promise<Record<string, unknown>> {
     } catch (error) { refusal(error); }
   };
   const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
+  if (initialized && ["install", "setup", "repair-apply"].includes(body.op)) void refreshOwnership();
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
+}
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); });
+function showOwnership(): void {
+  const anotherInstallation = refreshOwnership.anotherInstallation();
+  if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
+  else if (anotherInstallation === false && problem === "ANOTHER_INSTALLATION") { problem = undefined; statusProblem = false; }
 }
 let repairPlan: RepairPlanView | undefined;
 let repairSpace: string | undefined;
@@ -1274,7 +1288,10 @@ async function openRepair(space?: string, retryRegistration = false): Promise<vo
   repairFailureDetail = undefined;
   repairPending(progressCopy.planRepair);
   let plan: RepairPlanView;
-  try { plan = readPlan(await request(repairPlanRequest(space, handoverFact(appliedUpdate, appVersion, Date.now())))); }
+  try {
+    const [result] = await Promise.all([request(repairPlanRequest(space, handoverFact(appliedUpdate, appVersion, Date.now()))), refreshOwnership()]);
+    plan = readPlan(result);
+  }
   catch (error) { if (visit === homeVisit) closeRepair(); throw error; }
   if (visit !== homeVisit) return;
   if (retryRegistration && plan.steps.some(step => step.step === "service-registration" && step.space === space)) repairFailedDigest = undefined;
@@ -1474,9 +1491,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   // A start inside its bound records its reason without becoming a problem. Only that sentence is cleared here,
   // so the next status writes it again while the read still reports it and leaves every other detail alone.
   if (!problem && el("refusal-detail").textContent?.includes("The agent host for this space is starting.")) clearDetails();
-  // Another Cotal installation runs the service: say so and offer Repair while each status read finds it.
-  if ((status.recovery as { reason?: unknown } | undefined)?.reason === "another-installation") { if (!problem || statusProblem) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; } }
-  else if (problem === "ANOTHER_INSTALLATION") { problem = undefined; statusProblem = false; }
+  showOwnership();
   renderAgentRows(status);
   if (isTauri()) {
     agentApps.observeRunningAgents(runningAgents());
@@ -1668,8 +1683,7 @@ function startStatusWatch(): void {
     void applyStatus(frame.result, current).then(async () => {
       if (!current()) return;
       void refreshPresence(connected()).catch(error => notice(String(error), true));
-      void checkAppUpdates();
-      if (appUpdate?.version && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate(false, true);
+      void checkAppUpdates(); void applyAppUpdate(false, true);
     }).catch(error => { if (current()) refusal(error, true); });
   };
   void invoke<Frame>("daemon_request", { request: { op: "status-watch" }, onEvent: events }).then((frame) => {
@@ -2041,7 +2055,11 @@ el("sync").addEventListener("click", () => void action(progressCopy.refreshSpace
   if (addingSpace) return refreshAddSpacePicker();
   notice(""); await spaces(true);
 }));
-el("refresh").addEventListener("click", () => void action(progressCopy.checkConnection, refresh));
+el("refresh").addEventListener("click", () => {
+  if (busy) return;
+  if (!refreshOwnership.pending()) void showActionProgress(progressCopy.checkConnection, refreshOwnership);
+  void action(progressCopy.checkConnection, refresh);
+});
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined;
   const space = selectedSpace();
@@ -2408,14 +2426,14 @@ async function start(): Promise<void> {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
         if (!watchActive) await refresh();
-        void checkAppUpdates();
-        if (appUpdate?.version && ["available", "ready"].includes(appUpdate.phase)) void applyAppUpdate(false, true);
+        void checkAppUpdates(); void applyAppUpdate(false, true);
       }
     } finally {
       tickRunning = false;
       if (initialized) schedulePoll();
     }
   };
+  let interrupted: DaemonRefusal | undefined;
   try {
     await startPresence(notice, { settings: openSettings, dashboard: () => openDashboard(true), repair: () => { if (!busy) { selectView("view-connection"); void action(progressCopy.planRepair, openRepair); } } });
     await listen("desktop-stop-service", () => { if (!stopNames) void stopBackgroundService(); });
@@ -2425,7 +2443,6 @@ async function start(): Promise<void> {
     await onOpenUrl(receiveLinks); const initialLinks = await getCurrent(); if (initialLinks?.length) receiveLinks(initialLinks);
     // While setup is incomplete every bridge request is refused, about included. The updater does not
     // use a bridge and is the fix there, so a refused about must not stop the update path below.
-    let interrupted: DaemonRefusal | undefined;
     let info: Record<string, unknown> | undefined;
     try { info = await request({ op: "about" }); }
     catch (error) {
@@ -2454,7 +2471,7 @@ async function start(): Promise<void> {
       showStage(stage);
     });
     await listen<AppUpdate>("desktop-update", event => {
-      appUpdate = event.payload;
+      appUpdate = event.payload; appRetryRunning = false;
       if (appUpdate.phase === "downloading" && appUpdate.total) downloadProgress?.update(progressCopy.downloadUpdate(Math.min(100, Math.floor((appUpdate.downloaded ?? 0) / appUpdate.total * 100))));
       if (appUpdate.phase === "downloading" || appUpdate.phase === "installing") appliedUpdate = undefined;
       renderSettings();
@@ -2514,6 +2531,7 @@ async function start(): Promise<void> {
   lastTickAt = Date.now();
   document.querySelector(".app")!.classList.remove("loading");
   showStage(stage);
+  if (!interrupted) void refreshOwnership();
   if (ready) startStatusWatch();
   schedulePoll();
 }

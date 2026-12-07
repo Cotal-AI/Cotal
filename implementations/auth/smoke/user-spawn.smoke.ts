@@ -28,7 +28,7 @@
  * the pty-launched agent child imports @cotal-ai/core from dist).
  * Set COTAL_SMOKE_RETAIN_FIXTURES=1 to keep the private fixture directories after processes stop.
  */
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, smokeTelemetryOff, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // ---------- SELF-DISPATCH (must be the FIRST thing that runs) ----------
 // The manager builds the agent's bearer argv from `process.argv[1]` — which, in this in-process smoke,
@@ -178,13 +178,14 @@ const SELF = process.argv[1]; // this smoke file — the bearer/auth-service re-
 const CLI_BIN = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
 // The real binary must see the fixture's registry and login state, but never the operator's home,
-// Cotal state, or seeded extension registry.
+// Cotal state, or seeded extension registry. It sends no telemetry, whatever the runner exports.
 const cliEnv = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))),
   HOME: cliHome,
   COTAL_HOME: home,
   XDG_CONFIG_HOME: cliConfig,
   COTAL_SKIP_CONNECTOR_SEED: "1",
+  ...smokeTelemetryOff,
 };
 function cotal(args: string[], timeoutMs = 20_000): Promise<{ status: number | null; out: string; timedOut: boolean; launchError?: string }> {
   return new Promise((resolve) => {
@@ -606,7 +607,7 @@ try {
     grantActor(dir, { ...cliRow0, allowPublish: [...cliRow0.allowPublish, eventChannel({ owner: OWNER, actor: "cli" })] });
     try {
       await foregroundRootExpiry({ root, dir, space: SPACE, server: SERVER, owner: OWNER, auth,
-        env: { ...cliEnv, NODE_EXTRA_CA_CERTS: cert, DO_NOT_TRACK: "1" }, observer, childProgram: CHILD });
+        env: { ...cliEnv, NODE_EXTRA_CA_CERTS: cert }, observer, childProgram: CHILD });
     } finally { grantActor(dir, cliRow0); }
     check(foregroundExpiryCheck, true);
   } catch (error) {

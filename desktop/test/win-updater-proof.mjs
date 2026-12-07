@@ -22,6 +22,7 @@ const driver = fileURLToPath(new URL('win-updater-driver.ps1', import.meta.url))
 const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const installDir = join(process.env.LOCALAPPDATA, 'Cotal');
 const setupHome = join(process.env.LOCALAPPDATA, 'CotalSetup');
+const inflightRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-update-inflight.json');
 const appExe = join(installDir, 'cotal-desktop.exe');
 const node = join(installDir, 'node.exe');
 const runtime = join(installDir, 'runtime');
@@ -106,6 +107,7 @@ const call = async (...args) => {
 };
 let observeRefusalRow = false;
 const ui = async (operation, targetId = '') => {
+  if (operation === 'click') stopOnDrainTimeout();
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', appExe, '-Operation', operation];
   if (targetId) args.push('-TargetId', targetId);
   if (observeRefusalRow) args.push('-ObserveUpdateRow');
@@ -121,14 +123,34 @@ const ui = async (operation, targetId = '') => {
   if (operation === 'click' || operation === 'settings' || operation === 'close' || (operation === 'text' && result?.mainScreenWait?.waitedMs > 0)) {
     record(`ui ${[operation, targetId].filter(Boolean).join(' ')}`, result);
   }
+  if (operation === 'click') stopOnDrainTimeout();
   return operation === 'text' ? result.text : result;
 };
+function readInFlightOperations() {
+  try {
+    const names = JSON.parse(readFileSync(inflightRecord, 'utf8'));
+    if (Array.isArray(names) && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) return names;
+  } catch { /* No readable drain-timeout record. */ }
+  return null;
+}
+function stopOnDrainTimeout() {
+  const names = readInFlightOperations();
+  if (names === null) return;
+  const message = names.length === 0
+    ? 'Restart to update was turned away, nothing in flight at the snapshot.'
+    : 'Restart to update was turned away while app requests were still in flight.';
+  throw Object.assign(new Error(message), { inFlightOperations: names });
+}
 async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;
   let last, lastGood;
   do {
-    try { last = await observe(); lastGood = last; if (accept(last)) { record(name, last); return last; } }
+    stopOnDrainTimeout();
+    let accepted = false;
+    try { last = await observe(); lastGood = last; accepted = accept(last); }
     catch (error) { last = { error: error.message }; }
+    stopOnDrainTimeout();
+    if (accepted) { record(name, last); return last; }
     await delay(500);
   } while (Date.now() < deadline);
   record(`${name} timeout`, { last, lastGood });
@@ -356,7 +378,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   await ui('settings');
   assertReceiptStarts('stray refusal receipt startup', beforeStray);
   await ui('click', 'check-updates');
-  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
+  await until('candidate after stray refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Close it, then choose Try again.'));
   const occupied = await seat.spawn(previous.instanceId);
   seatStarted = true;
   const occupiedBirth = await processBirth(occupied.pid);
@@ -454,6 +476,7 @@ async function observeAfterDespawn() {
   }, text => text === "Cotal 0.164.9 wasn't installed because an agent was using files it replaces. Nothing changed. Cotal installs it by itself once no agent is running and this window is closed.");
 }
 proof: try {
+  rmSync(inflightRecord, { force: true });
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
   await run(join(root, 'N-setup.exe'), ['/S']);
   appInstalled = true;
@@ -783,7 +806,8 @@ proof: try {
   }, null, 2));
 } catch (error) {
   proofError = error;
-  const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult() };
+  const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult(),
+    inFlightOperations: error.inFlightOperations ?? readInFlightOperations() };
   try {
     const setupCheck = await run(ps, [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
