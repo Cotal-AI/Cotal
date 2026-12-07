@@ -68,6 +68,20 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   let autoUpdates = options.autoUpdates ?? true;
   const callbacks = new Map<number, (frame: unknown) => void>(); let next = 0;
   const listeners = new Map<string, number>();
+  const fire = (event: string, payload: unknown) => {
+    const handler = listeners.get(event);
+    assert.ok(handler, `listening for ${event}`);
+    callbacks.get(handler)!({ event, payload });
+  };
+  let applyFailure: (AppUpdate & { reasonCode?: "status-timeout" }) | undefined;
+  const failApply = (failure: NonNullable<typeof applyFailure>) => { applyFailure = failure; };
+  const returnApply = (view: NonNullable<typeof applyFailure>) => { applyFailure = undefined; options.appUpdate = view; };
+  let applyWait: Promise<void> | undefined;
+  const holdApply = () => {
+    let release!: () => void;
+    applyWait = new Promise(resolve => { release = resolve; });
+    return () => { applyWait = undefined; release(); };
+  };
   let installed = options.installed ?? false, stopped = false, stoppedByYou = false;
   let releaseLogin: (() => void) | undefined, releaseSetup: (() => void) | undefined;
   let releaseOwnership: (() => void) | undefined;
@@ -109,7 +123,15 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
       if (cmd === "app_update_service_record") return options.serviceRecord ?? null;
-      if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
+      if (cmd === "app_update_apply") {
+        applyArgs.push({ explicit: args.explicit });
+        if (applyWait) await applyWait;
+        if (applyFailure) {
+          fire("desktop-update", applyFailure);
+          throw applyFailure.reason;
+        }
+        return options.appUpdate ?? { phase: "unconfigured" };
+      }
       if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
       if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
       if (cmd === "app_update_download") return options.appUpdate = { phase: "ready", version: options.appUpdate?.version };
@@ -281,7 +303,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
   const finishOwnership = async () => { assert.ok(releaseOwnership); releaseOwnership(); await settle(); };
   const pauseCheck = () => { holdManualCheck = true; };
   const finishCheck = async () => { assert.ok(releaseManualCheck); holdManualCheck = false; releaseManualCheck(); await settle(); };
-  return { finishOwnership, pauseCheck, finishCheck, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { const handler = listeners.get(event); assert.ok(handler); callbacks.get(handler)!({ event, payload }); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
+  return { finishOwnership, pauseCheck, finishCheck, failApply, returnApply, holdApply, push: async () => { pushWatchStatus?.(); await settle(); }, dom, doc, node, click, calls, urls, nativeCalls, checkArgs, applyArgs, moveArgs, options, connect: () => { managers.set(manager.space, manager); }, arm: () => { installed = true; stopped = false; stoppedByYou = false; }, stop: () => { stopped = true; stoppedByYou = false; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, stopByYou: () => { stopped = true; stoppedByYou = true; pushWatchStatus = undefined; closeWatch?.({ v: 1, event: "result", ok: true, result: { closed: true, watchMode: "push" } }); closeWatch = undefined; return new Promise(resolve => realTimeout(resolve, 0)); }, emit: async (event: string, payload: unknown = null) => { fire(event, payload); await settle(); }, copied: () => copied, advance: (ms: number) => { now += ms; clock?.(); }, tick: async () => { pushWatchStatus?.(); await tick?.(); await settle(); }, login: async () => { assert.ok(releaseLogin); releaseLogin(); await settle(); }, setup: async () => { assert.ok(releaseSetup); releaseSetup(); await settle(); } };
 }
 
 const installerStatus: UpdateStatus = { channel: "desktop", current: "0.164.7", latest: "0.165.0", lastCheck: "2026-11-14T07:00:00Z", lastResult: "available", automatic: false, notify: true };
@@ -620,6 +642,131 @@ test("automatic tick retries wait ten minutes but hide, fresh check and button a
     assert.equal(a.applyArgs.length, initial + 2, "manual download does not invoke apply");
     a.advance(600_001); await a.tick();
     assert.equal(a.applyArgs.length, initial + 3, "tick retries after ten minutes");
+  } finally { a.dom.window.close(); }
+});
+
+const lateStatusReason = "The background service status did not answer within five seconds. No app files were changed.";
+
+for (const reasonCode of ["status-timeout", undefined] as const) {
+  test(reasonCode ? "Windows retries a late status answer at the ten-minute tick" : "Windows does not retry an unclassified failure at the ten-minute tick", async () => {
+    const version = "0.165.0";
+    const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version } });
+    try {
+      const initial = a.applyArgs.length;
+      a.failApply({ phase: "failed", version, reason: lateStatusReason, reasonCode });
+      await a.emit("desktop-hidden");
+      assert.deepEqual(a.applyArgs.slice(initial), [{ explicit: false }], "closing starts one automatic attempt");
+      a.advance(599_999);
+      await a.tick();
+      await a.emit("desktop-hidden");
+      assert.equal(a.applyArgs.length, initial + 1, "ticks and hide events cannot retry before the cooldown");
+      a.advance(1);
+      const expected = reasonCode ? [{ explicit: false }, { explicit: false }] : [{ explicit: false }];
+      await a.emit("desktop-hidden");
+      assert.equal(a.applyArgs.length, initial + 1, "a hide event does not retry a failed update even after the cooldown");
+      await a.tick();
+      assert.deepEqual(a.applyArgs.slice(initial), expected, "the ten-minute tick retries only the typed timeout, once and automatically");
+      await a.tick();
+      assert.deepEqual(a.applyArgs.slice(initial), expected, "another tick at the same time does not attempt another retry");
+      assert.equal(a.checkArgs.length, 1, "the retry does not await or start a fresh update check");
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("Windows Settings renders one full stop after a late status reason", async () => {
+  const version = "0.165.0";
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version } });
+  try {
+    a.failApply({ phase: "failed", version, reason: lateStatusReason, reasonCode: "status-timeout" });
+    await a.emit("desktop-hidden");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, "Desktop update failed: The background service status did not answer within five seconds. No app files were changed. It will retry in about ten minutes.", "Settings uses one full stop and gives the timeout retry interval");
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows Settings keeps the next-check wording for other failures", async () => {
+  const appUpdate: AppUpdate = { phase: "failed", version: "0.165.0", reason: "Signature verification failed." };
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, "Desktop update failed: Signature verification failed. It will retry at the next check.", "other Settings failures use one full stop and keep the next-check wording");
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows banner failure uses one full stop before Try again", async () => {
+  const appUpdate: AppUpdate = { phase: "failed", version: "0.165.0", reason: "Signature verification failed." };
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate });
+  try {
+    await a.click("update-restart");
+    assert.equal(a.applyArgs.at(-1)?.explicit, true, "the banner sends an explicit apply");
+    assert.equal(a.node("notice").textContent, "Desktop update failed: Signature verification failed. Choose Try again.", "the returned banner failure uses one full stop");
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows Settings shows that the automatic retry is running", async () => {
+  const version = "0.165.0";
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version } });
+  try {
+    a.failApply({ phase: "failed", version, reason: lateStatusReason, reasonCode: "status-timeout" });
+    await a.emit("desktop-hidden");
+    const attempts = a.applyArgs.length;
+    const release = a.holdApply();
+    try {
+      a.advance(600_000);
+      await a.tick();
+      assert.equal(a.applyArgs.length, attempts + 1, "the automatic retry has reached native admission");
+      await a.emit("desktop-shown");
+      await a.emit("desktop-open-settings");
+      assert.equal(a.node("settings-update-summary").textContent, "Trying the update again…", "Settings shows the current attempt while native admission is pending");
+      await a.emit("desktop-update", { phase: "installing", version });
+      assert.equal(a.node("settings-update-summary").dataset.updateState, "installing", "native install progress takes over after admission");
+    } finally { release(); await settle(); }
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows Settings leaves retry progress when native finds the window open", async () => {
+  const version = "0.165.0";
+  const failure = { phase: "failed", version, reason: lateStatusReason, reasonCode: "status-timeout" } as const;
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version } });
+  try {
+    a.failApply(failure);
+    await a.emit("desktop-hidden");
+    const attempts = a.applyArgs.length;
+    await a.emit("desktop-shown");
+    a.advance(600_000);
+    await a.tick();
+    assert.equal(a.applyArgs.length, attempts, "an already observed open window defers the retry");
+
+    // The window can also open before its shown notification reaches the page.
+    a.returnApply(failure);
+    const release = a.holdApply();
+    try {
+      await a.emit("desktop-hidden");
+      await a.tick();
+      assert.equal(a.applyArgs.length, attempts + 1, "native checks visibility again on the retry");
+      await a.emit("desktop-shown");
+      await a.emit("desktop-open-settings");
+      assert.equal(a.node("settings-update-summary").textContent, "Trying the update again…", "the outstanding retry remains visible until native answers");
+    } finally { release(); await settle(); }
+    assert.equal(a.node("settings-update-summary").textContent, "Desktop update failed: The background service status did not answer within five seconds. No app files were changed. It will retry in about ten minutes.", "the returned native view replaces retry progress even without an update event");
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows Settings shows the wait reason if an agent starts before the retry", async () => {
+  const version = "0.165.0";
+  const reason = "upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.";
+  const a = await app({ installed: true, connected: true, platform: "win32", appUpdate: { phase: "ready", version } });
+  try {
+    a.failApply({ phase: "failed", version, reason: lateStatusReason, reasonCode: "status-timeout" });
+    await a.emit("desktop-hidden");
+    const attempts = a.applyArgs.length;
+    a.returnApply({ phase: "ready", version, reason });
+    a.advance(600_000);
+    await a.tick();
+    assert.deepEqual(a.applyArgs.slice(attempts), [{ explicit: false }], "the retry asks native for automatic admission");
+    await a.emit("desktop-shown");
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("settings-update-summary").textContent, `Cotal ${version} is downloaded and verified. ${reason}`, "the agent wait reason leaves the update ready instead of failed");
   } finally { a.dom.window.close(); }
 });
 
