@@ -76,7 +76,7 @@ jobs:
           node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$scratch" "${args[@]}" || result=$?
           printf 'source: %s\ncell: %s\nexit: %s\n' "$(git rev-parse HEAD)" "$CELL" "$result" > "$evidence/result.txt"
           # Only fixture observations belong in the artifact. The scratch tree also holds auth material.
-          for file in startup-closure.log seat-events.log claude-calls.log claude-wake.json claude-wake-evidence.json hosted_update_worker.json hosted_update_new.json hosted_update_successor.json; do
+          for file in startup-closure.log manager-startup-attempts.log seat-events.log claude-calls.log claude-wake.json claude-wake-evidence.json hosted_update_worker.json hosted_update_new.json hosted_update_successor.json; do
             if [[ -f "$scratch/$file" && ! -L "$scratch/$file" ]]; then cp -- "$scratch/$file" "$evidence/$file"; fi
           done
           rm -rf -- "$scratch"

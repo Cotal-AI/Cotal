@@ -450,7 +450,7 @@ function exposeClaudeStub() {
 const {appendFileSync,existsSync,writeFileSync}=require('node:fs');
 const [family, group, verb, ...args]=process.argv.slice(2);
 const marker=${JSON.stringify(marker)}, plugin=${JSON.stringify(plugin)};
-appendFileSync(${JSON.stringify(calls)},JSON.stringify({at:Date.now(),family:['--version','plugin','mcp'].includes(family)?family:'other',group:['marketplace','list','install','update','add','remove'].includes(group)?group:'other'})+'\\n',{mode:0o600});
+appendFileSync(${JSON.stringify(calls)},JSON.stringify({at:Date.now(),pid:process.pid,parent:process.ppid,family:['--version','plugin','mcp'].includes(family)?family:'other',group:['marketplace','list','install','update','add','remove'].includes(group)?group:'other'})+'\\n',{mode:0o600});
 if(family==='--version'){console.log('2.1.327 (Claude Code)');return;}
 if(family==='plugin'){
   if(group==='marketplace'&&verb==='list')console.log('[]');
@@ -477,10 +477,53 @@ async function observeStartupClosure(before) {
   // The operator's updater waits for the installed daemon generation while it holds the closure.
   let updateFinished = false;
   let updateFailure;
+  const stop = new AbortController();
+  const observations = watchStartupAttempts(trace, stop.signal);
   const update = cli('update', '--self').catch(error => { updateFailure = error; }).finally(() => { updateFinished = true; });
   try { await witnessStartupClosure(before, trace, () => updateFinished); }
-  finally { await update; }
+  finally {
+    await update;
+    stop.abort();
+    await observations;
+  }
   assert(!updateFailure, `operator update exited without completing: ${updateFailure?.message.split('\n')[0]}`);
+}
+
+async function watchStartupAttempts(trace, signal) {
+  const file = join(work, 'manager-startup-attempts.log');
+  const record = join(daemonManagerRoot(space, cotalHome), '..', 'manager-unit.json.pid.exit');
+  let prior;
+  while (!signal.aborted) {
+    try {
+      const journal = trace();
+      const current = (await status()).managers.find(row => row.space === space);
+      const pid = current?.pid;
+      const birth = pid ? processBirth(pid) : undefined;
+      if (birth) observedPids.set(pid, birth);
+      let nativeExit;
+      try {
+        const {pid, birth, code, stderr} = read(record);
+        nativeExit = {pid, birth, code, reason: wakeReason(stderr)};
+      } catch (error) { nativeExit = error.code === 'ENOENT' ? 'missing' : 'unreadable'; }
+      const row = {state: current?.state, pid, birth, restarts: current?.restarts,
+        startupPhase: current?.startupPhase?.kind, startupProgress: current?.startup?.progress,
+        lastExit: exitReasonClass(current?.lastExit), nativeExit, ownerPid: journal?.owner?.pid,
+        closureLive: Boolean(journal && liveUpdateClosureOwner(journal))};
+      const snapshot = JSON.stringify(row);
+      if (snapshot !== prior) {
+        prior = snapshot;
+        appendFileSync(file, `${JSON.stringify({at: Date.now(), ...row})}\n`, {mode:0o600});
+      }
+    } catch { /* A daemon status gap is observable on the next successful sample. */ }
+    await delay(500, undefined, {signal}).catch(error => { if (!signal.aborted) throw error; });
+  }
+}
+
+function exitReasonClass(reason) {
+  if (!reason) return undefined;
+  if (/no startup progress/i.test(reason)) return 'startup-silence';
+  if (/exited \(code \d+\)|exited \(SIG[A-Z]+\)|exited cleanly/i.test(reason)) return reason.match(/exited (?:\((?:code \d+|SIG[A-Z]+)\)|cleanly)/i)[0];
+  return wakeReason(reason);
 }
 
 async function witnessStartupClosure(before, trace, updateFinished) {
