@@ -42,7 +42,8 @@ No access rule reads a display label. A person can edit or list labels from thei
 or terminal session with the `tags` permission and channel read access. Started agents and connected
 chats cannot use these commands in this release. Display label records do not expire. Recreating an unpurged channel under the
 same name shows its saved labels. `cotal channel remove --purge` clears its display labels.
-Deleting a space removes its display label store.
+Core teardown with the space's trust material removes its display label store. `cotal space delete`
+does not support user-auth spaces.
 
 `general` has no special status. A subscription to it must be explicit.
 The default persona seeded by `cotal setup` starts with `subscribe: []`, `allowSubscribe: [">"]`, and `allowPublish: [">"]`.
