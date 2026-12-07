@@ -33,6 +33,11 @@ on:
         type: choice
         options: [none, update-self, automatic, reinstall]
         default: none
+      settings_state:
+        description: With release_path, whether a connector set already exists under the Administrators-owned settings folder. set-then-admin makes one first and stops without an error if it cannot.
+        type: choice
+        options: [no-set, set-then-admin]
+        default: no-set
       settings_owner:
         description: Settings owner run. account makes the Cotal settings folders the account's own first, administrators leaves them as the elevated fixture made them. Either one stops before the update.
         type: choice
@@ -52,6 +57,7 @@ jobs:
       METHOD: ${{ inputs.method || 'manual' }}
       PROOF_SETTINGS_OWNER: ${{ inputs.settings_owner || 'none' }}
       PROOF_RELEASE_PATH: ${{ inputs.release_path || 'none' }}
+      PROOF_SETTINGS_STATE: ${{ inputs.settings_state || 'no-set' }}
       DO_NOT_TRACK: '1'
       COTAL_TELEMETRY: 'off'
     steps:
