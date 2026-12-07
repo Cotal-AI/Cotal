@@ -530,6 +530,7 @@ async function missingSourceJson(path: string): Promise<void> {
  *  and asserts the cells they print; a flag only selects one of them. */
 const RECOVERY_SMOKE = "backup-display-labels-recovery-live.smoke.ts";
 const FAULT_SMOKE = "backup-display-labels-faults.smoke.ts";
+const WORDING = "backup-display-labels-wording.smoke.ts";
 const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
   [["--crash-only"], 3, FAULT_SMOKE],
   [["--unlisted-only"], 1, FAULT_SMOKE],
@@ -573,6 +574,23 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--named-failures-only"], 2, RECOVERY_SMOKE],
   [["--adoption-receipt-only"], 1, RECOVERY_SMOKE],
   [["--adopted-owes-seal-only"], 2, RECOVERY_SMOKE],
+  [["--only-copy-wording-only"], 1, WORDING],
+  [["--only-copy-wording-only", "--identical"], 1, WORDING],
+  [["--discard-wording-only"], 1, WORDING],
+  [["--discard-wording-only", "--registry"], 1, WORDING],
+  [["--earlier-cleanup-only"], 2, WORDING],
+  [["--seal-journal-only"], 1, WORDING],
+  [["--seal-journal-only", "--revision"], 1, WORDING],
+  [["--downgrade-only"], 3, WORDING],
+  [["--receipt-reader-only"], 1, WORDING],
+  [["--receipt-reader-only", "--dropped-stream"], 1, WORDING],
+  [["--receipt-reader-only", "--state-on-empty"], 1, WORDING],
+  [["--words-lists-only"], 1, WORDING],
+  [["--words-lists-only", "--earlier-release"], 1, WORDING],
+  [["--warning-codes-only", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--plain"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--plain"], 1, WORDING],
 ];
 
 function runFocusedModes(): void {
@@ -706,9 +724,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 42);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 79);
-    assert.equal(counted(), 58 + 79);
+    assert.equal(FOCUSED_MODES.length, 59);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 99);
+    assert.equal(counted(), 58 + 99);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -799,7 +817,8 @@ async function dottedSpaceScenario(): Promise<void> {
   if (invalid.status !== 0) {
     assert.equal(await isReachable(server), false);
     assert.equal(readMaintenanceJournal(root), undefined);
-    assert.match(startup, /space|label\.dot/i);
+    assert.match(startup, /label\.dot/, "the refusal names the space it refused");
+    assert.match(startup, /(?:safe token|invalid space|not a valid space)/i, "the refusal says why: the name is not a valid space");
     console.log(startup);
     pass("an explicit space with a dot is refused before a listener opens");
     return;
@@ -842,9 +861,8 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   const relative = join("jetstream", "$G", "streams", name, "meta.sum");
   const metadata = join(ready.source.path, relative);
   const invalid = readFileSync(metadata);
-  invalid[0] = invalid[0] === 48 ? 49 : 48;
-  writeFileSync(metadata, invalid);
   if (failClone) symlinkSync("meta.sum", join(ready.source.path, "jetstream", "$G", "streams", name, "unreadable-link"));
+  else { invalid[0] = invalid[0] === 48 ? 49 : 48; writeFileSync(metadata, invalid); }
   const report = JSON.parse(must("backup", "restore", path, "--store-dir", join(root, "restored"), "--json"));
   assert.equal(report.outcome, "ok");
   assert.equal(report.result.previousStore, ready.source.path);
@@ -1365,6 +1383,9 @@ async function labelStoreWithoutBlock(): Promise<void> {
   };
   console.log(`  plain INFO state: ${shown(plain)}`);
   console.log(`  detailed INFO state: ${shown(detailed)}`);
+  const lost = detailed.lost as { msgs?: number[] } | undefined;
+  assert.ok(lost?.msgs && lost.msgs.length > 0, "the broker reports the lost messages when asked for the deleted details");
+  assert.equal(plain.lost, undefined, "a plain STREAM.INFO does not report them");
 }
 
 async function lostLabelStore(absent: string, captureOnly: boolean): Promise<void> {
@@ -1381,9 +1402,13 @@ async function lostLabelStore(absent: string, captureOnly: boolean): Promise<voi
   const report = JSON.parse(must("backup", "restore", absent, "--json"));
   assert.equal(report.outcome, "ok");
   assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
+  const previous = (readMaintenanceJournal(root) as { restore: { previousSource: { identity: { path: string } } } }).restore.previousSource.identity.path;
+  const rows = join(previous, "jetstream", "$G", "streams", name, "msgs");
+  const before = readdirSync(rows).sort().map((file) => `${file}:${createHash("sha256").update(readFileSync(join(rows, file))).digest("hex")}`);
   const cleanup = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0);
   assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
+  assert.deepEqual(readdirSync(rows).sort().map((file) => `${file}:${createHash("sha256").update(readFileSync(join(rows, file))).digest("hex")}`), before, "the previous store's label rows are byte for byte what they were");
   pass("a previous label stream that reports lost messages is named as not inspectable and kept");
   retireRestore();
 }
@@ -1431,14 +1456,16 @@ async function journalReceipts(damage: "unreadable" | "missing" | "other"): Prom
     const gone = await restoreWithDamagedJournal(absent, "missing", ["--only", "registry"], "--json");
     await assertSealed([], null, "empty");
     const codes = gone.report.warnings.map(({ code }: { code: string }) => code);
-    assert.ok(codes.includes(unknown) || codes.includes("DISPLAY_LABEL_RECEIPT_UNAVAILABLE"), `a vanished journal after activation warned nothing: ${JSON.stringify(codes)}`);
+    assert.ok(codes.includes(unknown), `a vanished journal after activation did not warn that the previous label history is unknown: ${JSON.stringify(codes)}`);
+    assert.ok(codes.includes("DISPLAY_LABEL_RECEIPT_UNAVAILABLE"), `a vanished journal after activation did not make the label receipt unavailable: ${JSON.stringify(codes)}`);
     assert.match(JSON.stringify(gone.report.warnings), /Display label history starts empty\./);
     pass("a registry restore whose journal vanished after activation warns and keeps its empty label history notice");
   } else {
     const other = await restoreWithDamagedJournal(absent, "other", ["--only", "registry"], "--plain");
     await assertSealed([], null, "empty");
     const output = other.result.stdout + other.result.stderr;
-    assert.match(output, /display label history of the previous store is unknown|receipt could not be read/i, `a journal of another attempt warned nothing\n${output}`);
+    assert.match(output, /display label history of the previous store is unknown/i, `a journal of another attempt did not warn that the previous label history is unknown\n${output}`);
+    assert.match(output, /display label receipt could not be read/i, `a journal of another attempt did not make the label receipt unavailable\n${output}`);
     assert.match(output, /Display label history starts empty\./);
     pass("a registry restore whose journal belongs to another attempt warns and keeps its empty label history notice");
   }
@@ -1480,8 +1507,9 @@ async function uninspectableReasons(): Promise<void> {
     assert.ok(preview, "the cleanup preview warns about the retained store");
     for (const [where, text, reason] of [["receipt", receipt.message, variant.receipt], ["cleanup preview", preview.message, variant.preview]] as const) {
       assert.equal(text.split(previous).length - 1, 1, `${variant.label} ${where} names the store ${text.split(previous).length - 1} times: ${text}`);
-      assert.match(text, /may hold the only copy/, `${variant.label} ${where}: ${text}`);
-      assert.doesNotMatch(text, /holds the only copy/, `${variant.label} ${where}: ${text}`);
+      assert.match(text, /holds the only copy of /, `${variant.label} ${where} hedges what the journal records: ${text}`);
+      assert.match(text, /may hold the only copy of any display label history/, `${variant.label} ${where}: ${text}`);
+      assert.doesNotMatch(text, /(?:holds|held) the only copy of (?:the )?(?:possible )?display label history/, `${variant.label} ${where} states the labels as certain: ${text}`);
       assert.match(text, /could not be inspected for display label history/, `${variant.label} ${where}: ${text}`);
       assert.match(text, new RegExp(reason.source, "i"), `${variant.label} ${where} lost its other reason: ${text}`);
     }
@@ -1503,12 +1531,17 @@ async function previousInspectionFailure(absent: string): Promise<void> {
   manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
   writeFileSync(join(absent, "manifest.json"), JSON.stringify(manifest));
   const metadata = join(ready.source.path, "jetstream", "$G", "streams", name, "meta.sum");
-  const invalid = readFileSync(metadata);
-  invalid[0] = invalid[0] === 48 ? 49 : 48;
-  writeFileSync(metadata, invalid);
+  const intact = readFileSync(metadata);
   const result = invoke(["backup", "restore", absent, "--store-dir", join(root, "inspection-target"), "--json"], undefined, root, sandbox, undefined, { COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION: "close" });
   assert.equal(result.status, 0, `a failed close of the inspection connection stopped a restore that can continue\n${result.stdout}${result.stderr}`);
-  assert.match(JSON.stringify(JSON.parse(result.stdout).warnings), /the previous store.*could not be inspected/i);
+  const report = JSON.parse(result.stdout);
+  assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i, "the metadata is intact, so only the failed close can make the store uninspectable");
+  assert.deepEqual(readFileSync(metadata), intact, "the previous store's label metadata is the bytes it was");
+  assert.ok(existsSync(report.result.previousStore), "the previous store is kept");
+  const refused = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stdout + refused.stderr, /--discard-history/);
+  assert.ok(existsSync(report.result.previousStore), "cleanup without consent kept the previous store");
   await assertSealed([], null, "empty");
   pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
   retireRestore();
