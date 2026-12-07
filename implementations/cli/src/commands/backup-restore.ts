@@ -42,6 +42,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   const { onlyCopy, emptyNote, previousStore, warning: historyWarning } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
   const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId, result.selection);
+  const labelHistoryLeftOut = leftOutLines.length > 0 && onlyCopy?.leftOut.includes("possible display label history") === true;
   const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.
@@ -81,7 +82,8 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
       ...(displayLabelWarning ? [displayLabelWarning] : []),
       ...(historyWarning ? [historyWarning] : []),
       ...(data.seatResume === "requested" ? [{ code: "AGENT_READINESS_NOT_CHECKED", target: { space: result.space }, message: "Retained seats were offered to the manager's resume; whether each one joined is not checked." }] : []),
-      ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.includes("possible display label history") ? "DISPLAY_LABEL_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
+      ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : labelHistoryLeftOut ? "DISPLAY_LABEL_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
+      ...(labelHistoryLeftOut && (registryOnly || onlyCopy?.newer) ? [{ code: "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, previousStore }, message: `Display label history in the previous store at ${previousStore} was not restored; that store ${onlyCopy?.previousLabelsUnreadable ? "could not be inspected and " : ""}may hold the only copy of it.` }] : []),
     ],
   }, (row): Report => ({ sections: [
     { title: "Backup restored", blocks: [

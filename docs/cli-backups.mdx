@@ -280,8 +280,9 @@ the age difference alone. If the check finds additional state or cannot rule it 
 When the store a restore replaced also held another account's streams, the receipt says they are not
 restored and names the accounts in `otherAccounts`. That is an `OTHER_ACCOUNTS_NOT_RESTORED` warning,
 or the warning above when the restore also left out history or workflow runs. A restore that left out
-possible display label history, because the previous store held rows or could not be inspected, warns
-with `DISPLAY_LABEL_HISTORY_NOT_RESTORED` instead. Deleting the previous
+possible display label history, because the previous store held rows or could not be inspected, also
+warns with `DISPLAY_LABEL_HISTORY_NOT_RESTORED`, next to `HISTORY_NOT_RESTORED` or
+`NEWER_HISTORY_NOT_RESTORED` when one of those applies. Deleting the previous
 store requires `--discard-history` in either case. `previousStore` names the store the restore set
 aside, or is null if it retained no store. A restore
 made by an earlier release recorded no other accounts. For it, `status`, the cleanup preview and

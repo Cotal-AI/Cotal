@@ -528,7 +528,8 @@ async function missingSourceJson(path: string): Promise<void> {
 
 /** The default run starts each of these modes in a process of its own, with its own root and broker,
  *  and asserts the cells they print; a flag only selects one of them. */
-const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
+const WORDING = join(import.meta.dirname, "backup-display-labels-wording.smoke.ts");
+const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
   [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
@@ -558,11 +559,15 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--human-receipt-only", "--registry"], 1],
   [["--empty-fallback-only"], 1],
   [["--receipts-only"], 11],
+  [["--warning-codes-only", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--plain"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--plain"], 1, WORDING],
 ];
 
 function runFocusedModes(): void {
-  for (const [flags, expected] of FOCUSED_MODES) {
-    const child = spawnSync(process.execPath, [...process.execArgv, process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
+  for (const [flags, expected, script] of FOCUSED_MODES) {
+    const child = spawnSync(process.execPath, [...process.execArgv, script ?? process.argv[1]!, ...flags], { env: process.env, encoding: "utf8", timeout: 1_500_000, maxBuffer: 1 << 26 });
     const output = `${child.stdout}${child.stderr}`;
     assert.equal(child.status, 0, `${flags.join(" ")}\n${output}`);
     const reported = /^COTAL_SMOKE_SENTINEL cells=(\d+) passed=(\d+) failed=0$/m.exec(child.stdout);
@@ -697,9 +702,9 @@ try {
     await trustDrift();
     assert.equal(cells, 59);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 29);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 53);
-    assert.equal(counted(), 59 + 53);
+    assert.equal(FOCUSED_MODES.length, 33);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 57);
+    assert.equal(counted(), 59 + 57);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
