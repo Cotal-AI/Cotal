@@ -4,7 +4,9 @@ import * as prompts from "../lib/prompts.js";
 import {
   CHANNEL_DEFAULTS_KEY,
   assertValidChannel, clearChannel, deleteChannels, effectiveDeliveryClass, effectiveReplay,
-  ChannelLabelCleanupUnconfirmed, ChannelRegistryConflict, ChannelRegistryRemovalFailed, channelBucket, isConcreteChannel, isPublishPermissionDenied, readChannelRegistry, seedChannelRegistry, UndecodableRegistryEntry, validateChannelConfig,
+  AUTH_ENDPOINT, ChannelLabelCleanupUnconfirmed, ChannelLabelStoreUnavailable, ChannelRegistryConflict, ChannelRegistryRemovalFailed,
+  channelBucket, describeEndpoint, dialerFor, DISPLAY_LABEL_COMMANDS, isConcreteChannel, isPublishPermissionDenied,
+  readChannelRegistry, seedChannelRegistry, standaloneConnectOpts, UndecodableRegistryEntry, validateChannelConfig,
   type ChannelConfig, type ChannelRegistryFile, type ChannelRegistryRead, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs,
 } from "@cotal-ai/core";
 import {
@@ -12,7 +14,7 @@ import {
   checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, plainFlag, presentationOf, recordOperationWarning, targetFlags, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
-import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow, userViewAuthOrExit, type Connection } from "../lib/connect.js";
 import { batchedRead } from "../lib/transient.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 import { canPrompt } from "./meshes-wizard.js";
@@ -165,13 +167,19 @@ export async function channels(args: ParsedArgs): Promise<void> {
   let wrote = false;
   try {
     if (action === "remove") {
-      if (values.purge) ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name! }));
+      if (values.purge) {
+        if (user) await requireLabelPurgeSupport(connection, target);
+        ({ purged, removed, displayLabels } = await clearChannel({ ...options, channel: name! }));
+      }
       else removed = (await deleteChannels({ ...options, channels: [name!] })).length > 0;
     } else {
       const file = action === "defaults" ? { defaults: patch(values) } : { channels: { [name!]: patch(values) } };
       wrote = await seedChannelRegistry({ ...options, file });
     }
   } catch (error) {
+    if (error instanceof CommandFailure) throw error;
+    if (error instanceof ChannelLabelStoreUnavailable)
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
     if (error instanceof ChannelLabelCleanupUnconfirmed) {
       const { channel, purged, removed } = error;
       throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target,
@@ -214,6 +222,22 @@ export async function channels(args: ParsedArgs): Promise<void> {
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [{ command: `cotal ch${scope}`, description: "See saved channel metadata" }, { command: `${name ? channelHistoryCommand(name) : "cotal history <channel>"}${scope}`, description: "Read retained messages within your grant" }] }] },
   ] }));
+}
+
+async function requireLabelPurgeSupport(connection: Connection, target: object): Promise<void> {
+  try {
+    const { bearer, sentinelCreds, server, space, tls, epCaller } = connection;
+    if (!epCaller) throw new Error("missing caller");
+    const nc = await dialerFor(server)({ servers: server, ...standaloneConnectOpts({ bearer, sentinelCreds, tls }), reconnect: false });
+    try {
+      const { answer } = await describeEndpoint(nc, space, AUTH_ENDPOINT, epCaller);
+      if (answer.descriptor.clusters.some(cluster => cluster.commands.includes(DISPLAY_LABEL_COMMANDS.list))) return;
+    } finally { await nc.close(); }
+  } catch (error) {
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Display label support could not be checked. Nothing was removed.", { target, cause: error });
+  }
+  throw new CommandFailure("refused", "UNSUPPORTED", "The auth service does not offer display labels. Nothing was removed.",
+    { target, remedy: "Update the auth service before purging a channel." });
 }
 
 /** Warn when the root's default seed, `.cotal/channels.json`, names what this write changed. A start

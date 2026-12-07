@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { createSpaceAuth, dialerFor, displayLabelBucket, isReachable, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry,
-  serverConfig, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
+import { channelBucket, chatStream, chatSubject, createSpaceAuth, dialerFor, displayLabelBucket, isReachable, mintCreds, mintLifecycleUid,
+  newIdentity, seedChannelRegistry, serverConfig, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { assertUserAuthInfo, authDir, recordMesh, removeMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -30,7 +30,7 @@ export async function checkOlderDisplayLabelService(f: Fixture) {
   const prepared = await cotalAuthProvider.prepareServer({ store, space, dir, idpUrl: f.idpUrl,
     operatorSeed: auth.operator.seed!, account: { pub: auth.account.pub, signingSeed: auth.account.signingSeed! } });
   const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, f.origin, f.sub);
-  grantActor(dir, { owner, actor: "cli", scope: ["tags"], allowSubscribe: [channel], allowPublish: [] });
+  grantActor(dir, { owner, actor: "cli", scope: ["admin", "tags"], allowSubscribe: [channel], allowPublish: [] });
   const port = await freePort(), server = `nats://127.0.0.1:${port}`;
   const config = join(f.root, `${SMOKE_BROKER_TOKEN}.conf`);
   writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(f.root, SMOKE_BROKER_TOKEN),
@@ -42,6 +42,10 @@ export async function checkOlderDisplayLabelService(f: Fixture) {
     await setupSpaceStreams({ space, servers: server, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     const creds = await mintCreds(auth, newIdentity(), "channel-writer");
     await seedChannelRegistry({ space, servers: server, creds, file: { channels: { [channel]: { description: "Released service fixture" } } } });
+    const poster = await dialerFor(server)({ servers: server, reconnect: false, ...standaloneConnectOpts({ tls: false,
+      creds: await mintCreds(auth, newIdentity(), "agent", { principal: { owner, actor: "poster" }, lifecycleUid: mintLifecycleUid(), allowPublish: [channel] }) }) });
+    try { await poster.request(chatSubject(space, owner, "poster", channel), new TextEncoder().encode("{}"), { timeout: 3000 }); }
+    finally { await poster.close(); }
     await qualifyReleasedDaemon(f, { space, server, dir, channel, prepared, auth });
   } finally { await killAndAwaitExit(broker); releaseBroker(); }
 }
@@ -71,10 +75,19 @@ async function qualifyReleasedDaemon(f: Fixture, opts: { space: string; server: 
       assert.equal((await jsm.streams.names().next()).includes(stream), false, "the released auth service must not create a display label store");
       const result = await f.cli("tags", "list", channel, "--space", space, "--json");
       const reply = JSON.parse(result.out.trim());
-      f.check("new CLI names the absent display label feature on release 0.198.0 and requests an update", result.code === 2 &&
-        reply.error?.code === "UNSUPPORTED" && /does not offer display labels/i.test(reply.error.message) && /Update the auth service/.test(result.out), result);
+      f.check("new CLI names the absent display label feature on release 0.198.0", result.code === 2 &&
+        reply.error?.code === "UNSUPPORTED" && /does not offer display labels/i.test(reply.error.message), result);
       f.check("refusal against release 0.198.0 does not create a display label bucket",
         !(await jsm.streams.names().next()).includes(stream));
+      const purge = await f.cli("channel", "remove", channel, "--purge", "--yes", "--space", space, "--json");
+      const failure = JSON.parse(purge.out.trim());
+      const registry = channelBucket(space);
+      const card = await jsm.streams.getMessage(`KV_${registry}`, { last_by_subj: `$KV.${registry}.${channel}` });
+      const messages = (await jsm.streams.info(chatStream(space))).state.messages;
+      f.check("purge on release 0.198.0 names the missing feature and preserves history and metadata", purge.code === 2 &&
+        failure.error?.code === "UNSUPPORTED" && /does not offer display labels/.test(failure.error.message) &&
+        /Update the auth service/.test(purge.out) && (card?.json() as { description?: string })?.description === "Released service fixture" &&
+        messages === 1, { purge, messages, operation: card?.header?.get("KV-Operation") });
     } finally { await reader.close(); }
   } catch (error) {
     throw new Error(`Released cotal-ai 0.198.0 fixture: ${String(error)}\n${diagnostics}`, { cause: error });

@@ -67,7 +67,7 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
-import { clearDisplayLabels } from "./display-label-kv.js";
+import { clearDisplayLabels, prepareDisplayLabelPurge } from "./display-label-kv.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -1084,6 +1084,13 @@ export class ChannelLabelCleanupUnconfirmed extends Error {
   }
 }
 
+/** The required label store could not be checked before the purge. */
+export class ChannelLabelStoreUnavailable extends Error {
+  constructor(cause: unknown) {
+    super("The display label store could not be checked. Nothing was removed.", { cause });
+  }
+}
+
 /** Delete one channel and its content: purge every retained message on the channel (across
  *  all senders, via the `*` sender slot) from the chat stream, then drop the channel's
  *  registry config so it stops surfacing as an empty channel. Needs PURGE rights and the
@@ -1118,6 +1125,8 @@ export async function clearChannel(opts: {
       // Plugin names are not stored in the ordinary registry. Leave any legacy card untouched.
       return { channel: opts.channel, purged, removed: false, displayLabels: "not-present" };
     }
+    const labels = opts.bearer === undefined ? undefined : await prepareDisplayLabelPurge(nc, opts.space, true)
+      .catch(error => { throw new ChannelLabelStoreUnavailable(error); });
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
@@ -1142,8 +1151,12 @@ export async function clearChannel(opts: {
       // channel listed, so it must not read as a removal that found nothing to remove.
       if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e);
     }
-    const displayLabels = await clearDisplayLabels(nc, opts.space, opts.channel, opts.bearer !== undefined)
-      .catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
+    const displayLabels = await (async () => {
+      const store = labels ?? await prepareDisplayLabelPurge(nc, opts.space, false);
+      if (!store) return "not-present" as const;
+      await clearDisplayLabels(store, opts.space, opts.channel);
+      return "cleared" as const;
+    })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
     return { channel: opts.channel, purged, removed, displayLabels };
   } finally {
     await drainAndClose(nc);

@@ -80,13 +80,15 @@ export async function writeDisplayLabels(store: Store, record: DisplayLabelRecor
   }
 }
 
-/** Record an empty generation even if the channel has never carried labels. */
-export async function clearDisplayLabels(nc: NatsConnection, space: string, channel: string, required: boolean): Promise<"cleared" | "not-present"> {
-  const store = await openDisplayLabelBucket(nc, space, false).catch(error => {
+export async function prepareDisplayLabelPurge(nc: NatsConnection, space: string, required: boolean) {
+  return openDisplayLabelBucket(nc, space, false).catch(error => {
     if (required || !isStreamNotFound(error)) throw error;
     return undefined;
   });
-  if (!store) return "not-present";
+}
+
+/** Record an empty generation even if a known channel has never carried labels. */
+export async function clearDisplayLabels(store: Store, space: string, channel: string): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt++) {
     const before = await readDisplayLabels(store, space, channel);
     if (typeof before === "string") throw new Error(`display label purge: ${before}`);
@@ -95,7 +97,7 @@ export async function clearDisplayLabels(nc: NatsConnection, space: string, chan
     const outcome = await writeDisplayLabels(store, {
       kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, generation: version, labels: [], audit: { operation: "purge" },
     }, before.revision);
-    if (outcome === "stored") return "cleared";
+    if (outcome === "stored") return;
     if (outcome !== "conflict") throw new Error(`display label purge: ${outcome}`);
   }
   throw new Error("display label purge: concurrent edits prevented cleanup");
