@@ -401,6 +401,10 @@ in each update process for the Manager to describe its endpoint. An explicit `--
 requires a custody reply.
 If attribution remains uncertain, update refuses with the process ID, numeric user ID and stop
 command before contacting an unselected remote Manager.
+On Windows, a signed-in remote space with no Manager of this installation on this computer is not
+custody here, and the update goes on. Update lists the processes with Windows PowerShell and counts a
+`supervise` Manager or a Manager the machine service hosts. If it cannot list them, or cannot read the
+command line of a Node process, it refuses and says so. It cannot read another account's processes.
 From 0.167.1, an update run inside another account's controller project leaves that project's
 records and processes untouched and reports that continuity was not checked. It does not borrow
 the account's credentials or reconcile its configuration. Explicit space, server, credential and
