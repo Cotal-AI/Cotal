@@ -47,7 +47,10 @@ pub enum DesktopRequest {
         notify: Option<bool>,
     },
     #[serde(rename = "about")]
-    About {},
+    About {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ownership: Option<bool>,
+    },
     /// On Linux, point the shell installer's own `cotal` launcher at this app's command.
     #[serde(rename = "command-line")]
     CommandLine {},
@@ -268,6 +271,11 @@ impl DesktopRequest {
 
     pub fn is_watch(&self) -> bool {
         matches!(self, Self::StatusWatch {})
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn is_ownership_observation(&self) -> bool {
+        matches!(self, Self::About { ownership: Some(true) })
     }
 
     pub fn timeout_seconds(&self) -> u64 {

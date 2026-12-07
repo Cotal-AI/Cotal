@@ -114,11 +114,17 @@ syncBuiltinESMExports();
   const args = [cli, "daemon", "desktop", "--daemon-home", home];
   const env = smokeTelemetryEnv();
   const options = { env: { ...env, NODE_OPTIONS: [env.NODE_OPTIONS, `--import=${pathToFileURL(preload).href}`].filter(Boolean).join(" ") }, windowsHide: true };
-  const status = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 120_000, input: '{"op":"status"}\n' });
-  if (status.error) throw status.error;
-  const frame = JSON.parse(status.stdout.trim());
-  check("desktop status answers from the installed daemon", status.status === 0 && frame.ok === true && frame.result.pid === pid);
-  const statusLaunches = readFileSync(launches, "utf8").trim();
+  const instrumented = request => {
+    writeFileSync(launches, "");
+    const child = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 120_000, input: `${JSON.stringify(request)}\n` });
+    if (child.error) throw child.error;
+    const frame = JSON.parse(child.stdout.trim());
+    assert.equal(child.status, 0);
+    assert.equal(frame.ok, true, `${request.op} refused: ${frame.error?.code}`);
+    return { result: frame.result, launches: readFileSync(launches, "utf8").trim() };
+  };
+  const status = instrumented({ op: "status" });
+  check("desktop status answers from the installed daemon", status.result.pid === pid);
   writeFileSync(launches, "");
 
   const watch = spawn(process.execPath, args, { ...options, stdio: ["pipe", "pipe", "ignore"] });
@@ -151,8 +157,18 @@ syncBuiltinESMExports();
     await closed;
   }
   const watchLaunches = readFileSync(launches, "utf8").trim();
-  assert.deepEqual({ status: statusLaunches, watch: watchLaunches }, { status: "recording", watch: "recording" },
+  assert.deepEqual({ status: status.launches, watch: watchLaunches }, { status: "recording", watch: "recording" },
     "desktop status and status-watch must launch no child processes");
+  const about = instrumented({ op: "about" });
+  assert.equal(about.result.ownership, undefined);
+  assert.equal(about.launches, "recording", "plain about must launch no child processes");
+  const observed = instrumented({ op: "about", ownership: true });
+  assert.deepEqual(observed.result.ownership, { state: "same-installation" });
+  const recorded = observed.launches.split("\n");
+  assert.equal(recorded.shift(), "recording");
+  const programs = recorded.map(line => JSON.parse(line).program.toLowerCase());
+  const expected = process.platform === "win32" ? ["whoami.exe", "powershell.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
+  assert.deepEqual(programs, expected, "the ownership observation checks the recorded service once");
 }
 
 async function checkDesktopControls() {

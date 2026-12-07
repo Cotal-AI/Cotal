@@ -17,6 +17,7 @@ import { bindServiceManagement, clearServiceReview, readServiceLines, renderServ
 import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls } from "./action-progress";
+import { desktopOwnershipReader } from "./desktop-ownership";
 
 trackActionControls();
 
@@ -1218,7 +1219,7 @@ el("copy-link").addEventListener("click", () => {
   };
   showCopied("copy-link", () => navigator.clipboard.writeText(url), () => report("Approval link copied."), () => report("The link could not be copied. Select the link and copy it manually."));
 });
-async function request(body: Request): Promise<Record<string, unknown>> {
+async function request(body: Request | { op: "about"; ownership: true }): Promise<Record<string, unknown>> {
   const visit = homeVisit;
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
@@ -1250,8 +1251,15 @@ async function request(body: Request): Promise<Record<string, unknown>> {
     } catch (error) { refusal(error); }
   };
   const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
+  if (initialized && ["install", "setup", "repair-apply"].includes(body.op)) void refreshOwnership();
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
+}
+const refreshOwnership = desktopOwnershipReader(() => request({ op: "about", ownership: true }), () => { showOwnership(); showStage(stage); });
+function showOwnership(): void {
+  const anotherInstallation = refreshOwnership.anotherInstallation();
+  if (ready && anotherInstallation === true && (!problem || statusProblem)) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; }
+  else if (anotherInstallation === false && problem === "ANOTHER_INSTALLATION") { problem = undefined; statusProblem = false; }
 }
 let repairPlan: RepairPlanView | undefined;
 let repairSpace: string | undefined;
@@ -1474,9 +1482,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   // A start inside its bound records its reason without becoming a problem. Only that sentence is cleared here,
   // so the next status writes it again while the read still reports it and leaves every other detail alone.
   if (!problem && el("refusal-detail").textContent?.includes("The agent host for this space is starting.")) clearDetails();
-  // Another Cotal installation runs the service: say so and offer Repair while each status read finds it.
-  if ((status.recovery as { reason?: unknown } | undefined)?.reason === "another-installation") { if (!problem || statusProblem) { problem = "ANOTHER_INSTALLATION"; statusProblem = true; } }
-  else if (problem === "ANOTHER_INSTALLATION") { problem = undefined; statusProblem = false; }
+  showOwnership();
   renderAgentRows(status);
   if (isTauri()) {
     agentApps.observeRunningAgents(runningAgents());
@@ -2041,7 +2047,11 @@ el("sync").addEventListener("click", () => void action(progressCopy.refreshSpace
   if (addingSpace) return refreshAddSpacePicker();
   notice(""); await spaces(true);
 }));
-el("refresh").addEventListener("click", () => void action(progressCopy.checkConnection, refresh));
+el("refresh").addEventListener("click", () => {
+  if (busy) return;
+  if (!refreshOwnership.pending()) void showActionProgress(progressCopy.checkConnection, refreshOwnership);
+  void action(progressCopy.checkConnection, refresh);
+});
 el("space").addEventListener("change", () => {
   signedInProvider = undefined; connection = undefined;
   const space = selectedSpace();
@@ -2514,6 +2524,7 @@ async function start(): Promise<void> {
   lastTickAt = Date.now();
   document.querySelector(".app")!.classList.remove("loading");
   showStage(stage);
+  if (!interrupted) void refreshOwnership();
   if (ready) startStatusWatch();
   schedulePoll();
 }
