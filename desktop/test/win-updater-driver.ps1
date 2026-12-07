@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory = $true)][string]$AppPath,
   [Parameter(Mandatory = $true)][ValidateSet('describe', 'text', 'click', 'settings', 'close', 'quit', 'dump')][string]$Operation,
-  [string]$TargetId = ''
+  [string]$TargetId = '',
+  [switch]$ObserveUpdateRow
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -155,6 +156,27 @@ function Find-ById($root, [string]$id) {
   return $matches[0]
 }
 
+function Read-UpdateRow {
+  $sample = @{ at = [DateTime]::UtcNow.ToString('o'); restartTitle = $null; settingsSummary = $null; appliedSummary = $null; appliedRetryTitle = $null }
+  if ($visible) {
+    try {
+      $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
+      $ids = @{ 'restart-update' = 'restartTitle'; 'settings-update-summary' = 'settingsSummary'; 'applied-update' = 'appliedSummary'; 'applied-update-retry' = 'appliedRetryTitle' }
+      foreach ($id in $ids.Keys) {
+        $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $id)
+        $matches = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object { !$_.Current.IsOffscreen })
+        if ($matches.Count -eq 1) { $sample[$ids[$id]] = Read-ElementText $matches[0] }
+      }
+    } catch { $sample['error'] = $_.Exception.Message }
+  }
+  return $sample
+}
+
+function Write-Observation($result) {
+  if ($ObserveUpdateRow) { $result['updateRow'] = Read-UpdateRow }
+  $result | ConvertTo-Json -Depth 5 -Compress
+}
+
 function Press-Element($root, $element, [string]$id) {
   if (!$element.Current.IsEnabled -or $element.Current.IsOffscreen) {
     throw "control '$id' is disabled or offscreen"
@@ -193,7 +215,7 @@ function Press-Element($root, $element, [string]$id) {
 
 switch ($Operation) {
   'describe' {
-    @{ pid = $appPid; visible = $visible; foreground = ([WinUpdaterNative]::GetForegroundWindow().ToInt64() -eq $hwnd -and $visible); path = $owner.path; commandLine = $owner.commandLine; birth = $owner.birth; hwnd = $hwnd } | ConvertTo-Json -Compress
+    Write-Observation @{ pid = $appPid; visible = $visible; foreground = ([WinUpdaterNative]::GetForegroundWindow().ToInt64() -eq $hwnd -and $visible); path = $owner.path; commandLine = $owner.commandLine; birth = $owner.birth; hwnd = $hwnd }
   }
   'text' {
     if (!$visible) { throw 'Cotal window is not visible for text read' }
@@ -201,7 +223,7 @@ switch ($Operation) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
     $wait = Wait-MainScreen $root
     $el = Find-ById $root $TargetId
-    @{ text = (Read-ElementText $el); mainScreenWait = $wait } | ConvertTo-Json -Compress
+    Write-Observation @{ text = (Read-ElementText $el); mainScreenWait = $wait }
   }
   'click' {
     if (!$visible) { throw 'Cotal window is not visible for click' }
@@ -209,9 +231,11 @@ switch ($Operation) {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$hwnd)
     $wait = Wait-MainScreen $root
     $el = Find-ById $root $TargetId
+    $beforePress = if ($ObserveUpdateRow) { Read-UpdateRow } else { $null }
     $pressed = Press-Element $root $el $TargetId
     $pressed['mainScreenWait'] = $wait
-    $pressed | ConvertTo-Json -Compress
+    if ($ObserveUpdateRow) { $pressed['updateRow'] = $beforePress }
+    $pressed | ConvertTo-Json -Depth 5 -Compress
   }
   'settings' {
     if (!$visible) { throw 'Cotal window is not visible for settings navigation' }
@@ -220,9 +244,10 @@ switch ($Operation) {
     $cond = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'settings-title')
     $existing = @($root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) | Where-Object { !$_.Current.IsOffscreen })
     if ($existing.Count -eq 1) {
-      @{ operation = 'settings'; pid = $appPid; alreadyOpen = $true; mainScreenWait = $wait } | ConvertTo-Json -Compress
+      Write-Observation @{ operation = 'settings'; pid = $appPid; alreadyOpen = $true; mainScreenWait = $wait }
     } else {
       $btn = Find-ById $root 'view-settings'
+      $beforeSettings = if ($ObserveUpdateRow) { Read-UpdateRow } else { $null }
       $pressed = Press-Element $root $btn 'view-settings'
       $check = @()
       for ($i = 0; $i -lt 30; $i++) {
@@ -231,7 +256,9 @@ switch ($Operation) {
         Start-Sleep -Milliseconds 200
       }
       if ($check.Count -ne 1) { throw 'Settings heading did not appear after clicking view-settings' }
-      @{ operation = 'settings'; pid = $appPid; button = $pressed; mainScreenWait = $wait } | ConvertTo-Json -Compress
+      $result = @{ operation = 'settings'; pid = $appPid; button = $pressed; mainScreenWait = $wait }
+      if ($ObserveUpdateRow) { $result['beforeSettings'] = $beforeSettings }
+      Write-Observation $result
     }
   }
   'close' {
