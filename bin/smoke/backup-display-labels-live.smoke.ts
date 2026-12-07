@@ -555,6 +555,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
   [["--open-receipt-only"], 2],
   [["--space-name-only"], 1],
   [["--human-receipt-only"], 1],
+  [["--human-receipt-only", "--registry"], 1],
   [["--empty-fallback-only"], 1],
   [["--receipts-only"], 11],
 ];
@@ -657,7 +658,7 @@ try {
     await dottedSpaceScenario();
     assert.equal(cells, 1);
   } else if (process.argv.includes("--human-receipt-only")) {
-    await humanRestoreWithDamagedJournal(legacySource());
+    await humanRestoreWithDamagedJournal(legacySource(), process.argv.includes("--registry"));
     assert.equal(cells, 1);
   } else if (process.argv.includes("--empty-fallback-only")) {
     await emptyFallbackScenario(legacySource());
@@ -696,9 +697,9 @@ try {
     await trustDrift();
     assert.equal(cells, 59);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 28);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 52);
-    assert.equal(counted(), 59 + 52);
+    assert.equal(FOCUSED_MODES.length, 29);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 53);
+    assert.equal(counted(), 59 + 53);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -749,7 +750,7 @@ async function damagedReceipt(path: string, unreadable = false): Promise<void> {
   pass("a damaged post-activation label receipt warns without failing the completed restore");
 }
 
-async function humanRestoreWithDamagedJournal(path: string): Promise<void> {
+async function humanRestoreWithDamagedJournal(path: string, registry = false): Promise<void> {
   const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
   const copy = join(root, "active-journal.original");
   const preload = join(root, "damaged-human-receipt.cjs");
@@ -765,7 +766,7 @@ async function humanRestoreWithDamagedJournal(path: string): Promise<void> {
     };
     require('node:module').syncBuiltinESMExports();
   `);
-  const result = invoke(["up", "--restore", path, "--detach"], undefined, root, sandbox, preload);
+  const result = invoke(["up", "--restore", path, ...(registry ? ["--restore-only", "registry"] : []), "--detach"], undefined, root, sandbox, preload);
   assert.ok(existsSync(copy), "the real activation must write its active journal before injecting damage");
   const active = JSON.parse(readFileSync(copy, "utf8"));
   assert.equal(active.state, "active");
@@ -775,6 +776,11 @@ async function humanRestoreWithDamagedJournal(path: string): Promise<void> {
   assert.equal(result.status, 0, output);
   assert.match(output, new RegExp(`restored the backup .* as restore attempt ${active.restore.attemptId}`));
   assert.match(output, /display label history of the previous store is unknown/i);
+  if (registry) {
+    assert.match(output, /Display label history starts empty\./);
+    pass("a completed registry up --restore with an unreadable active journal keeps its empty label history notice");
+    return;
+  }
   pass("a completed up --restore with an unreadable active journal prints its receipt and the warning instead of failing");
 }
 

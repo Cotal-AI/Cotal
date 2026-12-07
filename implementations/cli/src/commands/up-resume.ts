@@ -109,7 +109,7 @@ import type { RestoreStartupResult } from "./up.js";
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
-  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId);
+  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId, restored.selection);
   if (warning) console.log(c.yellow(warning.message));
   const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
