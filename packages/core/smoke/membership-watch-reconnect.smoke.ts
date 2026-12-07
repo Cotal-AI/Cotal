@@ -74,6 +74,8 @@ const putMember = async (space: string, key: string): Promise<void> => {
 const memberKey = (): string => principalKey(DEV_OWNER, newIdentity().id).key;
 const puts = (rows: MembershipChange[], key: string): number =>
   rows.filter((c) => c.type === "member" && c.id === key && c.operation === "PUT" && c.update).length;
+const sawPut = (rows: MembershipChange[], key: string): boolean =>
+  rows.some((c) => c.type === "member" && c.id === key && c.operation === "PUT");
 const replays = (rows: MembershipChange[]): number => rows.filter((c) => c.type === "replayed").length;
 
 const endpoints: CotalEndpoint[] = [];
@@ -155,6 +157,39 @@ try {
     check("retire: the watch held one consumer before the reconnect", before.length === 1, before);
     check("retire: once the watch is stopped the broker holds none of its consumers", left.length === 0, { before, left, refusedDeletes });
     await ep.stop();
+  }
+
+  // A re-arm whose consume() is refused after its consumer was created, and whose cleanup delete times out:
+  // the identity of that consumer must stay somewhere a later pass deletes it from.
+  {
+    const space = await newSpace("half");
+    const { ep, nc } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const consumers = (ep as unknown as { conn: { membershipFeedKv: { js: { consumers: { getPushConsumer: (...a: unknown[]) => Promise<{ consume: () => Promise<unknown> }> } } } } }).conn.membershipFeedKv.js.consumers;
+    const getPushConsumer = consumers.getPushConsumer.bind(consumers);
+    let failures = 1, refuse = true;
+    consumers.getPushConsumer = async (...args) => {
+      const made = await getPushConsumer(...args);
+      if (failures > 0) { failures--; made.consume = () => Promise.reject(new Error("consume refused")); setTimeout(() => { refuse = false; }, 500); }
+      return made;
+    };
+    const request = nc().request.bind(nc());
+    nc().request = async (subject, ...rest) => {
+      if (refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.KV_${membershipBucket(space)}.`)) throw new TimeoutError();
+      return request(subject, ...rest);
+    };
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const key = memberKey();
+    await putMember(space, key);
+    const resumed = await until(() => sawPut(rows, key), 30_000);
+    await wait(2_000);
+    const held = await consumersOf(space);
+    check("half: the watch resumes after a refused consume()", resumed && failures === 0, { resumed, failures });
+    check("half: the half-armed consumer whose delete timed out is deleted by a later pass", held.length === 1, held);
+    await handle.stop();
   }
 
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
