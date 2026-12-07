@@ -92,7 +92,7 @@ function desktop(op) {
   return frame.result;
 }
 
-async function checkDesktopStatusLaunches(pid) {
+function recordDesktopBridge() {
   const preload = join(root, "record-bridge-launches.mjs");
   const launches = join(root, "bridge-launches.jsonl");
   writeFileSync(preload, `
@@ -120,11 +120,15 @@ syncBuiltinESMExports();
     if (child.error) throw child.error;
     const frame = JSON.parse(child.stdout.trim());
     assert.equal(child.status, 0);
-    assert.equal(frame.ok, true, `${request.op} refused: ${frame.error?.code}`);
-    return { result: frame.result, launches: readFileSync(launches, "utf8").trim() };
+    return { ...frame, launches: readFileSync(launches, "utf8").trim() };
   };
+  return { args, options, launches, instrumented };
+}
+
+async function checkDesktopStatusLaunches(pid) {
+  const { args, options, launches, instrumented } = recordDesktopBridge();
   const status = instrumented({ op: "status" });
-  check("desktop status answers from the installed daemon", status.result.pid === pid);
+  check("desktop status answers from the installed daemon", status.ok === true && status.result.pid === pid);
   writeFileSync(launches, "");
 
   const watch = spawn(process.execPath, args, { ...options, stdio: ["pipe", "pipe", "ignore"] });
@@ -160,6 +164,7 @@ syncBuiltinESMExports();
   assert.deepEqual({ status: status.launches, watch: watchLaunches }, { status: "recording", watch: "recording" },
     "desktop status and status-watch must launch no child processes");
   const about = instrumented({ op: "about" });
+  assert.equal(about.ok, true, `about refused: ${about.error?.code}`);
   assert.equal(about.result.ownership, undefined);
   if (process.platform === "darwin") {
     const recorded = about.launches.split("\n");
@@ -171,12 +176,29 @@ syncBuiltinESMExports();
     assert.equal(about.launches, "recording", "plain about must launch no child processes");
   }
   const observed = instrumented({ op: "about", ownership: true });
+  assert.equal(observed.ok, true, `ownership refused: ${observed.error?.code}`);
   assert.deepEqual(observed.result.ownership, { state: "same-installation" });
   const recorded = observed.launches.split("\n");
   assert.equal(recorded.shift(), "recording");
   const programs = recorded.map(line => JSON.parse(line).program.toLowerCase());
   const expected = process.platform === "win32" ? ["whoami.exe", "powershell.exe"] : [process.platform === "darwin" ? "launchctl" : "systemctl"];
   assert.deepEqual(programs, expected, "the ownership observation checks the recorded service once");
+}
+
+async function checkStoppedDesktopStatusLaunches() {
+  const { instrumented } = recordDesktopBridge();
+  check("desktop stops the installed service for the status probe", desktop({ op: "stop", confirm: true, agents: [] }).state === "stopped");
+  await statusUntil(false);
+  const status = instrumented({ op: "status" });
+  const watch = instrumented({ op: "status-watch" });
+  for (const [op, frame] of [["status", status], ["status-watch", watch]]) {
+    check(`desktop ${op} reports an installed service stopped by the user`, frame.ok === false && frame.error?.code === "NOT_RUNNING"
+      && frame.error.detail?.installed === true && frame.error.detail.stopped === "by-you");
+  }
+  assert.deepEqual({ status: status.launches, watch: watch.launches }, { status: "recording", watch: "recording" },
+    "desktop status and status-watch must launch no child processes for a stopped service");
+  check("desktop resumes the installed service after the status probe", desktop({ op: "start" }).state === "start-requested");
+  await statusUntil(true);
 }
 
 async function checkDesktopControls() {
@@ -362,6 +384,7 @@ try {
     await statusUntil(true);
     check("healthy daemon becomes ready again after the hang is removed", native("show", plan.unit, "--property=ActiveState", "--value") === "active");
   }
+  await checkStoppedDesktopStatusLaunches();
   const beforeStart = (await statusUntil(true)).body.result;
   ok("start");
   const second = (await statusUntil(true)).body.result;

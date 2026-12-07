@@ -161,6 +161,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (r.op === "start") {
+        if (options.serviceState === "missing-unit-source") return { v: 1, event: "result", ok: false, error: { code: "TARGET_NOT_FOUND" } } satisfies Frame;
         if (options.installNotAnswering) {
           const reason = typeof options.installNotAnswering === "string" ? ` It refused to start: ${options.installNotAnswering}` : "";
           return { v: 1, event: "result", ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", message: `Cotal asked the background service on this computer to start, and it did not answer within 15 seconds.${reason}`, remedy: "choose Repair.", native: { code: "NOT_ANSWERING" } } } satisfies Frame;
@@ -168,6 +169,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         stopped = false; return ok({ state: "start-requested", unit: "test-service" });
       }
       if (r.op === "install") {
+        if (options.serviceState === "missing-receipt") return { v: 1, event: "result", ok: false, error: { code: "TARGET_NOT_FOUND", message: "this daemon has no installed unit recorded by `cotal daemon install`; nothing was removed" } } satisfies Frame;
         if (options.installCode) return { v: 1, event: "result", ok: false, error: { code: "CONFLICT", message: "this copy is on a disk image or in an App Translocation folder, so its background service was not registered", native: { code: options.installCode } } } satisfies Frame;
         installed = true;
         if (options.installNotAnswering) {
@@ -251,6 +253,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return await new Promise<Frame>(resolve => { closeWatch = resolve; });
       }
       if (r.op === "status") {
+        if (options.serviceState === "missing-receipt") return { v: 1, event: "result", ok: false, error: { code: "NOT_RUNNING", message: "The background service is not running on this computer. Choose Start service to set it up and start it." } } satisfies Frame;
         if (options.interrupted) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
         if (options.statusError) return { v: 1, event: "result", ok: false, error: { code: typeof options.statusError === "string" ? options.statusError : "NOT_ANSWERING", message: "The service did not answer." } };
         return ok(statusPayload());
@@ -1057,6 +1060,39 @@ test("Start service starts a stopped background service and leaves no notice", a
     assert.equal(a.node("notice").hidden, true);
     assert.equal(a.node("details").hidden, true);
     assert.equal(a.node<HTMLButtonElement>("connect").disabled, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Start service offers Repair when the recorded native unit is gone", async () => {
+  const a = await app({ installed: true, serviceState: "missing-unit-source" });
+  try {
+    await a.click("login"); await a.login();
+    await a.stopByYou();
+    await a.tick();
+    assert.equal(a.node("recover").textContent, "Start service");
+    await a.click("recover");
+    assert.equal(a.node("refusal-detail").textContent, "TARGET_NOT_FOUND\nCotal couldn't find the installed background service to start it.");
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Repair");
+    await a.click("recover");
+    assert.equal(a.calls.at(-1)?.op, "repair-plan");
+    assert.equal(a.node("repair-panel").hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Linux sign-in offers Repair when the surviving service has no receipt", async () => {
+  const a = await app({ platform: "linux", serviceState: "missing-receipt" });
+  try {
+    assert.equal(a.node("recovery-panel").hidden, true);
+    await a.click("login");
+    assert.equal(a.calls.some(call => call.op === "install"), true);
+    assert.equal(a.calls.some(call => call.op === "login"), false);
+    assert.equal(a.node("refusal-detail").textContent, "TARGET_NOT_FOUND\nThe background service refused this request. Repair shows what it found.");
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Repair");
+    await a.click("recover");
+    assert.equal(a.calls.at(-1)?.op, "repair-plan");
+    assert.equal(a.node("repair-panel").hidden, false);
   } finally { a.dom.window.close(); }
 });
 
