@@ -18,7 +18,7 @@ try {
   log.executor.stdout('fake-link-value', true);
   assert.equal(log.flush(), '');
   assert.equal(readFileSync(join(root, 'manager.log'), 'utf8'),
-    'ordinary output\nmanager startup: <redacted>\nhttp://localhost/#t=<redacted>');
+    'executor stdout: ordinary output\nexecutor stderr: manager startup: <redacted>\nexecutor stdout: http://localhost/#t=<redacted>');
 } finally {
   process.stdout.write = stdout;
   process.stderr.write = stderr;

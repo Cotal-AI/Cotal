@@ -88,7 +88,10 @@ export function logManagerUnit(root: string, startup: (line: string) => void) {
       return true;
     }) as typeof stream.write;
   }
-  const executor = { stdout: managerLogLines(append), stderr: managerLogLines(append) };
+  const executor = {
+    stdout: managerLogLines(line => append(`executor stdout: ${line}`)),
+    stderr: managerLogLines(line => append(`executor stderr: ${line}`)),
+  };
   return {
     executor,
     flush() {

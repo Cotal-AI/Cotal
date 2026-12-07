@@ -523,10 +523,13 @@ async function watchStartupAttempts(trace, signal) {
         nativeExit = {pid, birth, code, reason: wakeReason(stderr)};
       } catch (error) { nativeExit = error.code === 'ENOENT' ? 'missing' : 'unreadable'; }
       const executor = logState.launches.get(pid);
+      const claude = current?.connectors?.find(connector => connector.agent === 'claude');
       if (executor && !executor.birth) executor.birth = processBirth(executor.pid);
       if (executor?.birth) observedPids.set(executor.pid, executor.birth);
       const row = {state: current?.state, pid, birth, restarts: current?.restarts, managerVersion: current?.managerVersion, executor,
-        closureWaitObservedAt: logState.closureWaitObservedAt,
+        frontClosureWaitObservedAt: logState.frontClosureWaitObservedAt,
+        executorClosureWaitObservedAt: logState.executorClosureWaitObservedAt,
+        claudeState: claude?.state, claudeReason: wakeReason(claude?.reason),
         startupPhase: current?.startupPhase?.kind, startupProgress: current?.startup?.progress,
         lastLine: startupLineClass(current?.startup?.lastLine),
         refusalCode: current?.state === 'refused' ? current.startupFailure : undefined,
@@ -551,7 +554,8 @@ function readStartupLog(path, state) {
   state.pending = lines.pop();
   state.offset = log.length;
   for (const line of lines) {
-    if (/^waiting for a Cotal update to finish\s*$/.test(line)) state.closureWaitObservedAt = Date.now();
+    if (/^waiting for a Cotal update to finish\s*$/.test(line)) state.frontClosureWaitObservedAt = Date.now();
+    if (/^executor stderr: waiting for a Cotal update to finish\s*$/.test(line)) state.executorClosureWaitObservedAt = Date.now();
     const execution = /manager execution: front pid (\d+) version ([\d.]+); executor pid (\d+) version ([\d.]+)/.exec(line);
     if (execution) {
       const [, front, frontVersion, executor, version] = execution;
