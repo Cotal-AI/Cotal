@@ -20,6 +20,9 @@
  *  8. A second session under the same name is warned at join, naming both ways to change it.
  *  9. A name saved with `cotal config set name` replaces the OS login.
  *
+ * On Linux, a registered manager that is suspended makes pinned requests time out. Their telemetry,
+ * sent only to a local sink, masks its instance ID.
+ *
  * Sandboxes COTAL_HOME and a temp project root, and stops the stack with `cotal down`. It signals
  * only its chat children and the Manager pinned by its own stack journal. Needs `nats-server` on PATH.
  * Run: pnpm smoke:chat-static:live
@@ -163,6 +166,45 @@ function checkUnansweredDescribe(space: string, server: string): void {
   }
 }
 
+/** A pinned request to a registered manager that does not answer names its instance ID locally. Its
+ *  telemetry, sent only to a local sink, keeps the code and masks the ID in every field. */
+async function checkUnansweredTelemetry(space: string, server: string): Promise<void> {
+  const roster = cli("ps", "--space", space, "--server", server, "--json");
+  const on = (JSON.parse(roster.stdout) as { result?: { managers: { instanceId: string; state: string }[] } }).result?.managers.find(row => row.state === "answered")?.instanceId;
+  const manager = readStackJournal(root)?.journal.members.find(row => row.role === "manager")?.process;
+  if (roster.status !== 0 || !on || !manager || assertRecordIdentity(manager).kind !== "match")
+    throw new Error("the fixture did not establish the answering manager and its owned process");
+  const intake = await openTelemetryIntake();
+  const childEnv: NodeJS.ProcessEnv = { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: undefined };
+  const built = join(WT, "bin", "dist", "cotal.js");
+  const run = (args: string[]) => new Promise<{ status: number | null; out: string }>((done) => {
+    const child = spawn(process.execPath, [built, ...args], { cwd: home, env: childEnv, stdio: ["ignore", "pipe", "pipe"], timeout: 45_000 });
+    let out = "";
+    child.stdout.setEncoding("utf8").on("data", chunk => { out += chunk; });
+    child.stderr.setEncoding("utf8").on("data", chunk => { out += chunk; });
+    child.once("close", status => done({ status, out }));
+  });
+  process.kill(manager.pid, "SIGSTOP");
+  try {
+    for (const [command, args, code] of [
+      ["models", ["models", "--space", space, "--server", server, "--on", on, "--json"], "TARGET_UNAVAILABLE"],
+      ["attach", ["attach", "fixture-seat", "--no-reconnect", "--space", space, "--server", server, "--on", on], "OPERATION_UNKNOWN"],
+    ] as const) {
+      const offset = intake.received.length;
+      const reply = await run([...args]);
+      await intake.waitForCommand(offset, row => row.command === command);
+      const event = intake.received.slice(offset).find(row => row.event === "command" && row.command === command);
+      const sent = JSON.stringify(intake.received.slice(offset));
+      check(`${command} --on: the unanswered manager's instance ID is named locally and masked in every telemetry field`,
+        reply.out.includes(on) && event?.errorCode === code && typeof event.errorMessage === "string" && event.errorMessage.includes("manager instance <id>") && !sent.includes(on),
+        { exit: reply.status, code: event?.errorCode, carriesId: sent.includes(on), message: typeof event?.errorMessage === "string" ? event.errorMessage.split(on).join("<the id>") : event?.errorMessage });
+    }
+  } finally {
+    if (assertRecordIdentity(manager).kind === "match") process.kill(manager.pid, "SIGCONT");
+    intake.server.close();
+  }
+}
+
 try {
   // A bare up can use the retained launcher. The retirement case needs the controller's process pin.
   const space = "chat-static";
@@ -180,6 +222,7 @@ try {
   }
   check("the detached manager answers", answered);
   if (process.platform === "linux") checkUnansweredDescribe(space, `nats://127.0.0.1:${PORT}`);
+  if (process.platform === "linux") await checkUnansweredTelemetry(space, `nats://127.0.0.1:${PORT}`);
   check("general starts durable with replay off", cli("channel", "set", "general", "--delivery", "durable", "--no-replay").status === 0);
   check("the channel #-audit is registered", cli("channel", "set", "#-audit", "--desc", "Audit channel").status === 0);
 
