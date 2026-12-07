@@ -1,5 +1,23 @@
 # Upgrading a running deployment
 
+## Running an earlier release after label backups
+
+Full space backups now carry display label history. Upgrading needs no action. Two limits apply
+only if you run an earlier release afterwards, and both refuse before anything changes.
+
+A backup written by this release uses `cotal-space-backup/v4`. An earlier release cannot read it and
+reports that the manifest "is not a valid cotal-space-backup manifest: it names an unsupported
+format". Restore it with this release or a later one.
+
+A restore that keeps its previous store only because that store may hold display label history
+writes a version 2 maintenance journal. An earlier release refuses that journal and keeps the
+store. `cotal backup cleanup-fallback <id> --yes --json` exits 2 with `LIFECYCLE_BLOCKED` and the
+message "the local root has no safely readable single-space maintenance record; no recovery or
+cleanup was attempted". `cotal clean restore-fallback --attempt <id> --force` exits 1 with
+"✗ unsupported maintenance journal version". Releases 0.198.0 and 0.199.1 print these. Run the
+cleanup with this release instead. A journal with any other reason stays version 1 and an earlier
+release handles it as before.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms

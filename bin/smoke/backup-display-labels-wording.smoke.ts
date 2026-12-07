@@ -26,7 +26,7 @@ const subject = `$KV.cotal_display_labels_${space}.channel.team.ops`;
 const server = `nats://127.0.0.1:${await freePort()}`;
 const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
 const bodies = ['{"version":1,"labels":["before"]}', '{"version":2,"labels":["edited"]}', '{"version":3,"labels":[]}'];
-const RELEASED = "0.198.0";
+const RELEASES = ["0.198.0", "0.199.1"];
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
@@ -337,9 +337,9 @@ async function wordsAndLists(variant: "invalid-cut" | "earlier-release"): Promis
   stop();
 }
 
-async function installRelease(): Promise<string> {
+async function installRelease(version: string): Promise<string> {
   const prefix = mkdtempSync(join(tmpdir(), "cotal-released-"));
-  const install = spawnSync("npm", ["install", "--prefix", prefix, `cotal-ai@${RELEASED}`, "--no-audit", "--no-fund"], { encoding: "utf8", timeout: 300_000 });
+  const install = spawnSync("npm", ["install", "--prefix", prefix, `cotal-ai@${version}`, "--no-audit", "--no-fund"], { encoding: "utf8", timeout: 300_000 });
   assert.equal(install.status, 0, `${install.stdout}${install.stderr}`);
   const binary = join(prefix, "node_modules", ".bin", "cotal");
   assert.ok(existsSync(binary));
@@ -358,15 +358,16 @@ function printed(result: ReturnType<typeof invoke>): Printed {
   return { status: result.status, stdout: fixed(result.stdout), stderr: fixed(result.stderr) };
 }
 
-function asserted(label: string, result: ReturnType<typeof invoke>, expected: Printed): void {
+function asserted(version: string, label: string, result: ReturnType<typeof invoke>, expected: Printed): void {
   const got = printed(result);
-  console.log(`  ${label}: exit ${got.status}\n${JSON.stringify({ stdout: got.stdout, stderr: got.stderr })}`);
-  assert.deepEqual(got, expected, `${RELEASED} ${label} printed something else`);
+  console.log(`  ${version} ${label}: exit ${got.status}\n${JSON.stringify({ stdout: got.stdout, stderr: got.stderr })}`);
+  assert.deepEqual(got, expected, `${version} ${label} printed something else`);
 }
 
-/** The earlier release's own commands over journals this release wrote. */
+/** Each earlier release's own commands over journals this release wrote. */
 async function downgrade(): Promise<void> {
-  const released = await installRelease();
+  const released = new Map<string, string>();
+  for (const version of RELEASES) released.set(version, await installRelease(version));
   const absent = absentArtifact();
   must("up", "--detach");
   await seed(true);
@@ -380,32 +381,38 @@ async function downgrade(): Promise<void> {
     [["backup", "cleanup-fallback", labels.result.attemptId, "--yes", "--json"], LABEL_CLEANUP_REFUSED],
     [["clean", "restore-fallback", "--attempt", labels.result.attemptId, "--force"], LABEL_CLEAN_REFUSED],
   ];
-  for (const [args, expected] of cleanups) {
-    asserted(args.slice(0, 2).join(" "), invoke(args, undefined, released), expected);
-    assert.ok(existsSync(labels.result.previousStore), "the earlier release removed the previous store");
-    assert.equal(readFileSync(journalPath, "utf8"), before);
+  for (const [version, binary] of released) {
+    for (const [args, expected] of cleanups) {
+      asserted(version, args.slice(0, 2).join(" "), invoke(args, undefined, binary), expected);
+      assert.ok(existsSync(labels.result.previousStore), `${version} removed the previous store`);
+      assert.equal(readFileSync(journalPath, "utf8"), before);
+    }
+    pass(`${version} refuses both cleanup commands on a journal that keeps a store only for its label history, and keeps the store`);
   }
-  pass(`${RELEASED} refuses both cleanup commands on a journal that keeps a store only for its label history, and keeps the store`);
   retire();
   stop();
 
   const registry = JSON.parse(must("backup", "restore", absent, "--only", "registry", "--json")) as { result: { attemptId: string; previousStore: string } };
   assert.equal(rawJournal().version, 1, "a journal with an ordinary reason keeps version 1");
-  asserted("ordinary reason", invoke(["backup", "cleanup-fallback", registry.result.attemptId, "--yes", "--json"], undefined, released), ORDINARY_REFUSED);
-  assert.ok(existsSync(registry.result.previousStore));
-  pass(`a journal with an ordinary reason keeps version 1 and ${RELEASED} refuses it for that reason`);
+  for (const [version, binary] of released) {
+    asserted(version, "ordinary reason", invoke(["backup", "cleanup-fallback", registry.result.attemptId, "--yes", "--json"], undefined, binary), ORDINARY_REFUSED);
+    assert.ok(existsSync(registry.result.previousStore));
+    pass(`a journal with an ordinary reason keeps version 1 and ${version} refuses it for that reason`);
+  }
   retire();
   stop();
 
-  must("up", "--detach");
-  stop();
-  laterThanCut(absent);
-  const empty = JSON.parse(must("backup", "restore", absent, "--json")) as { result: { attemptId: string; previousStore: string } };
-  assert.equal(rawJournal().version, 1);
-  asserted("no reason", invoke(["backup", "cleanup-fallback", empty.result.attemptId, "--yes", "--json"], undefined, released), NO_REASON_CLEANED);
-  assert.equal(existsSync(empty.result.previousStore), false);
-  pass(`a journal with no reason keeps version 1 and ${RELEASED} cleans it as before`);
-  stop();
+  for (const [version, binary] of released) {
+    must("up", "--detach");
+    stop();
+    laterThanCut(absent);
+    const empty = JSON.parse(must("backup", "restore", absent, "--json")) as { result: { attemptId: string; previousStore: string } };
+    assert.equal(rawJournal().version, 1);
+    asserted(version, "no reason", invoke(["backup", "cleanup-fallback", empty.result.attemptId, "--yes", "--json"], undefined, binary), NO_REASON_CLEANED);
+    assert.equal(existsSync(empty.result.previousStore), false);
+    pass(`a journal with no reason keeps version 1 and ${version} cleans it as before`);
+    stop();
+  }
 }
 
 try {
@@ -415,7 +422,7 @@ try {
   else if (mode("--discard-wording-only")) { await discardWording(mode("--registry")); assert.equal(cells, 1); }
   else if (mode("--earlier-cleanup-only")) { await earlierReleaseCleanup(); assert.equal(cells, 2); }
   else if (mode("--seal-journal-only")) { await sealedJournalReplaced(mode("--revision") ? "revision" : "attempt"); assert.equal(cells, 1); }
-  else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 3); }
+  else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 3 * RELEASES.length); }
   else if (mode("--receipt-reader-only")) { await receiptReader(mode("--dropped-stream") ? "dropped-stream" : mode("--state-on-empty") ? "state-on-empty" : "noncanonical"); assert.equal(cells, 1); }
   else if (mode("--words-lists-only")) { await wordsAndLists(mode("--earlier-release") ? "earlier-release" : "invalid-cut"); assert.equal(cells, 1); }
   else throw new Error("name one focused mode");
