@@ -52,6 +52,9 @@ const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
 // After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
 const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
+// A lifecycle uid from `mintLifecycleUid`, such as a Manager instance ID: 26 to 31 base-36 characters,
+// short enough to pass TOKEN. Masked by its shape, so every phrasing that names one is covered.
+const LIFECYCLE_ID = /\b[a-z0-9]{26,31}\b/g;
 const FRAME_PATH = /(?:file:\/\/)?(?:[A-Za-z]:)?[\\/][^\s()]+/g;
 
 /** Mask identifying values before sending a diagnostic. The local read-policy refusal includes
@@ -66,6 +69,7 @@ export function scrubErrorText(text: string, max = MAX_MESSAGE): string {
     .replace(IPV4, "<ip>")
     .replace(PATH, "<path>")
     .replace(TOKEN, "<token>")
+    .replace(LIFECYCLE_ID, "<id>")
     .slice(0, max);
 }
 
