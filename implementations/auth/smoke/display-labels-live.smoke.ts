@@ -398,7 +398,7 @@ try {
   };
   if (backupCase) {
     const caller = grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"], undefined,
-      backupCase === "paired" ? [channel, "purge.empty"] : []);
+      backupCase === "paired" ? [channel, "purge.empty"] : backupCase === "owed" ? [channel] : []);
     const limited = backupCase === "paired" ? grant(beta, "limited", ["tags"], ["elsewhere"]) : undefined;
     await checkBackupCase(caller, limited && (async () => {
       const person = await connectAs(beta, limited);
@@ -419,7 +419,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase ? 4 : 187;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 11 : backupCase ? 4 : 187;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -577,7 +577,10 @@ async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import(
   const keys = await loadServiceKeys(store, space);
   assert.ok(keys);
   const options = { server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check };
-  if (backupCase === "paired") {
+  if (backupCase === "owed") {
+    const { checkOwedLabels } = await import("./_display-label-owed.js");
+    await checkOwedLabels({ ...options, root, caller, cliWith, idpUrl: base });
+  } else if (backupCase === "paired") {
     assert.ok(refused && purge);
     await checkPairedLabelRestore({ ...options, root, caller, refused, purge, idpUrl: base });
   } else {

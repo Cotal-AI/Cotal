@@ -1,10 +1,11 @@
 import {
-  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, EpEnvelopeError, TAGS_CAPABILITY,
+  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, TAGS_CAPABILITY,
   actorLedgerSource, assertCredentialIdTail, channelInAllow, channelRoute, credRowKey,
   epAuthBucket, epRequestGrantRows, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject, patternInAllow,
   readPluginChannelSpaceState, type EpServeContext, type HeldIssuerSession, type IssuedCaller, type IssuedSourceRef,
 } from "@cotal-ai/core";
 import type { JetStreamManager } from "@nats-io/jetstream";
+import { DISPLAY_LABELS_OFF_OWED } from "@cotal-ai/workspace";
 import { authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
 import { findActorUnified, ledgerActorSourceIsLive } from "./ledger.js";
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
@@ -20,9 +21,20 @@ export interface DisplayLabelAuthorityDeps {
   registry: LifecycleRegistry;
   records: JetStreamManager;
   refuse(): void;
+  /** Whether the journal marks this space's store as owing its label seal; throws when the journal cannot be read. */
+  sealOwed(): boolean;
 }
 
 export const labelPermissionDenied = "You are not authorized to use display labels on that channel.";
+
+/** Run after a caller is authorized and before any label read or write: while the journal marks the seal as owed, the label
+ *  stream is not the proved sealed one, so the request is refused by name. A mark that cannot be read refuses as a broken store does. */
+export function assertLabelsOn(deps: Pick<DisplayLabelAuthorityDeps, "sealOwed">): void {
+  let owed: boolean;
+  try { owed = deps.sealOwed(); }
+  catch { throw new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed"); }
+  if (owed) throw new EpEnvelopeError("failed-precondition", DISPLAY_LABELS_OFF_OWED, undefined, "not-executed");
+}
 
 const sameSource = (a: IssuedSourceRef, b: IssuedSourceRef) => a.space === b.space && a.bucket === b.bucket && a.key === b.key;
 

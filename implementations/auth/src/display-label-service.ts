@@ -8,7 +8,7 @@ import type { AuthorityClientOpts } from "./authority-client.js";
 import { openAuthorityClient, registrationExecutorGrants } from "./authority-client.js";
 import { AUTH_SERVICE_ENDPOINT, authClusterArtifacts, authContractArtifactValues } from "./auth-service-contract.js";
 import type { AuthServiceHandlers } from "./auth-service-contract.js";
-import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import { channelExists, labelChannelNotFound, labelListHandler, labelReadFailure } from "./display-label-list.js";
 import { labelPurgeHandler } from "./display-label-purge.js";
 import { openDisplayLabels, type DisplayLabelAuthority } from "./display-labels.js";
@@ -36,6 +36,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
       disposition = request.outcome ?? "not-executed";
       const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel })
         .catch(error => { throw namedAuthorityError(error, disposition); });
+      if (request.phase !== "release" && access.tags && access.read !== null) assertLabelsOn(deps);
       return use(access);
     };
     if (!ctx.replyFits?.({ channel, labelVersion: Number.MAX_SAFE_INTEGER, status: "unchanged" }, 16_384))

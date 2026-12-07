@@ -1,7 +1,7 @@
 import { clearDisplayLabels, displayLabelCaller, DISPLAY_LABEL_PURGE_SCOPE, EpEnvelopeError, issuedPermitsSubject,
   openDisplayLabelBucket, preflightDisplayLabelPurge, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
-import { labelRequestCaller, resolveDisplayLabelCaller, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, labelRequestCaller, resolveDisplayLabelCaller, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import { labelReadFailure } from "./display-label-list.js";
 import { findActorUnified } from "./ledger.js";
 
@@ -43,6 +43,7 @@ export function labelPurgeHandler(deps: DisplayLabelAuthorityDeps, nc: NatsConne
     let outcome: Outcome = "executed";
     let result: "cleared" | "restored-empty" = "cleared";
     try {
+      assertLabelsOn(deps);
       const state = await preflightDisplayLabelPurge(nc, deps.space, channel);
       if (state === "restored-empty") {
         outcome = "not-executed";

@@ -2,7 +2,7 @@ import { channelBucket, channelInAllow, chatStream, chatSubject, decodeChannelEn
   DISPLAY_LABEL_BATCH_LIMIT_DETAIL, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, isJetStreamMissing, isPrincipalOwnerToken, isStreamNotFound,
   parseSubject, subjectMatches, TAGS_CAPABILITY, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
-import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
+import { assertLabelsOn, labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
 import { findActorUnified } from "./ledger.js";
 import { captureGrantOccurrence } from "./managed-parent-admission.js";
@@ -57,6 +57,7 @@ async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, cal
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
   });
   if (!access.authenticated || !access.tags) throw denied();
+  if (access.read !== null) assertLabelsOn(deps);
   return access.read !== null && access.read.lifecycleUid === caller.uid &&
     channelInAllow(access.read.current, channel, access.read.pluginChannelsEnabled) &&
     channelInAllow(access.read.issued, channel, access.read.pluginChannelsEnabled);

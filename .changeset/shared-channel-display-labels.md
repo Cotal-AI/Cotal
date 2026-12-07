@@ -14,3 +14,4 @@ A signed-in browser can call the auth endpoint's label commands with its own ses
 After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
 Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
 A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.

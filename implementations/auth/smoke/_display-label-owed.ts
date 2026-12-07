@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { channelBucket, chatStream, chatSubject, displayLabelStream, isStreamNotFound, type EpCaller } from "@cotal-ai/core";
+import { readMaintenanceJournal } from "@cotal-ai/workspace";
+import { openAuthorityClient } from "../src/authority-client.js";
+
+type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Check = (name: string, cond: boolean, detail?: unknown) => void;
+type Options = Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space" | "dataAccount"> & {
+  channel: string; cli: Cli; cliWith: (extra: Record<string, string>, ...args: string[]) => ReturnType<Cli>; root: string;
+  caller: EpCaller; idpUrl: string; directory: string; check: Check;
+};
+
+const off = "Display labels are off for this space: it is still served by a restore that an earlier release began. Stop and start the mesh once; labels are then available read-only.";
+const readOnly = "Display labels are read-only in this restored space.";
+
+export async function checkOwedLabels(opts: Options) {
+  const { space, channel, cli, check, root } = opts;
+  const label = displayLabelStream(space), chat = chatStream(space), bucket = channelBucket(space);
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const journal = () => readMaintenanceJournal(root);
+  const launch = () => { const j = journal(); return j && "launch" in j ? j.launch : undefined; };
+  const must = async (...args: string[]) => { const r = await cli(...args); assert.equal(r.code, 0, `${args.join(" ")}\n${r.out}`); return r.out; };
+  const withClient = async <T>(publish: string[], use: (jsm: JetStreamManager) => Promise<T>) => {
+    const client = await openAuthorityClient({ ...opts, log: console.error, label: "smoke:owed-observer",
+      grants: id => ({ publish: ["$JS.API.INFO", ...publish], subscribe: [`_INBOX_${id}.>`] }) });
+    try { return await use(await jetstreamManager(client.nc)); } finally { await client.close(); }
+  };
+  const history = chatSubject(space, opts.caller.owner, opts.caller.actor, channel);
+  const observe = () => withClient([`$JS.API.STREAM.INFO.${label}`, `$JS.API.STREAM.MSG.GET.${label}`, `$JS.API.STREAM.INFO.${chat}`, `$JS.API.STREAM.MSG.GET.KV_${bucket}`], async jsm => {
+    const stream = await jsm.streams.info(label).then(info => JSON.stringify({ sealed: info.config.sealed, state: info.state }), (error: unknown) => {
+      if (isStreamNotFound(error)) return "absent";
+      throw error;
+    });
+    const card = await jsm.streams.getMessage(`KV_${bucket}`, { last_by_subj: `$KV.${bucket}.${channel}` }).catch(() => null);
+    return { stream, retained: (await jsm.streams.info(chat, { subjects_filter: history })).state.subjects?.[history], card: card && Buffer.from(card.data).toString("base64") };
+  });
+
+  await must("send", "--channel", channel, "retained before the restore", "--space", space);
+  await must("down", "--preserve-state");
+  const artifact = join(opts.directory, "owed-artifact");
+  await must("backup", "create", artifact);
+  const first = await opts.cliWith({ COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" }, "up", "--restore", artifact, "--detach");
+  assert.equal(first.code, 86, first.out);
+  const bound = journal();
+  assert.ok(bound && "launch" in bound);
+  const earlier: Record<string, unknown> = { ...bound.launch };
+  for (const key of ["displayLabelCut", "displayLabelState", "previousLabelsEmpty"]) delete earlier[key];
+  writeFileSync(journalPath, JSON.stringify({ ...JSON.parse(readFileSync(journalPath, "utf8")), launch: earlier }));
+  await withClient([`$JS.API.STREAM.DELETE.${label}`], async jsm => { assert.equal(await jsm.streams.delete(label), true); });
+  const adopted = await cli("up");
+  assert.equal(adopted.code, 0, adopted.out);
+  const owed = launch();
+  const before = await observe();
+  check("an earlier release's live listener is adopted, the journal records the owed seal and the listener holds no label stream", journal()?.state === "active" &&
+    owed?.displayLabelSealOwed === true && owed.displayLabelCut === undefined && before.stream === "absent" && before.retained === 1 && !!before.card, { owed, before });
+
+  const refusals = async (name: string, ...args: string[]) => {
+    const result = await cli(...args);
+    const after = await observe();
+    return { result, after, same: JSON.stringify(after) === JSON.stringify(before), name };
+  };
+  const edit = await refusals("edit", "tags", "add", channel, "owed-edit", "--plain");
+  check("a signed-in person's label edit is refused by name and no label stream is created", edit.result.code === 2 && edit.result.out.includes(off) && edit.same, edit);
+  const list = await refusals("list", "tags", "list", channel, "--plain");
+  check("a label read is refused by name, not answered as an empty list, and no label stream is created", list.result.code === 2 && list.result.out.includes(off) &&
+    !list.result.out.includes("No display labels.") && list.same, list);
+  const purge = await refusals("purge", "channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  check("a purge by a person with the right is refused before it removes anything, in the restored-space form", purge.result.code === 2 &&
+    purge.result.out.includes(`${off} Nothing was removed.`) && purge.same, purge);
+  const unmarked = journal();
+  check("the journal still holds the mark after the refusals", unmarked !== undefined && launch()?.displayLabelSealOwed === true, { unmarked });
+
+  await must("down", "--yes");
+  await must("up", "--detach", "--user-auth", "--idp", opts.idpUrl, "--server", opts.server, "--space", space);
+  const sealed = launch();
+  const cold = await observe();
+  check("the next cold start seals the label stream empty, records it and removes the mark", sealed?.displayLabelSealOwed === undefined && sealed?.displayLabelCut === null &&
+    cold.stream === JSON.stringify({ sealed: true, state: JSON.parse(cold.stream).state }) && JSON.parse(cold.stream).state.messages === 0, { sealed, cold });
+  const read = await cli("tags", "list", channel, "--plain");
+  check("after the restart labels answer read-only like any restored space", read.code === 0 && read.out.includes("Labels started empty when this space was restored.") && !read.out.includes("are off"), read);
+  const write = await cli("tags", "add", channel, "after-restart", "--plain");
+  const stillSealed = await observe();
+  check("after the restart an edit is refused as in any restored space and the sealed stream is unchanged", write.code === 2 && write.out.includes(readOnly) &&
+    JSON.stringify(stillSealed) === JSON.stringify(cold), { write, stillSealed, cold });
+  const done = await cli("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  check("after the restart a purge of a channel with no labels completes as in any restored space", done.code === 0 &&
+    done.out.includes("Display labels: none (restored store is read-only).") && JSON.stringify((await observe()).stream) === JSON.stringify(cold.stream), done);
+}
