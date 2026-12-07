@@ -386,6 +386,16 @@ const link = "cotal://connect?idp=https%3A%2F%2Fcloud.cotal.ai%2Fapi%2Fauth&spac
 const signIn = async page => { await page.click("#login"); await page.locator("#connect-panel:not([hidden]), #space-panel:not([hidden]), #recovery-panel:not([hidden])").first().waitFor(); };
 const connect = async page => { await signIn(page); await page.click("#connect"); };
 const update = { channel: "desktop", current: "0.156.0", latest: "0.161.0", lastCheck: "2026-11-11T22:00:00Z", lastResult: "available", automatic: true, notify: true };
+const failedInstallerSentence = "Cotal 0.161.0 couldn't finish installing.";
+const installerDetailsCases = [
+  { name: "unreadable", reason: "Setup result is invalid JSON: expected value", receipt: true },
+  { name: "missing", reason: "The installer did not report a result for 0.161.0", receipt: true },
+  { name: "other-target", reason: "The installer did not report a result for 0.161.0", receipt: true },
+  { name: "cached-agents-running", reason: "2 agents are running from this installation." },
+  { name: "cached-close-programs", reason: "Setup code 21: Close programs using this installation: node.exe (5724)." },
+  { name: "cached-still-closing", reason: "Setup code 24: Programs still running: node.exe (5724)." },
+  { name: "persisted-stopped-partway", reason: "Setup code 25: Setup could not replace a file and stopped partway.", receipt: true, code: 25 },
+];
 const presenceOffer = id => async page => {
   assert.equal(await page.locator(`#${id} .actions .button`).count(), 1);
   assert.equal(await page.locator(`#${id} .actions .text-button`).count(), 1);
@@ -1671,6 +1681,30 @@ export const scenarios = [
       assert.doesNotMatch(await row.innerText(), /Version .* is available|Download update/);
       if (code === 25) assert.doesNotMatch(await row.innerText(), /Could not read the automatic update preference\./);
     } })),
+  ...installerDetailsCases.map(({ name, reason, receipt, code }) => ({ name: `settings-installer-details-${name}`, state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+    appUpdate: { phase: "available", version: "0.161.0", reason },
+    ...(receipt ? { appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason, ...(code ? { code } : {}) } } : {}),
+    ...(code === 25 ? { finishedStoppedUpdate: "0.161.0", statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } : {}),
+  }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
+    const summary = await page.locator("#settings-update-summary").textContent();
+    const expected = code === 25 ? "Cotal 0.161.0 stopped partway through installing, so its background service is off. Choose Install again to finish." : receipt ? failedInstallerSentence : "Version 0.161.0 is available.";
+    assert.equal(summary, expected);
+    const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
+    assert.doesNotMatch(await row.innerText(), /Setup code|node\.exe|5724|invalid JSON|did not report a result|agents are running from this installation/);
+    assert.ok(await page.locator("details").filter({ hasText: reason }).count(), "installer text is available under Details");
+  } })),
+  { name: "settings-installer-details-restart", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
+    appUpdate: { phase: "available", version: "0.161.0", reason: "Setup code 24: Programs still running: node.exe (5724)." },
+    appUpdateAfterCheck: { phase: "current" },
+  }, act: async page => { await page.click("#view-settings"); }, expect: async page => {
+    const summary = page.locator("#settings-update-summary");
+    assert.doesNotMatch(await summary.textContent(), /Setup code|node\.exe|5724/);
+    await page.click("#check-updates");
+    await page.waitForFunction(() => document.querySelector("#settings-update-summary")?.textContent === "You are up to date.");
+    assert.equal(await page.locator("details").filter({ hasText: "Setup code 24: Programs still running: node.exe (5724)." }).count(), 0, "old installer text disappears when the state changes");
+  } },
   { name: "update-stopped-partway",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
