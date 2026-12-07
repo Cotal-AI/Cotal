@@ -109,7 +109,7 @@ import type { RestoreStartupResult } from "./up.js";
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
-  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId);
+  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId, restored.selection);
   if (warning) console.log(c.yellow(warning.message));
   const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
@@ -121,9 +121,11 @@ export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: str
   if (historyWarning) console.log(c.yellow(historyWarning.message));
   if (emptyNote) console.log(c.dim(emptyNote));
   for (const line of leftOutNotes(restored.attemptId, restored.selection, onlyCopy, cleanupRoot, cmd)) console.log(c.yellow(line));
-  const journal = readMaintenanceJournal(restored.root);
-  if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
-    console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, journal, { cleanupRoot, cmd })}`));
+  try {
+    const journal = readMaintenanceJournal(restored.root);
+    if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
+      console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, journal, { cleanupRoot, cmd })}`));
+  } catch { /* the history warning above already says the journal could not be read */ }
 }
 
 /** The address of a prepared stack that neither a journal nor a registration records, as after a

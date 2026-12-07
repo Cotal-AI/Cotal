@@ -1181,6 +1181,44 @@ export function consumeRetiredMaintenance(lock: MaintenanceLock): OrdinaryResume
   return record;
 }
 
+/** Record the empty, sealed display label stream that finished an interrupted restore of an earlier
+ *  release, which journaled no label cut: the same launch fields a restore of a pre-label archive
+ *  journals. */
+export function recordEarlierReleaseLabelSeal(lock: MaintenanceLock): CommitIntentRecord | RestoreManagerCommittedRecord {
+  const record = currentJournal(lock);
+  if ((record.state !== "commit-intent" && record.state !== "manager-committed") || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "a label seal is recorded only for a commit-intent or manager-committed restore that recorded none", { root: lock.root });
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelCut: null, displayLabelState: null } }) as CommitIntentRecord | RestoreManagerCommittedRecord;
+}
+
+/** The same record for a degraded restore that never committed its listener: it too journaled no label cut,
+ *  and its replacement listener starts only on a sealed label stream. */
+export function recordEarlierReleaseDegradedLabelSeal(lock: MaintenanceLock): RestoreDegradedRecord {
+  const record = currentJournal(lock);
+  if (record.state !== "degraded" || record.launch.displayLabelCut !== undefined || record.managerCommit !== undefined || record.activeAt !== undefined)
+    maintenanceError("invalid-transition", "a label seal is recorded for a degraded restore only when it never committed and recorded none", { root: lock.root });
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelCut: null, displayLabelState: null } }) as RestoreDegradedRecord;
+}
+
+/** An earlier release's restore whose live listener is adopted keeps serving its store, which may hold no
+ *  sealed label stream. The journal records that the store still owes its seal until a cold start seals it. */
+export function recordLabelSealOwed(lock: MaintenanceLock): CommitIntentRecord | RestoreManagerCommittedRecord | RestoreDegradedRecord {
+  const record = currentJournal(lock);
+  if ((record.state !== "commit-intent" && record.state !== "manager-committed" && record.state !== "degraded") || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "a label seal is owed only by an interrupted restore that recorded none", { root: lock.root });
+  if (record.launch.displayLabelSealOwed === true) return record;
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelSealOwed: true } }) as CommitIntentRecord | RestoreManagerCommittedRecord | RestoreDegradedRecord;
+}
+
+/** The owed seal was made, proved cold and is recorded as an earlier release's restore records it. */
+export function recordOwedLabelSealDone(lock: MaintenanceLock): RestoreActiveRecord {
+  const record = currentJournal(lock);
+  if (record.state !== "active" || record.launch.displayLabelSealOwed !== true || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "an owed label seal is recorded done only for an active restore that owes one", { root: lock.root });
+  const { displayLabelSealOwed: _owed, ...launch } = record.launch;
+  return writeJournal(lock, record, { ...record, launch: { ...launch, displayLabelCut: null, displayLabelState: null } }) as RestoreActiveRecord;
+}
+
 /** A follow-up hint for failures whose signature is stale on-disk broker state: streams/durable
  *  consumers minted by an older, incompatible Cotal generation survive every down/up cycle, and
  *  JetStream rejects a same-name re-create with a different config. Rendered dim under the red

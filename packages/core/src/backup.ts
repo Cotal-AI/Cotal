@@ -622,7 +622,7 @@ export function backupProfilePermissions(
       pub: {
         allow: [
           "$JS.API.STREAM.NAMES",
-          ...(scope.selection === "registry" ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`] : []),
+          ...(scope.selection === "registry" ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`, `$JS.API.CONSUMER.LIST.${displayLabelStream(space)}`] : []),
           ...streams.flatMap((stream) => [
             `$JS.API.STREAM.INFO.${stream}`,
             `$JS.API.CONSUMER.LIST.${stream}`,

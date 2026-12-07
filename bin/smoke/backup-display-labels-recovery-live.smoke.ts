@@ -1,0 +1,372 @@
+/** Finishing an interrupted restore: the display label seal and its cold check run only after the
+ *  startup's own liveness checks, and cover degraded, active and adopted attempts. REAL broker, REAL CLI. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
+import { acquireMaintenanceLock, markRestoreDegraded, readMaintenanceJournal, releaseMaintenanceLock } from "@cotal-ai/workspace";
+import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { connect } from "@nats-io/transport-node";
+import { startIsolatedBroker } from "../../implementations/cli/src/lib/isolated-broker.js";
+
+const worktree = resolve(import.meta.dirname, "../..");
+const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-label-recovery-root-")));
+const home = realpathSync(mkdtempSync(join(tmpdir(), "cotal-label-recovery-home-")));
+const sandbox = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: join(home, "xdg") });
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("COTAL_")));
+Object.assign(env, { COTAL_HOME: home, XDG_CONFIG_HOME: join(home, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" });
+const space = "label_recovery";
+const name = `KV_cotal_display_labels_${space}`;
+const server = `nats://127.0.0.1:${await freePort()}`;
+const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+let cells = 0;
+const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
+
+type Journal = NonNullable<ReturnType<typeof readMaintenanceJournal>>;
+
+function invoke(args: string[], extra: Record<string, string> = {}, preload?: string) {
+  const options = { cwd: root, env: { ...env, ...extra }, encoding: "utf8" as const, timeout: 120_000 };
+  assertSmokeSandboxDown(sandbox, args, options);
+  return spawnSync(process.execPath, [...(preload ? ["--require", preload] : []), join(worktree, "bin/dist/cotal.js"), ...args], options);
+}
+const output = (result: ReturnType<typeof invoke>) => `${result.stdout}${result.stderr}`;
+function must(...args: string[]): string {
+  const result = invoke(args);
+  assert.equal(result.status, 0, `${args.slice(0, 2).join(" ")}\n${output(result)}`);
+  return result.stdout;
+}
+const stop = () => must("down", "--preserve-state");
+function finish(): void {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active");
+  must("backup", "cleanup-fallback", journal.restore.attemptId, "--yes", "--discard-history");
+  stop();
+}
+
+async function broker<T>(fn: (manager: Awaited<ReturnType<typeof jetstreamManager>>) => Promise<T>): Promise<T> {
+  const nc = await connect({ servers: server, reconnect: false });
+  try { return await fn(await jetstreamManager(nc)); } finally { await nc.close(); }
+}
+
+/** The label stream of the listener that is up: sealed, empty, and recorded in the journal. */
+async function assertSealedEmptyAndRecorded(): Promise<void> {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active");
+  assert.equal(journal.launch.displayLabelCut, null, "the journal records the label seal");
+  const { config, state } = await broker((manager) => manager.streams.info(name));
+  assert.equal(config.sealed, true);
+  assert.equal(state.messages, 0);
+}
+
+function absentArtifact(): string {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  stop();
+  const path = join(root, "absent");
+  must("backup", "create", path);
+  return path;
+}
+
+/** The label stream directory as an unsealed empty source store holds it. */
+async function unsealedStream(saved: string): Promise<void> {
+  must("up", "--detach");
+  await broker((manager) => manager.streams.add(displayLabelStreamConfig(space)));
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  cpSync(join(ready.source.path, "jetstream", "$G", "streams", name), saved, { recursive: true });
+}
+
+const labelDirOf = (journal: Journal): string => {
+  assert.ok(journal.state === "commit-intent" || journal.state === "active");
+  return join(journal.restore.target.path, "jetstream", "$G", "streams", name);
+};
+
+/** Stop `up --restore` at the moment its commit intent is journaled. */
+function interruptAtCommitIntent(artifact: string): Journal {
+  const preload = join(root, "stop-at-commit.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      rename(from, to);
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') process.kill(process.pid, 'SIGTERM');
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const interrupted = invoke(["up", "--restore", artifact, "--detach"], {}, preload);
+  assert.equal(interrupted.status, 143, output(interrupted));
+  return commitIntent();
+}
+
+function commitIntent(): Journal {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "commit-intent" && !journal.listenerProof);
+  return journal;
+}
+
+/** Make the journal read as an earlier release wrote it: no label cut, state or previous-store mark. */
+function asEarlierRelease(...also: string[]): Journal {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal && "launch" in journal);
+  const launch: Record<string, unknown> = { ...journal.launch };
+  for (const key of ["displayLabelCut", "displayLabelState", "previousLabelsEmpty", ...also]) delete launch[key];
+  writeFileSync(journalPath, JSON.stringify({ ...journal, launch }));
+  const older = readMaintenanceJournal(root);
+  assert.ok(older && "launch" in older && older.launch.displayLabelCut === undefined);
+  return older;
+}
+
+function degrade(): Journal {
+  const lock = acquireMaintenanceLock(root);
+  try {
+    const journal = readMaintenanceJournal(root);
+    assert.ok(journal?.state === "commit-intent");
+    markRestoreDegraded(lock, "recovery smoke", [{ action: "repair", description: "recover forward", paths: [journal.restore.target.path] }]);
+  } finally { releaseMaintenanceLock(lock); }
+  const degraded = readMaintenanceJournal(root);
+  assert.ok(degraded?.state === "degraded");
+  return degraded;
+}
+
+const launchOf = (journal: Journal | undefined) => (journal && "launch" in journal ? journal.launch : undefined);
+
+function namedPids(serverName: string): number[] {
+  const listed = spawnSync("ps", ["-axww", "-o", "pid=", "-o", "args="], { encoding: "utf8" });
+  return String(listed.stdout ?? "").split("\n")
+    .filter((line) => line.includes("nats-server") && line.includes(`--name ${serverName}`))
+    .map((line) => Number(line.trim().split(/\s+/)[0]));
+}
+
+/** An earlier release's journal has no spawn mark, and the listener its restore spawned still runs. */
+async function orderNoSpawnMark(): Promise<void> {
+  const artifact = absentArtifact();
+  const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_BEFORE_RESTORE_LISTENER_PID: "1" });
+  assert.equal(first.status, 87, output(first));
+  const spawned = commitIntent();
+  const serverName = String(launchOf(spawned)!.serverName);
+  const frozen = namedPids(serverName);
+  assert.equal(frozen.length, 1, "one frozen listener holds the store");
+  try {
+    const labelDir = labelDirOf(spawned);
+    rmSync(labelDir, { recursive: true });
+    const older = asEarlierRelease("listenerSpawn");
+    const refused = invoke(["up"]);
+    assert.notEqual(refused.status, 0, output(refused));
+    assert.match(output(refused), /started for it still runs/, "main's own refusal is the one reported");
+    assert.equal(existsSync(labelDir), false, "no broker of its own was opened on the store beside the listener");
+    assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(older), "no seal was recorded");
+    assert.deepEqual(namedPids(serverName), frozen);
+    pass("an earlier release's journal with no spawn mark and a running listener opens no second broker on the store");
+  } finally { for (const pid of frozen) process.kill(pid, "SIGKILL"); }
+}
+
+/** A recovery that died during its seal left its watchdog's broker child alive on the store. */
+async function orderWatchdogAlive(): Promise<void> {
+  const intent = interruptAtCommitIntent(absentArtifact());
+  const labelDir = labelDirOf(intent);
+  rmSync(labelDir, { recursive: true });
+  const older = asEarlierRelease();
+  assert.ok(older.state === "commit-intent");
+  const held = await startIsolatedBroker({
+    root, storeDir: older.restore.target.path, space, mode: "open",
+    deadline: new Date(Date.now() + 600_000), label: "restore", attemptId: older.restore.attemptId,
+    initialScope: { profile: "restore", scope: { operation: "validate", stream: name } },
+  });
+  try {
+    const refused = invoke(["up"]);
+    assert.notEqual(refused.status, 0, output(refused));
+    assert.equal(existsSync(labelDir), false, "no second broker sealed the store beside the first");
+    assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(older), "no seal was recorded");
+    assert.match(output(refused), /started for it still runs/, "main's own refusal is the one reported");
+    const unreadable = invoke(["up"], { COTAL_SMOKE_UNREADABLE_PROCESSES: "1" });
+    assert.notEqual(unreadable.status, 0, output(unreadable));
+    assert.match(output(unreadable), new RegExp(`${name}: a maintenance broker this root started may still hold`), "where processes cannot be read, the recorded broker pids refuse");
+    assert.equal(existsSync(labelDir), false, "still no second broker");
+    assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(older), "still no seal was recorded");
+    pass("a recovery whose watchdog broker is still alive on the store is not followed by a second broker");
+  } finally { await held.stop(); }
+}
+
+async function degradedRestores(): Promise<void> {
+  const artifact = absentArtifact();
+  const earlier = interruptAtCommitIntent(artifact);
+  rmSync(labelDirOf(earlier), { recursive: true });
+  asEarlierRelease();
+  degrade();
+  must("up");
+  await assertSealedEmptyAndRecorded();
+  pass("a degraded restore of an earlier release is sealed empty and recorded before its replacement listener starts");
+  finish();
+
+  const current = interruptAtCommitIntent(artifact);
+  const labelDir = labelDirOf(current);
+  const saved = join(root, "label-stream.saved");
+  cpSync(labelDir, saved, { recursive: true });
+  rmSync(labelDir, { recursive: true });
+  const degraded = degrade();
+  const refused = invoke(["up"]);
+  assert.notEqual(refused.status, 0, output(refused));
+  assert.match(output(refused), new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
+  assert.equal(await isReachable(server), false, "no listener opened");
+  assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(degraded));
+  cpSync(saved, labelDir, { recursive: true });
+  must("up");
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  pass("a degraded restore of this release is held to its recorded seal before a replacement listener starts");
+}
+
+async function activeRestarts(): Promise<void> {
+  const absent = absentArtifact();
+  const unsealed = join(root, "label-stream-unsealed.saved");
+  await unsealedStream(unsealed);
+  must("backup", "restore", absent);
+  must("down", "--yes");
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  const labelDir = labelDirOf(active);
+  const good = join(root, "label-stream-good.saved");
+  cpSync(labelDir, good, { recursive: true });
+  const refuseWith = (label: string, damage: () => void) => {
+    damage();
+    const refused = invoke(["up", "--detach"]);
+    assert.notEqual(refused.status, 0, `${label}: ${output(refused)}`);
+    assert.match(output(refused), new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`), label);
+    assert.equal(readMaintenanceJournal(root)?.state, "active");
+    return refused;
+  };
+  rmSync(labelDir, { recursive: true });
+  refuseWith("missing", () => {});
+  assert.equal(await isReachable(server), false, "missing: no listener opened");
+  cpSync(good, labelDir, { recursive: true });
+  rmSync(labelDir, { recursive: true });
+  cpSync(unsealed, labelDir, { recursive: true });
+  refuseWith("not sealed", () => {});
+  assert.equal(await isReachable(server), false, "not sealed: no listener opened");
+  rmSync(labelDir, { recursive: true });
+  cpSync(good, labelDir, { recursive: true });
+  must("up", "--detach");
+  await assertSealedEmptyAndRecorded();
+  pass("a retained active restore whose label storage is missing or unsealed refuses by name and opens no listener");
+  must("down", "--yes");
+  const older = asEarlierRelease();
+  rmSync(labelDir, { recursive: true });
+  const started = invoke(["up", "--detach"]);
+  assert.equal(started.status, 0, output(started));
+  assert.equal(await isReachable(server), true);
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  assert.equal(launchOf(readMaintenanceJournal(root))!.displayLabelCut, launchOf(older)!.displayLabelCut);
+  pass("a retained active restore of an earlier release starts as it does on main");
+}
+
+/** An earlier release's attempt left a live, bound listener. Plain up adopts it as main does; the seal
+ *  its store owes is made at the next cold start. */
+async function adoptedOwesSeal(): Promise<void> {
+  const artifact = absentArtifact();
+  const unsealed = join(root, "label-stream-unsealed.saved");
+  await unsealedStream(unsealed);
+  const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  const adopted = invoke(["up"]);
+  assert.equal(adopted.status, 0, output(adopted));
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  assert.equal(launchOf(active)!.displayLabelSealOwed, true, "the journal records that the store still owes its seal");
+  assert.equal(launchOf(active)!.displayLabelCut, undefined);
+  assert.equal(await isReachable(server), true, "the adopted listener keeps serving");
+  pass("an earlier release's live bound listener is adopted as on main and the journal records the seal its store owes");
+
+  must("down", "--yes");
+  const labelDir = labelDirOf(active);
+  const good = join(root, "label-stream-good.saved");
+  cpSync(labelDir, good, { recursive: true });
+  rmSync(labelDir, { recursive: true });
+  cpSync(unsealed, labelDir, { recursive: true });
+  const refused = invoke(["up", "--detach"]);
+  assert.notEqual(refused.status, 0, output(refused));
+  assert.match(output(refused), new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream`));
+  assert.equal(await isReachable(server), false, "no listener opened");
+  assert.deepEqual(readMaintenanceJournal(root), active, "the journal is unchanged");
+  rmSync(labelDir, { recursive: true });
+  rmSync(labelDir, { recursive: true, force: true });
+  must("up", "--detach");
+  const sealed = readMaintenanceJournal(root);
+  assert.ok(sealed?.state === "active");
+  assert.equal(launchOf(sealed)!.displayLabelSealOwed, undefined);
+  await assertSealedEmptyAndRecorded();
+  pass("the next cold start of that store seals it empty, proves it, records it, and refuses a store that is not exactly absent or sealed empty");
+}
+
+async function namedFailures(): Promise<void> {
+  const artifact = absentArtifact();
+  const current = interruptAtCommitIntent(artifact);
+  const attempts = join(root, ".cotal", "maintenance", "attempts");
+  const aside = join(root, "attempts.aside");
+  cpSync(attempts, aside, { recursive: true });
+  rmSync(attempts, { recursive: true });
+  mkdirSync(join(root, "attempts.elsewhere"));
+  symlinkSync(join(root, "attempts.elsewhere"), attempts);
+  const noBroker = invoke(["up"]);
+  assert.notEqual(noBroker.status, 0, output(noBroker));
+  assert.match(output(noBroker), new RegExp(`${name}: could not establish read-only restore storage: the maintenance broker did not start: maintenance path is not a real directory`));
+  unlinkSync(attempts);
+  cpSync(aside, attempts, { recursive: true });
+  pass("a recovery whose private broker cannot start names the label stream and the cause");
+
+  const labelDir = labelDirOf(current);
+  const saved = join(root, "label-stream.saved");
+  cpSync(labelDir, saved, { recursive: true });
+  rmSync(labelDir, { recursive: true });
+  const preload = join(root, "fail-stop.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rm = fs.rmSync;
+    fs.rmSync = (path, options) => { if (String(path).endsWith('.pids')) throw new Error('injected stop failure'); return rm(path, options); };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const failed = invoke(["up"], {}, preload);
+  assert.notEqual(failed.status, 0, output(failed));
+  assert.match(output(failed), /cold reopen failed/, "the first error is the one reported");
+  assert.doesNotMatch(output(failed), /injected stop failure/);
+  pass("a broker that fails to stop does not replace the seal error that came first");
+}
+
+async function adoptionReceipt(): Promise<void> {
+  const first = invoke(["up", "--restore", absentArtifact(), "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  const bound = readMaintenanceJournal(root);
+  assert.ok(bound?.state === "commit-intent" && bound.listenerProof);
+  const adopted = invoke(["up"]);
+  assert.equal(adopted.status, 0, output(adopted));
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  assert.match(adopted.stdout, /restored the backup in full as restore attempt/);
+  assert.match(adopted.stdout, /The display label store is read-only\./);
+  assert.match(adopted.stdout, /Display label history starts empty\./);
+  pass("adopting a live listener of an interrupted restore prints the label receipt");
+}
+
+const MODES: Record<string, [() => Promise<void>, number]> = {
+  "--order-no-mark-only": [orderNoSpawnMark, 1],
+  "--order-watchdog-only": [orderWatchdogAlive, 1],
+  "--degraded-only": [degradedRestores, 2],
+  "--active-restart-only": [activeRestarts, 2],
+  "--named-failures-only": [namedFailures, 2],
+  "--adoption-receipt-only": [adoptionReceipt, 1],
+  "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
+};
+
+try {
+  const flag = process.argv.slice(2).find((arg) => arg in MODES);
+  assert.ok(flag, `one of ${Object.keys(MODES).join(", ")}`);
+  const [run, expected] = MODES[flag]!;
+  await run();
+  assert.equal(cells, expected);
+  console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
+} finally {
+  invoke(["down", "--yes"]);
+  rmSync(root, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+}

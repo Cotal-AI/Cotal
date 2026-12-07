@@ -18,6 +18,16 @@ export function hasDisplayLabelFiles(store: string, account: string, stream: str
   return true;
 }
 
+/** Refuse a label stream whose broker reports lost messages. Only the INFO request that asks for deleted
+ *  details carries the loss record; the plain one does not. */
+export async function assertNoLostLabels(nc: NatsConnection, space: string, timeout: number): Promise<void> {
+  const name = displayLabelStream(space);
+  const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ deleted_details: true }), { timeout });
+  const info = JSON.parse(reply.string()) as { state?: { lost?: { msgs?: unknown[] | null } }; error?: { description?: string } };
+  if (info.error || !info.state) throw new Error(`${name}: broker did not return the stream state: ${info.error?.description ?? "no state"}`);
+  if (info.state.lost !== undefined) throw new Error(`${name}: the broker reports lost messages in the label stream, so its history cannot be read in full`);
+}
+
 /** Prove that the retained rows are all under concrete channel keys. */
 export async function validateStoredLabelSubjects(nc: NatsConnection, space: string, messages: number, timeout: number): Promise<void> {
   const name = displayLabelStream(space);

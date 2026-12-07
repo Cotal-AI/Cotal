@@ -14,6 +14,8 @@ import {
   validatePersistentConsumerInventory,
   validateSpaceBackupInventory,
   displayLabelStream,
+  DISPLAY_LABEL_RESTORE_EMPTY,
+  isCanonicalBackupCut,
   restoredDisplayLabelCut,
   wfjStreamName,
   type ParsedArgs,
@@ -57,7 +59,7 @@ import { assertControllerBrokerConfig } from "../lib/controller-restore.js";
 import { refuseControllerCut } from "../lib/stack-journal.js";
 import { authorityFingerprint } from "../lib/maintenance-files.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "../lib/isolated-broker.js";
-import { hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
+import { assertNoLostLabels, hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
 import { cotalRoot } from "../lib/paths.js";
 import { heldClaim, movedFolderRefusal, preservedSourceState, restoreNextStep } from "../lib/restore.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -243,13 +245,18 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     if (!info.config || !info.state) throw new Error(`${labelStream}: broker did not return stream config and state`);
     validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
     const state = validateBackupStreamState(info.state);
+    await assertNoLostLabels(nc, space, OPERATION_TIMEOUT_MS);
     await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
+    if (info.config.sealed === true && info.config.description === DISPLAY_LABEL_RESTORE_EMPTY && state.messages !== 0)
+      throw new Error(`${labelStream}: the stream says its history started empty at restore but holds ${state.messages} stored label rows`);
     if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(info.config);
   }
   const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode, displayLabels }, inventory);
+  // A label stream a registry capture omits still has to be a source the full capture accepts.
+  const inspected = selected === "registry" && present ? [...held, labelStream] : held;
   const consumersByStream: Record<string, ConsumerInfo[]> = {};
   const statesByStream: Record<string, BackupStreamState> = {};
-  for (const stream of held) {
+  for (const stream of inspected) {
     const infoMessage = await nc.request(`$JS.API.STREAM.INFO.${stream}`, "{}", { timeout: 10_000 });
     const streamInfo = JSON.parse(infoMessage.string()) as {
       state?: Readonly<Record<string, unknown>>;
@@ -273,20 +280,20 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
     }
     consumersByStream[stream] = consumers;
   }
-  if (selected === "registry") {
-    const registry = inventory.registry[0];
-    const consumers = consumersByStream[registry] ?? [];
-    if (consumers.some((consumer) => !isStoppedKvWatcher(registry, consumer)))
-      throw new Error(`${registry} has an unsupported consumer`);
-    return { held, checkpoints: [], displayLabels };
-  }
-  const backedConsumers = Object.fromEntries(held.map((stream) => {
+  const backedConsumers = Object.fromEntries(inspected.map((stream) => {
     const consumers = consumersByStream[stream] ?? [];
     for (const consumer of consumers)
       if (stream.startsWith("KV_") && consumer.name.startsWith("oc_") && !isStoppedKvWatcher(stream, consumer))
         throw new Error(`${stream}/${consumer.name} has an unsupported stopped KV watcher config: ${JSON.stringify(consumer.config)}`);
     return [stream, consumers.filter((consumer) => !isStoppedKvWatcher(stream, consumer))];
   }));
+  if (selected === "registry") {
+    const registry = inventory.registry[0];
+    if ((consumersByStream[registry] ?? []).some((consumer) => !isStoppedKvWatcher(registry, consumer)))
+      throw new Error(`${registry} has an unsupported consumer`);
+    if (present) validatePersistentConsumerInventory(space, { [labelStream]: backedConsumers[labelStream]! }, { [labelStream]: statesByStream[labelStream]! }, [labelStream], mode === "open");
+    return { held, checkpoints: [], displayLabels };
+  }
   return { held, displayLabels, displayLabelCutAt, checkpoints: validatePersistentConsumerInventory(space, backedConsumers, statesByStream, held, mode === "open") };
 }
 
@@ -748,6 +755,8 @@ async function createBackup(args: ParsedArgs, observed: BackupObservation): Prom
       observed.mutationAttempted = true;
     }
     ready = requireReady(root, storeDir, values["store-dir"] !== undefined);
+    if (!isCanonicalBackupCut(ready.cutCompletion.observedAt))
+      throw new CommandFailure("refused", "SCHEMA_INVALID", `the preserved cut records its time as ${JSON.stringify(ready.cutCompletion.observedAt)}, which is not a canonical UTC timestamp, so no backup of it can be read back; nothing was copied`, { target: { root, space: ready.space } });
     assertBackupPaths(attempts, ready.source.path, destinationPath);
     // The journal is ready with no live claim, and the destination is proven disjoint from the
     // attempts directory: any attempts-dir content is dead-attempt residue.

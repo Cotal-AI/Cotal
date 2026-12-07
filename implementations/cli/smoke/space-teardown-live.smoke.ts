@@ -217,6 +217,16 @@ async function deleteWithPluginHistory(root: string, space: string): Promise<Run
     const streams = preview.env?.result?.streams as { name: string; messages: number }[] | undefined;
     check("authenticated plugin teardown preview names the exact history and omits the decoy", preview.status === 0 && streams !== undefined && streams.some((entry) => entry.name === names[0] && entry.messages === 1) && !streams.some((entry) => entry.name === names[1]), shown(preview));
     check("teardown preview includes the exact sealed label bucket and omits the decoy", streams?.some((entry) => entry.name === labels[0] && entry.messages === 0) === true && !streams.some((entry) => entry.name === labels[1]));
+    const scoped = await connect({ servers: server, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid(), transferStreams: [names[0], labels[0]] }), tls: false }) });
+    let labelProbes = 0;
+    try {
+      const observer = await jetstreamManager(scoped, { timeout: 1_000 });
+      for (const probe of [() => observer.streams.info(labels[1]), () => observer.streams.delete(labels[1])]) {
+        try { await probe(); } catch (error) { if (/permissions violation/i.test(String(error))) labelProbes++; }
+      }
+      check("a teardown credential scoped to this space refuses to inspect or delete the decoy space's label bucket", labelProbes === 2, { labelProbes });
+    } finally { await scoped.close(); }
+    check("the decoy label bucket is still sealed after the refused deletions", (await manager.streams.info(labels[1])).config.sealed === true);
     await checkPluginInspectionDisconnect(space, names[0], manager);
     const deleted = cli(home, "space", "delete", space, "--yes");
     const gone = await manager.streams.info(names[0]).then(() => false, isStreamNotFound);
