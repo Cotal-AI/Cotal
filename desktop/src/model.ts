@@ -16,6 +16,23 @@ export class DaemonRefusal extends Error {
   constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"]) { super(message); }
 }
 
+export function reportReadFailure<T>(error: unknown, report: (error: unknown) => T): T | undefined {
+  if (!(error instanceof DaemonRefusal && error.code === "APP_READ_CANCELLED")) return report(error);
+}
+
+export function cancelledWatchRecovery(restart: () => void) {
+  let cancelled = false;
+  const resume = (applying: boolean) => {
+    if (!cancelled || applying) return;
+    cancelled = false;
+    restart();
+  };
+  return {
+    cancelled(applying: boolean) { cancelled = true; resume(applying); },
+    applyFinished() { resume(false); },
+  };
+}
+
 export function launchReady(manager: unknown): boolean {
   if (!manager || typeof manager !== "object") return false;
   const m = manager as Record<string, unknown>;

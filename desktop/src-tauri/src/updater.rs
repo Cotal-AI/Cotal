@@ -530,12 +530,20 @@ mod configured {
         let reason_code = None;
         let result: Result<UpdateView, String> = async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while !activity.drained()? {
+            let counted_drained = || -> Result<bool, String> {
+                #[cfg(windows)]
+                if !explicit && !activity.automatic_reads_drained()? { return Ok(false); }
+                activity.drained()
+            };
+            while !counted_drained()? {
                 if tokio::time::Instant::now() >= deadline {
                     #[cfg(feature = "updater-e2e")]
                     {
                         // Requests can finish between the drain check and the snapshot.
                         // Record that as an empty list without changing the refusal.
+                        #[cfg(windows)]
+                        let names = if explicit { activity.request_names()? } else { activity.automatic_request_names()? };
+                        #[cfg(not(windows))]
                         let names = activity.request_names()?;
                         record_drain_timeout(&app, &names)?;
                     }
@@ -563,6 +571,27 @@ mod configured {
             crate::native_presence::updater_location(&app, explicit)?;
             if !explicit && !unprivileged_replacement(&app)? {
                 return waiting(&app, state, "This app needs administrator permission to update. Use Restart to update or the installer.");
+            }
+            #[cfg(windows)]
+            {
+                if !activity.terminate_reads(explicit) {
+                    return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !activity.reads_exited() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                #[cfg(feature = "updater-e2e")]
+                if explicit {
+                    if let Ok(dir) = app.path().app_config_dir() {
+                        if dir.join("desktop-listing-held").is_file() {
+                            let _ = fs::write(dir.join("desktop-read-jobs-exited"), []);
+                        }
+                    }
+                }
             }
             if explicit { windows(&app, true).await?; }
             let (update, bytes) = with_pending(state, |pending| {

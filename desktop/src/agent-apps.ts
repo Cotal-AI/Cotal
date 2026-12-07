@@ -1,7 +1,7 @@
 /** Agent apps: the harnesses this computer's connectors run, where each stands, and the buttons that
  *  install one or sign it in. The service names an application; this file only shows it. */
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { DaemonRefusal, requireResult, type Frame } from "./model";
+import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
 import { progressCopy, showActionProgress } from "./action-progress";
 import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
@@ -184,7 +184,7 @@ export class AgentApps {
           if (!this.waitingForAgents) this.message = "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
           else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
         }
-      } catch (error) { if (refresh || !this.checkingAgain) this.error = refusalMessage(error); }
+      } catch (error) { reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); }); }
     })();
     this.loading = check.finally(() => {
       if (!refresh && this.checkingAgain) return;

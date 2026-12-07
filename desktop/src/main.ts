@@ -12,7 +12,7 @@ import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider,
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
-import { servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
+import { cancelledWatchRecovery, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -220,7 +220,13 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     if (previous.reasonCode === "status-timeout" && appUpdate === previous) appUpdate = { ...previous, reason: message, reasonCode: undefined };
     text("settings-message", message); if (fromBanner) notice(message, true);
-  } finally { endProgress?.(); if (!explicit) nextAppApplyTick = Date.now() + 600_000; appApplyRunning = false; appRetryRunning = false; showStage(stage); }
+  } finally {
+    endProgress?.();
+    if (!explicit) nextAppApplyTick = Date.now() + 600_000;
+    appApplyRunning = false; appRetryRunning = false;
+    watchRecovery.applyFinished();
+    showStage(stage);
+  }
 }
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
@@ -1665,6 +1671,15 @@ function showServiceWord(): boolean {
   if (problem === "NOT_ANSWERING" || problem && !statusProblem) return false;
   return Boolean(serviceAvailability && (serviceAvailability === "stopped" || listOpened));
 }
+const watchRecovery = cancelledWatchRecovery(() => {
+  if (watchReconnect) clearTimeout(watchReconnect);
+  watchReconnect = setTimeout(() => {
+    watchReconnect = undefined;
+    if (!appApplyRunning) startStatusWatch();
+    else watchRecovery.cancelled(true);
+  }, 1000);
+});
+
 function startStatusWatch(): void {
   if (!isTauri() || watchActive || watchStarting) return;
   watchStarting = true;
@@ -1697,9 +1712,13 @@ function startStatusWatch(): void {
         if (!watchActive && !watchStarting && !tickRunning && !busy && !rowOperation && !appApplyRunning) void refresh();
       }, 1000);
     }
-  }).catch(async (error) => {
+  }).catch((error: unknown) => {
     watchStarting = false;
     watchActive = false;
+    if (error instanceof DaemonRefusal && error.code === "APP_READ_CANCELLED") watchRecovery.cancelled(appApplyRunning);
+    return reportReadFailure(error, statusWatchFailed);
+  });
+  async function statusWatchFailed(error: unknown): Promise<void> {
     if (error instanceof DaemonRefusal && error.code === "UNKNOWN_OP") {
       setWatchMode("poll");
       return;
@@ -1733,7 +1752,7 @@ function startStatusWatch(): void {
       if (listOpened) showStage("finished");
       buttons();
     }
-  });
+  }
 }
 async function refresh(afterPowerCheck = false): Promise<boolean | void> {
   const space = selectedSpace();
