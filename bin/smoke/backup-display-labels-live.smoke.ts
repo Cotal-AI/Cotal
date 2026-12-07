@@ -233,6 +233,65 @@ async function checkOpenPurgeWithoutLabels() {
   pass("production purge removes an unlabelled channel without writing to the sealed store");
 }
 
+const chatMessages = (manager: Awaited<ReturnType<typeof jetstreamManager>>) => manager.streams.info(`CHAT_${space}`).then(info => info.state.messages);
+
+async function purgeAfterRestart(cut: string | null): Promise<void> {
+  stop();
+  must("up", "--detach");
+  await assertSealed(bodies, cut);
+  const channel = "team.restarted";
+  must("channel", "set", channel, "--desc", "No saved labels", "--space", space);
+  must("send", "--channel", channel, "message with no labels", "--space", space);
+  const before = await broker(async (_, manager) => ({ chat: await chatMessages(manager), labels: (await manager.streams.info(name)).state }));
+  const refused = run("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json");
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  assert.equal(JSON.parse(refused.stdout).error.message, "Display labels are read-only in this restored space. Nothing was removed.");
+  assert.match(must("channel", "--space", space), /#team\.ops/);
+  await broker(async (_, manager) => assert.deepEqual({ chat: await chatMessages(manager), labels: (await manager.streams.info(name)).state }, before));
+  const purge = must("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  assert.match(purge, /Display labels: none \(restored store is read-only\)\./);
+  assert.match(purge, /History:\s+1 retained messages purged/);
+  await broker(async (_, manager) => assert.deepEqual({ chat: await chatMessages(manager), labels: (await manager.streams.info(name)).state }, { chat: before.chat - 1, labels: before.labels }));
+  assert.doesNotMatch(must("channel", "--space", space), /#team\.restarted/);
+  pass("after a broker restart the sealed populated channel is still refused and the sealed empty one is purged without a label write");
+}
+
+async function purgeOnReplacedStore(): Promise<void> {
+  const channel = "team.states";
+  const row = () => broker(async (_, manager) => {
+    const stored = await manager.streams.getMessage(name, { last_by_subj: `$KV.cotal_display_labels_${space}.channel.${channel}` });
+    return stored && JSON.parse(Buffer.from(stored.data).toString()) as { version: number; labels: string[] };
+  });
+  await broker(async (_, manager) => { await manager.streams.delete(name); });
+  await seed("wrong");
+  must("channel", "set", channel, "--desc", "Label state fixture", "--space", space);
+  must("send", "--channel", channel, "retained before the purge", "--space", space);
+  const before = await broker(async (_, manager) => chatMessages(manager));
+  const refused = run("channel", "remove", channel, "--purge", "--yes", "--space", space, "--json");
+  assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+  assert.equal(JSON.parse(refused.stdout).error.message, "The display label state could not be read. Nothing was removed.");
+  assert.match(must("channel", "--space", space), /#team\.states/);
+  assert.equal(await broker(async (_, manager) => chatMessages(manager)), before);
+  pass("a broken label stream state refuses the purge by name before history or the registry entry is touched");
+  await broker(async (_, manager) => { await manager.streams.delete(name); });
+  await seed("empty");
+  const versions: number[] = [];
+  for (const round of [1, 2]) {
+    const purge = must("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+    assert.match(purge, /Display labels: cleared\./);
+    assert.match(purge, /History:\s+1 retained messages purged/);
+    const stored = await row();
+    assert.deepEqual(stored?.labels, []);
+    versions.push(stored!.version);
+    if (round === 1) {
+      must("channel", "set", channel, "--desc", "Label state fixture", "--space", space);
+      must("send", "--channel", channel, "retained for the second purge", "--space", space);
+    }
+  }
+  assert.deepEqual(versions, [1, 2]);
+  pass("a second purge of the same channel in a writable store succeeds and advances the label fence again");
+}
+
 function restore(path: string, empty: boolean, ...flags: string[]): string | null {
   const command = ["backup", "restore", path, ...flags];
   const row = JSON.parse(must(...command, "--json")).result;
@@ -539,7 +598,10 @@ try {
     const cut = restore(full, false);
     await purgeAfterLabelCut(cut);
     await checkOpenPurgeWithoutLabels();
-    assert.equal(cells, 10);
+    retireRestore();
+    await purgeAfterRestart(cut);
+    await purgeOnReplacedStore();
+    assert.equal(cells, 13);
   } else if (process.argv.includes("--space-name-only")) {
     await dottedSpaceScenario();
     assert.equal(cells, 1);
@@ -559,7 +621,7 @@ try {
     const { full, registry, empty, absent } = await openSpaceArtifacts();
     await populatedRestoreScenarios(full, absent);
     await emptyRestoreScenarios(registry, full, empty, absent);
-    assert.equal(cells, 25);
+    assert.equal(cells, 26);
   } else if (process.argv.includes("--consent-only")) {
     const { full, absent } = await openSpaceArtifacts();
     restore(full, false);
@@ -576,9 +638,9 @@ try {
     assert.equal(cells, 5);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 55);
+    assert.equal(cells, 58);
     await trustDrift();
-    assert.equal(cells, 57);
+    assert.equal(cells, 60);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -887,6 +949,7 @@ async function openSpaceScenarios(): Promise<void> {
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
   await missingSourceJson(registry);
+  await purgeOnReplacedStore();
 }
 
 async function recoverOldCommitIntent(absent: string): Promise<void> {
@@ -1059,6 +1122,7 @@ async function populatedRestoreScenarios(full: string, absent: string): Promise<
   retireRestore();
   await purgeAfterLabelCut(cut);
   await checkOpenPurgeWithoutLabels();
+  await purgeAfterRestart(cut);
   stop();
   const legacyWithoutLabels = legacyArtifact(absent, 3);
   const legacyCut = restore(legacyWithoutLabels, true);
