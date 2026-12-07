@@ -716,8 +716,8 @@ try {
     assert.equal(cells, 59);
     runFocusedModes();
     assert.equal(FOCUSED_MODES.length, 46);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 71);
-    assert.equal(counted(), 59 + 71);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 73);
+    assert.equal(counted(), 59 + 73);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
