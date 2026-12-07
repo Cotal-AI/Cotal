@@ -12,7 +12,7 @@ import { forTerminal, setupDetailLine, canonicalProvider, sameProvider, disconne
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
-import { servicePowerUnconfirmed, stopOutcomeView } from "./model";
+import { servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -1500,6 +1500,8 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
     // starting, is the failure card.
     const startedAt = typeof manager?.observedAt === "string" ? Date.parse(manager.observedAt) : Number.NaN;
     const stillStarting = manager?.state === "starting" && !(Number.isFinite(startedAt) && Date.now() - startedAt >= 90_000);
+    const silent = silentManagerRefusal(manager);
+    if (silent) { refusal(silent, true); buttons(); return; }
     if (manager?.reason && stillStarting) showRefusalDetail(new DaemonRefusal("MANAGER_UNAVAILABLE", forTerminal(manager.reason) ? "The agent host for this space is starting." : `The agent host for this space is starting. The background service said: ${manager.reason}`));
     if (manager?.reason && !stillStarting) refusal(new DaemonRefusal("MANAGER_UNAVAILABLE", forTerminal(manager.reason) ? "The agent host for this space stopped." : `The agent host for this space stopped. The background service said: ${manager.reason}`), true);
   } else { state("ready", space); if (stage === "connect") showStage("connect"); }
@@ -1907,7 +1909,7 @@ el("sign-in-again").addEventListener("click", () => {
 });
 el("connect").addEventListener("click", () => void action(async () => {
   if (connected() || selectionPending || applicationRefusals.get(selectedSpace()) === "missing" || addingSpace && connections.has(selectedSpace()) || !ready || !selectedSpace()) return;
-  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false))) return;
+  if (networkState(computerSummary(computerAccount ? computerSpaces(computerAccount) : [], false)) === "offline") return;
   const space = selectedSpace(); const idp = providers.get(space) ?? el<HTMLInputElement>("provider").value.trim();
   const visit = homeVisit;
   setupActive = true; editing = false; applications = []; clearDetails(); notice("");

@@ -79,6 +79,7 @@ On macOS and Linux, if the Cotal app is installed, the shell installer points it
 the command bundled with the app. Set `COTAL_BIN_DIR` to choose a different launcher directory.
 The app supplies and updates Cotal. The installer leaves shell configuration alone and refuses to
 replace an unrelated or edited launcher file or install a different version alongside the app.
+On macOS, the installer skips apps on read-only disk images. If it finds no usable app, it installs the command in your home directory.
 If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
 If the background service still runs from the shell installation, the launcher stays where it is.
 

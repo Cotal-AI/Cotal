@@ -10,7 +10,18 @@ import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hos
 import { bootDeliveryDaemon } from "../../../implementations/manager/smoke/_boot-delivery.js";
 
 /** A loopback participant space with the stock auth service and an in-memory test identity. */
-export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>, seatCliHome?: string): Promise<void> {
+export async function withInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>, registryHome: string, seatCliHome?: string): Promise<void> {
+  assert.ok(registryHome, "the fixture requires a private CLI registry home");
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = registryHome;
+  try { await runInstalledServiceSpace(label, home, root, scope, run, seatCliHome); }
+  finally {
+    if (previousHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previousHome;
+  }
+}
+
+async function runInstalledServiceSpace(label: string, home: string, root: string, scope: string[], run: (space: string) => Promise<void>, seatCliHome?: string): Promise<void> {
   const keys = await generateKeyPair("EdDSA");
   const jwk = { ...await exportJWK(keys.publicKey), alg: "EdDSA", kid: "fixture", use: "sig" };
   const session = randomUUID(), subject = "fixture-owner";

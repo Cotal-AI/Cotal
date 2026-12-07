@@ -91,6 +91,7 @@ function offlineGenerationMismatch(current: string): boolean {
 
 export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false, repair?: (skewed: boolean) => Promise<void>): Promise<number> {
   if (latest.missingNpm) {
+    recordTelemetryFailure("failed", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH");
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
     reportConnectorAccessRestored(rt, permissionsRestored);
     rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));

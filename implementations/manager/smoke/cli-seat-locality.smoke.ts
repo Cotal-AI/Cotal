@@ -317,7 +317,7 @@ try {
     /no managed agent .* on any of the 2 reachable manager/.test(ghost.out) && ghost.out.includes(IID1) && ghost.out.includes(IID2), ghost.out.slice(-600));
   // The same miss with `--on` refuses TARGET_NOT_FOUND, exit 2; the unpinned form refuses the same way.
   check("...as a TARGET_NOT_FOUND refusal, exit 2, with a roster read in the same space and broker",
-    ghost.status === 2 && /Code:\s+TARGET_NOT_FOUND/.test(ghost.out) && ghost.out.includes(`run \`${roster}\` to see the agents each manager runs`), ghost.out.slice(-600));
+    ghost.status === 2 && /Code:\s+TARGET_NOT_FOUND/.test(ghost.out) && ghost.out.includes(` ps ${route.join(" ")}\` to see the agents each manager runs`), ghost.out.slice(-600));
   const misses = await Promise.all([
     cotal(["stop", "--name", "no-such-seat", "--space", space, "--server", SERVERS, "--json"], root1),
     cotal(["input", "no-such-seat", "hello", "--space", space, "--server", SERVERS, "--json"], root1),
@@ -326,14 +326,14 @@ try {
   check("stop --json and input --json print the refusal envelope, and attach refuses the same way, each exit 2",
     misses.every((r) => r.status === 2 && /TARGET_NOT_FOUND/.test(r.out)) && misses.slice(0, 2).every((r) => r.out.includes('"outcome":"refused"')), misses.map((r) => ({ status: r.status, out: r.out.slice(-400) })));
   check("both JSON misses suggest the JSON roster on the selected route", misses.slice(0, 2).every((r) =>
-    JSON.parse(r.out).error?.remedy?.includes(`\`cotal ps --json ${route.join(" ")}\``)), misses.slice(0, 2));
+    JSON.parse(r.out).error?.remedy?.includes(` ps --json ${route.join(" ")}\``)), misses.slice(0, 2));
   const pinnedInput = await cotal(["input", "no-such-seat", "hello", "--on", IID1, ...route, "--json"], other);
   const lookup = JSON.parse(pinnedInput.out).error?.remedy?.split("`")[1];
   const copied = lookup === `cotal ps --on ${IID1} --json ${route.join(" ")}` ? await cotal(lookup.split(" ").slice(1), other) : undefined;
   const answering = copied?.status === 0 ? JSON.parse(copied.out).result?.managers : undefined;
   check("the pinned input miss lists only the requested manager in JSON from another project", pinnedInput.status === 2 &&
     answering?.length === 1 && answering[0].instanceId === IID1 && answering[0].state === "answered", pinnedInput);
-  check("attach names the same roster read as stop", misses[2]!.out.includes(`run \`${roster}\` to see the agents each manager runs`), misses[2]);
+  check("attach names the same roster read as stop", misses[2]!.out.includes(` ps ${route.join(" ")}\` to see the agents each manager runs`), misses[2]);
   const follow = suggestedRoster === roster ? await cotal(suggestedRoster.split(" ").slice(1), other) : undefined;
   check("the suggested roster lists both managers instead of the selected space", follow?.status === 0 && follow.out.includes(IID1) && follow.out.includes(IID2), follow ?? noName);
   const pinned = await cotal(["attach", "no-such-seat", "--on", IID1, ...route], other);

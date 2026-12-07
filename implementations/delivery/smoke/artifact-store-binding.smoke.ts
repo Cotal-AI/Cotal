@@ -299,7 +299,7 @@ try {
   check("census: only the store names the object stream, only the daemon module imports it, the default is written once, one resolver, no factory table, and the core contract imports no NATS module",
     JSON.stringify(census.objectStream) === JSON.stringify(["stores/jetstream-store.ts"])
       && JSON.stringify(census.storeImporters) === JSON.stringify(["delivery.ts"])
-      && JSON.stringify(census.nameImporters) === JSON.stringify(["served-endpoints.ts", "stores/jetstream-store.ts"])
+      && JSON.stringify(census.nameImporters) === JSON.stringify(["artifact-store-change.ts", "served-endpoints.ts", "stores/jetstream-store.ts"])
       && JSON.stringify(census.defaultLiteral) === JSON.stringify(["stores/jetstream-name.ts"])
       && JSON.stringify(census.kindResolvers) === JSON.stringify(["served-endpoints.ts"])
       && census.factoryTable.length === 0 && census.coreNats === false,

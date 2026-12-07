@@ -742,6 +742,9 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
   try {
     space = auth?.space ?? statusRuntimeSpace(root, selected.ok ? selected.target : undefined, journal?.mode === "open" && (activeStartup || recoveryBroker !== undefined) ? journal.space : undefined);
   } catch (e) {
+    // Several readable spaces can be ambiguous. A failed filesystem read leaves the inventory incomplete.
+    if (e instanceof Error && typeof ((e.cause ?? e) as NodeJS.ErrnoException).errno === "number")
+      gaps.add("FOLDER_RUNTIME_UNREADABLE", `could not read this folder's runtime space: ${e.message}`, { root });
     hints.push((e as Error).message);
     return { folder: folder({ state: "none", spaces: [], userAuth: false, error: null }), stackStarting: false };
   }

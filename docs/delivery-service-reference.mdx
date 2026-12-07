@@ -105,7 +105,8 @@ that space's daemon. It reads the space's own credential from the root, dials on
 connections, which authenticate into that space's account, and holds its own lease, broker
 watchdog, timer writer and membership feed, so a second daemon for the space is refused by the lease
 as before. A lane that loses the broker, its credential or its lease closes alone and the host
-reopens it; the other lanes keep serving.
+reopens it; the other lanes keep serving. A lane serves the endpoints its manifest entry names in `serve`
+(version 2 of the manifest); a version 1 manifest serves none.
 
 ### Standby host
 

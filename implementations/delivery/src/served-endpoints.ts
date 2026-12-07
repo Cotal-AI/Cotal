@@ -13,8 +13,13 @@
  * (`endpoint-bind.ts`).
  */
 import type { JetStreamManager } from "@nats-io/jetstream";
-import { ARTIFACT_STORE_KIND, ARTIFACTS_ENDPOINT, isArtifactStoreBlockBytes, registry, type ArtifactStore, type CotalEndpoint, type NativeConnectionBinding, type SecretStore } from "@cotal-ai/core";
-import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, readArtifactStoreBinding, readDaemonEndpointInstanceId, readDaemonEndpointServeId } from "@cotal-ai/workspace";
+import { ARTIFACT_STORE_KIND, ARTIFACTS_ENDPOINT, isArtifactStoreBlockBytes, isArtifactStoreMaterialKinds, registry, type ArtifactStore, type CotalEndpoint, type NativeConnectionBinding, type SecretStore } from "@cotal-ai/core";
+import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, manifestExtensionNames, materializeFromManifest, readArtifactStoreBinding, readDaemonEndpointInstanceId, readDaemonEndpointServeId } from "@cotal-ai/workspace";
+import { readFileSync } from "node:fs";
+
+/** This package's version: every first-party package releases at one version, so an installed
+ *  first-party store must carry the same one. */
+const DELIVERY_VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 import { DaemonEndpointBinder, type DaemonServedEndpoint, type ServeState } from "./endpoint-bind.js";
 import { JETSTREAM_ARTIFACT_STORE } from "./stores/jetstream-name.js";
 
@@ -41,6 +46,15 @@ export interface ServedEndpointContext {
   log: (line: string) => void;
 }
 
+/** Check a list of endpoint names, as a lane's manifest `serve` gives them: each one a name this daemon
+ *  serves, deduplicated. Every element is checked as it is, never split. */
+export function checkServeNames(names: readonly string[], known: readonly string[]): string[] {
+  const unknown = names.filter((n) => !known.includes(n));
+  if (unknown.length)
+    throw new Error(`delivery: serve ${unknown.map((n) => JSON.stringify(n)).join(", ")}: this daemon serves only ${known.join(", ") || "no endpoint"}`);
+  return [...new Set(names)];
+}
+
 /** Parse `--serve <a,b>` into endpoint names: deduplicated, each one a name this daemon serves. */
 export function parseServeFlag(raw: string | undefined, known: readonly string[]): string[] {
   if (raw === undefined) return [];
@@ -56,16 +70,31 @@ export function parseServeFlag(raw: string | undefined, known: readonly string[]
  *  before anything dials. The space's binding names it; no binding means the default store. A
  *  binding that is not a store name, a name nobody registered, or a store whose block size is out of
  *  range refuses by name, and nothing falls back to another store. The daemon logs which store it took. */
-export async function resolveArtifactStore(store: SecretStore, space: string, log: (line: string) => void): Promise<ArtifactStore> {
+export async function resolveArtifactStore(store: SecretStore, space: string, log: (line: string) => void, opts: { installed?: boolean } = {}): Promise<ArtifactStore> {
   const bound = await readArtifactStoreBinding(store, space);
   const name = bound ?? JETSTREAM_ARTIFACT_STORE;
   let resolved: ArtifactStore;
   try { resolved = registry.resolve<ArtifactStore>(ARTIFACT_STORE_KIND, name); }
-  catch { throw new Error(`delivery: no artifact store "${name}" is registered; nothing was started`); }
+  catch {
+    // A store nobody registered in this process may be an installed extension. Only an operator
+    // daemon (no injected secret store) looks there; a hosted composition imports its stores itself.
+    if (opts.installed !== true || !manifestExtensionNames(ARTIFACT_STORE_KIND).includes(name))
+      throw new Error(`delivery: no artifact store "${name}" is registered; nothing was started`);
+    try { resolved = await materializeFromManifest<ArtifactStore>({ kind: ARTIFACT_STORE_KIND, name }, { expectedGeneration: DELIVERY_VERSION }); }
+    catch (e) { throw new Error(`delivery: the artifact store "${name}" failed to load (${loadCause(e)}); nothing was started`); }
+  }
   if (!isArtifactStoreBlockBytes(resolved.blockBytes))
     throw new Error(`delivery: artifact store "${name}" declares an invalid block size; nothing was started`);
+  if (resolved.direct === true && !isArtifactStoreMaterialKinds(resolved.materialKinds))
+    throw new Error(`delivery: artifact store "${name}" takes bytes directly but declares no valid material kinds; nothing was started`);
   log(`• ${ARTIFACTS_ENDPOINT}: artifact store "${name}" (${bound === undefined ? "no binding: the default" : "bound for this space"})`);
   return resolved;
+}
+
+/** The first line of a load failure, without paths of this machine. */
+function loadCause(e: unknown): string {
+  const line = String((e as Error)?.message ?? e).split("\n")[0]!;
+  return line.replace(/\/[^\s'"]+/g, "<path>").slice(0, 300);
 }
 
 /** The daemon's served endpoints: one binder each, and the two delivery-admin hooks. */
@@ -133,6 +162,14 @@ export class ServedEndpoints {
   /** delivery-admin `serveState`. */
   state(endpoint: string): ReturnType<DaemonEndpointBinder["serveState"]> {
     return this.binder(endpoint).serveState();
+  }
+
+  /** delivery-admin `artifactHolders`: answered by the endpoint itself, only while this daemon holds
+   *  the lease, so a daemon that lost it never answers for the index. */
+  async holders(endpoint: string): Promise<unknown> {
+    const binder = this.binder(endpoint);
+    if (!binder.leaseIsHeld()) throw new Error(`${endpoint}: this daemon does not hold the space's lease; it cannot say what the index holds`);
+    return binder.holders();
   }
 
   /** The startup line: what was asked for and what is bound. */

@@ -95,6 +95,7 @@
   },
   "devDependencies": {
     "@cotal-ai/auth": "workspace:*",
+    "@cotal-ai/reference-direct-store": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
     "@nats-io/nkeys": "2.0.3",
     "@types/react": "^19.0.0",

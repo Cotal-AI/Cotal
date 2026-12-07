@@ -234,7 +234,7 @@ function createHostingReport(saved: Saved, managers: Managers) {
       return current;
     },
     forget(owner: string) { failures.delete(owner); },
-    managerStartFailures(owner: string, rows: readonly ReportSpace[], moved?: (row: ReportSpace) => boolean) {
+    managerStartFailures(owner: string, rows: readonly ReportSpace[], computer: string, moved?: (row: ReportSpace) => boolean) {
       const byId = new Map<string, ManagerStartFailureCode>();
       for (const row of rows) {
         const savedSpace = saved.spaces[row.slug];
@@ -246,7 +246,7 @@ function createHostingReport(saved: Saved, managers: Managers) {
           failures.get(owner)?.get(row.id) ?? observed;
         if (code) byId.set(row.id, code);
       }
-      return [...byId].sort(([a], [b]) => a.localeCompare(b)).map(([id, code]) => managerStartFailure(id, code));
+      return [...byId].sort(([a], [b]) => a.localeCompare(b)).map(([id, code]) => managerStartFailure(id, code, computer));
     },
   };
 }
@@ -414,7 +414,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     transfer: (space: string, account: AuthSpaceCatalogAccount, expectedHolder: string, signal: AbortSignal) => serial(async () => {
       transferSpaceCustody(space, account, expectedHolder, signal, saved, conflicts, recoverable, signedIn, desiredByOwner, refusals, retryAt, persist, observe);
     }),
-    hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[]) => report.managerStartFailures(account.ownerKey, rows, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
+    hostedManagers: (rows: readonly ReportSpace[]) => answeringManagers(managers, rows), managerStartFailures: (account: AuthSpaceCatalogAccount, rows: readonly ReportSpace[], computer: string) => report.managerStartFailures(account.ownerKey, rows, computer, row => movedToCurrentCloud(saved.spaces[row.slug], account, row)),
     custody: (owner: string) => accountCustody(saved, owner),
     retainAccounts(owners: string[]) { signedIn = new Set(owners); for (const key of desiredByOwner.keys()) if (!signedIn.has(key)) { desiredByOwner.delete(key); report.forget(key); } },
     logoutOwner: (owner: string) => { clearOwnerState(owner, saved, refusals, retryAt, managerOnly, desiredByOwner, persist); report.forget(owner); },

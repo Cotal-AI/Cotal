@@ -114,8 +114,14 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);
 });
+const censusRoots = new Set();
+test.after(() => {
+  for (const root of censusRoots) rmSync(root, { recursive: true, force: true });
+});
+
 function fixture(change = () => {}, { scenario = 'configured', channel = 'npm', sourceVersion = '0.164.6', targetVersion = '0.164.7', phase = 'candidate', corrupt = false, mayReportSkip = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'census-guard-'));
+  censusRoots.add(root);
   const base = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: targetVersion, profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion });
   base.phase = phase;
   for (const cell of base.cells) cell.phase = phase;
@@ -590,7 +596,7 @@ test('pinned source chain cannot pass without second-hop and whole-machine evide
   }
 });
 test('actual workflow census accepts precisely matching configured evidence', () => assert.equal(fixture().exit, 0));
-test('actual workflow census records a preflight abort as failed and rejects a pass without a source', (t) => {
+test('actual workflow census records a preflight abort as failed and rejects a pass without a source', () => {
   const options = { scenario: 'candidate-next-second-self', phase: 'published' };
   const earlyAbort = ({ cell, report }) => {
     delete report.source;
@@ -598,7 +604,6 @@ test('actual workflow census records a preflight abort as failed and rejects a p
     Object.assign(report, { state: 'daemon', sourceRequested: cell.sourceVersion, result: 'failed', target: '0.195.0', assertions: [], refusal: 'public target changed before paired published action' });
   };
   const aborted = fixture(earlyAbort, options);
-  t.after(() => rmSync(aborted.root, { recursive: true, force: true }));
   assert.equal(aborted.exit, 1);
   assert.equal(aborted.stderr, '');
   const census = JSON.parse(readFileSync(join(aborted.root, 'upgrade-results/census.json'), 'utf8'));
@@ -606,7 +611,6 @@ test('actual workflow census records a preflight abort as failed and rejects a p
   assert.deepEqual(census.knownRefusals, []);
   assert.deepEqual(census.failures, ['linux-npm-candidate-next-second-self: missing or non-passing result']);
   const falsePass = fixture(data => { earlyAbort(data); data.report.result = 'passed'; }, options);
-  t.after(() => rmSync(falsePass.root, { recursive: true, force: true }));
   assert.equal(falsePass.exit, 1);
   assert.match(falsePass.stderr, /undefined/);
 });

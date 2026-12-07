@@ -192,6 +192,23 @@ const noop = async (): Promise<void> => {};
         assert.ok(report.error.message.includes(timeout));
       }
     }
+    if (process.platform !== "win32") {
+      const retryEnv = { ...env, PATH: join(root, "empty-path"), COTAL_SKIP_CONNECTOR_SEED: "1" };
+      const handler = "simulation results.json";
+      writeFileSync(join(root, handler), "{}");
+      const first = run(["run", "simulate", "workflow.cotal.js", "--handler", handler, "--json"], retryEnv);
+      assert.equal(first.status, 5);
+      const failure = JSON.parse(first.stdout).error;
+      assert.equal(failure.cause.code, "L6001");
+      const retry = /rerun with `([^`]+)`/.exec(failure.remedy)?.[1];
+      assert.ok(retry, "missing simulation retry");
+      writeFileSync(join(root, handler), '{"checkpoints":{"approve-plan":{"status":"resolved","value":true}}}');
+      const copied = spawnSync("/bin/sh", ["-c", retry], { cwd: root, env: retryEnv, encoding: "utf8", timeout: 30_000 });
+      assert.equal(copied.status, 0, copied.stderr);
+      const receipt = JSON.parse(copied.stdout);
+      assert.equal(receipt.target.file, "workflow.cotal.js");
+      assert.equal(receipt.result.outcome, "completed");
+    }
     writeFileSync(join(root, "bad-results.json"), '{"checkpoints":{"approve-plan":{"status":"done"}}}');
     const refused = run(["r", "simulate", "./workflow.cotal.js", "--handler", "./bad-results.json"]);
     assert.equal(refused.status, 1, refused.stdout + refused.stderr);

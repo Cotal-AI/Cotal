@@ -37,7 +37,7 @@ const pnpmExecutable = process.env.SMOKE_PNPM_BIN ?? "pnpm";
 
 const runtime = `/run/user/${process.getuid!()}`;
 const bus = { XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus` };
-const systemEnv = { ...process.env, ...bus };
+const systemEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), ...bus };
 async function systemctl(args: string[], allowAbsent = false): Promise<string> {
   try {
     const result = await exec("/usr/bin/systemctl", ["--user", "--no-ask-password", "--no-pager", ...args], { env: systemEnv, timeout: 100_000 });
@@ -55,12 +55,12 @@ const username = userInfo().username;
 const baseEnv = { ...bus, PATH: `${dirname(process.execPath)}:${process.env.PATH}`, USER: username, LOGNAME: username,
   CI: "true", TMPDIR: scratch };
 
-function cellEnvironment(home: string, bin: string, registry: string): NodeJS.ProcessEnv {
-  return smokeTelemetryEnv({ ...baseEnv, HOME: home, COTAL_HOME: join(home, ".cotal"), PATH: `${bin}:${baseEnv.PATH}`,
+function cellEnvironment(home: string, bin: string, registry: string): NodeJS.ProcessEnv & { COTAL_HOME: string } {
+  return { ...smokeTelemetryEnv({ ...baseEnv, HOME: home, PATH: `${bin}:${baseEnv.PATH}`,
     XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local/share"),
     XDG_STATE_HOME: join(home, ".local/state"), npm_config_registry: registry,
     npm_config_userconfig: join(home, "user.npmrc"), npm_config_globalconfig: join(home, "global.npmrc"),
-    npm_config_audit: "false", npm_config_fund: "false" });
+    npm_config_audit: "false", npm_config_fund: "false" }), COTAL_HOME: join(home, ".cotal") };
 }
 
 const npmPackage = (prefix: string) => join(prefix, "lib", "node_modules", "cotal-ai");
@@ -176,7 +176,6 @@ async function runCell(label: Cell, registry: string) {
     const installed = await cotal<{ unit: string }>("install", [], true);
     if (installed) assert.equal(installed.unit, unit);
     const ownerBefore = await status(versions[0]);
-    process.env.COTAL_HOME = env.COTAL_HOME;
     await withInstalledServiceSpace(`fx7404-${label}`, daemonHome, root, superviseOnly ? ["supervise"] : ["supervise", "spawn"], async name => {
       space = name;
       if (superviseOnly) {
@@ -236,7 +235,7 @@ async function runCell(label: Cell, registry: string) {
       assert.notEqual(before.manager, after.manager, `${manager} Manager was replaced`);
       assert.notEqual(before.workers[0], after.workers[0], `${manager} worker was replaced`);
       await managerViaDaemon({ paths }, { op: "managers-stop" });
-    }, scriptsBlocked ? env.COTAL_HOME : undefined);
+    }, env.COTAL_HOME, scriptsBlocked ? env.COTAL_HOME : undefined);
   } catch (error) {
     const journal = await exec("/usr/bin/journalctl", ["--user", "--unit", unit, "--lines", "30", "--no-pager", "--output", "cat"], { env: systemEnv, timeout: 5000 })
       .then(result => result.stdout, () => "");

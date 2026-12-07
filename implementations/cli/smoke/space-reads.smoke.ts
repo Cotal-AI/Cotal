@@ -143,7 +143,7 @@ function checkConfigScope(live: string): void {
   const empty = json(["space"]);
   check("space --json on an empty registry is one ok envelope with no items", empty.status === 0 && empty.env?.outcome === "ok" && empty.env.target === null && empty.env.result.items.length === 0 && empty.env.result.current === null, shown(empty));
   const human = run(["space"]);
-  check("the empty report says how to start or register a space", human.status === 0 && /No spaces registered\./.test(human.stdout) && /^ {2}cotal setup\s/m.test(human.stdout) && /^ {2}cotal space add <name> --server <url> --root <dir>\s/m.test(human.stdout), shown(human));
+  check("the empty report says how to start or register a space", human.status === 0 && /No spaces registered\./.test(human.stdout) && /^ {2}\S.* setup\s/m.test(human.stdout) && /^ {2}\S.* space add <name> --server <url> --root <dir>\s/m.test(human.stdout), shown(human));
   const none = json(["use"]);
   check("bare use with nothing selected reports no selection", none.status === 0 && none.env?.result.current === null && none.env.target === null, shown(none));
 }
@@ -235,9 +235,12 @@ function checkConfigScope(live: string): void {
     create.env.error.message.includes(fileMessage) && recovery(create.env.error.remedy), shown(create));
   const at = ["--space", space, "--server", DEAD];
   const addressed = json(["who", ...at]);
+  const addressedRemedy = addressed.env?.error?.remedy;
   check("an unreachable explicit broker still reports its address without offering startup at a file",
     addressed.status === 2 && addressed.env?.error?.code === "TARGET_UNAVAILABLE" && addressed.env.error.message.includes(DEAD) &&
-      addressed.env.error.remedy.includes(`${project} is not a directory`) && recovery(addressed.env.error.remedy), shown(addressed));
+      typeof addressedRemedy === "string" && addressedRemedy.includes(`${project} is not a directory`) &&
+      addressedRemedy.includes("restore the original project folder") && addressedRemedy.includes(` space forget ${space}\``) &&
+      addressedRemedy.includes(` space create ${space} --root <dir>\``) && !/`[^`]+ up(?:[ `])/.test(addressedRemedy), shown(addressed));
   mkdirSync(join(elsewhere, ".cotal"), { mode: 0o700 });
   const diagnostic = json(["doctor", "auth", "--space", space], elsewhere);
   check("auth diagnostics do not direct the operator to the invalid prepared root", diagnostic.status === 2 && diagnostic.env?.error?.code === "AUTH_REQUIRED" &&
@@ -403,7 +406,10 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     } finally { chmodSync(blocked, 0o700); }
   }
   const restored = json(["ps", "--space", space]);
-  check("restoring directory access gives the usual stopped-broker advice", restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.error.remedy.includes("cotal up"), shown(restored));
+  check("restoring directory access gives the usual stopped-broker advice",
+    restored.status === 2 && restored.env?.error?.code === "TARGET_UNAVAILABLE" && restored.env.target?.space === space &&
+      restored.env.error.message.includes(DEAD) && restored.env.error.message.includes(project) &&
+      /^run `[^`]+ up` there to restart$/.test(restored.env.error.remedy) && JSON.stringify(registryFiles()) === JSON.stringify(saved), shown(restored));
   removeMesh(space);
 }
 
@@ -699,8 +705,8 @@ recordMesh({ space: "gamma", server: CATALOG, root, mode: "user", origin: "catal
   const project = hintProject;
   const other = mkdtempSync(join(home, "hint-other-"));
   const child = mkdtempSync(join(project, "child-"));
-  const localHint = /cotal space create <name>\s+Prepare another local space in this folder/;
-  const otherHint = /cotal space create <name> --root <dir>\s+Prepare another local space in another folder/;
+  const localHint = / space create <name>\s+Prepare another local space in this folder/;
+  const otherHint = / space create <name> --root <dir>\s+Prepare another local space in another folder/;
   const prepared = run(["space", "create", "hint-live"], {}, project);
   check("rig: create prepares the hint's project root", prepared.status === 0, shown(prepared));
   try {

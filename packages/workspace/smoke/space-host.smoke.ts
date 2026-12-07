@@ -22,7 +22,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { runSpaceHost, type SpaceLane, type SpaceSettings } from "../src/space-host.js";
+import { parseSpaceManifest, runSpaceHost, type SpaceLane, type SpaceSettings } from "../src/space-host.js";
 
 const { check, finish } = createSuite();
 const dir = mkdtempSync(join(tmpdir(), "space-host-"));
@@ -329,6 +329,41 @@ try {
   releaseK();
   check("the lane that open settles with after the refusal is closed, not served",
     await until(() => count("k", "closed") === 1, 3_000) && count("k", "open") === 1, events.slice(-2));
+
+  // ---- one parser for version 1 and version 2: a host with a version 1 default -----------------------
+  {
+    // Every space of a version 1 file gets the one default, so this host has no cross-entry rule.
+    const withDefault: SpaceSettings<{ port: number }> = { parse: settings.parse, version1: { port: 0 } };
+    const refusalOf = (text: string, opts?: SpaceSettings<{ port: number }>) => {
+      try { opts ? parseSpaceManifest(text, opts) : parseSpaceManifest(text); return "ok"; } catch (e) { return (e as Error).message; }
+    };
+    const v1 = parseSpaceManifest('{"version":1,"spaces":["a","b"]}', withDefault);
+    check("with a version 1 default, a version 1 manifest gives every space that default, through the version 2 shape",
+      v1.version === 2 && v1.spaces.join(",") === "a,b" && v1.settings.get("a")?.port === 0 && v1.settings.get("b")?.port === 0, v1);
+    const v2 = parseSpaceManifest(JSON.stringify(entries({ a: 4 })), withDefault);
+    check("the same host reads version 2 with each entry's own settings", v2.settings.get("a")?.port === 4);
+    check("a version 2 entry in a version 1 file is refused by name",
+      /a version 1 manifest lists space names; the object .* is a version 2 entry, so set "version": 2/.test(refusalOf('{"version":1,"spaces":[{"space":"a","port":1}]}', withDefault)));
+    check("without a version 1 default, a settings host stays version 2 only, and a host without settings stays version 1 only",
+      /version must be 2, got 1/.test(refusalOf('{"version":1,"spaces":["a"]}', settings)) && /version must be 1, got 2/.test(refusalOf(JSON.stringify(entries({ a: 1 })))));
+    check("a version other than 1 or 2 names both, for a host that takes either", /version must be 1 or 2, got 3/.test(refusalOf('{"version":3,"spaces":["a"]}', withDefault)));
+    check("version 2 with bare space names says that is the version 1 form",
+      /got "a"; a list of space names is version 1, so set "version": 1/.test(refusalOf('{"version":2,"spaces":["a"]}', withDefault)));
+
+    // A live rewrite from version 1 to version 2 reopens only the lane whose settings changed.
+    const live = join(dir, "v1-to-v2.json");
+    write(live, { version: 1, spaces: ["live1", "live2"] });
+    const liveHost = await runSpaceHost({
+      manifest: live, settings: withDefault, startup: "servable", open: openStub,
+      label: "stub host", entry: "stub --spaces", serving: "serving", log: (l) => logLines.push(l),
+    });
+    const opensAtStart = events.filter((e) => (e.space === "live1" || e.space === "live2") && e.what === "open").map((e) => `${e.space}:${e.port}`).join(",");
+    const rewritten = write(live, entries({ live1: 0, live2: 7 }));
+    const settled = await until(() => applied(live) === rewritten && count("live2", "open") === 2, 5_000);
+    check("a live rewrite from version 1 to version 2 is read by the same parser; only the lane whose settings changed reopens",
+      liveHost.lanes.size === 2 && opensAtStart === "live1:0,live2:0" && settled && count("live1", "open") === 1 && count("live1", "closed") === 0
+        && events.filter((e) => e.space === "live2" && e.what === "open").at(-1)?.port === 7, { opensAtStart, events: events.filter((e) => e.space.startsWith("live")) });
+  }
 
   // ---- a signal closes every lane, including one still opening when it lands (#4959) -----------------
   const stopping = join(dir, "stopping.json");

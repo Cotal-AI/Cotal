@@ -704,6 +704,27 @@ function writeCatalogsFile(dir: string, file: CatalogsFile): void {
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
 }
 
+class CatalogCacheBusy extends CommandFailure {
+  constructor() {
+    super("failed", "OPERATION_FAILED", "the local space catalog cache was busy and could not be replaced", {
+      native: { code: "EBUSY" }, remedy: "retry the command once the local catalog cache is no longer busy",
+    });
+  }
+}
+
+/** Retry only the local save while the preparation lock is held, never the fetch or registry apply. */
+async function savePreparedCatalog(dir: string, file: CatalogsFile): Promise<void> {
+  for (let retried = false; ; retried = true) {
+    try { writeCatalogsFile(dir, file); return; }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException & { dest?: string };
+      if (e?.code !== "EBUSY" || e.syscall !== "rename" || e.dest !== join(dir, CATALOG_FILE)) throw error;
+      if (retried) throw new CatalogCacheBusy();
+      await new Promise<void>((done) => setTimeout(done, 50));
+    }
+  }
+}
+
 function catalogUrlFromLink(idpUrl: string, link: string | null): string | undefined {
   if (!link) return undefined;
   const base = normalizeIdpUrl(idpUrl);
@@ -1000,7 +1021,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         // Commit the candidate as NOT applied before the first registry write. A death anywhere in
         // the application leaves a cache that names the snapshot and says it is incomplete.
         file.accounts[key] = state;
-        writeCatalogsFile(opts.dir, file);
+        await savePreparedCatalog(opts.dir, file);
         changed = false;
         const result: AuthSpaceCatalogResult = { account: accountView(state), state: "updated", snapshot, fetchedAt: state.fetchedAt };
         opts.apply(result);
@@ -1009,6 +1030,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         changed = true;
         results.push(result);
       } catch (e) {
+        if (e instanceof CatalogCacheBusy) throw e; // A local save failure is not an account outage.
         const ongoing = state.failing === true;
         if (!ongoing) {
           state = { ...state, failing: true };
@@ -1028,7 +1050,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         results.push(result);
       }
     }
-    if (changed) writeCatalogsFile(opts.dir, file);
+    if (changed) await savePreparedCatalog(opts.dir, file);
     return results;
   } finally {
     lock.release();

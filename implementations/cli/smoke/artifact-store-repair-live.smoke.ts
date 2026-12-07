@@ -41,7 +41,10 @@ const port = await freePort();
 assert.notEqual(port, 4222);
 const space = "store-repair";
 const server = `nats://127.0.0.1:${port}`;
-const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...cleanEnv, HOME: home, COTAL_HOME: join(home, "machine"), XDG_CONFIG_HOME: join(home, "xdg"), XDG_RUNTIME_DIR: join(home, "runtime"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), XDG_STATE_HOME: join(home, "state"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1" };
+// No run of this suite reports usage: not the CLI it spawns, nor the agents it runs in this process.
+process.env.COTAL_TELEMETRY = "off";
+process.env.DO_NOT_TRACK = "1";
 process.env.COTAL_HOME = env.COTAL_HOME;
 const logs: Record<string, { code: number | null; out: string; err: string }> = {};
 const cli = async (name: string, args: string[], ms = 120_000) => (logs[name] = await foregroundCliProbe(cliEntry, tsx, root, env, args, ms));
