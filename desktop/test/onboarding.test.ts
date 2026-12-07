@@ -813,6 +813,25 @@ for (const [code, reason] of [[21, "Close programs using this installation befor
   });
 }
 
+for (const [code, reason] of [[21, "Close programs using this installation before retrying: node.exe (5724). No files were replaced."], [24, "Programs from this installation were still running. The previous version is still installed and its background service is running again."]] as const) {
+  test(`Settings keeps Try again and shows one pending sentence while the code ${code} retry runs`, async () => {
+    const a = await app({ installed: true, connected: true, platform: "win32", appReceipt: { schema: 1, from: "0.164.8", target: "0.165.0", phase: "failed", reopen: true, reason: `Setup code ${code}: ${reason}` }, appUpdate: { phase: "available", version: "0.165.0" } });
+    try {
+      await a.emit("desktop-open-settings");
+      const release = a.holdApply();
+      try {
+        await a.click("restart-update");
+        assert.equal(a.applyArgs.length, 1);
+        assert.equal(a.node("restart-update").textContent, "Try again");
+        assert.equal(a.node("restart-update").getAttribute("aria-busy"), "true");
+        assert.equal(a.node("settings-update-summary").textContent, "Installing Cotal…");
+        assert.equal(a.doc.querySelectorAll("#settings-panel [data-action-progress]").length, 1);
+      } finally { release(); await settle(); }
+      assert.equal(a.node("restart-update").getAttribute("aria-busy"), null);
+    } finally { a.dom.window.close(); }
+  });
+}
+
 test("Linux deb/rpm builds never request app replacement", async () => {
   const a = await app({ installed: true, connected: true, platform: "linux", appUpdate: { phase: "available", version: "0.165.0" } });
   try {
@@ -878,6 +897,25 @@ test("interrupted about shows truthful unavailable computer details", async () =
     assert.equal(a.node("machine-details").textContent, "Computer information is unavailable while setup is incomplete.");
     assert.ok(!/undefined|NaN/.test(a.doc.body.textContent ?? ""));
     assert.equal(a.calls.some(call => call.op === "install" || call.op === "status"), false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings hides Release notes while the app's version is unknown", async () => {
+  const a = await app({ interruptedAbout: true });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.match(a.node("settings-versions").textContent!, /^App Unavailable/);
+    assert.equal(a.node("release-notes").hidden, true);
+  } finally { a.dom.window.close(); }
+});
+
+test("Settings opens the release page of the app's own version", async () => {
+  const a = await app({ installed: true, connected: true, appVersion: "0.164.7" });
+  try {
+    await a.emit("desktop-open-settings");
+    assert.equal(a.node("release-notes").hidden, false);
+    await a.click("release-notes");
+    assert.equal(a.urls.at(-1), "https://github.com/Cotal-AI/Cotal/releases/tag/v0.164.7");
   } finally { a.dom.window.close(); }
 });
 

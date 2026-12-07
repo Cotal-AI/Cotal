@@ -1708,6 +1708,7 @@ export const scenarios = [
       const row = page.locator(".settings-row", { has: page.locator("#settings-update-summary") });
       assert.doesNotMatch(await row.innerText(), /Version .* is available|Download update/);
       if (code === 25) assert.doesNotMatch(await row.innerText(), /Could not read the automatic update preference\./);
+      assert.equal(await page.locator("#release-notes").isVisible(), code !== 25, "Release notes is shown only while the app's version is known");
     } })),
   { name: "update-stopped-partway",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
@@ -1756,6 +1757,7 @@ export const scenarios = [
     }, expect: async page => {
       assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
       assert.equal(await page.locator("#restart-update").isVisible(), false);
+      assert.equal(await page.locator("#release-notes").isVisible(), false);
     } },
   { name: "settings-update-stopped-partway-check-failed",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
@@ -1769,6 +1771,7 @@ export const scenarios = [
       assert.equal(await page.locator("#restart-update").isVisible(), true);
       assert.equal(await page.locator("#restart-update").textContent(), "Try again");
       assert.doesNotMatch(await page.locator("#settings-update-summary").textContent(), /Install again/);
+      assert.equal(await page.locator("#release-notes").isVisible(), false);
     } },
   { name: "update-stopped-partway-newer",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
