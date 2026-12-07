@@ -107,6 +107,7 @@ const call = async (...args) => {
 };
 let observeRefusalRow = false;
 const ui = async (operation, targetId = '') => {
+  if (operation === 'click') stopOnDrainTimeout();
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', appExe, '-Operation', operation];
   if (targetId) args.push('-TargetId', targetId);
   if (observeRefusalRow) args.push('-ObserveUpdateRow');
@@ -122,14 +123,30 @@ const ui = async (operation, targetId = '') => {
   if (operation === 'click' || operation === 'settings' || operation === 'close' || (operation === 'text' && result?.mainScreenWait?.waitedMs > 0)) {
     record(`ui ${[operation, targetId].filter(Boolean).join(' ')}`, result);
   }
+  if (operation === 'click') stopOnDrainTimeout();
   return operation === 'text' ? result.text : result;
 };
+function readInFlightOperations() {
+  try {
+    const names = JSON.parse(readFileSync(inflightRecord, 'utf8'));
+    if (Array.isArray(names) && names.length > 0 && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) return names;
+  } catch { /* No readable drain-timeout record. */ }
+  return null;
+}
+function stopOnDrainTimeout() {
+  const names = readInFlightOperations();
+  if (names) throw Object.assign(new Error('Restart to update was turned away while app requests were still in flight.'), { inFlightOperations: names });
+}
 async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;
   let last, lastGood;
   do {
-    try { last = await observe(); lastGood = last; if (accept(last)) { record(name, last); return last; } }
+    stopOnDrainTimeout();
+    let accepted = false;
+    try { last = await observe(); lastGood = last; accepted = accept(last); }
     catch (error) { last = { error: error.message }; }
+    stopOnDrainTimeout();
+    if (accepted) { record(name, last); return last; }
     await delay(500);
   } while (Date.now() < deadline);
   record(`${name} timeout`, { last, lastGood });
@@ -785,11 +802,8 @@ proof: try {
   }, null, 2));
 } catch (error) {
   proofError = error;
-  const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult(), inFlightOperations: null };
-  try {
-    const names = JSON.parse(readFileSync(inflightRecord, 'utf8'));
-    if (Array.isArray(names) && names.every(name => typeof name === 'string' && /^[a-z]+(?:-[a-z]+)*$/.test(name))) failure.inFlightOperations = names;
-  } catch { /* No readable drain-timeout record. Keep the original proof failure. */ }
+  const failure = { message: error.message, stack: error.stack, observation: error.observation, setupResult: readSetupResult(),
+    inFlightOperations: error.inFlightOperations ?? readInFlightOperations() };
   try {
     const setupCheck = await run(ps, [
       '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',

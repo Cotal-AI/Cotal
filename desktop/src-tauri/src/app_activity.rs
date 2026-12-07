@@ -41,8 +41,8 @@ impl Activity {
     }
 
     #[cfg(all(feature = "updater-e2e", any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux")))))]
-    pub(crate) fn request_names(&self) -> Option<Vec<&'static str>> {
-        Some(self.0.lock().ok()?.request_names.keys().copied().collect())
+    pub(crate) fn request_names(&self) -> Result<Vec<&'static str>, String> {
+        Ok(self.0.lock().map_err(|_| "App activity is unavailable.")?.request_names.keys().copied().collect())
     }
 
     /// Stop new app work first. Existing requests are allowed to drain under a bounded caller wait.
@@ -128,14 +128,14 @@ mod tests {
         let activity = Activity::default();
         let first = activity.request("status").unwrap();
         let second = activity.request("spaces").unwrap();
-        assert_eq!(activity.request_names(), Some(vec!["spaces", "status"]));
+        assert_eq!(activity.request_names().unwrap(), vec!["spaces", "status"]);
         drop(first);
-        assert_eq!(activity.request_names(), Some(vec!["spaces"]));
+        assert_eq!(activity.request_names().unwrap(), vec!["spaces"]);
         let duplicate = activity.request("spaces").unwrap();
         drop(second);
-        assert_eq!(activity.request_names(), Some(vec!["spaces"]));
+        assert_eq!(activity.request_names().unwrap(), vec!["spaces"]);
         drop(duplicate);
-        assert_eq!(activity.request_names(), Some(vec![]));
+        assert!(activity.request_names().unwrap().is_empty());
     }
     #[test]
     fn admission_blocks_new_work_and_drains_existing_requests() {
