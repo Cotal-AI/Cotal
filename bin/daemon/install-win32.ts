@@ -212,10 +212,20 @@ export function disableFailedPersonStart(task: { prepareStop(receipt: UnitReceip
 
 /** A pre-start refusal does not own any Scheduler mutation to roll back. */
 export function windowsPersonStartFailure(error: unknown, attempted: boolean, rollback: () => boolean, phase = "prepare"): unknown {
-  if (!attempted) return error;
+  if (!attempted || error instanceof CommandFailure && error.native?.code === "TASK_REGISTRATION_REFUSED") return error;
   const disabled = rollback();
   const native = error instanceof CommandFailure ? error.native : undefined;
   return new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained`, { native, cause: disabled ? "disabled" : "enabled" });
+}
+
+function restoreTaskRegistration(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask, step: (args: readonly string[]) => void): void {
+  try { step(["/Create", "/TN", receipt.unit, "/XML", receipt.unitPath]); }
+  catch (error) {
+    let absent = false;
+    try { absent = !owned(receipt, true).present; } catch { /* The original outcome remains unknown. */ }
+    if (!absent) throw error;
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Windows refused to add the missing scheduled task back, so the background service was not started. Nothing else was changed.", { native: { code: "TASK_REGISTRATION_REFUSED" }, remedy: "run `cotal daemon start` again" });
+  }
 }
 
 /** The person's start, stop, and restart of the owned scheduled task. */
@@ -230,7 +240,7 @@ function personTaskControls(
       const task = owned(receipt, true);
       if (!task.present && resume && restoreRegistration) {
         beforeMutation?.();
-        step(["/Create", "/TN", receipt.unit, "/XML", receipt.unitPath]);
+        restoreTaskRegistration(receipt, owned, step);
         const registered = owned(receipt, true);
         if (!registered.present || registered.enabled !== true) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm enabled state");
         if (registered.instances === 0) step(["/Run", "/TN", receipt.unit]);
