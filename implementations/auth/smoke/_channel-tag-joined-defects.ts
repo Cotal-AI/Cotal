@@ -152,10 +152,13 @@ async function inspectNeedsProof(broker: HostedAuthFixture, account: HostedAuthA
     assert.equal(await binding.inspectSaveAttempt(ticket), "excluded");
     f.withholdHistory();
     assert.equal(await binding.inspectSaveAttempt(ticket), "unresolved");
-    assert.equal(await binding.inspectSaveAttempt({ ...ticket, basis: after.position + 5 }), "unresolved");
     assert.deepEqual(await f.read(), after);
     f.restoreHistory();
     assert.equal(await binding.inspectSaveAttempt(ticket), "excluded");
+    assert.equal(await binding.inspectSaveAttempt({ ...ticket, basis: after.position + 5 }), "excluded", "inspection reads the key and the attempt; the basis is not read");
+    assert.equal(await binding.inspectSaveAttempt({ ...ticket, attempt: randomUUID() }), "unresolved", "an attempt that is not the registration's proves nothing");
+    assert.equal(await binding.inspectSaveAttempt({ ...ticket, key: `${ticket.key}x` }), "unresolved", "a key that is not the registration's proves nothing");
+    assert.deepEqual(await f.read(), after);
   } finally { await f.close(); }
 }
 
