@@ -197,8 +197,29 @@ try {
   const afterWebCannot = await state();
   suite.check("cotal web --creds with a file that cannot look, and no signing material, refuses by name and removes nothing", webCannot.status === 400 &&
     webCannot.body.error === cannotCheck && JSON.stringify(afterWebCannot) === JSON.stringify(beforeStore), { webCannot, afterWebCannot });
+  const consoleDelete = (cwd: string, creds: string) => {
+    const file = join(temp, `console-${webCount++}.creds`);
+    writeFileSync(file, creds, { mode: 0o600 });
+    return run(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "run-console-delete.mts"), server, space, file, channel],
+      { cwd, env, timeout: 60_000 }).then(r => JSON.parse(r.stdout.trim().split("\n").at(-1)!) as { ok: boolean; error?: string; purged?: number });
+  };
+
+  await seed();
+  const labelledConsole = await label();
+  const heldConsole = (await state()).retained;
+  const consolePurged = await consoleDelete(project, await openPurger(false));
+  const afterConsole = await state();
+  suite.check("the console's channel delete with explicit creds and the signing material here clears the labels, then removes history and metadata", consolePurged.ok === true &&
+    heldConsole > 0 && consolePurged.purged === heldConsole && cleared(labelledConsole, await row()) && afterConsole.retained === 0 && !afterConsole.saved, { consolePurged, labelledConsole, row: await row(), afterConsole });
+
+  await seed();
+  const beforeConsoleStore = await state();
+  const consoleStore = await consoleDelete(bare, await openPurger(false));
+  const afterConsoleStore = await state();
+  suite.check("the console's channel delete with explicit creds and no signing material refuses a space with a label store by name and removes nothing", consoleStore.ok === false &&
+    consoleStore.error === storeExists && JSON.stringify(afterConsoleStore) === JSON.stringify(beforeConsoleStore) && afterConsoleStore.saved && beforeConsoleStore.store !== undefined, { consoleStore, beforeConsoleStore, afterConsoleStore });
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 9);
+  assert.equal(suite.passed() + suite.failed(), 11);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
