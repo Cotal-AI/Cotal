@@ -161,7 +161,15 @@ syncBuiltinESMExports();
     "desktop status and status-watch must launch no child processes");
   const about = instrumented({ op: "about" });
   assert.equal(about.result.ownership, undefined);
-  assert.equal(about.launches, "recording", "plain about must launch no child processes");
+  if (process.platform === "darwin") {
+    const recorded = about.launches.split("\n");
+    const lookup = JSON.stringify({ method: "execFileSync", program: "scutil" });
+    // The existing name lookup can try LocalHostName if ComputerName is unavailable.
+    assert.deepEqual(recorded, recorded.length === 2 ? ["recording", lookup] : ["recording", lookup, lookup],
+      "plain about may only run the macOS computer-name lookup");
+  } else {
+    assert.equal(about.launches, "recording", "plain about must launch no child processes");
+  }
   const observed = instrumented({ op: "about", ownership: true });
   assert.deepEqual(observed.result.ownership, { state: "same-installation" });
   const recorded = observed.launches.split("\n");
