@@ -6,7 +6,7 @@
 // node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs <releases> <new-cell-dir> <idle|occupied|gap|executor-death-idle|executor-death-occupied> --real-systemd
 import assert from 'node:assert/strict';
 import {execFile} from 'node:child_process';
-import {existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {userInfo} from 'node:os';
 import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
