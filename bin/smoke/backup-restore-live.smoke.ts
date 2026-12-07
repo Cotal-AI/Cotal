@@ -608,7 +608,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     } else {
       assert.doesNotMatch(restored.stdout, /history start empty/);
       const previous = active.restore.previousSource?.identity.path;
-      assert.ok(previous && restored.stdout.includes("Later changes to channel settings, access grants, membership, history limits, message history, and workflow runs are not restored.") && restored.stdout.includes(`The previous store at ${previous} holds the only copy of the ${leftOut}.`), `${mode} full restore of an older artifact names the newer state it left out\n${restored.stdout}`);
+      assert.ok(previous && restored.stdout.includes("Later changes to channel settings, display labels, access grants, membership, history limits, message history, and workflow runs are not restored.") && restored.stdout.includes(`The previous store at ${previous} holds the only copy of the ${leftOut}.`), `${mode} full restore of an older artifact names the newer state it left out\n${restored.stdout}`);
     }
     // `up -f` boots a fresh mesh, so it refuses while the restore is active and names the way out.
     const manifest = join(root, "cotal.yaml");
