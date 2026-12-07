@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { createConnection, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
@@ -31,8 +32,6 @@ const bodies = [
   '{"version":3,"generation":3,"labels":[],"audit":{"operation":"purge"}}',
 ];
 const OPEN_LABEL_WARNING = "This space runs without authentication: any client can replace the display label store.";
-const staleCas = headers();
-staleCas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
@@ -98,7 +97,6 @@ async function assertSealed(expected: readonly string[], cut: string | null, his
       cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(revision));
       await assert.rejects(() => write.publish(key, new Uint8Array([0]), { headers: cas }), refusedByBroker(/sealed/i));
     }
-    if (expected.length) await assert.rejects(() => write.publish(subject, Buffer.from("queued before the cut"), { headers: staleCas }), refusedByBroker(/sealed/i));
     await assert.rejects(() => manager.streams.add(displayLabelStreamConfig(space)), refusedByBroker(/stream name already in use with a different configuration|sealed/i));
     await assert.rejects(() => manager.streams.purge(name), refusedByBroker(/sealed|purge.*not permitted/i));
     await assert.rejects(() => manager.streams.deleteMessage(name, 1), refusedByBroker(/sealed|delete.*not permitted/i));
@@ -109,6 +107,79 @@ async function assertSealed(expected: readonly string[], cut: string | null, his
     assert.deepEqual(after.state, state);
     await assertLabelRows(manager, expected);
   });
+}
+
+async function heldPublishAcrossRestore(full: string, cut: string | null): Promise<void> {
+  const proxyPort = await freePort();
+  const pendingFrames: Buffer[] = [];
+  const port = Number(new URL(server).port);
+  let upstream: Socket | undefined;
+  let writer: Socket | undefined;
+  const inbox = "_INBOX.label_held_publish";
+  let hold = false;
+  let received: (() => void) | undefined;
+  const proxy = createServer((client) => {
+    writer = client;
+    upstream = createConnection({ host: "127.0.0.1", port });
+    upstream.pipe(client, { end: false });
+    client.on("data", (frame: Buffer) => {
+      if (!hold) { upstream!.write(frame); return; }
+      pendingFrames.push(frame);
+      if (Buffer.concat(pendingFrames).includes("issued before the stop\r\n")) received?.();
+    });
+    client.once("close", () => upstream?.destroy());
+    client.on("error", () => upstream?.destroy());
+    upstream.on("error", () => { if (!hold) client.destroy(); });
+  });
+  await new Promise<void>((listening, reject) => {
+    proxy.once("error", reject);
+    proxy.listen(proxyPort, "127.0.0.1", listening);
+  });
+  try {
+    const nc = await connect({ servers: `127.0.0.1:${proxyPort}`, reconnect: false });
+    try {
+      await nc.flush();
+      hold = true;
+      const receivedPublish = new Promise<void>((ready) => { received = ready; });
+      const cas = headers();
+      cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
+      let settled = false;
+      const pending = nc.request(subject, Buffer.from("issued before the stop"), { headers: cas, noMux: true, reply: inbox, timeout: 60_000 }).then(
+        (reply) => { settled = true; return { reply }; }, (error: unknown) => { settled = true; return { error }; },
+      );
+      await Promise.race([receivedPublish, pending.then(() => assert.fail("the proxy never held the publish"))]);
+      assert.equal(settled, false, "the publish must still be pending before the source stops");
+      stop();
+      upstream!.destroy();
+      readReceipt(full, cut, false);
+      assert.equal(settled, false, "the transport must hold the pending publish until after restore");
+      upstream = createConnection({ host: "127.0.0.1", port });
+      upstream.on("error", () => writer?.destroy());
+      const restored = upstream;
+      let info = Buffer.alloc(0);
+      const forwardAfterInfo = (bytes: Buffer) => {
+        info = Buffer.concat([info, bytes]);
+        const end = info.indexOf("\r\n");
+        if (end < 0) return;
+        assert.ok(info.subarray(0, end).toString().startsWith("INFO "));
+        restored.off("data", forwardAfterInfo);
+        restored.pipe(writer!, { end: false });
+        hold = false;
+        restored.write(Buffer.concat([Buffer.from('CONNECT {"headers":true,"protocol":1}\r\n'), ...pendingFrames]));
+      };
+      restored.on("data", forwardAfterInfo);
+      const result = await pending;
+      if ("error" in result) assert.fail(String(result.error));
+      const ack = result.reply.json<{ error?: { description?: string } }>();
+      assert.match(ack.error?.description ?? "", /sealed/i);
+      await assertSealed(bodies, cut);
+      pass("a real publish issued before the stop reaches the restored broker and is refused as sealed");
+    } finally { await nc.close(); }
+  } finally {
+    writer?.destroy();
+    upstream?.destroy();
+    proxy.close();
+  }
 }
 
 async function assertLabelRows(manager: Awaited<ReturnType<typeof jetstreamManager>>, expected: readonly string[]): Promise<void> {
@@ -260,6 +331,7 @@ async function trustDrift(): Promise<void> {
 }
 
 function refuseCreate(label: string, expected: RegExp): void {
+  const before = cells;
   for (const selection of ["full", "registry"]) {
     const path = join(root, `${label}-${selection}`);
     const result = run("backup", "create", path, "--only", selection, "--json");
@@ -269,9 +341,11 @@ function refuseCreate(label: string, expected: RegExp): void {
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     pass(`${selection} backup refuses ${label} by name`);
   }
+  assert.equal(cells - before, 2);
 }
 
 function corruptions(full: string): void {
+  const before = cells;
   const original = manifestAt(full);
   const member = original.files.find((file) => file.stream === name)!;
   for (const fault of ["missing", "size", "hash", "native", "undeclared", "contradiction", "duplicate"] as const) {
@@ -307,9 +381,11 @@ function corruptions(full: string): void {
       pass(`${flags.length ? "registry selection" : "full restore"} rejects ${fault} with no target`);
     }
   }
+  assert.equal(cells - before, 14);
 }
 
 async function nativeInventoryFaults(withLabels: string, withoutLabels: string): Promise<void> {
+  const before = cells;
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
   const source = lstatSync(ready.source.path, { bigint: true });
@@ -340,6 +416,7 @@ async function nativeInventoryFaults(withLabels: string, withoutLabels: string):
   });
   stop();
   pass("the original stopped store reopens with its unchanged fixture rows after all four refusals");
+  assert.equal(cells - before, 5);
 }
 /** Adapt current native snapshots to the independently pinned open-mode inventory of each old format. */
 function legacyArtifact(absent: string, version: 1 | 2 | 3): string {
@@ -426,6 +503,11 @@ try {
   } else if (process.argv.includes("--open-receipt-only")) {
     await openLabelReceipt(legacySource());
     assert.equal(cells, 2);
+  } else if (process.argv.includes("--held-publish-only")) {
+    const { full } = await openSpaceArtifacts();
+    must("up", "--detach");
+    await heldPublishAcrossRestore(full, manifestAt(full).sourceCutAt!);
+    assert.equal(cells, 9);
   } else if (process.argv.includes("--purge-boundary-only")) {
     const { full } = await openSpaceArtifacts();
     const cut = restore(full, false);
@@ -436,12 +518,15 @@ try {
     must("up", "--detach", "--open", "--server", server, "--space", space);
     stop();
     await missingSourceJson(backup("missing-source-registry", true));
+    assert.equal(cells, 3);
   } else if (process.argv.includes("--receipts-only")) {
     await receiptScenarios();
+    assert.equal(cells, 11);
   } else if (process.argv.includes("--seals-only")) {
     const { full, registry, empty, absent } = await openSpaceArtifacts();
     await populatedRestoreScenarios(full, absent);
     await emptyRestoreScenarios(registry, full, empty, absent);
+    assert.equal(cells, 24);
   } else if (process.argv.includes("--consent-only")) {
     const { full, absent } = await openSpaceArtifacts();
     restore(full, false);
@@ -449,13 +534,18 @@ try {
     stop();
     await assertSealed([], restore(legacyArtifact(absent, 3), true), "empty");
     assertLabelCleanupConsent();
+    assert.equal(cells, 9);
   } else if (process.argv.includes("--legacy-only")) {
     await adaptedLegacyScenarios(legacySource(), [1, 2, 3]);
+    assert.equal(cells, 3);
   } else if (process.argv.includes("--inventory-only")) {
     await inventoryScenarios();
+    assert.equal(cells, 5);
   } else {
     await openSpaceScenarios();
+    assert.equal(cells, 53);
     await trustDrift();
+    assert.equal(cells, 55);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -705,6 +795,9 @@ async function openSpaceScenarios(): Promise<void> {
   }
 
   await populatedRestoreScenarios(full, absent);
+  must("up", "--detach");
+  await heldPublishAcrossRestore(full, manifestAt(full).sourceCutAt!);
+  retireRestore();
   await emptyRestoreScenarios(registry, full, empty, absent);
   stop();
   await adaptedLegacyScenarios(absent, [1, 2]);
@@ -966,6 +1059,7 @@ function legacySource(): string {
 }
 
 async function adaptedLegacyScenarios(absent: string, versions: readonly (1 | 2 | 3)[]): Promise<void> {
+  const before = cells;
   for (const version of versions) {
     const path = legacyArtifact(absent, version);
     await assertSealed([], restore(path, true), "empty");
@@ -978,4 +1072,5 @@ async function adaptedLegacyScenarios(absent: string, versions: readonly (1 | 2 
     retireRestore();
     stop();
   }
+  assert.equal(cells - before, versions.length);
 }
