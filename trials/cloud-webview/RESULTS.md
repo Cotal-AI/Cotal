@@ -38,3 +38,18 @@ W = Windows Server 2022, WebView2 `131.0.2903.86`; M = macOS 15, WKWebView `2062
 | 36. Fixed private folder | W all 11 writers saw both values; all readers saw neither. Gaps: `11.174,13.255,12.996,11.830,12.863,13.143,12.892,12.339,12.065,12.639,2013.419` ms. M/L not recorded (Windows-only). |
 
 Screen reader use, physical trackpad force-click, Wayland on real hardware, a display-scale transition, and OS tray-menu selection were not recorded. macOS follow-up `27a0423348` adjusts the measured content origin, removes the fixture server's reverse lookup, and separates the menu-ready title update from generic ready.
+
+## macOS follow-up
+
+[Run 47875218976](https://github.com/Cotal-AI/Cotal/actions/runs/47875218976) at `27a0423348`, artifact `webview-trial-macos-15` (`results-macos.json` and 51 PNGs). The earlier Python local-network prompt was absent from the captures inspected. Only the macOS driver gaps are updated below.
+
+| Item | macOS delta |
+| --- | --- |
+| 3. Strip and input | Site scroll changed from 0 to 200 with site focus. All three typing samples stayed empty. Tab focus appeared inside each pane in its own sweep; neither Tab direction recorded crossing to the other pane. Intended input activation was still not recorded. |
+| 9. Popups and close | The clicked-open episode emitted no trusted open report. The `_blank` episode instead recorded a trusted `window.open()` and a denied popup to `/popup`; delivery from the `_blank` link remains not recorded. `window.close()` emitted both `close-call` and `after-close`; no native close event was recorded. |
+| 10. Permissions | Display, location, notifications, and clipboard page/frame episodes reached `surface-ready`. Trusted triggers, permission callbacks, and promise outcomes remain not recorded. |
+| 11. Fullscreen | The enabled screenshot shows the panel still inside the child, beside the local strip; enabled and disabled episodes recorded readiness only. A trusted request and its outcome remain not recorded. |
+| 12. Native surfaces | The Basic screenshot shows the fixture HTTP 401 body; the PDF screenshot shows a white child pane. Both recorded a trusted local click before dismissal. The menu and link-preview episodes showed context menus; the link-preview screenshot shows the menu over selected heading text, with no link preview recorded. Those two episodes recorded a local click only after the dismissal attempt. The other button-driven episodes recorded local clicks but no trusted surface trigger; behavior while those surfaces were open remains not recorded. |
+| 13. Download refusal | Attachment, blob, and frame episodes recorded readiness but no trusted trigger and no download callback. Refusal remains not recorded; before/after Downloads listings match. |
+| 19. Default context menu | The plain and intended link clicks recorded Reload only; the link-specific menu and command outcomes remain not recorded. Image: Open Image in New Window, Download Image, Copy Image, plus disabled Copy Subject and Look Up. Open produced a denied popup to `/menu-image`; Download produced a request to `/menu-image`. Selected text: Look Up, Translate, Search with Google, Copy, Copy Link with Highlight, Share and Speech; Services also appears in the screenshot. The search activation attempt was followed by a new Safari process; its loaded page was not recorded. |
+| 35. Debug Inspect | With devtools off, the captured plain-element menu offered Reload; no Inspect entry was recorded or visible. |
