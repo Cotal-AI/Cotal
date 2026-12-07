@@ -2,7 +2,6 @@ import {
   AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_PERMISSION_DENIED, EpEnvelopeError,
   resolveDisplayLabelCall, resolveService,
 } from "@cotal-ai/core";
-import type { NatsConnection } from "@nats-io/transport-node";
 import type { MeshAgent } from "./agent.js";
 
 type Action = keyof typeof DISPLAY_LABEL_COMMANDS;
@@ -21,51 +20,35 @@ export function isDisplayLabelToolCall(tool: string, args: unknown): boolean {
 }
 
 export class AgentDisplayLabels {
-  connection?: NatsConnection;
-  bearer?: string;
-
   constructor(private readonly agent: MeshAgent) {}
-
-  private credential() {
-    const nc = this.connection;
-    const bearer = this.bearer;
-    if (!this.agent.config.userAuth)
-      throw new EpEnvelopeError("permission-denied", DISPLAY_LABEL_PERMISSION_DENIED, undefined, "not-executed");
-    if (!this.agent.transportConnected || !nc || nc.isClosed() || !bearer)
-      throw new EpEnvelopeError("unavailable", "The agent has no live display label credential.", undefined, "not-executed");
-    // The pinned nats.js implementation retains the CONNECT name that scoped this listing row.
-    const connId = (nc as NatsConnection & { options?: { name?: string } }).options?.name;
-    if (!connId) throw new EpEnvelopeError("failed-precondition", "The agent connection has no display label credential binding.", undefined, "not-executed");
-    return { nc, bearer, connId, caller: this.agent.ep.serviceRailCaller() };
-  }
 
   async offersLabels(): Promise<boolean> {
     return this.describe().then(result => result !== undefined, () => false);
   }
 
   async describe(instanceId?: string) {
-    if (!this.agent.config.userAuth || !this.agent.transportConnected || !this.connection || !this.bearer) return undefined;
-    const nc = this.connection;
-    const bearer = this.bearer;
+    if (!this.agent.transportConnected) return undefined;
+    const wire = this.agent.ep.presentedUserConnection();
+    if (!wire) return undefined;
     const listing = await this.agent.ep.listingCaller();
-    if (!listing) return undefined;
+    if (!listing || !wire.isCurrent()) return undefined;
     const { space } = this.agent.config;
     const commands = Object.values(DISPLAY_LABEL_COMMANDS);
-    const service = await resolveService(nc, space, AUTH_ENDPOINT, listing, {
+    const service = await resolveService(wire.nc, space, AUTH_ENDPOINT, listing, {
       deadlineMs: 3000, commands, optionalCommands: commands, requireScoped: true,
       ...(instanceId !== undefined ? { classInstanceId: instanceId } : {}),
     });
-    if (!commands.every(command => service.commands.has(command))) return undefined;
-    const current = await this.agent.ep.listingCaller();
-    if (listing.generation !== current?.generation || nc !== this.connection || bearer !== this.bearer || !this.agent.transportConnected) return undefined;
+    if (!wire.isCurrent() || !commands.every(command => service.commands.has(command))) return undefined;
     return service;
   }
 
   async invoke(action: Action, args: Record<string, unknown> | undefined, deadlineMs?: number) {
-    const { nc, ...credential } = this.credential();
-    const call = await resolveDisplayLabelCall(nc, this.agent.config.space, credential, action, deadlineMs);
-    if (nc !== this.connection || credential.bearer !== this.bearer || !this.agent.transportConnected)
-      throw new EpEnvelopeError("unavailable", "The agent connection changed before the display label request was sent.", undefined, "not-executed");
+    if (!this.agent.config.userAuth)
+      throw new EpEnvelopeError("permission-denied", DISPLAY_LABEL_PERMISSION_DENIED, undefined, "not-executed");
+    const wire = this.agent.transportConnected ? this.agent.ep.presentedUserConnection() : undefined;
+    if (!wire)
+      throw new EpEnvelopeError("unavailable", "The agent has no live display label credential.", undefined, "not-executed");
+    const call = await resolveDisplayLabelCall(wire.nc, this.agent.config.space, wire, action, deadlineMs);
     try { return await call(args ?? {}); }
     catch (error) {
       if (action === "list" || (error instanceof EpEnvelopeError && error.outcome === "not-executed")) throw error;

@@ -18,14 +18,16 @@ export async function checkDisplayLabelPermissionPrompt(editor: Seat, person: Co
   const control = `approval-control-${randomUUID()}`;
   const prompts = createClaudePrompts({ desk: () => editor.agent.prompts, warn: console.error });
   const pending = new AbortController();
-  let answeredLocally = 0;
+  const answeredLocally: string[] = [];
   try {
     for (const [tool, input] of [
       ["mcp__cotal__cotal_tags", { action: "add", channel, tag: marker }],
       ["mcp__cotal__cotal_invoke", { endpoint: "auth", command: "label-add", args: { channel, tag: marker } }],
+      ["cotal_tags", { action: "add", channel, tag: marker }],
+      ["cotal_invoke", { endpoint: "auth", command: "label-add", args: { channel, tag: marker } }],
       ["Bash", { command: `printf ${control}` }],
     ] as const) prompts.hold({ scope: undefined, tool, input }, {
-      closed: pending.signal, write: async () => { answeredLocally++; },
+      closed: pending.signal, write: async () => { answeredLocally.push(tool); },
     });
     const principal = { ...editor.agent.ep.principal, uid: editor.agent.config.lifecycleUid!, runtimeId: editor.agent.ep.runtimeId };
     const open = await person.callPrincipal({ endpoint: AGENT_ENDPOINT, principal, authority: "owner",
@@ -38,8 +40,8 @@ export async function checkDisplayLabelPermissionPrompt(editor: Seat, person: Co
     }
     const bytes = JSON.stringify(replies);
     check("the tool approval viewer can read an unrelated tool's input", open.ok && bytes.includes(control), replies);
-    check("a tool approval viewer without channel read or tags cannot read the label input", open.ok &&
-      answeredLocally === 2 && !bytes.includes(marker) && !bytes.includes(channel), replies);
+    check("the desk never opens label prompts for its owner-authority viewer", open.ok &&
+      new Set(answeredLocally).size === 4 && answeredLocally.every(name => name !== "Bash") && !bytes.includes(marker) && !bytes.includes(channel), replies);
   } finally { pending.abort(); prompts.sessionEnd(); }
 }
 
@@ -74,17 +76,19 @@ export async function checkDisplayLabelEvents(options: {
     await hook({ hook_event_name: "UserPromptSubmit", prompt: "Check the channel's tags." });
 
     const calls = [
-      { id: "toolu_tags_edit", name: "cotal_tags", args: { action: "add", channel, tag: marker } },
-      { id: "toolu_tags_list", name: "cotal_invoke", args: { endpoint: "auth", command: "label-list", args: { channel } } },
-      { id: "toolu_control", name: "Bash", args: { command: "printf control" } },
+      { id: "toolu_tags_edit", name: "cotal_tags", qualified: true, args: { action: "add", channel, tag: marker } },
+      { id: "toolu_tags_list", name: "cotal_invoke", qualified: true, args: { endpoint: "auth", command: "label-list", args: { channel } } },
+      { id: "toolu_bare_tags_edit", name: "cotal_tags", qualified: false, args: { action: "add", channel, tag: marker } },
+      { id: "toolu_bare_tags_list", name: "cotal_invoke", qualified: false, args: { endpoint: "auth", command: "label-list", args: { channel } } },
+      { id: "toolu_control", name: "Bash", qualified: false, args: { command: "printf control" } },
     ];
-    for (const { id, name, args } of calls) {
-      const toolName = name === "Bash" ? name : `mcp__cotal__${name}`;
+    for (const { id, name, qualified, args } of calls) {
+      const toolName = qualified ? `mcp__cotal__${name}` : name;
       appendFileSync(transcript, record({ type: "assistant", message: { id: `m-${id}`, stop_reason: "tool_use", content: [{ type: "tool_use", id, name: toolName, input: args }] } }));
       await hook({ hook_event_name: "PreToolUse", tool_name: toolName, tool_input: args });
       const result = name === "Bash" ? control : await editor.call(name, args);
       if (typeof result !== "string") check(`${name} produced the real tool result`, !result.isError &&
-        (name === "cotal_tags" ? JSON.stringify(result.content).includes("stored") : JSON.stringify(result.content).includes(marker)), result.content);
+        (name === "cotal_tags" ? JSON.stringify(result.content).includes(qualified ? "stored" : "unchanged") : JSON.stringify(result.content).includes(marker)), result.content);
       appendFileSync(transcript, record({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: typeof result === "string" ? result : result.content }] } }));
     }
     appendFileSync(transcript, record({ type: "assistant", message: { id: "m-end", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } }));
@@ -93,7 +97,7 @@ export async function checkDisplayLabelEvents(options: {
     for (let n = 0; n < 100 && (!live.join().includes("RUN_FINISHED") || !payloads.join().includes(control)); n++) await delay(50);
     const history = JSON.stringify(await watcher.agent.ep.channelHistoryPage(events, { limit: 100 }));
     const shared = live.join("\n");
-    check("the observer receives both label tool identities live and in history", [calls[0]!, calls[1]!].every(({ id }) =>
+    check("the observer receives qualified and bare label tool identities live and in history", calls.filter(call => call.name !== "Bash").every(({ id }) =>
       shared.includes(id) && history.includes(id)) && shared.includes("RUN_FINISHED"));
     check("the observer receives the unrelated tool payload control", payloads.join().includes(control));
     check("the observer receives no label input or result live, in history or on the payload rail",

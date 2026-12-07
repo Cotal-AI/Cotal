@@ -112,7 +112,10 @@ async function openConnector(config: AgentConfig) {
   await agent.start();
   await agent.waitUntilConnected(15_000);
   return { agent, tags: (action: "add" | "list", channel: string, value = tag) => client.callTool({ name: "cotal_tags",
-    arguments: { action, channel, ...(action === "add" ? { tag: value } : {}) } }) };
+    arguments: { action, channel, ...(action === "add" ? { tag: value } : {}) } }),
+  invokeAdd: (channel: string) => client.callTool({ name: "cotal_invoke", arguments: {
+    endpoint: "auth", command: "label-add", args: { channel, tag }, timeoutMs: 4000,
+  } }) };
 }
 
 type Seat = Awaited<ReturnType<typeof openConnector>>;
@@ -392,13 +395,12 @@ async function renewal(channel: string): Promise<Cell> {
 }
 
 function retainConnection(seat: Seat) {
-  const original = seat.agent.displayLabels.connection;
+  const original = seat.agent.ep.presentedUserConnection();
   const bindings = seat.agent.ep.nativeConnections();
   assert.ok(original);
   assert.equal(bindings.length, 1);
   return () => {
-    assert.ok(seat.agent.transportConnected && !original.isClosed());
-    assert.ok(seat.agent.displayLabels.connection === original, "child must stay on the original authenticated connection");
+    assert.ok(seat.agent.transportConnected && original.isCurrent(), "child must stay on the original authenticated connection");
     assert.deepEqual(seat.agent.ep.nativeConnections(), bindings);
   };
 }
@@ -477,14 +479,14 @@ async function missingTags(channel: string): Promise<Cell> {
   const uid = grant("scope_parent", parentScope, [channel]);
   const starter = await managerCaller("scope_parent", uid);
   const { seat } = await startChild(starter, "no_tags", [channel], []);
-  const reply = await seat.tags("add", channel);
+  const reply = await seat.invokeAdd(channel);
   const listing = await seat.agent.ep.listingCaller();
   const subject = /publishing to "([^"]+)"/.exec(showReply(reply))?.[1];
   const parsed = subject && parseEpSubject(subject);
   assert.ok(listing && parsed && parsed.plane === "request");
   assert.equal(subject, epRequestSubject(space, { route: { mode: "one" }, endpoint: "auth", command: "label-add", caller: listing, nonce: parsed.nonce }));
   const reason = `the call for auth.label-add was REFUSED BY THE BROKER, not unanswered: this caller's credential does not authorize publishing to "${subject}". The responder may be perfectly healthy. The current credential did not authorize this route, command or target, and the broker does not say which; either no grant covers it, or it was granted after this connection authenticated, which still has its earlier permissions: reconnect and retry (SPEC 13.2)`;
-  assert.deepEqual(reply, denied(reason));
+  assert.deepEqual(reply, { content: [{ type: "text", text: `Couldn't invoke auth.label-add: permission-denied (outcome not-executed): ${reason}` }], isError: true });
   assert.equal(await audit(channel), undefined);
   return pass(showReply(reply));
 }

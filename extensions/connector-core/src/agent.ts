@@ -183,12 +183,7 @@ export class MeshAgent extends EventEmitter {
       // USER MODE: the endpoint execs the spawner-provided argv per bearer refresh — the exchange
       // protocol lives entirely behind that command, this runtime just runs it and reads a line.
       // An in-process host supplies the function itself.
-      bearer: userAuth ? async () => {
-        const bearer = await (userAuth.bearer ? userAuth.bearer() : this.execBearerCmd(userAuth.bearerCmd));
-        this.displayLabels.bearer = bearer;
-        return bearer;
-      } : undefined,
-      onConnection: userAuth ? nc => { this.displayLabels.connection = nc; } : undefined,
+      bearer: userAuth ? () => userAuth.bearer ? userAuth.bearer() : this.execBearerCmd(userAuth.bearerCmd) : undefined,
       sentinelCreds: config.userAuth?.sentinelCreds,
       tls: config.tls,
       ackWaitMs: config.ackWaitMs, // undefined → endpoint default (60s); shortened in tests to observe redelivery

@@ -705,6 +705,8 @@ export class CotalEndpoint extends EventEmitter {
   async listingCaller(): Promise<IssuedCaller | undefined> {
     return this.controlPlane.listingCaller();
   }
+  /** Take a live user-auth wire snapshot and its presented listing coordinates. */
+  presentedUserConnection() { return this.controlPlane.presentedUserConnection(); }
 
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection
    *  ({@link listRegistryEndpoints}). The describe rides this connection's own caller; the question
@@ -717,11 +719,8 @@ export class CotalEndpoint extends EventEmitter {
     return this.controlPlane.listEndpoints(input, opts);
   }
 
-  /** Ask the registry over `nc` under `listing`: this connection, or another of this caller triple
-   *  such as a manager-call connection. The describe rides this connection, whose view holds the
-   *  registry's describe. Every endpoint the page lists has its cached describe dropped, so the next
-   *  describe of it reads the surface afresh. `unbound`: the broker refused the question under
-   *  `listing`, whose credential holds no listing row. */
+  /** List over a separate wire of this caller triple. The describe still rides this endpoint;
+   *  an `unbound` reply means the supplied wire's credential has no listing binding. */
   async listEndpointsOver(
     nc: NatsConnection,
     listing: IssuedCaller | undefined,

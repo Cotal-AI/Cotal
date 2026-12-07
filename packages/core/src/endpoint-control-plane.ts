@@ -390,6 +390,20 @@ export class EndpointControlPlane {
     return registryListingCaller(this.conn.nc, this.identity.space, this.serviceCaller(), { connId: this.identity.connId, ...(this.cred.presentedExp !== undefined ? { exp: this.cred.presentedExp } : {}) });
   }
 
+  /** The live user-auth wire and listing coordinates it presented. Check currency after awaits
+   *  before using the binding for a request: even an in-place reconnect can change it. */
+  presentedUserConnection(): { nc: NatsConnection; connId: string; exp: number; caller: EpCaller; isCurrent(): boolean } | undefined {
+    const { nc } = this.conn;
+    const exp = this.cred.presentedExp;
+    if (!this.identity.userMode || !nc || exp === undefined || !Number.isSafeInteger(exp)) return undefined;
+    const { client_id: cid, server_id: serverId } = nc.info ?? {};
+    if (typeof cid !== "number" || typeof serverId !== "string") return undefined;
+    const isCurrent = () => !this.lifecycle.stopped && this.conn.nativeBound && this.conn.nc === nc && !nc.isClosed() &&
+      nc.info?.client_id === cid && nc.info?.server_id === serverId && this.cred.presentedExp === exp && exp * 1000 > Date.now();
+    if (!isCurrent()) return undefined;
+    return { nc, connId: this.identity.connId, exp, caller: this.serviceRailCaller(), isCurrent };
+  }
+
   /** One page of the registry's `endpoints` answer (SPEC 13.20) over this connection
    *  ({@link listRegistryEndpoints}). The describe rides this connection's own caller; the question
    *  rides the listing caller on an authed mesh. `unbound`: this credential carries no listing

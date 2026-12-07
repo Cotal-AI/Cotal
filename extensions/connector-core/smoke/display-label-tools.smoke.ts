@@ -1,6 +1,8 @@
 /** Real user-auth broker and managed seat through the connector's in-memory MCP transport. */
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 import { createServer } from "node:http";
+import { once } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
@@ -11,17 +13,18 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { connect } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, DISPLAY_LABEL_COMMANDS, discardLaunchArtifacts, eventChannel, invokeCommand, issuedUserCaller,
+  AUTH_ENDPOINT, CotalEndpoint, DISPLAY_LABEL_COMMANDS, discardLaunchArtifacts, eventChannel, invokeCommand, issuedUserCaller,
   mintCreds, mintLifecycleUid, newIdentity, provisionAgentDurables, registry, resolveService, seedChannelRegistry,
-  setupSpaceStreams, standaloneConnectOpts, type Connector, type RuntimeProvider,
+  parseEpSubject, setupSpaceStreams, standaloneConnectOpts, type Connector, type RuntimeProvider,
 } from "@cotal-ai/core";
-import { aclEnv, configFromEnv, materialEnv, MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
+import { aclEnv, configFromEnv, cotalToolSpecs, isCotalPayloadExcludedTool, materialEnv, MeshAgent, registerCotalTools, type AgentConfig } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { startHostedAuthFixture } from "../../../implementations/auth/smoke/_hosted-auth-fixture.js";
 import { openAuthorityClient } from "../../../implementations/auth/src/authority-client.js";
 import { runAgentBearerEntry } from "../../../implementations/auth/src/agent-bearer.js";
-import { cotalAuthProvider, deriveOwnerForIdpSubject, findManagedActor, grantActor, grantManagedActor, loadOwnerSecret, revokeActor, startAuthService } from "../../../implementations/auth/src/index.js";
+import { cotalAuthProvider, deriveOwnerForIdpSubject, findManagedActor, grantActor, loadOwnerSecret, revokeActor, startAuthService } from "../../../implementations/auth/src/index.js";
 import { nativeRemoteManager } from "../../../implementations/manager/smoke/_native-remote-manager.js";
+import { revokeManagedActorIf } from "../../../implementations/auth/src/ledger.js";
 import { registryService } from "../../../implementations/registry/src/host.js";
 import { checkDisplayLabelEvents, checkDisplayLabelPermissionPrompt } from "./_display-label-events.js";
 
@@ -44,7 +47,7 @@ writeFileSync(join(stateDir, "idp.json"), JSON.stringify({ ver: 1, url: `${origi
 const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(store, space))!, origin, "tags-owner");
 const channel = "labels.shared";
 const tag = "status:managed";
-const commands = Object.values(DISPLAY_LABEL_COMMANDS).sort();
+const commands: string[] = Object.values(DISPLAY_LABEL_COMMANDS).sort();
 const stops: Array<() => Promise<unknown>> = [() => new Promise<void>(resolve => idp.close(() => resolve()))];
 
 const idpToken = () => new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: jwk.kid }).setSubject("tags-owner")
@@ -112,7 +115,16 @@ async function openConnector(config: AgentConfig) {
 type Seat = Awaited<ReturnType<typeof openConnector>>;
 type Result = Awaited<ReturnType<Seat["call"]>>;
 const text = (result: Result) => JSON.stringify(result.content);
-const visible = (result: Result) => commands.filter(command => text(result).includes(`\\"command\\": \\"${command}\\"`));
+function endpointData(result: Result): unknown {
+  assert.ok(!result.isError && Array.isArray(result.content) && typeof result.content[0]?.text === "string");
+  const [, , ...lines] = result.content[0].text.split("\n");
+  return JSON.parse(lines.join("\n"));
+}
+function visible(result: Result): string[] {
+  const rows = endpointData(result) as Array<{ command: string }>;
+  assert.ok(rows.some(row => row.command === "retire-lifecycle"));
+  return rows.map(row => row.command).filter(command => commands.includes(command)).sort();
+}
 const invoke = (seat: Seat, command: string, args: Record<string, unknown>) =>
   seat.call("cotal_invoke", { endpoint: "auth", command, args, timeoutMs: 4000 });
 
@@ -170,23 +182,17 @@ async function checkHostedDiscovery(service: Awaited<ReturnType<typeof startAuth
   const tools = await hostedSeat.listTools();
   suite.check("a verified hosted child sees all four label commands and cotal_tags", !described.isError &&
     visible(described).join() === commands.join() && tools.tools.some(tool => tool.name === "cotal_tags"), described.content);
+  return { hostedSeat, starter };
 }
 
 async function checkAudit(seat: Seat) {
-  const stream = `KV_cotal_display_labels_${space}`;
-  const reader = await openAuthorityClient({ server: servers, space, dataAccount: { pub: account.accountPublicKey, signingSeed: auth.account.signingSeed! },
-    label: "smoke:label-tools-audit", log: console.error,
-    grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
   try {
-    const jsm = await jetstreamManager(reader.nc);
-    const record = await jsm.streams.getMessage(stream, { last_by_subj: `$KV.cotal_display_labels_${space}.channel.${channel}` });
-    const principal = record?.json<{ audit: { principal: Record<string, unknown> } }>().audit.principal;
+    const principal = (await checkAuditImage())?.audit.principal;
     const listing = await seat.agent.ep.listingCaller();
     suite.check("the stored audit names the seat's own actor, lifecycle and accepted generation",
       listing !== undefined && principal?.kind === "person" && principal.owner === owner && principal.actor === "editor" &&
       principal.uid === seat.lifecycleUid && principal.generation === listing.generation, principal);
   } catch (error) { suite.check("managed connector edit left an attributable audit", false, error); }
-  finally { await reader.close(); }
 }
 
 async function checkGenericTools(editor: Seat, noTags: Seat, noRead: Seat) {
@@ -210,31 +216,128 @@ async function checkGenericTools(editor: Seat, noTags: Seat, noRead: Seat) {
 
 async function checkDescribeWithoutListing(seat: Seat) {
   const describe = () => seat.call("cotal_describe", { endpoint: "auth", refresh: true });
-  const nonLabel = (result: Result) => /\\"command\\": \\"retire-lifecycle\\"/.test(text(result));
-  const { agent } = seat;
-  const { bearer, connection } = agent.displayLabels;
-  assert.ok(connection && bearer);
-  agent.displayLabels.bearer = undefined;
+  const { ep } = seat.agent;
+  const connection = ep.presentedUserConnection()?.nc;
+  assert.ok(connection);
+  const binding = ep.presentedUserConnection;
+  ep.presentedUserConnection = () => undefined;
   try {
     const described = await describe();
-    suite.check("Auth describe retains non-label commands without a connector bearer",
-      !described.isError && nonLabel(described) && !visible(described).length, described.content);
-  } finally { agent.displayLabels.bearer = bearer; }
+    suite.check("Auth describe retains non-label commands without a presented user connection",
+      !described.isError && !visible(described).length, described.content);
+  } finally { ep.presentedUserConnection = binding; }
   const request = connection.request;
   connection.request = (subject, data, opts) => subject.startsWith("$JS.API.DIRECT.GET.KV_cotal_accepted_")
     ? Promise.reject(new Error("fixture failed the accepted-generation listing read")) : request.call(connection, subject, data, opts);
   try {
     const described = await describe();
     suite.check("Auth describe retains non-label commands after a listing read error",
-      !described.isError && nonLabel(described) && !visible(described).length, described.content);
+      !described.isError && !visible(described).length, described.content);
   } finally { connection.request = request; }
 }
 
 async function checkRetainedRefusal(seat: Seat, name: string) {
   const before = seat.agent.ep.nativeConnections();
   const result = await invoke(seat, "label-list", { channel });
-  const same = JSON.stringify(seat.agent.ep.nativeConnections()) === JSON.stringify(before);
-  suite.check(name, same && before.length === 1 && result.isError === true && /permission-denied/.test(text(result)), result.content);
+  suite.check(name, before.length === 1 && isDeepStrictEqual(seat.agent.ep.nativeConnections(), before) &&
+    result.isError === true && text(result).includes("REFUSED BY THE BROKER"), result.content);
+}
+
+const uniformLabelRefusal = (command: string) => ({
+  isError: true, content: [{ type: "text", text: `auth.${command} failed: permission-denied (outcome not-executed): You are not authorized to use display labels on that channel.` }],
+});
+
+async function checkHostedWrites(seat: Seat, starter: { actor: string; lifecycleUid?: string }) {
+  const add = (value: string) => invoke(seat, "label-add", { channel, tag: value });
+  const first = await add("status:hosted");
+  const saved = first.isError !== true && (endpointData(first) as { status?: string }).status === "stored";
+  suite.check("a hosted child edits before its original delegation is withdrawn", saved, first);
+  assert.ok(saved, "withdrawal requires a real first edit");
+  const bindings = seat.agent.ep.nativeConnections();
+  const before = await checkAuditImage();
+  const caller = await seat.agent.ep.listingCaller();
+  assert.ok(caller);
+  assert.equal(bindings.length, 1);
+  assert.deepEqual(before?.audit.principal, { kind: "agent", ...caller });
+  const child = findManagedActor(stateDir, owner, caller.actor);
+  assert.ok(child?.custody && child.lifecycleUid);
+  const check = async (name: string) => {
+    const result = await add("status:denied");
+    suite.check(name, isDeepStrictEqual(result, uniformLabelRefusal("label-add")) &&
+      isDeepStrictEqual(seat.agent.ep.nativeConnections(), bindings) && isDeepStrictEqual(await checkAuditImage(), before), result);
+  };
+  const parent = (scope: string[], lifecycleUid?: string) =>
+    grantActor(stateDir, { owner, actor: starter.actor, scope, allowSubscribe: [channel], allowPublish: [], lifecycleUid });
+  parent(["spawn"], starter.lifecycleUid);
+  await check("a verified starter's tags withdrawal prevents new admissions on the retained child");
+  parent(["spawn", "tags"], starter.lifecycleUid);
+  await check("restoring tags does not repair the original delegation interval");
+  parent(["admin", "spawn"], starter.lifecycleUid);
+  await check("admin without tags cannot restore the withdrawn delegation");
+  assert.ok(revokeActor(stateDir, owner, starter.actor));
+  await check("a missing original starter prevents a new admission");
+  assert.notEqual(parent(["spawn", "tags"]).lifecycleUid, starter.lifecycleUid);
+  await check("a successor reusing the alias cannot restore the original delegation");
+  assert.equal(revokeManagedActorIf(stateDir, owner, child.actor, { lifecycleUid: child.lifecycleUid, custody: child.custody }), "revoked");
+  assert.equal(findManagedActor(stateDir, owner, child.actor), undefined);
+  await check("a retained child whose own grant was revoked cannot edit");
+}
+
+async function checkAuditImage() {
+  const stream = `KV_cotal_display_labels_${space}`;
+  const reader = await openAuthorityClient({ server: servers, space, dataAccount: { pub: account.accountPublicKey, signingSeed: auth.account.signingSeed! },
+    label: "smoke:label-tools-audit", log: console.error,
+    grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.MSG.GET.${stream}`], subscribe: [`_INBOX_${id}.>`] }) });
+  try {
+    const jsm = await jetstreamManager(reader.nc);
+    return (await jsm.streams.getMessage(stream, { last_by_subj: `$KV.cotal_display_labels_${space}.channel.${channel}` }))
+      ?.json<{ audit: { principal: Record<string, unknown> } }>();
+  } finally { await reader.close(); }
+}
+
+function checkTagsCatalog(seat: Seat) {
+  const { config } = seat.agent;
+  const offered = (cfg: AgentConfig) => cotalToolSpecs(cfg).some(tool => tool.name === "cotal_tags");
+  suite.check("the tool catalog excludes tags outside user-auth and without its declared capability", offered(config) &&
+    !offered({ ...config, userAuth: undefined }) && !offered({ ...config, userAuth: undefined, creds: "static fixture" }) &&
+    !offered({ ...config, capabilities: [] }));
+  suite.check("the payload exclusion includes bare and MCP display label tool names",
+    isCotalPayloadExcludedTool("cotal_tags") && isCotalPayloadExcludedTool("mcp__cotal__cotal_tags"));
+}
+
+async function checkRefusedRenewal(provisioner: CotalEndpoint, service: Awaited<ReturnType<typeof startAuthService>>) {
+  const actor = "renewing_editor";
+  const { lifecycleUid } = grantActor(stateDir, { owner, actor, scope: ["tags"], allowSubscribe: [channel], allowPublish: [] });
+  grantActor(stateDir, { owner, actor: "wrong_principal", scope: ["tags"], allowSubscribe: [channel], allowPublish: [] });
+  assert.ok(lifecycleUid);
+  await provisionAgentDurables(provisioner, { owner, actor, lifecycleUid }, { subscribe: [], allowSubscribe: [channel] });
+  const source = personBearer(service, actor, { ttlSec: 24 });
+  const wrong = await personBearer(service, "wrong_principal", { ttlSec: 300 })();
+  let first = true;
+  const seat = await openConnector({ space, servers, kind: "agent", name: actor, lifecycleUid, subscribe: [],
+    allowSubscribe: [channel], allowPublish: [], capabilities: ["tags"], tls: false,
+    userAuth: { owner, actor, sentinelCreds, bearer: async () => {
+      if (!first) return wrong;
+      first = false;
+      return source();
+    } } });
+  const before = await seat.agent.ep.listingCaller();
+  assert.ok(before);
+  const bindings = seat.agent.ep.nativeConnections();
+  const until = AbortSignal.timeout(25_000);
+  for (;;) {
+    const [warning] = await once(seat.agent.ep, "warning", { signal: until });
+    if (/bearer source returned principal .*wrong_principal/.test((warning as Error).message)) break;
+  }
+  assert.deepEqual(await seat.agent.ep.listingCaller(), before);
+  assert.deepEqual(seat.agent.ep.nativeConnections(), bindings);
+  assert.ok(seat.agent.transportConnected);
+  const reply = await seat.call("cotal_tags", { action: "list", channel });
+  const described = await seat.call("cotal_describe", { endpoint: "auth", refresh: true });
+  assert.deepEqual(visible(described), commands);
+  suite.check("a bearer fetched but refused by the endpoint leaves calls on the presented generation", !reply.isError &&
+    JSON.stringify(reply.structuredContent) === JSON.stringify({ channel, labelVersion: 0, labels: [] }), reply);
+  await seat.agent.stop();
 }
 
 async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaited<ReturnType<typeof startAuthService>>) {
@@ -256,24 +359,12 @@ async function checkManagedAuthority(provisioner: CotalEndpoint, service: Awaite
   const refused = await invoke(child, "label-list", { channel });
   suite.check("a direct call by an alias-only child gets the uniform Auth refusal", refused.isError === true &&
     text(refused).includes("permission-denied (outcome not-executed): You are not authorized to use display labels on that channel."), refused.content);
-  grantStarter(["spawn"], first.lifecycleUid);
-  await checkRetainedRefusal(child, "a non-admin starter that withdraws tags supplies no tags on the retained connection");
-  grantStarter(["admin", "spawn"], first.lifecycleUid);
-  await checkRetainedRefusal(child, "an admin starter that withdraws tags supplies no tags on the retained connection");
-  assert.ok(revokeActor(stateDir, owner, "delegator"));
-  await checkRetainedRefusal(child, "a missing starter supplies no tags on the retained connection");
-  const replacement = grantStarter(["spawn", "tags"]);
-  assert.notEqual(replacement.lifecycleUid, first.lifecycleUid);
-  await checkRetainedRefusal(child, "a successor reusing the starter alias supplies no tags on the retained connection");
   const own = await openSeat(provisioner, service, "own_tags", ["tags"], [channel]);
   const before = await invoke(own, "label-list", { channel });
   const ownDescription = await own.call("cotal_describe", { endpoint: "auth" });
   suite.check("a parentless managed caller is denied and sees no label commands or tool", before.isError === true &&
     !ownDescription.isError && !visible(ownDescription).length &&
     !(await own.listTools()).tools.some(tool => tool.name === "cotal_tags"), before.content);
-  const row = findManagedActor(stateDir, owner, "own_tags")!;
-  grantManagedActor(stateDir, { ...row, tokenHash: row.tokenHash!, custody: row.custody!, scope: [] });
-  await checkRetainedRefusal(own, "withdrawing the agent's own tags is enforced on the retained connection");
 }
 
 async function checkTagsTool(editor: Seat, noTags: Seat, writer: NatsConnection) {
@@ -292,8 +383,18 @@ async function checkTagsTool(editor: Seat, noTags: Seat, writer: NatsConnection)
       JSON.stringify(result.structuredContent) === JSON.stringify(expected), result);
   }
   const denied = await tool(noTags, "list");
-  suite.check("cotal_tags names the permission refusal", denied.isError === true && /permission-denied/.test(text(denied)), denied.content);
+  suite.check("cotal_tags is absent for a tag-free launch", denied.isError === true &&
+    !(await noTags.listTools()).tools.some(spec => spec.name === "cotal_tags") && /not found/i.test(text(denied)), denied.content);
   const original = writer.request;
+  const client = editor.agent.ep.presentedUserConnection()?.nc;
+  assert.ok(client);
+  const publish = client.publish;
+  let requests = 0;
+  client.publish = (subject, data, opts) => {
+    const request = parseEpSubject(subject);
+    if (request?.plane === "request" && request.endpoint === AUTH_ENDPOINT && request.command === "label-add") requests++;
+    return publish.call(client, subject, data, opts);
+  };
   let writes = 0;
   writer.request = async (subject, data, opts) => {
     const reply = await original.call(writer, subject, data, opts);
@@ -304,8 +405,8 @@ async function checkTagsTool(editor: Seat, noTags: Seat, writer: NatsConnection)
   try {
     const unknown = await tool(editor, "add", "lost");
     suite.check("cotal_tags reports unknown, advises list and sends one write", unknown.isError === true &&
-      /unknown.*list/i.test(text(unknown)) && writes === 1, { writes, result: unknown.content });
-  } finally { writer.request = original; }
+      /unknown.*list/i.test(text(unknown)) && requests === 1 && writes === 1, { requests, writes, result: unknown.content });
+  } finally { writer.request = original; client.publish = publish; }
   const listed = await tool(editor, "list");
   suite.check("a separate list observes the edit whose acknowledgement was lost", !listed.isError &&
     JSON.stringify(listed.structuredContent) === JSON.stringify({ channel, labelVersion: 5, labels: ["lost", "status:ready"] }), listed);
@@ -334,6 +435,9 @@ try {
     userAuth: { owner, actor: "editor", sentinelCreds, bearer: personBearer(service, "editor") } });
   const noTags = await openSeat(provisioner, service, "no_tags", [], [channel], parent);
   const noRead = await openSeat(provisioner, service, "no_read", ["tags"], []);
+  checkTagsCatalog(editor);
+  try { await checkRefusedRenewal(provisioner, service); }
+  catch (error) { suite.check("the refused renewal fixture completed", false, error); }
   await checkGenericTools(editor, noTags, noRead);
   await checkManagedAuthority(provisioner, service);
   assert.ok(writer);
@@ -341,11 +445,14 @@ try {
   const watcher = await openSeat(provisioner, service, "watcher", [], [events]);
   await checkDisplayLabelEvents({ editor, watcher, space, servers, sentinelCreds, owner, channel, events, dir: fx.dir, check: suite.check });
   await checkDisplayLabelPermissionPrompt(editor, await openPerson(service, events), channel, suite.check);
-  await checkHostedDiscovery(service);
+  const { hostedSeat, starter: hostedStarter } = await checkHostedDiscovery(service);
+  await checkHostedWrites(hostedSeat, hostedStarter);
 } catch (error) {
   suite.check("managed connector fixture completed", false, error);
 } finally {
   for (const stop of stops.reverse()) await stop().catch(error => suite.check("fixture cleanup", false, error));
   await fx.close();
 }
+const ran = suite.passed() + suite.failed();
+if (ran !== 44) suite.check(`cell count: ran ${ran}, expected 44`, false);
 suite.finish();
