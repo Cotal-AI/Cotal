@@ -103,6 +103,9 @@ let reinstallRunning = false;
 // its Install again until the update replaces this app, so the card reads this copy.
 let stoppedUpdate: AppUpdateReceipt | undefined;
 let appMoveRunning = false;
+// Try again and Install again are named by the refusal record, which an explicit apply clears before it redraws.
+// The button keeps the name the person pressed until the apply answers.
+let pressedLabel: string | undefined;
 /** After a move for an update fails, the one step Settings and the banner offer: Move again, Open the
  *  copy in Applications, Check again, Download installer, or nothing when only the person or an
  *  administrator can fix it. Its reason stays on the banner while the move is still required, and the
@@ -207,7 +210,9 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const previous = appUpdate;
   const retry = !explicit && tick && windowHidden && previous.phase === "failed" && previous.reasonCode === "status-timeout";
   if (!explicit && !retry && !["available", "ready"].includes(previous.phase)) return;
-  const endProgress = explicit && hasPressedControl() ? beginActionProgress(progressCopy.applyUpdate) : undefined;
+  const holdsLabel = explicit && (updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate));
+  const endProgress = explicit && hasPressedControl() ? beginActionProgress(progressCopy.applyUpdate, holdsLabel ? "settings-update-summary" : undefined) : undefined;
+  if (endProgress && holdsLabel) pressedLabel = el("restart-update").textContent ?? undefined;
   appApplyRunning = true; appRetryRunning = retry;
   if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
   renderSettings();
@@ -222,6 +227,7 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
     text("settings-message", message); if (fromBanner) notice(message, true);
   } finally {
     endProgress?.();
+    pressedLabel = undefined;
     if (!explicit) nextAppApplyTick = Date.now() + 600_000;
     appApplyRunning = false; appRetryRunning = false;
     watchRecovery.applyFinished();
@@ -423,6 +429,7 @@ function renderSettings(): void {
   el("update-banner").hidden = !noticeAllowed || settingsOpen || !latest || Boolean(updateProgress()) || updateStillClosing(appliedUpdate);
   text("settings-computer", savedComputerName);
   text("settings-versions", `App ${appVersion ?? "Unavailable"} · Service ${daemonVersion}`);
+  el("release-notes").hidden = !appVersion;
   const applied = continuityLoss(appliedUpdate) ?? (appliedUpdate && appliedUpdate === verifiedUpdate ? `Updated to Cotal ${appliedUpdate.target}.` : appliedUpdateSummary(appliedUpdate, appVersion, serviceStatus, autoUpdates, statusReadDone));
   // While setup is interrupted after it stopped partway, the recovery card says this with its button.
   const onCard = problem === "SETUP_INTERRUPTED" && stoppedPartwayRecovery(stoppedUpdate, appUpdate, reinstallRunning) !== undefined;
@@ -448,8 +455,8 @@ function renderSettings(): void {
   el("restart-update").hidden = !canUpdate || repairInRow;
   // After setup found Cotal still closing, or stopped partway, running the same update again is the one fix (rule 0).
   const restartLabel = downloadFailed ? "Retry download" : updateStillClosing(appliedUpdate) || phase === "failed" ? "Try again" : updateStoppedPartway(appliedUpdate) ? "Install again" : phase === "ready" ? "Restart to update" : "Download update";
-  text("restart-update", restartLabel);
-  text("update-restart", restartLabel);
+  text("restart-update", pressedLabel ?? restartLabel);
+  text("update-restart", pressedLabel ?? restartLabel);
   // Settings and the banner offer the same move step: Move to Applications, then Open Cotal from Applications once
   // a copy is already there, Check again or Download installer when that is the step, and nothing when the refusal
   // has no step this window can take. Its reason stays on the banner in every case.
@@ -471,6 +478,9 @@ function renderSettings(): void {
   if (checking) {
     text("settings-update-summary", acknowledgedCheck ? "Already checking for updates…" : "Checking for updates…");
     el("settings-update-summary").dataset.updateState = "checking";
+  } else if (pressedLabel !== undefined && appUpdate?.phase !== "downloading" && appUpdate?.phase !== "installing") {
+    text("settings-update-summary", progressCopy.applyUpdate);
+    el("settings-update-summary").dataset.updateState = "installing";
   } else if (appRetryRunning) renderAppUpdate(el("settings-update-summary"), appUpdate!, autoUpdates, true);
   else if (appUpdaterConfigured()) {
     // The updater started the new service and it never answered: Settings says what Home says, and the update view's own
