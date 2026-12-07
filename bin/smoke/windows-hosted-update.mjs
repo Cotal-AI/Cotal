@@ -343,7 +343,7 @@ const afterAttempt = () => {
   record.attempt = plain(join(machineHome, 'update-attempt.json'));
   try {
     const refusal = JSON.parse(readFileSync(join(machineHome, 'update-attempt.json'), 'utf8')).refusal;
-    if (refusal !== undefined) record.attempt.refusal = { step: placeholders(String(refusal.step)).slice(0, 100), detail: placeholders(String(refusal.detail)).slice(0, 500) };
+    if (refusal !== undefined) record.attempt.refusal = { step: placeholders(String(refusal.step)).slice(0, 100), ...(refusal.code === undefined ? {} : { code: placeholders(String(refusal.code)).slice(0, 60) }), extraKeys: Object.keys(refusal).filter(key => !['step', 'code'].includes(key)) };
   } catch { /* the plain read above already says why the record cannot be read */ }
   record.updaterExit = /exited with (\S+?);/.exec(String(record.attempt.result ?? ''))?.[1] ?? null;
   const receipt = plain(join(machineHome, 'update-windows.json'));
@@ -420,9 +420,9 @@ const releasePathRun = async mode => {
     // not say agents are running. Checked only for the fixture source, whose build carries the change; published 0.198.0 still says agents.
     const refused = (automatic.afterAttempt?.log?.last ?? []).some(line => /running manager continuity check/.test(line));
     const attempt = automatic.afterAttempt?.attempt ?? {};
-    automatic.recordNamesRefusal = refused ? { deferredNamesStep: /^running manager continuity check refused: /.test(String(attempt.deferred ?? '')), refusalStep: attempt.refusal?.step ?? null,
+    automatic.recordNamesRefusal = refused ? { deferredNamesStep: String(attempt.deferred ?? '') === 'running manager continuity check refused; see update-attempt.log for the detail', refusalStep: attempt.refusal?.step ?? null, refusalCode: attempt.refusal?.code ?? null, refusalHasNoText: (attempt.refusal?.extraKeys ?? []).length === 0,
       saysAgents: /agents/i.test(String(attempt.deferred ?? '')) || /agents/i.test(String(attempt.result ?? '')) } : 'the log shows no continuity refusal, so nothing to check';
-    if (fixtureRoute && refused && !(automatic.recordNamesRefusal.deferredNamesStep && automatic.recordNamesRefusal.refusalStep === 'running-manager-continuity-check' && !automatic.recordNamesRefusal.saysAgents)) process.exitCode = 1;
+    if (fixtureRoute && refused && !(automatic.recordNamesRefusal.deferredNamesStep && automatic.recordNamesRefusal.refusalStep === 'running-manager-continuity-check' && !automatic.recordNamesRefusal.saysAgents && automatic.recordNamesRefusal.refusalHasNoText)) process.exitCode = 1;
     rows.push(automatic);
   }
   note('releasePathResult', { mode, rows });
