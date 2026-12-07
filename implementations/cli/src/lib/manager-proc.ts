@@ -208,6 +208,10 @@ export function supervisorMayServe(space: string, installedEntry?: string): bool
   });
 }
 
+/** The verb of a Manager the machine daemon hosts. The shared supervisor matcher leaves it out on purpose: its other callers stop
+ *  or refuse by it. Only this listing of what may hold custody counts it, as the Linux census does by hand. */
+const hostedManagerVerb = (word: string): boolean => word === "__machine-manager";
+
 function windowsSupervisorMayServe(space: string, installedEntry?: string): boolean {
   const shell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const script = "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
@@ -233,7 +237,7 @@ function windowsSupervisorMayServe(space: string, installedEntry?: string): bool
       return false;
     }
     const argv = [...command.matchAll(/"([^"]*)"|([^\s"]+)/g)].map(match => match[1] ?? match[2]!);
-    const subcommand = argv.findIndex(word => commandIsCotalSupervisor(word));
+    const subcommand = argv.findIndex(word => commandIsCotalSupervisor(word) || hostedManagerVerb(word));
     if (subcommand < 1) return false;
     const named = argv.slice(subcommand + 1).flatMap((word, index) => word === "--space" ? [argv[subcommand + index + 2]] :
       word.startsWith("--space=") ? [word.slice("--space=".length)] : []);

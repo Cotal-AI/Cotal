@@ -417,7 +417,7 @@ export async function readManagerContinuity(flags: Record<string, unknown>, opti
         return verdict;
       }
       if (recorded.length === 1) on = recorded[0]!.instanceId;
-      if (on === undefined && process.platform !== "win32" && !supervisorMayServe(peek.space, options.installedEntry)) {
+      if (on === undefined && !supervisorMayServe(peek.space, options.installedEntry)) {
         console.log(c.dim(`  ${peek.space}: this mesh's manager runs elsewhere; no custody on this machine`));
         return "none";
       }
