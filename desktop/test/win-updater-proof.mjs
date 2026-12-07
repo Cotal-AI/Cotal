@@ -104,10 +104,17 @@ const call = async (...args) => {
   const envelope = JSON.parse(raw);
   return { ...envelope, ok: envelope.outcome === 'ok' };
 };
+let observeRefusalRow = false;
 const ui = async (operation, targetId = '') => {
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', appExe, '-Operation', operation];
   if (targetId) args.push('-TargetId', targetId);
+  if (observeRefusalRow) args.push('-ObserveUpdateRow');
   const result = JSON.parse(await run(ps, args, { timeout: 90_000 }));
+  if (observeRefusalRow) {
+    if (result.beforeSettings) record('stray refusal Home before Settings', result.beforeSettings);
+    if (result.updateRow) record('stray refusal update row', { operation, targetId, ...result.updateRow });
+    if (operation === 'click' && targetId === 'restart-update') observeRefusalRow = false;
+  }
   if (operation === 'click' || operation === 'settings' || operation === 'close' || (operation === 'text' && result?.mainScreenWait?.waitedMs > 0)) {
     record(`ui ${[operation, targetId].filter(Boolean).join(' ')}`, result);
   }
@@ -324,6 +331,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   } finally {
     if (stray.exitCode === null && stray.signalCode === null) { const ended = new Promise(resolveExit => stray.once('exit', resolveExit)); stray.kill(); await ended; }
   }
+  observeRefusalRow = true;
   await until('app returned after stray refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
   await ui('click', 'check-updates');
