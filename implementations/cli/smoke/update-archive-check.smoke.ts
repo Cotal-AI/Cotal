@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { processGroupMembers, updateStep, withUpdateTiming } from "@cotal-ai/workspace";
-import { checkReleaseArchives, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck, waitForReleasePreflight } from "../src/commands/update-release.js";
+import { checkReleaseArchives, ReleaseCheckTimedOut, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck, waitForReleasePreflight } from "../src/commands/update-release.js";
 import { runNpmAsync, type CommandResult } from "../src/commands/update-process.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
@@ -274,7 +274,7 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
 // An npm process of the check that never exits. The stand-in npm below answers nothing and exits only when the cell releases it, so the check
 // can end only through a limit of its own. It runs through the real runNpmAsync, in the process group the real gate makes. The cells race the
 // check against a bound of their own, report what they saw, and always release the stand-in and stop its group, so a failing cell leaves no
-// process behind. The limit the check is given is `archiveCallLimitMs`, which the check does not read yet.
+// process behind. The limits the check is given are `archiveViewLimitMs` and `archiveCacheLimitMs` on the runtime.
 if (process.platform === "win32") {
   console.log("  - skipped: hung npm cells (POSIX process groups)");
 } else {
@@ -330,18 +330,18 @@ process.exit(1);
   const outcomeOf = (work: Promise<unknown>) => work.then(() => ({ settled: "passed" as const }), (error: Error) => ({ settled: "refused" as const, error }));
   const within = async <T>(work: Promise<T>): Promise<T | "hung"> => Promise.race([work, sleep(BOUND_MS).then(() => "hung" as const)]);
 
-  // The target's check reads cotal-ai and its npm never exits. The check is given a limit of 1.5 s on each npm call.
+  // The target's check reads cotal-ai and its npm never exits. The check is given a limit of 2 s on each npm call.
   const alone = await withHungNpm("alone", async dir => {
-    const rt = { npmAsync: runNpmAsync, archiveCallLimitMs: 1500 } as unknown as UpdateRuntime;
+    const rt = { npmAsync: runNpmAsync, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
     const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
     const first = await within(pending);
     const children = hungChildren(dir);
     return { first, children: children.length, alive: aliveIn(children), pending };
   });
-  // The previous release's check has a child that never exits, and the target's preflight refuses. The check is given no short limit, so only
-  // abandoning it can end it; the update waits for it with settle() on every path out (update.ts, the finally after the preflight).
+  // The previous release's check has a child that never exits, and the target's preflight refuses. Its limits are far longer than this cell
+  // waits, so only abandoning it can end it; the update waits for it with settle() on every path out (update.ts, the finally after the preflight).
   const abandoned = await withHungNpm("abandoned", async dir => {
-    const hungRt = { npmAsync: runNpmAsync } as unknown as UpdateRuntime;
+    const hungRt = { npmAsync: runNpmAsync, archiveViewLimitMs: 120_000, archiveCacheLimitMs: 120_000 } as unknown as UpdateRuntime;
     const targetRun = fake({ view: async name => name === "cotal-ai" ? failed("target refusal") : undefined });
     const targetRt = { ...targetRun.rt, out: () => {} } as UpdateRuntime;
     const recovery = startRecoveryArchiveCheck("8.8.8", hungRt);
@@ -361,12 +361,19 @@ process.exit(1);
     check(`hung npm: a check whose npm never exits ends within ${BOUND_MS} ms, and ends refused, not passed`, alone.first !== "hung" && alone.first.settled === "refused", alone.first === "hung" ? "hung" : alone.first.settled);
     const refusal = alone.first !== "hung" && alone.first.settled === "refused" ? alone.first.error : undefined;
     check("hung npm: the refusal names the package that was being read", refusal?.message.includes("cotal-ai@9.9.9") === true, refusal?.message);
-    check("hung npm: the refusal is not a wait for the release or a registry outage, which would be retried or deferred", refusal !== undefined && !(refusal instanceof ReleaseNotAvailable) && refusal.constructor.name !== "RegistryUnavailable", refusal?.constructor.name);
+    check("hung npm: the refusal is the timeout's own error, not a wait for the release or a registry outage, which would be retried or deferred", refusal instanceof ReleaseCheckTimedOut && !(refusal instanceof ReleaseNotAvailable) && refusal.constructor.name !== "RegistryUnavailable", refusal?.constructor.name);
+    check("hung npm: the refusal says which package was being read and for how long, in the agreed words", refusal?.message === "npm was still reading metadata for cotal-ai@9.9.9 after 2 seconds, so the release check was stopped", refusal?.message);
     check("hung npm: no npm process is left running when the check refuses", alone.alive === 0, alone.alive);
     check("hung npm, target refused: the previous release's check had a child that never exited", abandoned.refused instanceof Error, abandoned.refused?.message);
     check(`hung npm, target refused: settle() returns within ${BOUND_MS} ms, so the update is not held by a check nobody wants`, abandoned.settled !== "hung", "settle() did not return");
     check("hung npm, target refused: no npm process is left running once settle() has returned", abandoned.alive === 0, abandoned.alive);
   } finally { rmSync(hangRoot, { recursive: true, force: true }); }
+}
+
+// The words of the limits as a person reads them: the constants' own values, in natural units.
+{
+  const { ARCHIVE_VIEW_LIMIT_MS, ARCHIVE_CACHE_LIMIT_MS } = await import("../src/commands/update-release.js");
+  check("the limits are a backstop, not a speed bound: 60 seconds for a metadata read and 10 minutes for a group of archives", ARCHIVE_VIEW_LIMIT_MS === 60_000 && ARCHIVE_CACHE_LIMIT_MS === 600_000, { ARCHIVE_VIEW_LIMIT_MS, ARCHIVE_CACHE_LIMIT_MS });
 }
 
 console.log(`\n${passed} passed, 0 failed`);

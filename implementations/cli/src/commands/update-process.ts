@@ -19,6 +19,8 @@ export interface CommandResult {
   readonly scrub?: (text: string) => string;
   readonly stagingFailure?: Error;
   readonly missingVersion?: string | null;
+  /** The caller stopped this call through its abort signal. Its status and signal are the stop's, not npm's own answer. */
+  readonly stopped?: true;
 }
 
 export class RegistryUnavailable extends Error {}
@@ -343,11 +345,17 @@ function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], remove
   process.kill(process.pid, interrupted);
 }
 
-export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false): Promise<CommandResult> {
+/** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; elsewhere only the child process is stopped. A stopped
+ *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
+export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal): Promise<CommandResult> {
   let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
   let removeSignals: (() => void) | undefined;
+  let removeStop: (() => void) | undefined;
+  let stoppedByCaller = false;
   let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
+    if (stop?.aborted) return { status: null, stdout: "", stderr: "", stopped: true };
     const prefix = args.indexOf("--prefix");
     npm = npmInvocation(process.env, args, args[0] === "install" && prefix >= 0 ? args[prefix + 1] : undefined);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
@@ -390,6 +398,18 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
       }
       releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, launch.groupCleanup);
     }
+    if (stop) {
+      const stopChild = (): void => {
+        stoppedByCaller = true;
+        if (launch && child.pid !== undefined && child.pid > 1) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose);
+        else child.kill();
+      };
+      if (stop.aborted) stopChild();
+      else {
+        stop.addEventListener("abort", stopChild, { once: true });
+        removeStop = () => stop.removeEventListener("abort", stopChild);
+      }
+    }
     const result = await close;
     if (stopping) await stopping;
     if (interrupted) {
@@ -399,7 +419,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     }
     return {
       ...result, signal: result.signal ?? interrupted ?? null, stdout, stderr,
-      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }),
+      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }), ...(stoppedByCaller ? { stopped: true as const } : {}),
     };
   } catch (error) {
     if (interrupted) {
@@ -407,8 +427,9 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
       await finishInterrupt(interrupted, removeSignals);
       removeSignals = undefined;
     }
-    return { status: null, stdout: "", stderr: "", error: message(error), scrub: npm?.config?.scrub };
+    return { status: null, stdout: "", stderr: "", error: message(error), scrub: npm?.config?.scrub, ...(stoppedByCaller ? { stopped: true as const } : {}) };
   } finally {
+    removeStop?.();
     removeSignals?.();
     npm?.config?.dispose();
   }

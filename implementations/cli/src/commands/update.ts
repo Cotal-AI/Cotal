@@ -96,6 +96,7 @@ import {
   ReleaseNotAvailable,
   ReleaseDateExcluded,
   DependencyCheckInterrupted,
+  ReleaseCheckTimedOut,
   DependencyCheckNoSpace,
   registryNetworkFailure,
   deferStagingFailure,
@@ -200,7 +201,11 @@ export interface UpdateRuntime {
   /** The verified prefix of an installed POSIX npm CLI, absent for a checkout or local/npx copy. */
   installPrefix(): string | undefined;
   npm(args: string[], inherit?: boolean): CommandResult;
-  npmAsync(args: string[], cache?: string, stopOnSignal?: boolean): Promise<CommandResult>;
+  npmAsync(args: string[], cache?: string, stopOnSignal?: boolean, stop?: AbortSignal): Promise<CommandResult>;
+  /** How long one npm call of the release archive check may run, for a metadata read and for a group of archives. Absent means the
+   *  module's own limits; only a test sets them. */
+  archiveViewLimitMs?: number;
+  archiveCacheLimitMs?: number;
   spawn(file: string, args: string[], env: NodeJS.ProcessEnv, inherit?: boolean): CommandResult;
   spawnGlobal(
     root: string,
@@ -950,6 +955,11 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   } catch (e) {
     if (e instanceof DependencyCheckInterrupted) {
       recordUpdateDeferral(targetVersion, message(e));
+      rt.err(c.red(`✗ ${message(e)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
+      return 1;
+    }
+    if (e instanceof ReleaseCheckTimedOut) {
+      recordUpdateDeferral(targetVersion, "release archive check timed out");
       rt.err(c.red(`✗ ${message(e)}. No installed packages were replaced. Run \`cotal update --self\` again.`));
       return 1;
     }
