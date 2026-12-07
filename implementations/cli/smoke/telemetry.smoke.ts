@@ -443,6 +443,47 @@ for (const denied of [false, true]) {
     !withNull.stderr.includes("TypeError"), { ...shown(withNull), nullReplies });
 }
 
+{
+  // The same answer when `@cotal-ai/acp` is not installed at all, as on a clean install.
+  type Reply = { id?: number; result?: { authMethods?: Array<{ type?: string; description?: string; args?: string[] }> }; error?: { code?: number; message?: string } };
+  const reason = "Cotal's ACP extension is not installed on this computer.";
+  const s = sandbox();
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: s.project, mcpServers: [] } },
+  ];
+  const client = await s.run(["acp", "--space", "demo"], {}, [BIN], requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+  let replies: Reply[] = [];
+  try { replies = client.stdout.trim().split("\n").map((line) => JSON.parse(line) as Reply); } catch { replies = []; }
+  const [hello, refused] = replies;
+  check("an ACP client meets a missing extension as a terminal sign-in that adds it, and every session refused with the reason",
+    client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
+    hello.result.authMethods[0].args?.join(" ") === "--auth" &&
+    hello.result.authMethods[0].description === "Adds Cotal's ACP extension to this computer, then signs in." &&
+    refused?.id === 2 && refused.error?.code === -32000 && refused.error.message === `Authentication required: ${reason}`,
+    { ...shown(client), replies });
+
+  // The launcher decides whether `cotal acp` exists from `cotal acp --help` exiting 0, so a missing
+  // extension must still refuse there, with nothing on stdout and without waiting for a client.
+  const help = await sandbox().run(["acp", "--help"], {}, [BIN], "");
+  check("`acp --help` without the extension still refuses with nothing on stdout", help.status === 1 && help.stdout === "", shown(help));
+
+  // `--auth` adds the extension through `cotal ext add` and fails with that command's own error when it cannot.
+  const noNpm = sandbox("private-node-only"), node = join(noNpm.project, process.platform === "win32" ? "node.exe" : "node");
+  copyFileSync(process.execPath, node);
+  const auth = await noNpm.run(["acp", "--auth"], { PATH: noNpm.project }, [BIN], "", node);
+  check("`acp --auth` without the extension adds it with `cotal ext add` and stops with that command's error when npm is missing",
+    auth.status !== 0 && auth.stderr.includes("Adding @cotal-ai/acp with `cotal ext add @cotal-ai/acp`") && auth.stderr.includes("npm is not on PATH") && !auth.stdout.includes('"jsonrpc"'), shown(auth));
+
+  // A person at a terminal keeps the refusal they get today.
+  let shownOut = "";
+  const tty = cotalPty(["acp", "--space", "demo"], { cwd: s.project, env: { ...s.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
+  tty.onData((d) => (shownOut += d));
+  const code = await new Promise<number>((resolve) => tty.onExit((e) => resolve(e.exitCode)));
+  check("with a terminal on stdin and no `--auth`, the refusal is printed and no agent answers",
+    code === 1 && clean(shownOut).includes('no installed extension provides command "acp"') && !shownOut.includes('"jsonrpc"'), { code, shownOut: shownOut.slice(0, 300) });
+}
+
 for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
   const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
   const manifest = join(config, "cotal", "extensions", "extensions.json");

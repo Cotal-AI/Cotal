@@ -65,7 +65,7 @@ import {
   setInstalledExtensionsEnabled,
 } from "./ext-loader.js";
 import { recoverExtensionPromotion } from "./lib/extension-stage.js";
-import { acpLoadFailure } from "./lib/acp-refusal.js";
+import { acpLoadFailure, acpMissingExtension } from "./lib/acp-refusal.js";
 import { offlineRemovalNeedsCache } from "./lib/extension-remove-cache.js";
 import { SeedChildFailure, deferredSeedRefusal, reconcileSeededConnectors, seedDowngradeRefusal } from "./seed/reconcile.js";
 import { readStamp } from "./seed/authority.js";
@@ -1047,6 +1047,12 @@ async function refuseExtensionLoad(cmd: Command, e: unknown, rest: string[]): Pr
   process.exit(status);
 }
 
+/** An ACP client that starts `cotal acp` without the ACP extension installed gets an answer it can show. When it does not apply, the usage refusal follows. */
+async function answerMissingAcp(rest: readonly string[], message: string): Promise<void> {
+  const status = await acpMissingExtension(rest, message);
+  if (status !== undefined) process.exit(status);
+}
+
 async function runServiceUnitEntry(registry: Registry, words: string[]): Promise<void> {
   if (!registry.has("command", "__service-unit")) usageExit("the native unit entry is not available in this composition root");
   const unit = registry.resolve<Command>("command", "__service-unit");
@@ -1120,8 +1126,10 @@ async function dispatchCli(registry: Registry, argv: string[], opts: RunCliOptio
   if (repeated) return repeatedInvocationExit(repeated, cmd, rest, pendingWarnings, commands, argv.slice(leading.length), output);
   // A seeded command can be absent until the first seed installs it. Help and unknown words do not seed.
   const awaitingSeed = !cmd && word !== undefined && opts.extensions === true && isSeededCommand(word) && !wantsHelp && !skipsSeed(word, rest[0], rest);
-  if (!cmd && word !== undefined && !awaitingSeed)
+  if (!cmd && word !== undefined && !awaitingSeed) {
+    if (word === "acp" && !wantsHelp) await answerMissingAcp(rest, unknownCommandMessage(commands, word));
     return unknownInvocationExit(commands, word, args, output, argv[leading.length] !== "--", pendingWarnings);
+  }
   routeCollisionWarnings(pendingWarnings, cmd, rest, wantsHelp);
   if (word === undefined) return paintFor(process.stdout, () => printEntry(commands));
   const scoped = await serviceSurface(cmd, rest);
