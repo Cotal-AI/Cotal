@@ -43,6 +43,10 @@ export function labelChannelNotFound(): EpEnvelopeError {
   return new EpEnvelopeError("not-found", "That channel does not exist.", undefined, "not-executed");
 }
 
+export function labelReadFailure(): EpEnvelopeError {
+  return new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed");
+}
+
 function denied(): EpEnvelopeError {
   return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
 }
@@ -73,13 +77,13 @@ function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCall
   }
 }
 
-async function listRow(deps: DisplayLabelAuthorityDeps, store: Store, channel: string): Promise<LabelRow | undefined> {
+async function listRow(deps: DisplayLabelAuthorityDeps, store: Store, channel: string, inspect: Store["inspect"]): Promise<LabelRow | undefined> {
   try {
     if (!await channelExists(deps.records, deps.space, channel)) return undefined;
-    const row = await store.read(channel);
+    const row = await store.read(channel, inspect());
     if (typeof row !== "string") return { channel, labelVersion: row.version, labels: row.labels };
   } catch { /* Dependency errors must not carry a channel name or store diagnostic. */ }
-  throw new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed");
+  throw labelReadFailure();
 }
 
 export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, many: boolean) {
@@ -92,6 +96,8 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
     const caller = labelRequestCaller(ctx);
     const rows: LabelRow[] = [];
     let failed: { channel: string; error: unknown } | undefined;
+    let inspection: ReturnType<Store["inspect"]> | undefined;
+    const inspect = () => inspection ??= store.inspect();
     // The first authority lookup also proves the global caller and tags before any discovery.
     for (const name of names) {
       if (!await mayRead(deps, ctx, caller, name)) {
@@ -99,13 +105,18 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
         continue;
       }
       try {
-        const row = await listRow(deps, store, name);
+        const row = await listRow(deps, store, name, inspect);
         if (row) rows.push(row);
       } catch (error) { failed = { channel: name, error }; break; }
     }
     const { beforeReply, replyFits } = ctx;
     if (!beforeReply || !replyFits) throw new EpEnvelopeError("unavailable", "Display label reply checks are unavailable.", undefined, "not-executed");
-    const data = many ? { channels: rows } : rows[0];
+    let restore;
+    if (!failed && (many || rows.length)) {
+      try { restore = (await inspect())?.restore; }
+      catch { failed = { channel: rows[0]?.channel ?? names[0]!, error: labelReadFailure() }; }
+    }
+    const data = many ? { channels: rows, ...(restore && { restore }) } : rows[0] && { ...rows[0], ...(restore && { restore }) };
     // Size and dependency refusals use the same release check as successful reads.
     beforeReply(async () => {
       const releaseNames = many ? rows.map(row => row.channel) : [channel];

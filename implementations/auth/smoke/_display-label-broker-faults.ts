@@ -35,7 +35,8 @@ async function connectPerson(a: Account, server: string, service: Service, calle
   try {
     const issued = await registryListingCaller(nc, a.space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
     assert.ok(issued);
-    const resolved = knownService ? { ...knownService, caller } : await resolveService(nc, a.space, "auth", caller, { commands: ["label-add", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
+    const resolved = knownService ? { ...knownService, caller } : await resolveService(nc, a.space, "auth", caller,
+      { commands: ["label-add", "label-remove", "label-set", "label-list", "label-list-many"], optionalCommands: ["label-list-many"] });
     return { nc, issued, resolved, call: (tag?: string) => invokeCommand(nc, a.space, resolved, tag === undefined ? "label-list" : "label-add",
       { channel, ...(tag === undefined ? {} : { tag }) }, { caller: issued, noInstanceRepair: true, deadlineMs: 8000 }) };
   } catch (error) { await nc.close(); throw error; }
@@ -259,6 +260,15 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       removeMesh(a.space);
       if (priorHome === undefined) delete process.env.COTAL_HOME;
       else process.env.COTAL_HOME = priorHome;
+    }
+    const restored = process.env.COTAL_SMOKE_RESTORED_LABELS;
+    if (restored) {
+      const { checkRestoredLabelReads } = await import("./_display-label-restored.js");
+      grant(betaToken, ["tags"], beta.uid, [">"]);
+      grant(alphaToken, ["tags"], alpha.uid);
+      await checkRestoredLabelReads({ server: fixture.servers, space: a.space, dataAccount, first, second: broad,
+        writer, check, channel, edits: restored === "edits",
+        setFirst: (tags, read) => { grant(alphaToken, tags ? ["tags"] : [], alpha.uid, read ? [channel] : ["elsewhere"]); } });
     }
   } finally {
     await Promise.all(callers.map(caller => caller.nc.close()));

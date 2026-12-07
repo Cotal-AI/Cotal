@@ -381,7 +381,8 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase ? 4 : process.argv[2] ? 111 : 108;
+const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
+const expected = backupCase ? 4 : (process.argv[2] ? 111 : 108) + (restoredCase ? 12 : 0);
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

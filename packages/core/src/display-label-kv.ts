@@ -1,9 +1,10 @@
-import { jetstreamManager, PubHeaders } from "@nats-io/jetstream";
+import { jetstreamManager, PubHeaders, type JetStreamManager, type StreamConfig } from "@nats-io/jetstream";
 import { Kvm, type KV } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { isCasLoss } from "./endpoint-records.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
-import { displayLabelStreamConfig, validateCanonicalBackupStreamConfig } from "./backup-config.js";
+import { DISPLAY_LABEL_RESTORE_EMPTY, displayLabelStreamConfig, restoredDisplayLabelCut, validateCanonicalBackupStreamConfig } from "./backup-config.js";
+import type { DisplayLabelRestore } from "./display-label-contract.js";
 import { token } from "./subject-grammar.js";
 import { DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream } from "./subjects.js";
 import { decodeDisplayLabelRecord, DISPLAY_LABEL_KIND, type DisplayLabelRecord } from "./display-label-record.js";
@@ -15,6 +16,25 @@ type Store = {
   kv: KV;
   maxWireBytes(): number;
 };
+
+export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
+  const name = displayLabelStream(space);
+  const info = await jsm.streams.info(name).catch(error => {
+    if (!isStreamNotFound(error)) throw error;
+    return undefined;
+  });
+  if (!info) return undefined;
+  const { config } = info;
+  if (!config || config.name !== name || typeof config.sealed !== "boolean")
+    throw new Error("display labels: invalid stream INFO");
+  validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
+  const cut = restoredDisplayLabelCut({ ...config });
+  if (cut === undefined) return { config };
+  const restore: DisplayLabelRestore = config.description === DISPLAY_LABEL_RESTORE_EMPTY
+    ? { restored: true, readOnly: true, history: "empty", cut: null }
+    : { restored: true, readOnly: true, history: "snapshot", cut };
+  return { config, restore };
+}
 
 export async function openDisplayLabelBucket(nc: NatsConnection, space: string, create: boolean): Promise<Store> {
   if (typeof space !== "string" || space.length === 0 || token(space) !== space)
@@ -40,8 +60,8 @@ export async function openDisplayLabelBucket(nc: NatsConnection, space: string, 
   };
 }
 
-export async function readDisplayLabels(store: Store, space: string, channel: string) {
-  const entry = await store.kv.get(`${DISPLAY_LABEL_KEY_PREFIX}${channel}`);
+export async function readDisplayLabels(store: Pick<Store, "kv"> | undefined, space: string, channel: string) {
+  const entry = await store?.kv.get(`${DISPLAY_LABEL_KEY_PREFIX}${channel}`);
   if (!entry) return { revision: 0, version: 0, generation: 0, labels: [] as string[] };
   if (entry.operation !== "PUT" || !Number.isSafeInteger(entry.revision) || entry.revision < 1) return "invalid-label-record";
   let value: unknown;

@@ -15,17 +15,26 @@ export const DISPLAY_LABEL_BATCH_LIMIT = 50;
 export const DISPLAY_LABEL_BATCH_LIMIT_DETAIL = "ai.cotal.tags.channel-label-batch-limit";
 export const DISPLAY_LABEL_READ_FAILED_DETAIL = "ai.cotal.tags.channel-label-read-failed";
 
-function closed(properties: Record<string, unknown>) {
-  return { type: "object", additionalProperties: false, required: Object.keys(properties), properties };
+function closed(properties: Record<string, unknown>, optional: Record<string, unknown> = {}) {
+  return { type: "object", additionalProperties: false, required: Object.keys(properties), properties: { ...properties, ...optional } };
 }
 
-const labelList = closed({ channel, labelVersion, labels: { type: "array", items: tag, maxItems: 64, uniqueItems: true } });
+export type DisplayLabelRestore = { restored: true; readOnly: true } & (
+  { history: "snapshot"; cut: string | null } | { history: "empty"; cut: null }
+);
+
+const restore = closed({
+  restored: { const: true }, readOnly: { const: true }, history: { enum: ["snapshot", "empty"] },
+  cut: { anyOf: [{ type: "null" }, { type: "string", pattern: "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$" }] },
+});
+const restoreMember = { restore: { ...restore, if: { properties: { history: { const: "empty" } } }, then: { properties: { cut: { type: "null" } } } } };
+const labelList = { channel, labelVersion, labels: { type: "array", items: tag, maxItems: 64, uniqueItems: true } };
 const singleRows = (Object.keys(DISPLAY_LABEL_COMMANDS) as Array<keyof typeof DISPLAY_LABEL_COMMANDS>).map((action) => {
   const name = DISPLAY_LABEL_COMMANDS[action];
   return {
     name, handler: name, capability: TAGS_CAPABILITY, targeted: false,
     input: closed(action === "list" ? { channel } : { channel, tag: action === "set" ? valued : tag }),
-    output: action === "list" ? labelList : closed({ channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged"] } }),
+    output: action === "list" ? closed(labelList, restoreMember) : closed({ channel, labelVersion, status: { type: "string", enum: ["stored", "unchanged"] } }),
   };
 });
 
@@ -40,7 +49,7 @@ function freezeSchema<T>(value: T): T {
 export const displayLabelRows = freezeSchema([...singleRows, {
   name: DISPLAY_LABEL_LIST_MANY, handler: DISPLAY_LABEL_LIST_MANY, capability: TAGS_CAPABILITY, targeted: false,
   input: closed({ channels: { type: "array", items: channel, minItems: 1, maxItems: DISPLAY_LABEL_BATCH_LIMIT, uniqueItems: true } }),
-  output: closed({ channels: { type: "array", items: labelList, maxItems: DISPLAY_LABEL_BATCH_LIMIT } }),
+  output: closed({ channels: { type: "array", items: closed(labelList), maxItems: DISPLAY_LABEL_BATCH_LIMIT } }, restoreMember),
 } as const] as const);
 
 export type DisplayLabelCommand = typeof DISPLAY_LABEL_COMMANDS[keyof typeof DISPLAY_LABEL_COMMANDS] | typeof DISPLAY_LABEL_LIST_MANY;

@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { clearChannel, isReachable, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { clearChannel, isReachable, isStreamNotFound, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary,
@@ -54,7 +54,10 @@ async function history(jsm: JetStreamManager, channel: string, bucket = BUCKET):
   for (;;) {
     // The broker accepts next_by_subj with seq; this client version's MsgRequest omits the filter.
     const request = { seq, next_by_subj };
-    const m = await jsm.streams.getMessage(`KV_${bucket}`, request);
+    const m = await jsm.streams.getMessage(`KV_${bucket}`, request).catch(error => {
+      if (!isStreamNotFound(error)) throw error;
+      return null;
+    });
     if (!m) return rows;
     assert.equal(m.subject, next_by_subj);
     rows.push(m.header?.get("KV-Operation") === "DEL" ? { marker: "DEL" } : m.json());

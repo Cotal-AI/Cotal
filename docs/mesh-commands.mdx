@@ -5253,7 +5253,7 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 3. 6 commands.
+Cluster `ai.cotal.auth`, revision 4. 6 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
@@ -5616,7 +5616,7 @@ Registered declaration:
   "targeted": false,
   "capability": "tags",
   "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
-  "outputDigest": "sha256:d4432ff6d3c1d9aef75e225807e6852dd151174684d455b65668a93c22bf97b8"
+  "outputDigest": "sha256:67243f90b0c4e31c726d1c2bee55b3a9ef844ce5b868e46e8234000a8f013d15"
 }
 ```
 
@@ -5687,6 +5687,55 @@ Output schema:
       },
       "maxItems": 64,
       "uniqueItems": true
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
     }
   }
 }
@@ -5703,7 +5752,7 @@ Registered declaration:
   "targeted": false,
   "capability": "tags",
   "inputDigest": "sha256:bcb5d8300944c477fac278c1f73bcd712e9c3709863ab12147592123d1d1c751",
-  "outputDigest": "sha256:f40da768e071688b04ac4146374ab823d0e7370f79aa43729969c0ad86fe92bb"
+  "outputDigest": "sha256:3a1dabd211d1601e913bce2675b69a9c78d408e2db9a8f43263175f5641f5349"
 }
 ```
 
@@ -5793,6 +5842,55 @@ Output schema:
         }
       },
       "maxItems": 50
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
     }
   }
 }

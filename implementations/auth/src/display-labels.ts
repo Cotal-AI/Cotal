@@ -1,6 +1,8 @@
-import { channelInAllow, DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels,
-  openDisplayLabelBucket, readDisplayLabels, validDisplayLabel, writeDisplayLabels,
+import { channelInAllow, DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelBucket, displayLabelCaller, displayLabelChannel, nextLabels,
+  inspectDisplayLabelStream, openDisplayLabelBucket, readDisplayLabels, validDisplayLabel, writeDisplayLabels,
   type DisplayLabelEdit, type DisplayLabelTarget, type EpCaller } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 
 export type DisplayLabelBoundary = Readonly<{ space: string; caller: Readonly<EpCaller>; channel: string;
@@ -47,9 +49,14 @@ function authorizeBoundary<T, R>(authority: DisplayLabelAuthority, request: Omit
 }
 
 export async function openDisplayLabels(nc: NatsConnection, space: string, defaultAuthority?: DisplayLabelAuthority) {
-  const store = await openDisplayLabelBucket(nc, space, true);
+  const jsm = await jetstreamManager(nc);
+  const inspect = async () => {
+    const state = await inspectDisplayLabelStream(jsm, space);
+    return state && { ...state, kv: await new Kvm(nc).open(displayLabelBucket(space), { allow_direct: false }) };
+  };
   return {
-    read: (channel: string) => readDisplayLabels(store, space, channel),
+    inspect,
+    read: async (channel: string, state = inspect()) => readDisplayLabels(await state, space, channel),
     async execute(caller: EpCaller, target: DisplayLabelTarget, operation: DisplayLabelEdit, authority = defaultAuthority,
       exists?: (channel: string) => Promise<boolean>): Promise<DisplayLabelResult> {
       if (!authority) throw new Error("display labels: missing authority");
@@ -71,25 +78,29 @@ export async function openDisplayLabels(nc: NatsConnection, space: string, defau
       };
       let generation: number | undefined;
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-        const before = await authorizeBoundary(authority, request, "inspect", () => readDisplayLabels(store, space, channel), denied);
-        if (typeof before !== "string" && "refused" in before) return refused(before.refused);
-        if (typeof before !== "string" && generation !== undefined && before.generation !== generation)
+        const before = await authorizeBoundary(authority, request, "inspect", async () => {
+          const store = await openDisplayLabelBucket(nc, space, true);
+          return { row: await readDisplayLabels(store, space, channel), store };
+        }, denied);
+        if ("refused" in before) return refused(before.refused);
+        const { row, store } = before;
+        if (typeof row !== "string" && generation !== undefined && row.generation !== generation)
           return release({ kind: "conflict" });
         if (exists) {
           const found = await exists(channel).catch(() => undefined);
           if (found !== true) return release(refused(found === false ? "channel-not-found" : "channel-discovery-failed"));
         }
-        if (typeof before === "string") return release(refused(before));
-        generation ??= before.generation;
-        const labels = nextLabels(before.labels, { kind, tag });
-        if (labels.length === before.labels.length && labels.every((label, i) => label === before.labels[i]))
-          return release({ kind: "unchanged", version: before.version, labels });
+        if (typeof row === "string") return release(refused(row));
+        generation ??= row.generation;
+        const labels = nextLabels(row.labels, { kind, tag });
+        if (labels.length === row.labels.length && labels.every((label, i) => label === row.labels[i]))
+          return release({ kind: "unchanged", version: row.version, labels });
         if (labels.length > DISPLAY_LABEL_LIMIT) return release(refused("label-count-limit"));
-        if (before.version === Number.MAX_SAFE_INTEGER) return release(refused("label-version-limit"));
-        const version = before.version + 1;
+        if (row.version === Number.MAX_SAFE_INTEGER) return release(refused("label-version-limit"));
+        const version = row.version + 1;
         const outcome = await authorizeBoundary(authority, request, "commit", (principalKind) => writeDisplayLabels(store,
           { kind: DISPLAY_LABEL_KIND, v: 1, space, channel, version, labels, ...(generation ? { generation } : {}),
-            audit: { operation: kind, tag, principal: principalKind ? { ...principal, kind: principalKind } : principal } }, before.revision), denied);
+            audit: { operation: kind, tag, principal: principalKind ? { ...principal, kind: principalKind } : principal } }, row.revision), denied);
         if (typeof outcome !== "string") return refused(outcome.refused);
         if (outcome === "conflict") continue;
         if (outcome === "stored") return release({ kind: "stored", version, labels });
