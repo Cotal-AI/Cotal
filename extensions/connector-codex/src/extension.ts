@@ -17,7 +17,7 @@ import { registry, writeLaunchArtifact, type CommandCatalog, type CommandListOpt
 import { aclEnv, nameEnv, connectorLaunchOptions, controlEndpoint, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { askAppServer } from "./app-server-once.js";
 import { approvedCodexForkLaunch } from "./approved-fork.js";
-import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV } from "./fork-bundle.js";
+import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV } from "./fork-bundle.js";
 import { captureCodexSavedSession, listCodexSavedSessions } from "./saved-sessions.js";
 import type { CodexSkill } from "./app-server.js";
 import { codexSkillEntries } from "./skills.js";
@@ -346,8 +346,8 @@ export const codexConnector: Connector = {
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
     if (fork) {
-      env[FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-codex-fork-", FORK_FILE_NAME, fork.text);
-      env[FORK_REVISION_ENV] = fork.revision;
+      env[CODEX_FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-codex-fork-", FORK_FILE_NAME, fork.text);
+      env[CODEX_FORK_REVISION_ENV] = fork.revision;
     }
 
     return { command: HOST_COMMAND, args: [HOST_ENTRY], env, control, sessionStatePath, ...(artifacts.length > 0 ? { artifacts } : {}) };

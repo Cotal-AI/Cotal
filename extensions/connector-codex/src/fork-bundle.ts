@@ -14,8 +14,8 @@ import { relative, sep } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_BYTES } from "@cotal-ai/core";
 import { findRollout } from "./agui-rollout.js";
 
-export const FORK_FILE_ENV = "COTAL_CODEX_FORK_SOURCE_FILE";
-export const FORK_REVISION_ENV = "COTAL_CODEX_FORK_SOURCE_REVISION";
+export const CODEX_FORK_FILE_ENV = "COTAL_CODEX_FORK_SOURCE_FILE";
+export const CODEX_FORK_REVISION_ENV = "COTAL_CODEX_FORK_SOURCE_REVISION";
 export const FORK_FILE_NAME = "codex-fork.json";
 
 /** The deepest fork chain a snapshot carries, the seat's own thread included. */
