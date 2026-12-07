@@ -11,6 +11,9 @@ pub fn attach(view: &WebView) -> TrialResult {
         let status = view.main_resource().and_then(|resource| resource.response()).map(|r| r.status_code());
         emit("native-load", json!({"signal":"load-changed","phase":format!("{phase:?}"),
             "url":view.uri().map(|uri| uri.to_string()),"status":status}));
+        if phase == webkit2gtk::LoadEvent::Committed {
+            emit("native-commit", json!({"signal":"load-changed::Committed","url":view.uri().map(|uri| uri.to_string())}));
+        }
     });
     view.connect_load_failed(|_, phase, url, error| {
         emit("native-load", json!({"signal":"load-failed","phase":format!("{phase:?}"),

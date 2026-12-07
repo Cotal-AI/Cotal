@@ -419,6 +419,12 @@ def run(root, result):
             private_view.run(root, mode, items, App, record, OS, EXE)
         record(items, 'privateView', 'Run private profile persistence and default-folder probes', observe_private)
         write_results(result)
+        def observe_new_views():
+            import new_views
+
+            new_views.run(root, mode, items, App, record)
+        record(items, 'newViews', 'Run ten make/load/drop cycles', observe_new_views)
+        write_results(result)
 
 
 def write_results(result):

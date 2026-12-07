@@ -81,6 +81,7 @@ static NSArray *menuEntries(NSMenu *menu) {
 }
 - (void)webView:(WKWebView *)view didCommitNavigation:(WKNavigation *)navigation {
     report("native-load", @{ @"signal": @"didCommitNavigation", @"url": value(view.URL.absoluteString) });
+    report("native-commit", @{ @"signal": @"didCommitNavigation", @"url": value(view.URL.absoluteString) });
     [self.original webView:view didCommitNavigation:navigation];
 }
 - (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation {

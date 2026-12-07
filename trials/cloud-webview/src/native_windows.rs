@@ -60,6 +60,7 @@ pub fn attach(view: &WebView) -> TrialResult {
                 args.NavigationId(&mut id)?;
                 args.IsErrorPage(&mut error)?;
                 emit("native-load", json!({"signal":"ContentLoading","id":id,"errorPage":error.as_bool()}));
+                if !error.as_bool() { emit("native-commit", json!({"signal":"ContentLoading","id":id})); }
             }
             Ok(())
         })), &mut token)?;

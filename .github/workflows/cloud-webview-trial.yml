@@ -46,7 +46,7 @@ jobs:
           else
             source .deps/venv/bin/activate
           fi
-          python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0' 'cryptography==46.0.5'
+          python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0' 'cryptography==46.0.5' 'psutil==7.2.2'
           python -c "from PIL import Image; image = Image.new('RGBA', (32, 32), (32, 96, 188, 255)); image.save('icons/icon.png'); image.save('icons/icon.ico')"
       - name: Build trial app
         run: cargo build --release
