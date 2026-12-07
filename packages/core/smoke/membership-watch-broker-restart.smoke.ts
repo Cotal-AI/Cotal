@@ -111,7 +111,8 @@ try {
   await endpoint.watchMembership((change) => { deliveries.push({ at: Date.now(), change }); });
   const closed: { at: number; change: MembershipChange }[] = [];
   const closedWatch = await endpoint.watchMembership((change) => { closed.push({ at: Date.now(), change }); });
-  check("before the restart the watch delivers its replay", await until(() => deliveries.length > 0 && closed.length > 0, 5_000), deliveries.length);
+  const replayed = (rows: { change: MembershipChange }[]) => rows.some(({ change }) => change.type === "replayed");
+  check("before the restart each watch delivers its replay and ends it with a replayed marker", await until(() => replayed(deliveries) && replayed(closed), 5_000), { deliveries: deliveries.length, closed: closed.length });
   await putFeedKey(keys.before);
   check("a change made before the restart is delivered once", await until(() => puts(deliveries, keys.before) > 0, 5_000) && (await wait(500), puts(deliveries, keys.before) === 1), puts(deliveries, keys.before));
   await closedWatch.stop();
@@ -132,7 +133,8 @@ try {
 
   await putFeedKey(keys.after);
   check("a change made after the restart is delivered once", await until(() => puts(deliveries, keys.after) > 0, 5_000) && (await wait(1_000), puts(deliveries, keys.after) === 1), puts(deliveries, keys.after));
-  check("the change made before the restart is not delivered again", puts(deliveries, keys.before) === 1, puts(deliveries, keys.before));
+  const beforeKeyAfterRestart = deliveries.filter((d) => d.at >= restartedAt && d.change.type === "member" && d.change.id === keys.before && d.change.operation === "PUT");
+  check("the key written before the restart is not delivered again after it, as an update or in a replay", puts(deliveries, keys.before) === 1 && beforeKeyAfterRestart.length === 0, { total: puts(deliveries, keys.before), afterRestart: beforeKeyAfterRestart.length });
   const consumers = await consumerCount();
   check("the re-armed watch holds one broker consumer and the closed one holds none", consumers === 1, consumers);
   check("a watch closed before the restart delivers nothing after it", closed.length === closedAtStop, { closedAtStop, now: closed.length });
@@ -153,7 +155,7 @@ try {
   broker = startBroker();
   if (!(await reachable())) throw new Error("the restarted broker never came up");
   await until(() => transportUp, 10_000);
-  await wait(300);
+  await until(() => warnings.filter((w) => w.includes("not fully re-armed")).length >= 2, 5_000);
   const notRearmed = () => warnings.filter((w) => w.includes("not fully re-armed")).length;
   const reportedAfterFirst = notRearmed();
   check("while the bucket is missing each live watch reports its failed re-arm once and keeps its consumer",
@@ -200,13 +202,15 @@ try {
     broker = startBroker();
     if (!(await reachable())) throw new Error("the restarted broker never came up");
     await until(() => stopperUp, 10_000);
-    await wait(300);
+    const stopperPauses = () => (stopper as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const asleepBeforeStop = await until(() => stopperPauses() === 1, 5_000);
     const stoppedInTime = await Promise.race([stopper.stop().then(() => true, () => false), wait(5_000).then(() => false)]);
+    const pauseReleased = await until(() => stopperPauses() === 0, 500);
     const rowsAtStop = stopperRows.length;
     await setupSpaceStreams({ servers: SERVERS, space, creds: provisioner });
     await wait(5_000);
     const afterStop = await consumerCount();
-    check("an endpoint stopped while a retry is pending stops promptly and its watch is not armed again", stoppedInTime && stopperRows.length === rowsAtStop && afterStop === 1, { stoppedInTime, rowsAtStop, rows: stopperRows.length, afterStop });
+    check("an endpoint stopped while a retry is pending stops promptly, releases the sleeping pause and its watch is not armed again", asleepBeforeStop && stoppedInTime && pauseReleased && stopperRows.length === rowsAtStop && afterStop === 1, { asleepBeforeStop, pauseReleased, stoppedInTime, rowsAtStop, rows: stopperRows.length, afterStop });
   } finally { await stopper.stop().catch(() => {}); }
 
   console.log(`\nMEMBERSHIP-WATCH-BROKER-RESTART SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);

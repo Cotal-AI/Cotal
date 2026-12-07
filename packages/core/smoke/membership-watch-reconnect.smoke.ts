@@ -79,6 +79,23 @@ const sawPut = (rows: MembershipChange[], key: string): boolean =>
   rows.some((c) => c.type === "member" && c.id === key && c.operation === "PUT");
 const replays = (rows: MembershipChange[]): number => rows.filter((c) => c.type === "replayed").length;
 
+/** Records every pause the re-arm loop sleeps in (its start and length) and every attempt it makes, so a cell can
+ *  tell a wake-up from a pause that simply ran out. */
+const spyOnRetry = (ep: CotalEndpoint) => {
+  type Reconnection = { membershipPause: (attempt: number, signal?: AbortSignal) => Promise<void> };
+  type Subscriptions = { reviveMembershipWatch: (...a: unknown[]) => Promise<void> };
+  const reconnection = (ep as unknown as { reconnection: Reconnection }).reconnection;
+  const subscriptions = (ep as unknown as { subscriptions: Subscriptions }).subscriptions;
+  const pauses: { at: number; ms: number }[] = [];
+  const attempts: number[] = [];
+  const pause = reconnection.membershipPause.bind(reconnection);
+  reconnection.membershipPause = (attempt, signal) => { pauses.push({ at: Date.now(), ms: Math.min(30_000, 1000 * 2 ** attempt) }); return pause(attempt, signal); };
+  const revive = subscriptions.reviveMembershipWatch.bind(subscriptions);
+  subscriptions.reviveMembershipWatch = (...args) => { attempts.push(Date.now()); return revive(...args); };
+  const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+  return { pauses, attempts, sleeping, long: () => pauses.filter((x) => x.ms >= 4_000) };
+};
+
 const endpoints: CotalEndpoint[] = [];
 const newEndpoint = async (space: string, onNc?: (nc: NatsConnection) => void): Promise<{ ep: CotalEndpoint; transportUp: () => boolean; nc: () => NatsConnection }> => {
   let conn: NatsConnection | undefined;
@@ -175,10 +192,10 @@ try {
     const during = await consumersOf(space);
     check("retire: the old consumer was retired and its delete timed out, so the broker holds it and its replacement", before.length === 1 && replaced && refusedDeletes.includes(before[0]) && during.length === 2, { before, refusedDeletes, during });
     refuse = false;
-    await handle.stop().catch(() => {});
+    const stopResult = await handle.stop().then(() => "resolved", (e: Error) => `rejected: ${e.message}`);
     await wait(500);
     const left = await consumersOf(space);
-    check("retire: once the watch is stopped a later pass has deleted the consumer whose delete timed out", left.length === 0, { before, left, refusedDeletes });
+    check("retire: once the watch is stopped a later pass has deleted the consumer whose delete timed out, and stop() resolved", left.length === 0 && stopResult === "resolved", { before, left, refusedDeletes, stopResult });
     await ep.stop();
   }
 
@@ -237,12 +254,12 @@ try {
     await handle.stop();
   }
 
-  // A watch stopped while its retry sleeps ends the retry at once. The pauses are 1 s, 2 s, 4 s: the stop lands
-  // in the 4 s one, so only a wake-up (and not the pause running out) ends it within the budget.
+  // A watch stopped while its retry sleeps ends the retry at once. Both retries have started their 4 s pause when one
+  // watch is stopped, so only a wake-up, not the pause running out, can release it within 500 ms.
   {
     const space = await newSpace("stopwake");
     const { ep, transportUp } = await newEndpoint(space);
-    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const spy = spyOnRetry(ep);
     const rows: MembershipChange[] = [];
     const keptRows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
@@ -250,18 +267,19 @@ try {
     await until(() => replays(rows) > 0 && replays(keptRows) > 0, 5_000);
     await restartBroker();
     await until(() => transportUp(), 10_000);
-    const slept = await until(() => sleeping() === 2, 10_000);
-    await wait(3_500);
-    const stillAsleep = sleeping() === 2;
+    const bothInLongPause = await until(() => spy.long().length >= 2 && spy.sleeping() === 2, 15_000);
+    const stoppedAt = Date.now();
     await handle.stop();
     const rowsAfterStop = rows.length;
-    const woke = await until(() => sleeping() === 1, 500);
+    const woke = await until(() => spy.sleeping() === 1, 500);
+    const stillAsleep = spy.sleeping() === 1;
+    const remaining = Math.max(...spy.long().map((x) => x.at + x.ms)) - stoppedAt;
     await setupSpaceStreams({ servers: SERVERS, space });
     const key = memberKey();
     await putMember(space, key);
     const resumed = await until(() => sawPut(keptRows, key), 30_000);
-    check("stopwake: both watches' retries are still asleep 3.5 s into the 4 s pause while the bucket is absent", slept && stillAsleep, { slept, stillAsleep, sleeping: sleeping() });
-    check("stopwake: stopping one watch wakes its retry within 500 ms and leaves the other's asleep", woke && sleeping() <= 1, sleeping());
+    check("stopwake: both watches' retries are inside their 4 s pause while the bucket is absent", bothInLongPause, { pauses: spy.pauses.length, sleeping: spy.sleeping() });
+    check("stopwake: stopping one watch releases its pause within 500 ms, with most of the pause still to run, and leaves the other asleep", woke && stillAsleep && remaining > 2_000, { woke, stillAsleep, remaining });
     check("stopwake: the stopped watch receives nothing", rows.length === rowsAfterStop, { rowsAfterStop, rows: rows.length });
     check("stopwake: the watch left running resumes once the bucket is back and holds the one consumer", resumed && (await consumersOf(space)).length === 1, { resumed, consumers: await consumersOf(space) });
     await kept.stop();
@@ -335,29 +353,31 @@ try {
     await ep.stop();
   }
 
-  // A rebuild aborts the retry of the connection it replaces: its sleeping pause is released at once.
+  // A rebuild that lands during a sleeping pause ends it: the next attempt starts at once. The rebuild comes as the 4 s
+  // pause starts, so an attempt within 2.5 s of that start can only be a wake-up.
   {
     const space = await newSpace("rebuildwake");
     const { ep, transportUp } = await newEndpoint(space);
-    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const spy = spyOnRetry(ep);
     const rows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
     await until(() => replays(rows) > 0, 5_000);
     await restartBroker();
     await until(() => transportUp(), 10_000);
-    const slept = await until(() => sleeping() === 1, 10_000);
-    await wait(3_500);
-    const stillAsleep = sleeping() === 1;
+    const inLongPause = await until(() => spy.long().length >= 1 && spy.sleeping() === 1, 15_000);
+    const pauseStart = spy.long()[0]?.at ?? Date.now();
+    await ep.reconnect().catch(() => {});
+    const woken = await until(() => spy.attempts.some((t) => t > pauseStart), 2_000);
+    const attemptAfter = spy.attempts.find((t) => t > pauseStart);
     await setupSpaceStreams({ servers: SERVERS, space });
-    await ep.reconnect();
-    const released = await until(() => sleeping() === 0, 500);
     const key = memberKey();
     await putMember(space, key);
-    await until(() => puts(rows, key) > 0, 10_000);
+    const delivered = await until(() => sawPut(rows, key), 10_000);
     await wait(500);
-    check("rebuildwake: the retry of the old connection is still asleep 3.5 s into the 4 s pause while the bucket is absent", slept && stillAsleep, { slept, stillAsleep });
-    check("rebuildwake: a rebuild releases that sleeping pause within 500 ms", released, sleeping());
-    check("rebuildwake: the rebuilt watch delivers a later change once and holds the one consumer", puts(rows, key) === 1 && (await consumersOf(space)).length === 1, { puts: puts(rows, key), consumers: await consumersOf(space) });
+    const timesSeen = rows.filter((c) => c.type === "member" && c.id === key && c.operation === "PUT").length;
+    check("rebuildwake: the retry is inside its 4 s pause while the bucket is absent", inLongPause, { pauses: spy.pauses.length, sleeping: spy.sleeping() });
+    check("rebuildwake: a rebuild ends that pause: the next attempt starts within 2.5 s of the pause's start, not after its 4 s", woken && attemptAfter !== undefined && attemptAfter - pauseStart < 2_500, { woken, sinceStart: attemptAfter === undefined ? undefined : attemptAfter - pauseStart });
+    check("rebuildwake: the rebuilt watch delivers a later change once, as an update or in its replay, and holds the one consumer", delivered && timesSeen === 1 && (await consumersOf(space)).length === 1, { timesSeen, consumers: await consumersOf(space) });
     await handle.stop();
     await ep.stop();
   }
@@ -467,30 +487,30 @@ try {
     await ep.stop();
   }
 
-  // A reconnect that lands during a sleeping pause ends the pause: the next attempt starts at once.
+  // A reconnect on the same connection that lands during a sleeping pause ends it: the next attempt starts at once. The
+  // bucket is created before the reconnect, so the attempt that follows it succeeds and the watch delivers.
   {
     const space = await newSpace("pausewake");
     const { ep, transportUp, nc } = await newEndpoint(space);
-    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const spy = spyOnRetry(ep);
     const rows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
     await until(() => replays(rows) > 0, 5_000);
     await restartBroker();
     await until(() => transportUp(), 10_000);
-    const upAt = Date.now();
-    await wait(Math.max(0, 8_500 - (Date.now() - upAt)));
-    const asleep = sleeping() === 1;
+    const inLongPause = await until(() => spy.long().length >= 1 && spy.sleeping() === 1, 15_000);
+    const pauseStart = spy.long()[0]?.at ?? Date.now();
     await setupSpaceStreams({ servers: SERVERS, space });
     const socket = nc();
     await socket.reconnect();
-    const reconnectedAt = Date.now();
+    const woken = await until(() => spy.attempts.some((t) => t > pauseStart), 2_500);
+    const attemptAfter = spy.attempts.find((t) => t > pauseStart);
     const key = memberKey();
-    await wait(1_000);
     await putMember(space, key);
     const seen = await until(() => sawPut(rows, key), 20_000);
-    const seconds = Number(((Date.now() - reconnectedAt) / 1000).toFixed(1));
-    check("pausewake: the retry is asleep in its 8 s pause when the reconnect lands", asleep, sleeping());
-    check("pausewake: the watch delivers within 4 s of that reconnect, not after the pause", seen && seconds <= 4, { seen, seconds });
+    check("pausewake: the retry is inside its 4 s pause when the reconnect lands", inLongPause, { pauses: spy.pauses.length, sleeping: spy.sleeping() });
+    check("pausewake: the reconnect ends the pause: the next attempt starts within 2.5 s of the pause's start, not after its 4 s", woken && attemptAfter !== undefined && attemptAfter - pauseStart < 2_500, { woken, sinceStart: attemptAfter === undefined ? undefined : attemptAfter - pauseStart });
+    check("pausewake: the watch then delivers a later change", seen, { seen });
     await handle.stop();
     await ep.stop();
   }
@@ -581,6 +601,49 @@ try {
     subs.reviveMembershipWatch = revive;
     const gap = startedAt.length >= 2 ? startedAt[1] - startedAt[0] : undefined;
     check("rejecttrigger: the attempt after a trigger that landed during a failing attempt starts within 1 s, not after the 1 s pause", gap !== undefined && gap < 900, { gap, startedAt: startedAt.length });
+    await handle.stop();
+    await ep.stop();
+  }
+
+  // A failed re-arm is reported once for a run of failures and again when the kind of failure changes, so a permanent
+  // failure does not hide behind a transient one that came first. A success starts a new run.
+  {
+    const space = await newSpace("report");
+    const { ep } = await newEndpoint(space);
+    const warnings: string[] = [];
+    ep.removeAllListeners("warning");
+    ep.on("warning", (e: Error) => warnings.push(e.message));
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { reviveMembershipWatch: (...a: unknown[]) => Promise<void>; rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const revive = subs.reviveMembershipWatch.bind(subs);
+    const script: Error[] = [
+      new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" }),
+      new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" }),
+      new TimeoutError(),
+      new TimeoutError(),
+    ];
+    let calls = 0;
+    subs.reviveMembershipWatch = async (...args) => {
+      calls++;
+      const next = script.shift();
+      if (next) throw next;
+      return revive(...args);
+    };
+    subs.rearmMembershipWatchesAfterReconnect();
+    await until(() => calls >= 5, 20_000);
+    await wait(300);
+    const reports = warnings.filter((w) => w.includes("not fully re-armed"));
+    check("report: four failures of two kinds in a row are reported twice, once per kind", reports.length === 2 && /stream not found/.test(reports[0]) && /timeout/i.test(reports[1]), reports);
+    script.push(new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" }));
+    subs.rearmMembershipWatchesAfterReconnect();
+    await until(() => calls >= 7, 10_000);
+    await wait(300);
+    const afterSuccess = warnings.filter((w) => w.includes("not fully re-armed"));
+    check("report: a failure after a success starts a new run and is reported again", afterSuccess.length === 3, afterSuccess);
+    subs.reviveMembershipWatch = revive;
     await handle.stop();
     await ep.stop();
   }
