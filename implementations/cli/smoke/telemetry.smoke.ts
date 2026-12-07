@@ -16,10 +16,10 @@ import { createServer, type Server } from "node:http";
 import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
+import { acquireLock, createSpaceAuth, mintLifecycleUid } from "@cotal-ai/core";
 import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
 import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
-import { telemetryErrorText } from "../src/telemetry.js";
+import { scrubErrorText, telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
@@ -1181,6 +1181,19 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     deadline.message === message && read.message === "the selected manager did not answer the roster read" && read.stack === null);
   const scatter = new CommandFailure("refused", "TARGET_UNAVAILABLE", "no managers answered the roster read", { target: { space, scope: "all-managers" }, native });
   check("an unanswered mesh-wide roster read still reports its own diagnostic", telemetryErrorText("ps", scatter).message === scatter.message);
+  // A lifecycle ID, such as a Manager instance ID, is masked by its shape in any phrasing. The local
+  // message keeps it, and ordinary words and version numbers pass through unchanged.
+  const instance = mintLifecycleUid(), local = mintLifecycleUid();
+  for (const [command, text, masked] of [
+    ["models", `manager instance ${instance} did not answer on the ep.v1 rail`, "manager instance <id> did not answer on the ep.v1 rail"],
+    ["status", `answered by manager instance ${instance}, not this machine's manager ${local}`, "answered by manager instance <id>, not this machine's manager <id>"],
+  ] as const) {
+    const failure = new CommandFailure("refused", "TARGET_UNAVAILABLE", text, { target: { space } });
+    const sent = telemetryErrorText(command, failure);
+    check(`${command}: a lifecycle ID is masked in telemetry and kept in the local message`, failure.message === text && sent.message === masked, { sent: sent.message });
+  }
+  const ordinary = "the manager could not start agent reviewer: the opencode connector 1.14.2 needs cotal 0.198.0 or later";
+  check("ordinary words and version numbers pass the telemetry masking unchanged", scrubErrorText(ordinary) === ordinary, scrubErrorText(ordinary));
   const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);
