@@ -12,7 +12,7 @@ import {join, resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {promisify} from 'node:util';
 import * as core from '@cotal-ai/core';
-import {liveUpdateClosureOwner, resolveControlTarget} from '@cotal-ai/workspace';
+import {connectUserControlOrThrow, liveUpdateClosureOwner, resolveControlTarget, userViewAuthOrThrow} from '@cotal-ai/workspace';
 import {openTerminalSession} from '@cotal-ai/workspace/attach';
 import {processBirth} from '../daemon/lifetime.ts';
 import {daemonManagerRoot} from '../daemon/manager-root.ts';
@@ -125,7 +125,6 @@ function proveTelemetry(pid) {
   console.log(cell, 'DAEMON ENV', pid, ...expected);
 }
 let space, instance, reader, peer, watchLease, closeParticipant, ownsService, ownsEnvironment;
-let peerBearerAt = 0;
 const report = {};
 const initial = 'hosted_update_worker', fresh = 'hosted_update_new';
 const successorSeat = 'hosted_update_successor';
@@ -789,16 +788,31 @@ async function meshListings() {
 }
 
 async function renewingMeshListings() {
+  const connection = await connectUserControlOrThrow({space, readOnly: true});
+  const mint = () => userViewAuthOrThrow(connection, 'manager-caller', {managerInstanceId: instance});
+  const initialAuth = await mint();
+  let first = initialAuth.bearer;
+  let bearerAt = Date.now();
+  const caller = new core.CotalEndpoint({space, servers: connection.server, tls: connection.tls,
+    sentinelCreds: initialAuth.sentinelCreds, lifecycleUid: initialAuth.lifecycleUid,
+    card: {owner: initialAuth.owner, actor: initialAuth.actor, name: 'hosted-listing', kind: 'endpoint'},
+    channels: [], consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    bearer: async () => {
+      if (first) { const bearer = first; first = undefined; return bearer; }
+      const auth = await mint();
+      bearerAt = Date.now();
+      return auth.bearer;
+    }});
   let epoch;
   const transport = ({connected}) => {
     const at = Date.now();
-    console.log(cell, 'MESH LISTING TRANSPORT', JSON.stringify({at, connected, recentBearer: at - peerBearerAt <= 3000}));
+    console.log(cell, 'MESH LISTING TRANSPORT', JSON.stringify({at, connected, recentBearer: at - bearerAt <= 3000}));
   };
   const listings = {
     get epoch() { return epoch; },
-    close() { peer.off('transport', transport); },
+    close() { caller.off('transport', transport); return caller.stop(); },
     async list() {
-      const {reply, responder} = await peer.invokeService('manager', 'ps', undefined, {instanceId: instance, deadlineMs: 3000});
+      const {reply, responder} = await caller.invokeService('manager', 'ps', undefined, {instanceId: instance, deadlineMs: 3000});
       assert(reply.ok, `mesh ps refused: ${reply.error?.code ?? 'unknown'}`);
       assert.equal(responder.instanceId, instance);
       epoch ??= responder.epoch;
@@ -806,9 +820,10 @@ async function renewingMeshListings() {
       return reply.data;
     },
   };
-  peer.on('transport', transport);
-  try { await listings.list(); return listings; }
-  catch (error) { listings.close(); throw error; }
+  caller.on('error', error => console.log(cell, 'MESH LISTING ERROR', JSON.stringify({at: Date.now(), name: error.name})));
+  caller.on('transport', transport);
+  try { await caller.start(); await listings.list(); return listings; }
+  catch (error) { await listings.close(); throw error; }
 }
 
 async function requireLiveListing(source, list, expected) {
@@ -827,7 +842,6 @@ try {
   if (bootClaude) exposeClaudeStub();
   closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report,
     label: `hosted-executor-${cell}`, sessionLifetimeSeconds: nativeContinuity ? 7200 : undefined,
-    observePeerBearer: () => { peerBearerAt = Date.now(); },
     observeHostedManager: (r, p, w) => {reader = r; peer = p; watchLease = w;}});
   ({space} = report.participant);
   writeConnector();
