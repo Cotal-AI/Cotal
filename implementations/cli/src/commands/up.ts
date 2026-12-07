@@ -718,7 +718,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           return;
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
-        recoveredRestore = await resumeInterruptedRestore(root, journal);
+        recoveredRestore = await resumeInterruptedRestore(root, journal, lock);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))

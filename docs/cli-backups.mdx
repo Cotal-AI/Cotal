@@ -373,10 +373,8 @@ owner and actor subjects without widening payload read permissions. Registry-onl
 EVP empty, as they do the other message streams.
 New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
 release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
-A restore that an earlier release began and left interrupted, before it committed its listener, did not
-record a label seal, so bare `up` refuses it and starts nothing. This release has no command that
-finishes, rolls back or retires such a restore; finish it with `cotal up` from the release that began
-it, then upgrade. An earlier release's active or degraded restore starts as before. Resuming an interrupted restore that
+An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels.
+Resuming an interrupted restore that
 recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
 and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
 again: if its label stream later disappears from disk, startup does not notice.

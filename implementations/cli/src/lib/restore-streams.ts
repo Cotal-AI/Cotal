@@ -6,6 +6,7 @@ import {
   historyLimitOf,
   historyLimitRestoreStaging,
   historyLimitStreamOf,
+  isStreamNotFound,
   readPluginMaintenanceState,
   consumerConfigFromCheckpoint,
   deliveryBucket,
@@ -418,6 +419,24 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
   } catch (error) {
     throw new Error(`${name}: could not establish read-only restore storage: ${(error as Error).message}`, { cause: error });
   } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+/** The stopped target of an interrupted restore that an earlier release began holds no label stream, or
+ *  exactly the sealed empty one a crash left between the seal and the journal write. The first is sealed
+ *  empty here; any other stream under that name is refused by name. */
+export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string): Promise<void> {
+  const name = displayLabelStream(space);
+  const nc = await connectIsolatedBroker(broker, broker.initialLogin);
+  let present = true;
+  try {
+    await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
+  } catch (error) {
+    if (!isStreamNotFound(error)) throw error;
+    present = false;
+  } finally { await drainAndClose(nc).catch(() => {}); }
+  if (!present) return sealRestoredDisplayLabels(broker, space, null, undefined);
+  try { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); }
+  catch (error) { throw new Error(`${name}: the target holds a stream that is not exactly the sealed empty display label stream (${(error as Error).message}); nothing was started`, { cause: error }); }
 }
 
 export async function restoreAndValidate(

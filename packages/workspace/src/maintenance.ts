@@ -1181,6 +1181,16 @@ export function consumeRetiredMaintenance(lock: MaintenanceLock): OrdinaryResume
   return record;
 }
 
+/** Record the empty, sealed display label stream that finished an interrupted restore of an earlier
+ *  release, which journaled no label cut: the same launch fields a restore of a pre-label archive
+ *  journals. */
+export function recordEarlierReleaseLabelSeal(lock: MaintenanceLock): CommitIntentRecord | RestoreManagerCommittedRecord {
+  const record = currentJournal(lock);
+  if ((record.state !== "commit-intent" && record.state !== "manager-committed") || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "a label seal is recorded only for a commit-intent or manager-committed restore that recorded none", { root: lock.root });
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelCut: null, displayLabelState: null } }) as CommitIntentRecord | RestoreManagerCommittedRecord;
+}
+
 /** A follow-up hint for failures whose signature is stale on-disk broker state: streams/durable
  *  consumers minted by an older, incompatible Cotal generation survive every down/up cycle, and
  *  JetStream rejects a same-name re-create with a different config. Rendered dim under the red

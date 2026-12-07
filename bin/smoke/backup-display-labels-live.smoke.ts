@@ -529,7 +529,7 @@ async function missingSourceJson(path: string): Promise<void> {
 /** The default run starts each of these modes in a process of its own, with its own root and broker,
  *  and asserts the cells they print; a flag only selects one of them. */
 const FOCUSED_MODES: readonly (readonly [readonly string[], number])[] = [
-  [["--old-intent-only"], 1],
+  [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
   [["--empty-history-rows-only"], 2],
@@ -586,9 +586,9 @@ try {
   } else if (process.argv.includes("--old-active-only")) {
     await recoverOldActiveRestore(legacySource());
     assert.equal(cells, 1);
-  } else if (process.argv.includes("--old-intent-only")) {
-    await recoverOldCommitIntent(legacySource());
-    assert.equal(cells, 1);
+  } else if (process.argv.includes("--earlier-release-only")) {
+    await recoverEarlierReleaseRestores(legacySource());
+    assert.equal(cells, 3);
   } else if (process.argv.includes("--unreadable-label-only")) {
     const captureOnly = process.argv.includes("--capture");
     await unreadableLabelStore(legacySource(), captureOnly);
@@ -984,7 +984,9 @@ async function openSpaceScenarios(): Promise<void> {
   await missingSourceJson(registry);
 }
 
-async function recoverOldCommitIntent(absent: string): Promise<void> {
+/** Interrupt `up --restore` right after its commit intent is journaled, then make the journal and the
+ *  stopped target look as an earlier release left them: no label cut in the launch record. */
+async function interruptEarlierReleaseRestore(artifact: string, label: "pre-label" | "sealed"): Promise<{ older: NonNullable<ReturnType<typeof readMaintenanceJournal>>; labelDir: string }> {
   const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
   const preload = join(root, "stop-at-commit.cjs");
   writeFileSync(preload, `
@@ -992,47 +994,88 @@ async function recoverOldCommitIntent(absent: string): Promise<void> {
     const rename = fs.renameSync;
     fs.renameSync = (from, to) => {
       rename(from, to);
-      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') {
-        process.kill(process.pid, 'SIGTERM');
-      }
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(to, 'utf8')).state === 'commit-intent') process.kill(process.pid, 'SIGTERM');
     };
     require('node:module').syncBuiltinESMExports();
   `);
-  const interrupted = invoke(["up", "--restore", legacyArtifact(absent, 3), "--detach"], undefined, root, sandbox, preload);
+  const interrupted = invoke(["up", "--restore", artifact, "--detach"], undefined, root, sandbox, preload);
   assert.equal(interrupted.status, 143, interrupted.stdout + interrupted.stderr);
   const intent = readMaintenanceJournal(root);
   assert.ok(intent?.state === "commit-intent" && !intent.listenerProof);
   const labelDir = join(intent.restore.target.path, "jetstream", "$G", "streams", name);
   assert.ok(existsSync(labelDir));
-  // Match a pre-label commit intent and its native target: the field and the label stream did not exist.
-  rmSync(labelDir, { recursive: true });
+  if (label === "pre-label") rmSync(labelDir, { recursive: true });
   const launch = { ...intent.launch };
   delete launch.displayLabelCut;
+  delete launch.displayLabelState;
   delete launch.previousLabelsEmpty;
   writeFileSync(journalPath, JSON.stringify({ ...intent, launch }));
   const older = readMaintenanceJournal(root);
   assert.ok(older?.state === "commit-intent");
   assert.equal(await isReachable(server), false);
-  const recovered = run("up");
-  if (recovered.status === 0) {
-    assert.equal(readMaintenanceJournal(root)?.state, "active");
-    await broker(async (_, manager) => {
-      await assert.rejects(() => manager.streams.info(name), refusedByBroker(/stream not found/i));
-      assert.equal((await manager.streams.info(`KV_cotal_channels_${space}`)).state.messages, 2);
-    });
-    assert.fail(`${name}: bare up activated a pre-label restore intent without a sealed store`);
+  return { older, labelDir };
+}
+
+async function assertRecoveredEarlierRelease(): Promise<void> {
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active");
+  assert.equal(journal.launch.displayLabelCut, null, "the journal records the label seal");
+  assert.equal(journal.launch.displayLabelState, null);
+  assert.equal(await isReachable(server), true);
+  await assertSealed([], null, "empty");
+}
+
+/** Keep a copy of the label stream's directory as a source store holds it, for a target to be given. */
+async function savedLabelStream(variant: "empty" | "full", saved: string): Promise<void> {
+  must("up", "--detach");
+  await seed(variant);
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  cpSync(join(ready.source.path, "jetstream", "$G", "streams", name), saved, { recursive: true });
+}
+
+async function recoverEarlierReleaseRestores(absent: string): Promise<void> {
+  const artifact = legacyArtifact(absent, 3);
+  const unsealed = join(root, "label-stream-unsealed.saved");
+  const withRows = join(root, "label-stream-rows.saved");
+  await savedLabelStream("empty", unsealed);
+  await savedLabelStream("full", withRows);
+  const finish = () => { retireRestore(); stop(); };
+
+  const noStream = await interruptEarlierReleaseRestore(artifact, "pre-label");
+  const first = run("up");
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.ok(existsSync(noStream.labelDir));
+  await assertRecoveredEarlierRelease();
+  pass("an interrupted restore of an earlier release recovers with plain up, seals the label stream empty and records the seal");
+  finish();
+
+  await interruptEarlierReleaseRestore(artifact, "sealed");
+  const second = run("up");
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  await assertRecoveredEarlierRelease();
+  pass("a crash between the label seal and the journal write recovers on the next plain up and records the seal");
+  finish();
+
+  for (const [kind, copy] of [["unsealed empty", unsealed], ["non-empty", withRows]] as const) {
+    const { older, labelDir } = await interruptEarlierReleaseRestore(artifact, "sealed");
+    const good = join(root, `label-stream-good-${kind.replace(" ", "-")}.saved`);
+    cpSync(labelDir, good, { recursive: true });
+    rmSync(labelDir, { recursive: true });
+    cpSync(copy, labelDir, { recursive: true });
+    const refused = run("up");
+    assert.notEqual(refused.status, 0, `${kind}: ${refused.stdout}${refused.stderr}`);
+    assert.match(refused.stdout + refused.stderr, new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream`), kind);
+    assert.equal(await isReachable(server), false, `${kind}: no listener opened`);
+    assert.deepEqual(readMaintenanceJournal(root), older, `${kind}: the journal is unchanged`);
+    rmSync(labelDir, { recursive: true });
+    cpSync(good, labelDir, { recursive: true });
+    must("up");
+    await assertRecoveredEarlierRelease();
+    finish();
   }
-  const report = recovered.stdout + recovered.stderr;
-  assert.match(report, new RegExp(`${name}.*${older.restore.attemptId}|${older.restore.attemptId}.*${name}`));
-  assert.match(report, /no command that finishes, rolls back or retires an interrupted restore of an earlier release/);
-  for (const args of [["backup", "recover", older.restore.attemptId, "--yes"], ["clean", "restore-attempt", "--attempt", older.restore.attemptId, "--force"], ["backup", "cleanup-fallback", older.restore.attemptId, "--yes"], ["down", "--yes"]]) {
-    assert.notEqual(run(...args).status, 0, `${args.join(" ")} must refuse an interrupted restore of an earlier release`);
-    assert.deepEqual(readMaintenanceJournal(root), older);
-  }
-  assert.equal(await isReachable(server), false);
-  assert.deepEqual(readMaintenanceJournal(root), older);
-  assert.equal(existsSync(labelDir), false);
-  pass("bare up refuses pre-label restore commit intent before opening a listener");
+  pass("a target whose label stream is unsealed or holds rows refuses by name, opens no listener and leaves the journal unchanged");
 }
 
 async function recoverOldActiveRestore(absent: string): Promise<void> {
