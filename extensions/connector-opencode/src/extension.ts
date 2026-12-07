@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
 import { approvedForkLaunch } from "./approved-fork2.js";
@@ -6,6 +5,7 @@ import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-
 import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
+import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
 import { applyOpenCodeConfig } from "./launch-config.js";
 import { opencodeLine } from "./opencode-line.js";
@@ -24,6 +24,8 @@ const PLUGIN_DIR = fileURLToPath(new URL("./plugin", import.meta.url));
 /** The launcher shim (`dist/serve.js`): starts `opencode serve` with the plugin, then attaches a
  *  foreground `opencode` TUI to the exact session the plugin drives (see launch.ts). */
 const SERVE_SHIM = fileURLToPath(new URL("./serve.js", import.meta.url));
+const CATALOG_VERSION_TIMEOUT_MS = 5_000;
+const CATALOG_MODELS_TIMEOUT_MS = 10_000;
 
 function discoveryEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -83,7 +85,7 @@ function parseModels(stdout: string): ModelInfo[] {
   return models;
 }
 
-function listOpenCodeModels(opts: ModelCatalogOpts = {}): ModelCatalog | Promise<ModelCatalog> {
+async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const env = discoveryEnv();
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
   // pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
@@ -92,22 +94,13 @@ function listOpenCodeModels(opts: ModelCatalogOpts = {}): ModelCatalog | Promise
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.
-  const versionRaw = execFileSync(bin, ["--version"], {
-    encoding: "utf8", windowsHide: true,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  const versionRaw = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
   const line = opencodeLine(versionRaw, "opencode");
   if (line === 2) return listOpenCode2Models(bin, env);
   const args = ["models", "--pure", "--verbose"];
   if (opts.refresh) args.push("--refresh");
   try {
-    const stdout = execFileSync(bin, args, {
-      encoding: "utf8", windowsHide: true,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const stdout = await runCatalogCommand(bin, args, env, CATALOG_MODELS_TIMEOUT_MS, 16 * 1024 * 1024);
     return { source: "opencode models --pure --verbose", models: parseModels(stdout) };
   } catch (e) {
     throw new Error(`opencode models failed: ${execErrorMessage(e)}`);
