@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, eventPayloadStream, isReachable, spaceBackupInventory } from "@cotal-ai/core";
 import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { jetstream, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, JetStreamApiError, PubHeaders } from "@nats-io/jetstream";
 import { connect, headers } from "@nats-io/transport-node";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
 import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
@@ -71,6 +71,10 @@ async function broker<T>(fn: (nc: Awaited<ReturnType<typeof connect>>, manager: 
   finally { await nc.close(); }
 }
 
+function refusedByBroker(reason: RegExp): (error: unknown) => boolean {
+  return (error) => error instanceof JetStreamApiError && reason.test(error.message);
+}
+
 async function assertSealed(expected: readonly string[], cut: string | null, history: "snapshot" | "empty" = "snapshot"): Promise<void> {
   await broker(async (nc, manager) => {
     const { config, state } = await manager.streams.info(name);
@@ -83,23 +87,52 @@ async function assertSealed(expected: readonly string[], cut: string | null, his
     assert.equal(state.messages, expected.length);
     const write = jetstream(nc);
     for (const [key, revision] of [[subject, expected.length], [absentKey, 0]] as const) {
-      await assert.rejects(() => write.publish(key, new Uint8Array([0])), /sealed/i);
+      await assert.rejects(() => write.publish(key, new Uint8Array([0])), refusedByBroker(/sealed/i));
       const cas = headers();
       cas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(revision));
-      await assert.rejects(() => write.publish(key, new Uint8Array([0]), { headers: cas }), /sealed/i);
+      await assert.rejects(() => write.publish(key, new Uint8Array([0]), { headers: cas }), refusedByBroker(/sealed/i));
     }
-    if (expected.length) await assert.rejects(() => write.publish(subject, Buffer.from("queued before the cut"), { headers: staleCas }), /sealed/i);
-    await assert.rejects(() => manager.streams.add(displayLabelStreamConfig(space)), /already|sealed|match/i);
-    await assert.rejects(() => manager.streams.purge(name), /sealed|purge/i);
-    assert.deepEqual((await manager.streams.info(name)).state, state);
-    for (const [index, bytes] of expected.entries()) {
-      const stored = await manager.streams.getMessage(name, { seq: index + 1 });
-      assert.equal(stored?.subject, subject);
-      assert.deepEqual(Buffer.from(stored!.data), Buffer.from(bytes));
-    }
+    if (expected.length) await assert.rejects(() => write.publish(subject, Buffer.from("queued before the cut"), { headers: staleCas }), refusedByBroker(/sealed/i));
+    await assert.rejects(() => manager.streams.add(displayLabelStreamConfig(space)), refusedByBroker(/stream name already in use with a different configuration|sealed/i));
+    await assert.rejects(() => manager.streams.purge(name), refusedByBroker(/sealed|purge.*not permitted/i));
+    await assert.rejects(() => manager.streams.deleteMessage(name, 1), refusedByBroker(/sealed|delete.*not permitted/i));
+    const unsealed = { ...displayLabelStreamConfig(space), sealed: false };
+    await assert.rejects(() => manager.streams.update(name, unsealed), refusedByBroker(/sealed/i));
+    const after = await manager.streams.info(name);
+    assert.deepEqual(after.config, config);
+    assert.deepEqual(after.state, state);
+    await assertLabelRows(manager, expected);
   });
 }
 
+async function assertLabelRows(manager: Awaited<ReturnType<typeof jetstreamManager>>, expected: readonly string[]): Promise<void> {
+  for (const [index, bytes] of expected.entries()) {
+    const stored = await manager.streams.getMessage(name, { seq: index + 1 });
+    assert.ok(stored);
+    assert.equal(stored.subject, subject);
+    assert.deepEqual(Buffer.from(stored.data), Buffer.from(bytes));
+  }
+}
+
+async function purgeAfterLabelCut(cut: string | null): Promise<void> {
+  must("send", "--channel", "team.ops", "message after the label cut", "--space", space);
+  const before = await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 1);
+    return (await manager.streams.info(name)).state;
+  });
+  const { outcome, result } = JSON.parse(must("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json"));
+  assert.equal(outcome, "ok");
+  assert.deepEqual({ action: result.action, name: result.name, purged: result.purged, removed: result.removed }, {
+    action: "remove", name: "team.ops", purged: 1, removed: true,
+  });
+  assert.doesNotMatch(must("channel", "--space", space), /#team\.ops/);
+  await assertSealed(bodies, cut);
+  await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 0);
+    assert.deepEqual((await manager.streams.info(name)).state, before);
+  });
+  pass("stock channel purge reports the removed message and registry entry and preserves the sealed label rows");
+}
 function restore(path: string, empty: boolean, ...flags: string[]): string | null {
   const command = ["backup", "restore", path, ...flags];
   const row = JSON.parse(must(...command, "--json")).result;
@@ -275,11 +308,7 @@ async function nativeInventoryFaults(withLabels: string, withoutLabels: string):
     const restored = await manager.streams.info(name);
     assert.equal(restored.config.sealed, false);
     assert.equal(restored.state.messages, bodies.length);
-    for (const [index, bytes] of bodies.entries()) {
-      const row = await manager.streams.getMessage(name, { seq: index + 1 });
-      assert.equal(row?.subject, subject);
-      assert.deepEqual(Buffer.from(row!.data), Buffer.from(bytes));
-    }
+    await assertLabelRows(manager, bodies);
   });
   stop();
   pass("the original stopped store reopens with its unchanged fixture rows after all four refusals");
@@ -329,6 +358,10 @@ try {
     must("up", "--detach", "--open", "--server", server, "--space", space);
     stop();
     await missingSourceJson(backup("missing-source-registry", true));
+  } else if (process.argv.includes("--seals-only")) {
+    const { full, registry, empty, absent } = await openSpaceArtifacts();
+    await populatedRestoreScenarios(full, absent);
+    await emptyRestoreScenarios(registry, full, empty, absent);
   } else if (process.argv.includes("--inventory-only")) {
     await inventoryScenarios();
   } else {
@@ -342,12 +375,13 @@ try {
   rmSync(home, { recursive: true, force: true });
 }
 
-async function openSpaceScenarios(): Promise<void> {
+async function openSpaceArtifacts(): Promise<{ full: string; registry: string; empty: string; absent: string }> {
   must("up", "--detach", "--open", "--server", server, "--space", space);
   must("channel", "set", "team.ops", "--desc", "settings survive", "--space", space);
   stop();
   const absent = backup("absent");
   assert.equal(manifestAt(absent).displayLabels, "absent");
+  assert.ok(!manifestAt(absent).streams.some(({ stream }) => stream === name));
   pass("the never-created bucket is absent in a full artifact");
   must("up", "--detach");
   await seed("empty");
@@ -366,10 +400,18 @@ async function openSpaceScenarios(): Promise<void> {
   await broker(async (_, manager) => { await manager.streams.delete("KV_extra_backup_labels"); });
   stop();
   const full = backup("full");
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  assert.equal(manifestAt(full).sourceCutAt, ready.cutCompletion.observedAt);
   const registry = backup("registry", true);
   assert.equal(manifestAt(registry).displayLabels, "omitted");
   assert.deepEqual(manifestAt(registry).streams.map((row) => row.stream), [`KV_cotal_channels_${space}`]);
   pass("registry create contains only channel settings and says it omits label history");
+  return { full, registry, empty, absent };
+}
+
+async function openSpaceScenarios(): Promise<void> {
+  const { full, registry, empty, absent } = await openSpaceArtifacts();
   corruptions(full);
   await nativeInventoryFaults(full, absent);
   const invalidPhase = { quarantine: empty, target: absent } as const;
@@ -384,10 +426,22 @@ async function openSpaceScenarios(): Promise<void> {
     pass(`${phase} failure leaves the cut ready and target absent`);
   }
 
-  let cut = restore(full, false);
+  await populatedRestoreScenarios(full, absent);
+  await emptyRestoreScenarios(registry, full, empty, absent);
+  await broker(async (_, manager) => { assert.equal(await manager.streams.delete(name), true); });
+  pass("the broker permits deleting the whole sealed stream");
+  await seed("wrong");
+  stop();
+  refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
+  await missingSourceJson(registry);
+}
+
+async function populatedRestoreScenarios(full: string, absent: string): Promise<void> {
+  const cut = restore(full, false);
   await assertSealed(bodies, cut);
   pass("full restore keeps each retained edit and purge byte-for-byte; native write, CAS, create and purge fail");
   retireRestore();
+  await purgeAfterLabelCut(cut);
   stop();
   const legacyWithoutLabels = legacyArtifact(absent, 3);
   const legacyCut = restore(legacyWithoutLabels, true);
@@ -401,36 +455,47 @@ async function openSpaceScenarios(): Promise<void> {
   pass("legacy full restore requires consent to delete a fallback with omitted labels");
   retireRestore();
   stop();
-  cut = restore(full, false);
+  assert.equal(restore(full, false), cut);
   await assertSealed(bodies, cut);
+  assert.match(must("channel", "--space", space), /#team\.ops/);
+  pass("the full cut restores the registry and label bytes after a later channel purge");
   retireRestore();
   stop();
   const rebackup = backup("sealed-source");
   assert.equal(manifestAt(rebackup).streams.find((entry) => entry.stream === name)?.config.sealed, false);
   assert.equal(manifestAt(rebackup).displayLabelCutAt, cut);
+  assert.notEqual(manifestAt(rebackup).sourceCutAt, cut);
   must("up", "--detach");
   await assertSealed(bodies, cut);
   pass("sealed state and cut survive a broker restart, and sealed sources can be backed up");
   stop();
-  cut = restore(rebackup, false);
+  assert.equal(restore(rebackup, false), cut);
   await assertSealed(bodies, cut);
   pass("repeat full restore stays unwritable and preserves the same rows");
   retireRestore();
+}
+
+async function emptyRestoreScenarios(registry: string, full: string, empty: string, absent: string): Promise<void> {
   const legacy = ([1, 2] as const).map((version) => [legacyArtifact(absent, version), []] as const);
   for (const [path, flags] of [[registry, []], [full, ["--only", "registry"]], [empty, []], [absent, []], ...legacy] as const) {
     stop();
-    cut = restore(path, path !== empty, ...flags);
-    await assertSealed([], cut, path === empty ? "snapshot" : "empty");
+    const history = path === empty ? "snapshot" : "empty";
+    const cut = restore(path, history === "empty", ...flags);
+    await assertSealed([], cut, history);
     assert.match(must("channel", "--space", space), /#team\.ops/);
     pass(`${path.split("/").at(-1)} ${flags.length ? "registry narrowing" : "restore"} is empty, sealed and preserves registry settings`);
     retireRestore();
+    if (path === registry || path === empty || path === absent) {
+      stop();
+      must("up", "--detach");
+      await assertSealed([], cut, history);
+      stop();
+      assert.equal(restore(path, history === "empty", ...flags), cut);
+      await assertSealed([], cut, history);
+      pass(`${path.split("/").at(-1)} holds its sealed state across restart and repeat restore`);
+      retireRestore();
+    }
   }
-  await broker(async (_, manager) => { assert.equal(await manager.streams.delete(name), true); });
-  pass("the broker permits deleting the whole sealed stream");
-  await seed("wrong");
-  stop();
-  refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
-  await missingSourceJson(registry);
 }
 
 async function inventoryScenarios(): Promise<void> {
