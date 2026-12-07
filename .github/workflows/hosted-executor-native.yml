@@ -68,6 +68,7 @@ jobs:
           cp -- "$RUNNER_TEMP"/stock-releases/*-0.151.3.tgz "$RUNNER_TEMP/fixture/releases/"
           rm -r -- "$RUNNER_TEMP/stock-releases"
       - name: Run cell under real user systemd
+        timeout-minutes: 92
         env:
           CELL: ${{ inputs.cell }}
           HOSTED_EXECUTOR_LOCK_OWNER: hosted-executor-native
@@ -102,6 +103,8 @@ jobs:
           scratch="$RUNNER_TEMP/native-cell-scratch"
           evidence="$RUNNER_TEMP/native-cell"
           mkdir -m 700 "$evidence"
+          export HOSTED_EXECUTOR_EVIDENCE_DIR="$evidence"
+          printf 'source: %s\nstock target: %s\ncell: %s\nstate: running\n' "$(git rev-parse HEAD)" "$STOCK_TARGET_SHA" "$CELL" > "$evidence/result.txt"
           result=0
           node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$scratch" "${args[@]}" || result=$?
           printf 'source: %s\nstock target: %s\ncell: %s\nexit: %s\n' "$(git rev-parse HEAD)" "$STOCK_TARGET_SHA" "$CELL" "$result" > "$evidence/result.txt"

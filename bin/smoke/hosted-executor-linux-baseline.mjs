@@ -31,6 +31,7 @@ const gap = cell === 'gap';
 const failure = cell === 'executor-death-idle' || cell === 'executor-death-occupied';
 const expectExecutor = process.argv.includes('--expect-executor');
 const nativeContinuity = process.argv.includes('--native-continuity');
+const continuityEvidence = process.env.HOSTED_EXECUTOR_EVIDENCE_DIR;
 const startupClosure = process.argv.includes('--startup-closure');
 const stockSuccessor = process.argv.includes('--stock-successor');
 const bootClaude = process.argv.includes('--boot-claude');
@@ -87,12 +88,12 @@ const entry = join(prefix, 'lib/node_modules/cotal-ai/dist/cotal.js');
 const observedPids = new Map();
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 const write = (file, value) => writeFileSync(file, JSON.stringify(value), {mode: 0o600});
-async function run(binary, args) {
-  try { return (await exec(binary, args, {cwd: project, env, timeout: 420_000, maxBuffer: 8 * 1024 ** 2})).stdout; }
+async function run(binary, args, timeout = 420_000) {
+  try { return (await exec(binary, args, {cwd: project, env, timeout, maxBuffer: 8 * 1024 ** 2})).stdout; }
   catch (error) { throw new Error(`${binary === process.execPath ? 'cotal' : binary} ${args.slice(binary === process.execPath ? 1 : 0).join(' ')}: ${error.code}\n${error.stdout}\n${error.stderr}`); }
 }
 const cli = (...args) => run(process.execPath, [entry, ...args]);
-const json = async (...args) => JSON.parse(await cli(...args, '--json')).result;
+const json = async (...args) => JSON.parse(await run(process.execPath, [entry, ...args, '--json'], nativeContinuity ? 30_000 : 420_000)).result;
 const status = () => json('daemon', 'status');
 async function until(get, test, ms = 100_000, interval = 500) {
   const end = Date.now() + ms;
@@ -101,6 +102,11 @@ async function until(get, test, ms = 100_000, interval = 500) {
     try { observed = await get(); if (test(observed)) return observed; } catch (error) { failure = error; }
     await delay(interval);
   } while (Date.now() < end);
+  if (nativeContinuity) {
+    const diagnostic = {timedOutStage: continuity.stage, budgetMs: ms, lastReadError: failure?.name};
+    recordContinuity('timed-out', diagnostic);
+    throw new Error(`Timed out in ${diagnostic.timedOutStage}; last observed continuity state: ${JSON.stringify(continuity.lastState)}`);
+  }
   throw new Error(`Timed out; last observation ${JSON.stringify(observed) ?? failure}`);
 }
 
@@ -126,6 +132,7 @@ function proveTelemetry(pid) {
 }
 let space, instance, reader, peer, watchLease, closeParticipant, ownsService, ownsEnvironment;
 const report = {};
+const continuity = {stage: 'setup', lastState: {}, lastWrittenAt: 0};
 const initial = 'hosted_update_worker', fresh = 'hosted_update_new';
 const successorSeat = 'hosted_update_successor';
 const ready = name => join(work, `${name}.json`);
@@ -368,6 +375,7 @@ async function observeUpdate(before) {
     write(join(cotalHome, 'update-settings.json'), {v: 1, auto: true, notify: true});
     await until(status, row => row?.update?.automatic === true && !/verifying native service ownership/.test(row.update.lastResult));
     if (nativeContinuity) {
+      recordContinuity('registry-discovery', {serviceVersion: before.daemonVersion, managerVersion: before.manager.version, managerPid: before.manager.pid, seatPid: before.seat.pid});
       const initialAttempt = read(attempt);
       // The scheduler checks the registry before applying its randomized attempt time.
       const discovered = await until(status, row => row.update?.latest === B, 180_000);
@@ -377,6 +385,7 @@ async function observeUpdate(before) {
       assert(initialAttempt.next <= releaseDue, 'initial scheduling jitter must fit within the registry hold');
       assert.equal((await status()).version, A);
       console.log(cell, 'REGISTRY HOLD', JSON.stringify({firstSeenAt: check.firstSeenAt, initialNext: initialAttempt.next, releaseDue}));
+      recordContinuity('hold', {releaseDue, initialNext: initialAttempt.next});
     } else {
       const now = Date.now();
       write(join(cotalHome, 'update-check.json'), {v: 1, latest: B, checkedAt: now, attemptedAt: now, firstSeenAt: now - 3_601_000});
@@ -388,16 +397,25 @@ async function observeUpdate(before) {
       const row = await status();
       const observedAt = Date.now();
       const scheduler = nativeContinuity ? read(attempt) : undefined;
+      if (nativeContinuity) {
+        const manager = row.managers?.find(candidate => candidate.space === space);
+        recordContinuity(observedAt < releaseDue ? 'hold' : 'daemon-activation', {
+          serviceVersion: row.version, managerState: manager?.state, managerVersion: manager?.managerVersion, managerPid: manager?.pid,
+          seatPid: before.seat.pid, seatAlive: processBirth(before.seat.pid) === before.seat.start, exchanges, listingPairs,
+          updateResult: safeAttemptState(scheduler?.result), updateNext: scheduler?.next, updateFailures: scheduler?.failures,
+        });
+      }
       return {row, observedAt, scheduler};
     }, ({row, observedAt, scheduler}) => {
       // Return early if the hold is violated so the assertion below reports it without retrying.
       if (releaseDue !== undefined && observedAt < releaseDue && (row.version === B || scheduler.result === `updating to ${B}`)) return true;
       return row?.version === B && row.managers?.some(manager => manager.space === space && manager.state === 'answering');
-    }, nativeContinuity ? 4_260_000 : 660_000, 2_000);
+    }, nativeContinuity ? Math.max(1, releaseDue + 660_000 - Date.now()) : 660_000, 2_000);
     assert(releaseDue === undefined || service.observedAt >= releaseDue, 'automatic activation must respect the registry hold');
     service = service.row;
   } catch (error) {
     updateError = error;
+    recordContinuity('failed', {failedStage: continuity.stage, errorClass: error.name});
     throw error;
   } finally {
     pending = false;
@@ -420,8 +438,10 @@ async function observeUpdate(before) {
     checkSeatTransport(events.filter(event => event.pid === before.seat.pid));
     console.log(cell, 'DAEMON ACTIVATED AT', Date.now());
   }
+  recordContinuity('worker-handoff', {serviceVersion: service.version, exchanges, listingPairs});
   await until(workerPids, rows => rows.length === 1 && Number(rows[0]) !== before.workers[0].pid);
   const after = await capture(service);
+  recordContinuity('retained-manager-verified', {serviceVersion: service.version, managerVersion: after.manager.version, seatAlive: true, exchanges, listingPairs});
   await disk();
   console.log(cell, 'AFTER', JSON.stringify({...after, exchanges}));
   assert.deepEqual(after.owner, before.owner);
@@ -433,6 +453,7 @@ async function observeUpdate(before) {
     try { assert.equal(observed.epoch, mesh.epoch, 'the retained front keeps its public epoch'); }
     finally { await observed.close(); }
   }
+  recordContinuity('launch-on-retained-manager', {managerVersion: after.manager.version});
   await spawn(fresh);
   await until(() => existsSync(ready(fresh)), Boolean);
   const newSeat = read(ready(fresh));
@@ -445,6 +466,27 @@ async function observeUpdate(before) {
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
   if (nativeContinuity) await proveSuccessor(after.manager);
+}
+
+function safeAttemptState(value) {
+  if (typeof value !== 'string') return undefined;
+  if (/^(?:updated|updating) to [\d.]+$/.test(value) || ['waiting for release hold', 'not checked', 'up to date'].includes(value)) return value;
+  if (/activation.*deferred|waiting for/i.test(value)) return 'deferred-or-waiting';
+  if (/failed|refused|error/i.test(value)) return 'failure';
+  return 'other';
+}
+
+function recordContinuity(stage, fields) {
+  if (!nativeContinuity) return;
+  const at = Date.now();
+  const changedStage = stage !== continuity.stage;
+  continuity.stage = stage;
+  Object.assign(continuity.lastState, fields);
+  if (!changedStage && at - continuity.lastWrittenAt < 15_000) return;
+  continuity.lastWrittenAt = at;
+  const line = JSON.stringify({at, stage, ...continuity.lastState});
+  console.log(cell, 'CONTINUITY', line);
+  if (continuityEvidence) appendFileSync(join(continuityEvidence, 'continuity.log'), `${line}\n`, {mode: 0o600});
 }
 
 function checkSeatTransport(events) {
@@ -750,6 +792,7 @@ async function openTerminal() {
 }
 
 async function proveSuccessor(manager) {
+  recordContinuity('seat-drain', {managerPid: manager.pid});
   writeFileSync(join(work, 'proof-complete'), '');
   await until(seats, rows => rows.length === 0);
   for (const name of [initial, fresh]) {
@@ -760,6 +803,7 @@ async function proveSuccessor(manager) {
   // Produce an ordinary supervised exit at zero seats. Never signal an occupied Manager.
   assert.equal(processBirth(manager.pid), manager.start);
   process.kill(manager.pid, 'SIGTERM');
+  recordContinuity('natural-successor', {seatAlive: false});
   const next = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.state === 'answering' && mgr.pid !== manager.pid));
   const replacement = next.managers.find(mgr => mgr.space === space);
   assert.equal(replacement.instanceId, instance);
@@ -772,6 +816,7 @@ async function proveSuccessor(manager) {
   await exchange(seat, 'successor');
   assert.equal(read(ready(successorSeat)).coreVersion, B);
   console.log(cell, 'SUCCESSOR CORE', JSON.stringify(read(ready(successorSeat))));
+  recordContinuity('complete', {managerVersion: replacement.managerVersion, managerPid: replacement.pid, successorCore: B});
 }
 
 async function meshListings() {
@@ -808,7 +853,7 @@ async function renewingMeshListings() {
   async function rotate() {
     const auth = await mint();
     const opts = standaloneConnectOpts({tls: connection.tls, sentinelCreds: auth.sentinelCreds, bearer: auth.bearer});
-    const nc = await dialerFor(connection.server)({servers: connection.server, ...opts, maxReconnectAttempts: 0});
+    const nc = await dialerFor(connection.server)({servers: connection.server, ...opts, maxReconnectAttempts: 0, timeout: 5000});
     let closing = false;
     const close = () => { closing = true; return nc.close(); };
     void nc.closed().then(error => {
