@@ -185,6 +185,14 @@ const FULL = { inputTokens: 1200, cacheReadTokens: 900, cacheWriteTokens: 100, o
   check("model: through the egress policy, a path is cut at the last / and the model is published", policyCut.length === 0, policyCut);
   const policyNone = Object.values(NONE).flat().filter((n) => { const u = policed2(n); return u === undefined || "model" in u || u.inputTokens !== 1; });
   check("model: through the egress policy, every name that names no model loses the model and keeps the counts", policyNone.length === 0, policyNone);
+  const SLASH_JOINED: [string, string][] = [["acme-corp/gpt-4o", "gpt-4o"], ["org-123/proj-9/gpt-4o", "gpt-4o"]];
+  const OTHER_JOINED = ["acme-corp.gpt-4o", "acme-corp:gpt-4o", "acme-corp@gpt-4o", "gpt-4o@acme-corp", "gpt-4o:acme-corp", "gpt-4o-acme-corp", "us.acme.claude-sonnet-4", "openai.acme.gpt-4o"];
+  const slashBad = SLASH_JOINED.filter(([input, out]) => usageModel(input) !== out || policed2(input)?.model !== out || policed2(input)?.inputTokens !== 1);
+  check("model: no account, project or organisation part rides on the model value for a provider without ARNs: a part joined with / is cut and the model is published, also through the egress policy",
+    slashBad.length === 0, slashBad);
+  const otherBad = OTHER_JOINED.filter((n) => { const u = policed2(n); return usageModel(n) !== undefined || u === undefined || "model" in u || u.inputTokens !== 1; });
+  check("model: no account, project or organisation part rides on the model value for a provider without ARNs: a part joined with anything but / gives no model and keeps the counts, also through the egress policy",
+    otherBad.length === 0, otherBad);
   const noName = runUsageMeta([{ input: 10, output: 5, model: "arn:local" }]);
   check("model: an arn: value with no / keeps the counts and names no model", same(noName, { usage: { inputTokens: 10, outputTokens: 5 } }), noName);
   const bad = runUsageMeta([{ input: 10, output: 5, model: "my-gpt4-prod" }]);
