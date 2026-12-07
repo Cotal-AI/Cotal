@@ -299,6 +299,9 @@ async function checkHeldEditDuringPurge(writer: NatsConnection, a: Account, edit
   try {
     await Promise.race([gap.paused, stale.then(() => { throw new Error("edit did not reach its broker CAS"); })]);
     const before = (await admin.call()).reply.data as { labelVersion: number };
+    const stored = async () => (await (await jetstreamManager(writer)).streams.getMessage(`KV_${displayLabelBucket(a.space)}`, { last_by_subj: subject }))
+      ?.json<{ labels: string[]; version: number; generation: number }>();
+    const priorRow = await stored();
     const { callLabelPurge } = await import("./_display-label-purge.js");
     const purge = await callLabelPurge(a.space, { ...admin, service: admin.resolved }, channel);
     gap.release();
@@ -307,6 +310,10 @@ async function checkHeldEditDuringPurge(writer: NatsConnection, a: Account, edit
     check("an edit held at its broker CAS cannot write across the label-purge fence", purge.ok && !old.ok &&
       old.error.code === "conflict" && held === 2 && result.ok &&
       JSON.stringify(result.data) === JSON.stringify({ channel, labelVersion: before.labelVersion + 1, labels: [] }), { purge, old, result, held });
+    const row = await stored();
+    check("the stored row after the purge and the released old edit holds none of the old labels and its generation advanced",
+      !!priorRow && priorRow.labels.length > 0 && !!row && row.labels.length === 0 && !row.labels.includes("pre-purge-stale") &&
+      row.generation > (priorRow.generation ?? 0) && row.generation === row.version, { priorRow, row });
   } finally { gap.release(); writer.request = original; }
 }
 
