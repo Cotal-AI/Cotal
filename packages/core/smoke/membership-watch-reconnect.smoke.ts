@@ -13,6 +13,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, TimeoutError, type NatsConnection } from "@nats-io/transport-node";
+import { JetStreamApiCodes, JetStreamApiError } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { CotalEndpoint, DEV_OWNER, isReachable, membershipBucket, newIdentity, principalKey, setupSpaceStreams, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -79,11 +80,11 @@ const sawPut = (rows: MembershipChange[], key: string): boolean =>
 const replays = (rows: MembershipChange[]): number => rows.filter((c) => c.type === "replayed").length;
 
 const endpoints: CotalEndpoint[] = [];
-const newEndpoint = async (space: string): Promise<{ ep: CotalEndpoint; transportUp: () => boolean; nc: () => NatsConnection }> => {
+const newEndpoint = async (space: string, onNc?: (nc: NatsConnection) => void): Promise<{ ep: CotalEndpoint; transportUp: () => boolean; nc: () => NatsConnection }> => {
   let conn: NatsConnection | undefined;
   const ep = new CotalEndpoint({
     space, servers: SERVERS, consume: false, watchPresence: false, registerPresence: false,
-    card: { name: `watcher-${endpoints.length}`, kind: "endpoint" }, onConnection: (nc) => { conn = nc; },
+    card: { name: `watcher-${endpoints.length}`, kind: "endpoint" }, onConnection: (nc) => { conn = nc; onNc?.(nc); },
   });
   ep.on("error", () => { /* the outage's errors are expected; the cells grade the recovery */ });
   ep.on("warning", () => {});
@@ -122,22 +123,14 @@ try {
     await handle.stop();
   }
 
-  // A transport reconnect on a broker that kept its stream: the retired consumer's delete times out once.
-  // Whatever the code does with the old consumer, once the watch stops the broker must hold none of it.
+  // A transport reconnect on a broker that kept its stream and the watch's consumer: nothing is replaced.
   {
-    const space = await newSpace("retire");
+    const space = await newSpace("intact");
     const { ep, transportUp, nc } = await newEndpoint(space);
     const rows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
     await until(() => replays(rows) > 0, 5_000);
     const before = await consumersOf(space);
-    const request = nc().request.bind(nc());
-    const refusedDeletes: string[] = [];
-    let refuse = true;
-    nc().request = async (subject, ...rest) => {
-      if (refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.KV_${membershipBucket(space)}.`)) { refusedDeletes.push(subject.split(".").pop() as string); throw new TimeoutError(); }
-      return request(subject, ...rest);
-    };
     await nc().reconnect();
     await until(() => !transportUp(), 5_000);
     await until(() => transportUp(), 10_000);
@@ -148,14 +141,44 @@ try {
     await putMember(space, key);
     await until(() => puts(rows, key) > 0, 5_000);
     await wait(1_000);
-    check("retire: a reconnect on an intact broker keeps the watch's consumer and replays nothing", during.length === 1 && during[0] === before[0] && replaysAfter === 1, { before, during, replays: replaysAfter });
-    check("retire: a change after that reconnect is delivered once", puts(rows, key) === 1, puts(rows, key));
+    check("intact: a reconnect on an intact broker keeps the watch's consumer and replays nothing", before.length === 1 && during.length === 1 && during[0] === before[0] && replaysAfter === 1, { before, during, replays: replaysAfter });
+    check("intact: a change after that reconnect is delivered once", puts(rows, key) === 1, puts(rows, key));
+    await handle.stop();
+    check("intact: once the watch is stopped the broker holds none of its consumers", (await consumersOf(space)).length === 0, await consumersOf(space));
+    await ep.stop();
+  }
+
+  // A consumer that must be retired and whose delete times out: the identity is kept and a later pass deletes it.
+  // The consumer check is made to report the consumer missing while it is still on the broker, so a replacement is
+  // armed and the old consumer is retired with every delete refused.
+  {
+    const space = await newSpace("retire");
+    const { ep, transportUp, nc } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const before = await consumersOf(space);
+    const stream = `KV_${membershipBucket(space)}`;
+    const request = nc().request.bind(nc());
+    const refusedDeletes: string[] = [];
+    let refuse = true;
+    nc().request = async (subject, ...rest) => {
+      if (refuse && subject === `$JS.API.CONSUMER.INFO.${stream}.${before[0]}`) throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.ConsumerNotFound, description: "consumer not found" });
+      if (refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) { refusedDeletes.push(subject.split(".").pop() as string); throw new TimeoutError(); }
+      return request(subject, ...rest);
+    };
+    await nc().reconnect();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 10_000);
+    const replaced = await until(() => refusedDeletes.length > 0, 10_000);
+    await wait(500);
+    const during = await consumersOf(space);
+    check("retire: the old consumer was retired and its delete timed out, so the broker holds it and its replacement", before.length === 1 && replaced && refusedDeletes.includes(before[0]) && during.length === 2, { before, refusedDeletes, during });
     refuse = false;
     await handle.stop().catch(() => {});
     await wait(500);
     const left = await consumersOf(space);
-    check("retire: the watch held one consumer before the reconnect", before.length === 1, before);
-    check("retire: once the watch is stopped the broker holds none of its consumers", left.length === 0, { before, left, refusedDeletes });
+    check("retire: once the watch is stopped a later pass has deleted the consumer whose delete timed out", left.length === 0, { before, left, refusedDeletes });
     await ep.stop();
   }
 
@@ -214,37 +237,61 @@ try {
     await handle.stop();
   }
 
-  // A watch stopped while its retry sleeps ends the retry at once, and a warning listener that throws
-  // neither ends the retry nor becomes an unhandled rejection.
+  // A watch stopped while its retry sleeps ends the retry at once. The pauses are 1 s, 2 s, 4 s: the stop lands
+  // in the 4 s one, so only a wake-up (and not the pause running out) ends it within the budget.
   {
     const space = await newSpace("stopwake");
+    const { ep, transportUp } = await newEndpoint(space);
+    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    const rows: MembershipChange[] = [];
+    const keptRows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    const kept = await ep.watchMembership((change) => { keptRows.push(change); });
+    await until(() => replays(rows) > 0 && replays(keptRows) > 0, 5_000);
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    const slept = await until(() => sleeping() === 2, 10_000);
+    await wait(3_500);
+    const stillAsleep = sleeping() === 2;
+    await handle.stop();
+    const rowsAfterStop = rows.length;
+    const woke = await until(() => sleeping() === 1, 500);
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const key = memberKey();
+    await putMember(space, key);
+    const resumed = await until(() => sawPut(keptRows, key), 30_000);
+    check("stopwake: both watches' retries sleep through three pauses while the bucket is absent", slept && stillAsleep, { slept, stillAsleep, sleeping: sleeping() });
+    check("stopwake: stopping one watch wakes its retry within 500 ms and leaves the other's asleep", woke && sleeping() <= 1, sleeping());
+    check("stopwake: the stopped watch receives nothing", rows.length === rowsAfterStop, { rowsAfterStop, rows: rows.length });
+    check("stopwake: the watch left running resumes once the bucket is back and holds the one consumer", resumed && (await consumersOf(space)).length === 1, { resumed, consumers: await consumersOf(space) });
+    await kept.stop();
+  }
+
+  // A warning listener that throws neither ends the retry nor becomes an unhandled rejection.
+  {
+    const space = await newSpace("listener");
     const { ep, transportUp } = await newEndpoint(space);
     const rejections: unknown[] = [];
     const onRejection = (reason: unknown) => { rejections.push(reason); };
     process.on("unhandledRejection", onRejection);
     ep.removeAllListeners("warning");
-    ep.on("warning", () => { throw new Error("listener failed"); });
-    const sleeping = () => (ep as unknown as { lifecycle: { membershipPauses: Set<unknown> } }).lifecycle.membershipPauses.size;
+    let warned = 0;
+    ep.on("warning", () => { warned++; throw new Error("listener failed"); });
     const rows: MembershipChange[] = [];
     const handle = await ep.watchMembership((change) => { rows.push(change); });
-    const kept = await ep.watchMembership(() => {});
     await until(() => replays(rows) > 0, 5_000);
     await restartBroker();
     await until(() => transportUp(), 10_000);
-    const slept = await until(() => sleeping() === 2, 10_000);
-    await handle.stop();
-    const woke = await until(() => sleeping() === 1, 2_000);
+    await until(() => warned > 0, 10_000);
     await setupSpaceStreams({ servers: SERVERS, space });
     const key = memberKey();
     await putMember(space, key);
-    const rowsAfterStop = rows.length;
-    await wait(1_500);
+    const resumed = await until(() => sawPut(rows, key), 30_000);
+    await wait(500);
     process.off("unhandledRejection", onRejection);
-    check("stopwake: both watches' retries sleep while the bucket is absent, whatever the warning listener throws", slept, sleeping());
-    check("stopwake: stopping one watch wakes its retry and leaves the other's asleep", woke, sleeping());
-    check("stopwake: the stopped watch receives nothing, and no rejection went unhandled", rows.length === rowsAfterStop && rejections.length === 0, { rejections });
-    check("stopwake: the watch left running resumes and holds the one consumer", (await consumersOf(space)).length === 1, await consumersOf(space));
-    await kept.stop();
+    check("listener: the retry survives a warning listener that throws and the watch resumes", warned > 0 && resumed, { warned, resumed });
+    check("listener: no rejection went unhandled", rejections.length === 0, { rejections });
+    await handle.stop();
   }
 
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
