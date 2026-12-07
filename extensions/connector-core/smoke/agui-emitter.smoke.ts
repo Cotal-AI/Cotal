@@ -103,6 +103,7 @@ import {
   AguiVocabularyError,
   runFinished,
   runStarted,
+  toolResultMarker,
   textMessageContent,
   textMessageEnd,
   textMessageStart,
@@ -1331,6 +1332,32 @@ try {
     em.queueTerminal({ terminal: { timestamp: 11 }, at: source.end() });
     await em.pump();
     c("owed:a-terminal-for-a-run-the-wire-has-closed-is-dropped", em.unsettled().terminals.length === 0 && ep.publishes.length === 4, { left: em.unsettled(), publishes: ep.publishes.length });
+  });
+
+  // What the mapper puts ahead of the finish a next prompt synthesizes goes out before the owed error, inside the
+  // failed run, and passes the same egress policy as everything else: a `cotal.view` is dropped, not frozen.
+  await block("owed-policy", async () => {
+    const { src, wal, source } = await fresh("owed-policy");
+    const ep = new FakeEndpoint();
+    ep.answers.push({ seq: 1, duplicate: false }, { seq: 2, duplicate: false }, { seq: 3, duplicate: false }, { seq: 4, duplicate: false });
+    const dirty = { ...toolResultMarker({ toolCallId: "t1", isError: false, timestamp: 5 }), cotal: { view: { kind: "execute", title: "SYNTHETIC-VIEW-TITLE" } } } as unknown as AguiEvent;
+    const nextPrompt = (r: Rec) =>
+      "skip" in r
+        ? null
+        : r.run === "r1"
+          ? { runId: "r1", events: [runStarted({ threadId: THREAD, runId: "r1", timestamp: 1 })] }
+          : { runId: "r2", events: [dirty, runFinished({ threadId: THREAD, runId: "r1", timestamp: 2 }), runStarted({ threadId: THREAD, runId: "r2", timestamp: 3 })] };
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: nextPrompt });
+    await em.pump(); // adopt
+    append(src, { run: "r1", msg: "m1", text: "open" });
+    await em.pump();
+    em.queueTerminal({ terminal: { timestamp: 9, error: { message: "rate_limit", code: "rate_limit" } }, at: source.end() });
+    append(src, { run: "r2", msg: "m2", text: "next prompt" });
+    const pumped = await attempt(() => em.pump());
+    const wire = ep.publishes.map((p) => JSON.stringify(p.parts[0])).join("\n");
+    c("owed-policy:an-event-ahead-of-the-owed-error-is-stripped-and-the-epoch-goes-on",
+      pumped.err === undefined && !wire.includes("SYNTHETIC-VIEW-TITLE") && wire.includes("RUN_ERROR") && wire.includes('"runId":"r2"'),
+      { err: pumped.err?.message, wire });
   });
 
   await block("owed-late", async () => {
