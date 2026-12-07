@@ -444,11 +444,13 @@ async function settleChecks(checks) {
 
 function exposeClaudeStub() {
   const marker = join(work, 'claude-wake.json');
+  const calls = join(work, 'claude-calls.log');
   const plugin = join(cotalHome, 'claude-plugin', 'cotal');
   writeFileSync(join(prefix, 'bin', 'claude'), `#!${process.execPath}
-const {existsSync,writeFileSync}=require('node:fs');
+const {appendFileSync,existsSync,writeFileSync}=require('node:fs');
 const [family, group, verb, ...args]=process.argv.slice(2);
 const marker=${JSON.stringify(marker)}, plugin=${JSON.stringify(plugin)};
+appendFileSync(${JSON.stringify(calls)},JSON.stringify({at:Date.now(),family:['--version','plugin','mcp'].includes(family)?family:'other',group:['marketplace','list','install','update','add','remove'].includes(group)?group:'other'})+'\\n',{mode:0o600});
 if(family==='--version'){console.log('2.1.327 (Claude Code)');return;}
 if(family==='plugin'){
   if(group==='marketplace'&&verb==='list')console.log('[]');
@@ -501,14 +503,52 @@ async function witnessStartupClosure(before, trace, updateFinished) {
   identity(replacement.pid);
   assert.equal(replacement.managerVersion, B);
   await proveExecutor(replacement);
-  const outcome = await until(() => ({wake: existsSync(marker), closure: liveUpdateClosureOwner(updater)}), ({wake, closure}) => {
-    // Releasing the lock without reaching the stock wake path is the failure, not a successful retry.
-    return wake || !closure;
-  }, 90_000, 100);
+  let outcome;
+  try {
+    outcome = await until(() => ({wake: existsSync(marker), closure: liveUpdateClosureOwner(updater)}), ({wake, closure}) => {
+      // Releasing the lock without reaching the stock wake path is the failure, not a successful retry.
+      return wake || !closure;
+    }, 90_000, 100);
+  } finally { await reportWakeEvidence(replacement, marker); }
   assert(outcome.wake && outcome.closure, 'fresh hosted Manager did not perform stock Claude wake setup under the verified update closure');
   const readyState = await until(status, row => row.managers.some(mgr => mgr.space === space && mgr.pid === replacement.pid && mgr.state === 'answering' && mgr.connectors?.some(connector => connector.agent === 'claude' && connector.state === 'available')), 90_000);
   assert.equal(readyState.version, B);
   console.log(cell, 'CLOSURE STARTUP READY', JSON.stringify({updaterPid: updater.owner.pid, managerPid: replacement.pid, wake: read(marker)}));
+}
+
+async function reportWakeEvidence(manager, marker) {
+  const evidence = {at: Date.now(), managerPid: manager.pid, wake: existsSync(marker), stubCalls: existsSync(join(work, 'claude-calls.log'))};
+  try {
+    const manifest = read(join(config, 'cotal', 'extensions', 'extensions.json'));
+    evidence.defaultManifestDeclaresClaude = manifest.extensions.some(ext => ext.pkg === '@cotal-ai/connector-claude-code' && ext.provides?.some(ref => ref.kind === 'connector' && ref.name === 'claude'));
+  } catch { evidence.defaultManifestDeclaresClaude = 'unavailable'; }
+  try {
+    const config = read(join(home, '.claude.json'));
+    evidence.declaredUserMcp = Boolean(config?.mcpServers?.cotal);
+  } catch { evidence.declaredUserMcp = false; }
+  try {
+    const snapshot = await status();
+    const row = snapshot.managers.find(mgr => mgr.space === space);
+    const claude = row?.connectors?.find(connector => connector.agent === 'claude');
+    Object.assign(evidence, {state: row?.state, startupPhase: row?.startupPhase?.kind, claudeListed: Boolean(claude),
+      claudeState: claude?.state, claudeReason: wakeReason(claude?.reason)});
+  } catch { evidence.status = 'unavailable'; }
+  try {
+    const values = readFileSync(`/proc/${manager.pid}/environ`, 'utf8').split('\0');
+    evidence.frontHasDelegation = ['OWNER', 'START', 'NONCE', 'TRANSACTION'].every(key => values.some(value => value.startsWith(`COTAL_UPDATE_CLOSURE_${key}=`)));
+    evidence.stubOnFrontPath = values.find(value => value.startsWith('PATH='))?.slice(5).split(':').includes(join(prefix, 'bin'));
+  } catch { evidence.frontEnvironment = 'unavailable'; }
+  write(join(work, 'claude-wake-evidence.json'), evidence);
+  console.log(cell, 'CLAUDE WAKE EVIDENCE', JSON.stringify(evidence));
+}
+
+function wakeReason(reason) {
+  if (!reason) return undefined;
+  if (/update closure|update is in progress/i.test(reason)) return 'update-closure';
+  if (/did not confirm the result/i.test(reason)) return 'unconfirmed-executor-result';
+  if (/Claude wake channel setup failed/i.test(reason)) return 'wake-setup-failed';
+  if (/claude.*(?:PATH|not (?:found|installed))|(?:PATH|cannot find).*claude/i.test(reason)) return 'harness-unavailable';
+  return 'other';
 }
 
 function startupTrace(recovery, attempt) {
