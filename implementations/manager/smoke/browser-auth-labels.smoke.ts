@@ -9,7 +9,8 @@ import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { authBrowserContractSource, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, loadServiceKeys, startAuthService } from "@cotal-ai/auth";
-import { buildClusterArtifacts, DISPLAY_LABEL_CONTRACTS, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
+import { buildClusterArtifacts, dialerFor, DISPLAY_LABEL_CONTRACTS, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity,
+  resolveDisplayLabelCall, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { generateBrowserContracts } from "@cotal-ai/core/browser-validators-build";
 import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { processGroupMembers } from "@cotal-ai/workspace";
@@ -40,7 +41,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 33);
+assert.equal(suite.passed() + suite.failed(), 39);
 suite.finish();
 
 function browserExecutable() {
@@ -104,8 +105,10 @@ type Retirement = Awaited<ReturnType<typeof stageRetirementTarget>>;
 type BatchPrincipal = Parameters<typeof seedBatchRows>[2];
 type Calls = Partial<Record<string, Observation>>;
 type Sent = { label: number; nonClassLabel: number; binds: unknown[] };
+type InvalidName = { channel: string; valid: boolean; result: Observation; published: number };
 type BrowserResult = Observation & ReviewResult & {
-  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch; retirement: Observation };
+  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent;
+    batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
 };
@@ -247,6 +250,35 @@ function grade(result: BrowserResult) {
   const published = [allowed?.sent, denied?.["no-tags"]?.sent, denied?.["no-read"]?.sent];
   suite.check("the page publishes each allowed or denied command once, on the issued class rail",
     published.every((sent, i) => sent?.label === (i === 0 ? 7 : 4) && sent.nonClassLabel === 0), published);
+  for (const [i, channel] of invalidChannelNames().entries()) {
+    const invalid = allowed?.invalidNames?.[i];
+    suite.check(`the generated browser schema refuses ${channel} before publish`, invalid?.channel === channel &&
+      invalid.valid === false && invalid.result.code === "bad-request" && invalid.result.outcome === "not-executed" && invalid.published === 0, invalid);
+  }
+}
+
+function invalidChannelNames() { return [`.${CHANNEL}`, `${CHANNEL}.bad..name`, `${CHANNEL}.`]; }
+
+async function checkNodeChannels(server: string, space: string, sentinelCreds: string, response: Response, caller: { owner: string; actor: string; uid: string }) {
+  assert.equal(response.status, 200);
+  const { token: bearer } = await response.json() as { token: string };
+  const opts = standaloneConnectOpts({ bearer, sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ servers: server, ...opts, reconnect: false });
+  try {
+    const call = await resolveDisplayLabelCall(nc, space, { bearer, caller, connId: String(opts.name) }, "list");
+    let published = 0;
+    const publish = nc.publish.bind(nc);
+    nc.publish = (subject, data, options) => {
+      if (subject.includes(".auth.label-list.")) published++;
+      return publish(subject, data, options);
+    };
+    for (const channel of invalidChannelNames()) {
+      const before = published;
+      const observation = await Promise.resolve().then(() => call({ channel })).catch((error: unknown) => error);
+      suite.check(`the Node client refuses ${channel} before publish`, observation instanceof EpEnvelopeError &&
+        observation.code === "bad-request" && observation.outcome === "not-executed" && published === before, { observation, published: published - before });
+    }
+  } finally { await nc.close(); }
 }
 
 function gradeBatch(batch: Batch | undefined, reads: string[]) {
@@ -313,6 +345,7 @@ async function live() {
         };
         const direct = await exchange("allowed", origin);
         const expected = people.get("allowed")!;
+        await checkNodeChannels(fx.servers, space, sentinelCreds, await exchange("allowed"), { ...expected, actor: "web" });
         const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
         try {
           const marker = join(fx.dir, "browser-writer-finished");

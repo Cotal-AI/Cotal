@@ -5354,8 +5354,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "tags",
-  "inputDigest": "sha256:a1c792ab861997e6838fd468a87a7e28950029735d7a356a038f80e26d2f38df",
-  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
 }
 ```
 
@@ -5374,7 +5374,10 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "tag": {
       "anyOf": [
@@ -5410,7 +5413,10 @@ Output schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "labelVersion": {
       "type": "integer",
@@ -5438,8 +5444,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "tags",
-  "inputDigest": "sha256:a1c792ab861997e6838fd468a87a7e28950029735d7a356a038f80e26d2f38df",
-  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
 }
 ```
 
@@ -5458,7 +5464,10 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "tag": {
       "anyOf": [
@@ -5494,7 +5503,10 @@ Output schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "labelVersion": {
       "type": "integer",
@@ -5522,8 +5534,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "tags",
-  "inputDigest": "sha256:70fe8978279e70920f00d857e82c482dbfbf4dd28ed3ecd7874e58cbecc8e755",
-  "outputDigest": "sha256:7aaf70c639fa3661d04e9d12d79a0c54c66d79c4e06d74d83074695b5c33b8de"
+  "inputDigest": "sha256:45bfd2d8be4bc13ea57fa0765552d0dee2ee99b89e244f4f4e2aef73fe1e0a81",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
 }
 ```
 
@@ -5542,7 +5554,10 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "tag": {
       "type": "string",
@@ -5569,7 +5584,10 @@ Output schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "labelVersion": {
       "type": "integer",
@@ -5597,8 +5615,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "tags",
-  "inputDigest": "sha256:5ba864209f017f3e90fb79e0cbff601e2db58c4280e89ab15d4328eb77ea5ca0",
-  "outputDigest": "sha256:e0aff0abe34b34782b57d881dd2a96f831a98c4416059ece21a97170537b62c1"
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:d4432ff6d3c1d9aef75e225807e6852dd151174684d455b65668a93c22bf97b8"
 }
 ```
 
@@ -5616,7 +5634,10 @@ Input schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     }
   }
 }
@@ -5638,7 +5659,10 @@ Output schema:
       "type": "string",
       "minLength": 1,
       "maxLength": 4096,
-      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
     },
     "labelVersion": {
       "type": "integer",
@@ -5678,8 +5702,8 @@ Registered declaration:
   "class": "ephemeral",
   "targeted": false,
   "capability": "tags",
-  "inputDigest": "sha256:5c4caf37e23d69b2ec749a0880f2e1b1807434993f8d596764789a703f5ecc58",
-  "outputDigest": "sha256:4a431504924fe69cb8da9f0fa5b8a2d0d291603c3ae4ca8760f6a2d7005b7d9e"
+  "inputDigest": "sha256:bcb5d8300944c477fac278c1f73bcd712e9c3709863ab12147592123d1d1c751",
+  "outputDigest": "sha256:f40da768e071688b04ac4146374ab823d0e7370f79aa43729969c0ad86fe92bb"
 }
 ```
 
@@ -5699,7 +5723,10 @@ Input schema:
         "type": "string",
         "minLength": 1,
         "maxLength": 4096,
-        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+        "not": {
+          "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+        }
       },
       "minItems": 1,
       "maxItems": 50,
@@ -5734,7 +5761,10 @@ Output schema:
             "type": "string",
             "minLength": 1,
             "maxLength": 4096,
-            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$"
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+            "not": {
+              "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+            }
           },
           "labelVersion": {
             "type": "integer",

@@ -65,11 +65,19 @@ async function exercise() {
     });
     const before = { ...sent };
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
+    const invalidNames = [];
+    for (const channel of [`.${cfg.channel}`, `${cfg.channel}.bad..name`, `${cfg.channel}.`]) {
+      const before = sent.label;
+      const valid = caller.service.commands.get("label-list").contract.input.validate({ channel });
+      const result = await observe(() => caller.invoke("label-list", { channel }));
+      invalidNames.push({ channel, valid, result, published: sent.label - before });
+      sent.label = before;
+    }
     const edits = await calls(caller, cfg.channel);
     const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
     const retirement = await observe(() => attemptRetirement(options.nc, cfg, options.caller, caller));
     const openBudget = await checkOpenBudget({ ...options, contracts });
-    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, responder: caller.service.responder };
+    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, invalidNames, responder: caller.service.responder };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {

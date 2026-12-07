@@ -2,7 +2,11 @@ import { DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, TAGS_CAPABILITY } from
 import { serviceContractTable } from "./schema-profile.js";
 import { MAX_CHANNEL_LENGTH } from "./subject-grammar.js";
 
-const channel = { type: "string", minLength: 1, maxLength: MAX_CHANNEL_LENGTH, pattern: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$" };
+const channel = {
+  type: "string", minLength: 1, maxLength: MAX_CHANNEL_LENGTH,
+  pattern: "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+  not: { pattern: "^[A-Za-z0-9_.-]*\\.(?:\\.|$)" },
+};
 const bare = { type: "string", maxLength: 64, pattern: "^[a-z0-9][a-z0-9_-]{0,63}$" };
 const valued = { type: "string", maxLength: 129, pattern: "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$" };
 const tag = { anyOf: [bare, valued] };
