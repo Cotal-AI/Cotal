@@ -864,7 +864,7 @@ plan again says so and does not offer its apply button again. Agent apps, when a
 service, names that copy by kind and offers Fix in Connection, which leads to the same Repair. Its bridge requests are `repair-plan` and `repair-apply {digest, consent}`, and
 `repair-apply` sends `repair-progress {line}` events while it runs.
 The app checks which installation owns the service after the window loads, after install or Repair,
-and when you choose Refresh. The bridge's private `about` request with `ownership: true` reads the
+and when you choose Refresh status. The bridge's private `about` request with `ownership: true` reads the
 native service and its receipt once. The result says whether the service is recorded and, if it is,
 whether it belongs to this installation. Another installation's owner is identified only as `app` or
 `cli`. The window keeps the latest successful answer in memory until a newer observation replaces it
