@@ -60,6 +60,8 @@ function failure(error: unknown, target: { space: string; channel: string }, act
     return new CommandFailure("refused", "PERMISSION_DENIED", labelRefusal, { target, native: { code: native.code, outcome: native.outcome } });
   if (invoked && action === "list" && native?.details?.some(item => item.kind === DISPLAY_LABEL_READ_FAILED_DETAIL))
     return new CommandFailure("failed", "OPERATION_FAILED", "The display label request did not complete.", { target, native: detail });
+  if (native?.code === "unavailable" && native.outcome === "not-executed")
+    return new CommandFailure("failed", "OPERATION_FAILED", native.message, { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
     const code = native?.code === "resource-exhausted" ? "LIFECYCLE_BLOCKED"
       : native?.code === "conflict" ? "CONFLICT" : nativeEndpointRefusal(native?.code);
