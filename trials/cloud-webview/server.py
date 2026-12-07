@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -73,7 +74,17 @@ class Fixture(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        length = int(self.headers.get('Content-Length', 0))
+        if self.path == '/page-report':
+            try:
+                value = json.loads(self.rfile.read(min(length, 4096)))
+                if isinstance(value, dict):
+                    self.server.page_reports.append({'epochMs': time_ns() / 1e6, 'data': value})
+            except ValueError:
+                pass
+            self.reply(b'', status=204)
+            return
+        self.rfile.read(length)
         self.reply(b'<title>POST response</title>POST response')
 
 
@@ -95,9 +106,10 @@ def fixture_pdf():
 
 
 @contextmanager
-def serving(requests=None, tls=None):
+def serving(requests=None, tls=None, page_reports=None):
     with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
         server.requests = [] if requests is None else requests
+        server.page_reports = [] if page_reports is None else page_reports
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, daemon=True)

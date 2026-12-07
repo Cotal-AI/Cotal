@@ -28,6 +28,11 @@ class App:
         self.started = time.monotonic()
         self.events = []
         self.incoming = queue.Queue()
+        if OS == 'linux':
+            config = root / 'config'
+            config.mkdir(exist_ok=True)
+            (config / 'user-dirs.dirs').write_text(f'XDG_DOWNLOAD_DIR="{root / "Downloads"}"\n', encoding='utf-8')
+            env['XDG_CONFIG_HOME'] = str(config)
         self.child = subprocess.Popen([str(EXE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       text=True, encoding='utf-8', errors='replace',
                                       env=dict(os.environ, TRIAL_ROOT=str(root), TRIAL_PROFILE=str(profile),
@@ -109,7 +114,9 @@ def record(steps, name, done, action, app=None):
     mark = app.drain() if app else 0
     at = time.monotonic()
     try:
-        entry['observed'] = action()
+        observed = action()
+        if observed is not None:
+            entry['observed'] = observed
     except Exception as error:
         entry['failure'] = f'{type(error).__name__}: {error}'
     finally:
@@ -189,21 +196,92 @@ def focus(app):
         states.append({'afterClick': click(app, pane)})
         input_at('write', text)
         states[-1]['afterTyping'] = app.state(pane)
-        for _ in range(2):
-            input_at('press', 'Tab' if OS == 'linux' else 'tab')
-            states.append({'afterTab': [app.state('local'), app.state('site')]})
+        for reverse in (False, True):
+            click(app, pane)
+            for _ in range(4):
+                if OS == 'linux':
+                    input_at('press', 'shift+Tab' if reverse else 'Tab')
+                elif reverse:
+                    input_at('hotkey', 'shift', 'tab')
+                else:
+                    input_at('press', 'tab')
+                panes = [app.state('local'), app.state('site')]
+                states.append({'key': 'Shift+Tab' if reverse else 'Tab', 'afterTab': panes})
+                if panes[0 if pane == 'site' else 1]['hasFocus']:
+                    break
     return states
 
 
 def hide_show(app):
-    hidden = app.cmd('close')
-    before = app.wait('inventory', after=hidden)
-    shown = app.cmd('show')
-    return {'closed': before, 'reopened': app.wait('inventory', after=shown),
+    def visibility(expected):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            state = app.wait('inventory', after=app.cmd('inventory'))
+            if state['mainVisible'] == expected:
+                return state
+            time.sleep(0.05)
+        return state
+    app.cmd('close')
+    before = visibility(False)
+    app.cmd('show')
+    return {'closed': before, 'reopened': visibility(True),
             'traySelection': unavailable('driver invokes the reopen action without selecting the OS tray menu')}
 
 
-def shape(app, origin, mode, items):
+def x11_drop(app, root):
+    fixture = root / 'fixture-drop.txt'
+    fixture.write_text('fixture\n', encoding='utf-8')
+    g = app.wait('geometry', after=app.cmd('geometry'))
+    source = subprocess.Popen(['/usr/bin/python3', 'x11_file_source.py', str(fixture)])
+    try:
+        def xdotool(*args):
+            return subprocess.check_output(['xdotool', *map(str, args)], text=True, timeout=5).strip()
+        window = xdotool('search', '--sync', '--onlyvisible', '--pid', source.pid).splitlines()[0]
+        xdotool('mousemove', '--window', window, 70, 40, 'mousedown', 1)
+        try:
+            xdotool('mousemove_relative', '--', 32, 0, 'sleep', 0.2)
+            mark = app.drain()
+            xdotool('mousemove', int(g['x'] + 470), int(g['y'] + 150), 'sleep', 0.6)
+        finally:
+            xdotool('mouseup', 1)
+        try:
+            return {'drop': app.wait('site', lambda d: d.get('event') == 'file-drop', mark, seconds=2)}
+        except RuntimeError as error:
+            return {'drop': None, 'reason': str(error)}
+    finally:
+        source.terminate()
+        source.wait(timeout=5)
+
+
+def windows_drop(app, root):
+    import pyautogui
+
+    fixture = root / 'fixture-drop.txt'
+    fixture.write_text('fixture\n', encoding='utf-8')
+    g = app.wait('geometry', after=app.cmd('geometry'))
+    source = subprocess.Popen(['powershell.exe', '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass',
+                               '-File', 'windows_file_source.ps1', str(fixture)], stdout=subprocess.PIPE, text=True)
+    ready = queue.Queue()
+    reader = threading.Thread(target=lambda: ready.put(source.stdout.readline().strip()), daemon=True)
+    reader.start()
+    try:
+        if ready.get(timeout=8) != 'ready':
+            raise RuntimeError('native file drag source did not open')
+        mark = app.drain()
+        pyautogui.moveTo(75, 156)
+        pyautogui.dragTo(round(g['x'] + 470 * g['scale']), round(g['y'] + 150 * g['scale']),
+                         duration=1, button='left')
+        try:
+            return {'drop': app.wait('site', lambda d: d.get('event') == 'file-drop', mark, seconds=2)}
+        except RuntimeError as error:
+            return {'drop': None, 'reason': str(error)}
+    finally:
+        source.terminate()
+        source.wait(timeout=5)
+        source.stdout.close()
+
+
+def shape(app, origin, mode, items, root):
     record(items, '1', f'Build {mode} child and read page globals from document title',
            lambda: app.page('site', 'globals', app.start(mode, origin + '/')), app)
     record(items, '2', 'List framework windows and views and read main visibility',
@@ -221,7 +299,14 @@ def shape(app, origin, mode, items):
         return {'before': before, 'after': app.state('site')}
     record(steps, 'scroll', 'Send wheel down over child', scroll, app)
     record(steps, 'closeReopen', 'Close the main window, then invoke its reopen action', lambda: hide_show(app), app)
-    steps['fileDrop'] = unavailable('no native file-manager drag in this hosted driver')
+    if OS == 'linux':
+        record(steps, 'fileDrop', 'Drag a fixture file URI from a separate GTK window with X11 pointer input',
+               lambda: x11_drop(app, root), app)
+    elif OS == 'windows':
+        record(steps, 'fileDrop', 'Drag a fixture file from a native WinForms file-drop source with pointer input',
+               lambda: windows_drop(app, root), app)
+    else:
+        steps['fileDrop'] = unavailable('no native file drag source in this hosted driver for this OS')
     steps['displayScale'] = unavailable('no second display with a different scale or scale control in this driver')
 
 
@@ -252,16 +337,15 @@ def paint(root, mode, result):
     profile = root / ('paint-' + mode)
     store = uuid4().hex[:16]
     with serving() as (origin, offline):
-        def sample(app):
-            mark = app.start(mode, origin + '/paint')
-            observation = app.page('site', 'paint', mark)
+        def paint_observation(app, mark):
+            observation = dict(app.page('site', 'paint', mark))
             if not any(item['name'] == 'first-paint' for item in observation['entries']):
                 observation['firstPaint'] = unavailable('engine did not report a first-paint Paint Timing entry; second animation frame recorded separately')
             return observation
         for label in ('cold', 'warm'):
             with App(root, profile, TRIAL_STORE=store) as app:
                 entry = record(samples, label, f'New process, {label} profile, load loopback paint fixture',
-                               lambda: sample(app), app)
+                               lambda: paint_observation(app, app.start(mode, origin + '/paint')), app)
                 entry['process'] = {'name': EXE.name, 'id': app.child.pid}
                 if label == 'warm':
                     record(samples, 'worker', 'Wait for service worker controller',
@@ -269,7 +353,7 @@ def paint(root, mode, result):
                     def reload_offline():
                         offline()
                         mark = app.cmd('eval location.reload()')
-                        return app.page('site', 'paint', mark)
+                        return paint_observation(app, mark)
                     record(samples, 'offline', 'Stop the fixture listener and reload in the warm view', reload_offline, app)
 
 
@@ -279,7 +363,7 @@ def run(root, result):
         items = result['modes'][mode] = {}
         def observe_shape():
             with serving() as (origin, _), App(root, root / mode) as app:
-                shape(app, origin, mode, items)
+                shape(app, origin, mode, items, root)
                 if OS == 'windows':
                     items['4'] = {'done': 'Three direct make/discard cycles; nested only on an observed mismatch', 'observed': {}}
                     cycles(app, origin, items['4']['observed'])
@@ -296,9 +380,10 @@ def run(root, result):
             import loads
 
             requests = items['serverRequests'] = []
-            with serving(requests) as (origin, _), serving(requests) as (other, _), App(root, root / f'loads-{mode}') as app:
+            reports = items['loadPageBeacons'] = []
+            with serving(requests, page_reports=reports) as (origin, _), serving(requests) as (other, _), App(root, root / f'loads-{mode}') as app:
                 app.start(mode, origin + '/')
-                loads.run(app, origin, other, requests, items, record, click_button)
+                loads.run(app, origin, other, requests, items, record, click_button, reports)
                 return {'events': app.events, 'process': {'name': EXE.name, 'id': app.child.pid}}
         record(items, 'loads', 'Run navigation and ended-address fixtures', observe_loads)
         write_results(result)
@@ -306,8 +391,9 @@ def run(root, result):
             import surfaces
 
             requests = []
-            with serving(requests) as (origin, _):
-                surfaces.run(root, mode, origin, items, App, record, capture, click_point, input_at, OS)
+            reports = []
+            with serving(requests, page_reports=reports) as (origin, _):
+                surfaces.run(root, mode, origin, items, App, record, capture, click_point, input_at, OS, reports)
             return {'requests': requests}
         record(items, 'surfaces', 'Run permissions and native UI fixtures', observe_surfaces)
         write_results(result)

@@ -40,6 +40,7 @@ function send(event, fields = {}) {
   const observation = { action, scope: top === self ? 'page' : 'frame', ...fields };
   if (top === self) report(event, observation);
   else parent.report(event, observation);
+  navigator.sendBeacon('/page-report', JSON.stringify({ event, ...observation, pageMs: performance.now() }));
 }
 
 async function trigger(e) {

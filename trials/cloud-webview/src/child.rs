@@ -97,7 +97,8 @@ pub fn make(window: &Window, mode: &str) -> TrialResult {
     let view = if mode == "gtk" {
         use wry::WebViewBuilderExtUnix;
         let container = fixed(window)?;
-        builder.with_bounds(bounds(window, SPLIT)?).build_gtk(&container)?
+        gtk_size(window, &container)?;
+        builder.with_bounds(bounds(window, 0.0)?).build_gtk(&container)?
     } else {
         builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?
     };
@@ -134,6 +135,12 @@ pub fn resize(window: &Window) -> TrialResult {
     CHILD.with(|slot| {
         if let Ok(child) = slot.try_borrow() {
             if let Some(child) = &*child {
+                #[cfg(target_os = "linux")]
+                if let Some(container) = FIXED.with(|fixed| fixed.borrow().clone()) {
+                    gtk_size(window, &container)?;
+                    child.view.set_bounds(bounds(window, 0.0)?)?;
+                    return Ok(());
+                }
                 #[cfg(windows)]
                 if let Some(host) = &child.host {
                     host.resize(window)?;
@@ -148,6 +155,14 @@ pub fn resize(window: &Window) -> TrialResult {
 }
 
 #[cfg(target_os = "linux")]
+fn gtk_size(window: &Window, fixed: &gtk::Fixed) -> TrialResult {
+    use gtk::prelude::*;
+    let size = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+    fixed.set_size_request((size.width - SPLIT).max(1.0).round() as i32, -1);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn fixed(window: &Window) -> TrialResult<gtk::Fixed> {
     use gtk::prelude::*;
     FIXED.with(|slot| {
@@ -156,6 +171,8 @@ fn fixed(window: &Window) -> TrialResult<gtk::Fixed> {
         let local = window.default_vbox()?;
         let layer = gtk::Overlay::new();
         let fixed = gtk::Fixed::new();
+        fixed.set_halign(gtk::Align::End);
+        fixed.set_valign(gtk::Align::Fill);
         native.remove(&local);
         layer.add(&local);
         layer.add_overlay(&fixed);

@@ -59,7 +59,8 @@ def persistent(root, mode, origin, item, os_name, App, record, custom=False):
         if os_name == 'linux':
             record(steps, 'modes', 'Read permission bits before deletion',
                    lambda: {'folder': permissions(profile), 'cookies': permissions(profile / 'cookies')})
-        record(steps, 'drop', 'Drop the child while keeping the main process alive', lambda: app.cmd('drop'), app)
+        record(steps, 'drop', 'Drop the child while keeping the main process alive',
+               lambda: {'discardEvent': app.wait('discarded', after=app.cmd('drop'))}, app)
         if os_name == 'macos':
             def enumerate_stores():
                 identifiers = app.wait('store-identifiers', after=app.cmd('stores'))

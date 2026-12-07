@@ -12,8 +12,10 @@ window.trialLink = (url, kind) => {
 };
 window.trialOpen = e => {
   const popup = window.open('/popup', '_blank');
-  report('open-return', { returnedWindow: !!popup, trusted: e?.isTrusted ?? false,
-    activation: navigator.userActivation?.isActive });
+  const fields = { returnedWindow: !!popup, trusted: e?.isTrusted ?? false,
+    activation: navigator.userActivation?.isActive };
+  report('open-return', fields);
+  navigator.sendBeacon('/page-report', JSON.stringify({ event: 'open-return', ...fields }));
 };
 window.trialClose = () => {
   report('close-call');
@@ -30,7 +32,18 @@ window.trialAddress = mutate => {
   }
 };
 document.getElementById('open').onclick = window.trialOpen;
-document.getElementById('blank').onclick = e => report('blank-click', { trusted: e.isTrusted });
+document.getElementById('blank').onclick = e => {
+  report('blank-click', { trusted: e.isTrusted });
+  navigator.sendBeacon('/page-report', JSON.stringify({ event: 'blank-click', trusted: e.isTrusted }));
+};
+
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => {
+  e.preventDefault();
+  report('file-drop', { trusted: e.isTrusted, files: [...e.dataTransfer.files].map(file => ({
+    fixture: file.name === 'fixture-drop.txt', size: file.size,
+  })) });
+});
 report('globals', {
   __TAURI_INTERNALS__: typeof window.__TAURI_INTERNALS__,
   isTauri: typeof window.isTauri,

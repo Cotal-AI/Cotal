@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev xvfb xauth openbox dbus-x11 python3-tk xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev xvfb xauth openbox dbus-x11 python3-tk python3-gi xdotool
       - name: Prepare trial assets and desktop input driver
         run: |
           mkdir -p .deps icons results

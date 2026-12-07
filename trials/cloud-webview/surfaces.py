@@ -7,8 +7,7 @@ def missing(reason):
     return {'status': 'not measurable here', 'reason': reason}
 
 
-def snapshot_listing():
-    folder = Path.home() / 'Downloads'
+def snapshot_listing(folder):
     try:
         return [{'name': p.name if p.name.startswith('fixture') else '<other>', 'file': p.is_file()}
                 for p in sorted(folder.iterdir())]
@@ -30,7 +29,7 @@ def coordinates(app):
     return 360 + box['x'], box['y']
 
 
-def run(root, mode, origin, items, App, record, capture, click, input_at, os_name):
+def run(root, mode, origin, items, App, record, capture, click, input_at, os_name, page_reports):
     for item, done in [('10', 'Deny permission requests'), ('11', 'Request element fullscreen'),
                        ('12', 'Trigger native engine surfaces'), ('13', 'Refuse downloads')]:
         items[item] = {'done': done, 'observed': {}}
@@ -41,9 +40,11 @@ def run(root, mode, origin, items, App, record, capture, click, input_at, os_nam
             profile = root / ('surface-' + uuid4().hex)
             with App(root, profile, TRIAL_SURFACES='1') as app:
                 try:
+                    boundary = len(page_reports)
                     result = trigger(app, origin, mode, label, action, scope, setting, direct,
                                      capture, click, input_at, os_name)
-                    return result | {'process': {'name': App.process_name, 'id': app.child.pid}}
+                    return result | {'process': {'name': App.process_name, 'id': app.child.pid},
+                                     'pageBeacons': page_reports[boundary:]}
                 finally:
                     app.drain()
                     steps[label]['events'] = app.events
@@ -64,15 +65,22 @@ def run(root, mode, origin, items, App, record, capture, click, input_at, os_nam
     if os_name == 'macos':
         episode('12', 'link-preview', 'preview')
         items['12']['observed']['force-click'] = missing('physical trackpad unavailable; context-click screenshot records available preview surface')
-    items['13']['observed']['before'] = snapshot_listing()
+    downloads = Path.home() / 'Downloads'
+    if os_name == 'linux':
+        downloads = root / 'Downloads'
+        downloads.mkdir(exist_ok=True)
+    items['13']['observed']['before'] = snapshot_listing(downloads)
     for action in ('attachment', 'blob', 'frameDownload'):
         episode('13', action, action)
-    items['13']['observed']['after'] = snapshot_listing()
+    items['13']['observed']['after'] = snapshot_listing(downloads)
 
 
 def trigger(app, origin, mode, label, action, scope, setting, direct, capture, click, input_at, os_name):
     app.wait('setup', seconds=20)
+    app.page('local', 'ready')
     geometry = app.wait('geometry')
+    mark = app.cmd("local (() => { const e=document.getElementById('local-input'); window.report('local-target',e.getBoundingClientRect().toJSON()); })()")
+    box = app.page('local', 'local-target', mark)
     app.cmd('make ' + mode)
     if setting:
         app.cmd('fullscreen ' + setting)
@@ -94,8 +102,8 @@ def trigger(app, origin, mode, label, action, scope, setting, direct, capture, c
     result = {'screenshot': capture(f'{mode}-{label}')}
     mark = app.drain()
     try:
-        click(app, 100, 68, geometry=geometry)
-        result['localWhileOpen'] = app.wait('local', lambda d: d.get('event') == 'click' and d.get('target') == 'local-input',
+        click(app, box['x'] + box['width'] / 2, box['y'] + box['height'] / 2, geometry=geometry)
+        result['localWhileOpen'] = app.wait('local', lambda d: d.get('event') == 'click' and d.get('trusted'),
                                             mark, seconds=1.5)
     except RuntimeError as error:
         result['localWhileOpen'] = {'localClickReport': None, 'reason': str(error)}

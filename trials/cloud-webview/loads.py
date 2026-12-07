@@ -81,7 +81,7 @@ def handoff(app, requests, reset, record, steps):
         record(steps, label, 'Move or request the fixture address and match the native top-level address', observe, app)
 
 
-def run(app, origin, other, requests, items, record, click_button):
+def run(app, origin, other, requests, items, record, click_button, page_reports):
     reset = origin + '/'
     for item, done in [('5', 'Fixture navigation forms'), ('6', 'Cancel main and cross-origin frame requests'),
                        ('7', 'Observe top-level URL notifications'), ('8', 'Compare unsuccessful loads'),
@@ -113,6 +113,9 @@ def run(app, origin, other, requests, items, record, click_button):
     for label, script, button in [('scriptOpen', 'window.trialOpen()', None), ('clickedOpen', None, 'open'),
                                   ('blankLink', None, 'blank'), ('close', 'window.trialClose()', None)]:
         click = (lambda a: click_button(a, button)) if button else None
+        def popup_episode():
+            start = len(page_reports)
+            return episode(app, requests, reset, script, click) | {'pageBeacons': page_reports[start:]}
         record(items['9']['observed'], label, 'Trigger ' + label,
-               lambda: episode(app, requests, reset, script, click), app)
+               popup_episode, app)
     handoff(app, requests, reset, record, items['18']['observed'])

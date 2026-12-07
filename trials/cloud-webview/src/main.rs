@@ -140,7 +140,7 @@ fn setup(app: &mut tauri::App) -> TrialResult {
         let result = match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                listener.hide().map_err(Into::into).and_then(|_| inventory(&listener))
+                listener.hide().map_err(Into::into)
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 child::resize(&listener).and_then(|_| geometry(&listener))
