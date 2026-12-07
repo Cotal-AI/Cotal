@@ -295,7 +295,7 @@ function restoreEditingJournal(artifact: string, flags: string[], edit: string, 
   assert.ok(existsSync(copy), "the real activation writes its active journal before the edit");
   renameSync(copy, journalPath);
   assert.equal(result.status, 0, text(result));
-  return text(result);
+  return format === "--json" ? result.stdout : text(result);
 }
 
 async function labelBackup(): Promise<string> {
