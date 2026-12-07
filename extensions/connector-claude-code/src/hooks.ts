@@ -282,7 +282,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    */
   let adoptedTranscript: string | undefined;
   let deferredFlush: { path: unknown } | undefined;
-  let deferredClose: { timestamp: number; error?: { message: string; code?: string } } | undefined;
+  let deferredClose: { timestamp: number; error?: { message: string; code?: string }; appEnded?: boolean } | undefined;
 
   const adoptEvents = (path: unknown, source: unknown): void => {
     const holder = events();
@@ -295,7 +295,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       deferredFlush = undefined;
     }
     if (deferredClose) {
-      holder.closeRun(deferredClose.timestamp, deferredClose.error);
+      holder.closeRun(deferredClose.timestamp, deferredClose.error, deferredClose.appEnded);
       deferredClose = undefined;
     }
   };
@@ -312,17 +312,17 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
 
   /** Resolves once the holder has taken the transcript's position for the terminal, so the hook
    *  replies, and the harness goes on to the next turn, only after that. */
-  const closeEvents = (timestamp: number, error?: { message: string; code?: string }): Promise<void> => {
+  const closeEvents = (timestamp: number, error?: { message: string; code?: string }, appEnded?: boolean): Promise<void> => {
     const holder = events();
     if (!holder) return Promise.resolve();
     if (adoptedTranscript === undefined) {
       // Exactly one terminal should exist. If a malformed host sends two before SessionStart, the
       // first is the only one that can describe how that run ended; never turn an earlier error into
       // a later success by overwriting it.
-      deferredClose ??= { timestamp, ...(error ? { error } : {}) };
+      deferredClose ??= { timestamp, ...(error ? { error } : {}), ...(appEnded ? { appEnded } : {}) };
       return Promise.resolve();
     }
-    return holder.closeRun(timestamp, error);
+    return holder.closeRun(timestamp, error, appEnded);
   };
   /**
    * Last tool Claude tried to use, captured on PreToolUse. When a permission Notification
@@ -685,7 +685,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // killed by a rate limit or a billing error had simply finished. See {@link stopFailure}
           // for which signals count and why. `RUN_ERROR` closes the run on its own, so there is no
           // second terminal to follow it.
-          await closeEvents(stoppedAt, stopFailure(ev));
+          await closeEvents(stoppedAt, stopFailure(ev), event === "Stop");
           if (event === "StopFailure") await safeCondition(agent, failureCondition(ev) ?? null);
           await safeStatus(agent, "idle");
           // Now idle: if ambient channel chatter was held while we were busy, ask the channel to

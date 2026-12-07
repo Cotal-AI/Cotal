@@ -16,9 +16,9 @@ export class ClaudeEventHolder extends AguiEmitterHolder<Merged<ClaudeEntry>, un
   /** Set by the plane that owns the journal. */
   endStreams: () => void = () => {};
 
-  override closeRun(timestamp: number, error?: { message: string; code?: string }): Promise<void> {
+  override closeRun(timestamp: number, error?: { message: string; code?: string }, appEnded?: boolean): Promise<void> {
     this.endStreams();
-    return super.closeRun(timestamp, error);
+    return super.closeRun(timestamp, error, appEnded);
   }
 }
 
@@ -98,6 +98,7 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
       return new DeltaMergedSource(s.transcript, s.journalPath).end();
     },
     onRunClosed: (runId) => mapper?.forgetOpenRun(runId),
+    runMeta: (runId) => mapper?.runMeta(runId),
     waitLive,
   });
   events.endStreams = () => journal.endStreams();

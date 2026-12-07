@@ -87,8 +87,10 @@
  */
 import {
   type AguiEvent,
+  type CotalMeta,
   type Merged,
   type RecordMapper,
+  RunUsageLedger,
   runStarted,
   runFinished,
   textMessageStart,
@@ -104,6 +106,7 @@ import {
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
 import { hiddenText, mapStreamLine, savedText, type ClaudeStreamState } from "./claude-stream.js";
+import { noteResponse, reopenTail } from "./run-usage.js";
 import { claudeToolView } from "./tool-views.js";
 
 /** `cotal` carrying a tool call's view, or nothing when it has none. */
@@ -123,6 +126,7 @@ export interface ClaudeEntry {
   sessionId?: string;
   timestamp?: string;
   isSidechain?: boolean;
+  isApiErrorMessage?: boolean;
   origin?: { kind?: string; name?: string; asUser?: boolean };
   /**
    * Which part of the harness wrote a `user` entry. `"hook"` is a hook's output, written inside the
@@ -162,6 +166,8 @@ export interface ClaudeEntry {
   message?: {
     id?: string;
     stop_reason?: string | null;
+    model?: string;
+    usage?: unknown;
     content?: string | ClaudeBlock[];
   };
 }
@@ -410,6 +416,8 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
+  /** The `cotal` metadata for a run the emitter is about to close out of band: its usage. */
+  runMeta: (runId: string) => CotalMeta | undefined;
   /**
    * The run open now with the id of the prompt whose record opened it: what `steer` checks a named
    * run against, and the guard it hands the command mod (`steer.ts`). Undefined with no run open,
@@ -437,6 +445,8 @@ function resultContent(raw: unknown): string {
 interface RunState {
   open: string | null;
   notified: boolean;
+  /** What each run the mapper has open has spent, for the `Stop` hook to ask for. */
+  ledger: RunUsageLedger;
 }
 
 /**
@@ -480,9 +490,59 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
   ];
 }
 
+/** The run a prompt rolls over from, forgotten by the ledger: a run closed by the next prompt, and not by
+ *  the app, reports nothing. */
+function rolledOver(state: RunState): string | null {
+  if (state.open !== null) state.ledger.forget(state.open);
+  return state.open;
+}
+
+/** The close of a run the user interrupted: no hook reports it, so no usage rides it and the ledger forgets the run. */
+function interrupted(opts: ClaudeMapperOptions, state: RunState, runId: string, why: { id: string; reason: string }, ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): { runId: string; events: AguiEvent[] } {
+  state.ledger.forget(runId);
+  return {
+    runId,
+    events: [runFinished({ threadId: opts.threadId, runId, timestamp: ts, outcome: { type: "interrupt", interrupts: [why] }, ...(arrivalMeta ? { cotal: arrivalMeta } : {}) })],
+  };
+}
+
+/** A compaction summary: it begins no turn, and the open run holds a model call no transcript entry gives tokens for,
+ *  so that run reports no block. MEASURED on 619 compactions in three transcripts: none has an assistant entry
+ *  between its `compact_boundary` and its summary. Whether the app bills the call elsewhere is not determinable. */
+function compacted(state: RunState, entry: ClaudeEntry): null {
+  if (entry.isCompactSummary === true && state.open !== null) state.ledger.begin(state.open, `${state.open}:compaction`);
+  return null;
+}
+
+/** `unit` as mapped, after the run it belongs to went on past a response that ended the turn. */
+function continued<U extends { runId: string } | null>(state: RunState, unit: U): U {
+  const runId = unit?.runId ?? state.open;
+  if (runId !== null) reopenTail(state.ledger, runId);
+  return unit;
+}
+
+/** The owner's steer as work for the open run, which goes on past a response that ended the turn. */
+function steered(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[], ts: number, arrivalMeta: { tsSource: "arrival" } | undefined): { runId: string; events: AguiEvent[] } | null {
+  const unit = mapWork(opts, state, events, ts, arrivalMeta);
+  return unit === null ? null : continued(state, unit);
+}
+
+/** A journal line of streamed text: one that carries text means the run goes on, as a response whose entry is not read yet. */
+function streamed(state: RunState, stream: ClaudeStreamState, line: Parameters<typeof mapStreamLine>[2]): { runId: string; events: AguiEvent[] } | null {
+  const unit = mapStreamLine(stream, state.open, line);
+  return line.deltas.length > 0 ? continued(state, unit) : unit;
+}
+
+/** `unit` as mapped, after the entry's response is noted in the ledger of the run it belongs to. */
+function noted<U extends { runId: string } | null>(state: RunState, entry: ClaudeEntry, unit: U): U {
+  const runId = unit?.runId ?? state.open;
+  if (runId !== null) noteResponse(state.ledger, runId, entry);
+  return unit;
+}
+
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
-  const state: RunState = { open: opts.resumeRunId ?? null, notified: false };
+  const state: RunState = { open: opts.resumeRunId ?? null, notified: false, ledger: new RunUsageLedger(opts.resumeRunId) };
   let opener: { runId: string; promptId: string } | undefined; // the prompt whose record opened `state.open`
   const unmeasured = opts.onUnmeasured ?? (() => undefined);
 
@@ -492,9 +552,9 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
     const uuid = entry.uuid ?? "";
     const events: AguiEvent[] = [];
 
-    if (entry.type === "attachment") return mapWork(opts, state, steerWords(entry, uuid, ts, arrivalMeta), ts, arrivalMeta);
+    if (entry.type === "attachment") return steered(opts, state, steerWords(entry, uuid, ts, arrivalMeta), ts, arrivalMeta);
     if (entry.type === "user") {
-      if (entry.rowSource === "hook") return null; // a hook's output begins no turn (see `rowSource`)
+      if (entry.rowSource === "hook") return continued(state, null); // a hook's output begins no turn (see `rowSource`)
       // A user interrupt ends the open run as an interrupt. No hook reports it, so no later terminal
       // closes this run, and a record with no run open begins nothing.
       const interrupt = userInterrupt(entry);
@@ -503,19 +563,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
         const runId = state.open;
         state.open = null;
         opener = undefined;
-        const reason = interrupt.slice(1, -1);
-        return {
-          runId,
-          events: [
-            runFinished({
-              threadId: opts.threadId,
-              runId,
-              timestamp: ts,
-              outcome: { type: "interrupt", interrupts: [{ id: uuid || runId, reason }] },
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          ],
-        };
+        return interrupted(opts, state, runId, { id: uuid || runId, reason: interrupt.slice(1, -1) }, ts, arrivalMeta);
       }
 
       const content = entry.message?.content;
@@ -574,7 +622,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       // summary is a string-content `user` entry the harness writes to itself; it is the single
       // non-tool-result `user` entry in a 5938-record session, so anything that selects by absence
       // picks it up. Naming it is what stops it being "the one that got through".
-      if (entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true) return null;
+      if (entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true) return compacted(state, entry);
 
       // RUN-OPENING — "did a turn begin?" — an ENUMERATION, never an inference.
       //
@@ -603,7 +651,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       }
       const { turnSource } = opening;
 
-      const prior = state.open;
+      const prior = rolledOver(state);
       const runId = opts.mintRunId();
       state.open = runId;
       opener = entry.promptId ? { runId, promptId: entry.promptId } : undefined;
@@ -708,19 +756,19 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       }
     });
 
-    return mapWork(opts, state, events, ts, arrivalMeta);
+    return noted(state, entry, mapWork(opts, state, events, ts, arrivalMeta));
   };
 
   const forgetOpenRun = (runId: string): void => {
     if (state.open === runId) state.open = null;
+    state.ledger.forget(runId);
   };
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
   const mapMerged: RecordMapper<Merged<ClaudeEntry>> = (record) => {
-    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record) : null;
+    if (!("harness" in record)) return opts.stream ? streamed(state, opts.stream, record) : null;
     opts.stream?.order.observe(record.harness);
     return map(record.harness);
   };
-
-  return { map, mapMerged, forgetOpenRun, openTurn };
+  return { map, mapMerged, forgetOpenRun, runMeta: (runId) => state.ledger.meta(runId), openTurn };
 }

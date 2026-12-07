@@ -1,0 +1,45 @@
+[
+  {
+    "kind": "ag-ui.frame",
+    "protocol": "ag-ui/0.0.57",
+    "threadId": "t1",
+    "runId": "run-a",
+    "epoch": "e",
+    "seq": 1,
+    "events": [
+      {
+        "type": "RUN_STARTED",
+        "threadId": "t1",
+        "runId": "run-a",
+        "timestamp": 1
+      }
+    ]
+  },
+  {
+    "kind": "ag-ui.frame",
+    "protocol": "ag-ui/0.0.57",
+    "threadId": "t1",
+    "runId": "run-a",
+    "epoch": "e",
+    "seq": 2,
+    "events": [
+      {
+        "type": "RUN_FINISHED",
+        "threadId": "t1",
+        "runId": "run-a",
+        "timestamp": 99,
+        "cotal": {
+          "usage": {
+            "inputTokens": 1200,
+            "cacheReadTokens": 900,
+            "cacheWriteTokens": 100,
+            "outputTokens": 80,
+            "reasoningTokens": 30,
+            "costUsd": 0.0123,
+            "model": "claude-sonnet-5-5"
+          }
+        }
+      }
+    ]
+  }
+]

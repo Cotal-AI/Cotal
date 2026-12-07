@@ -20,6 +20,7 @@
  * Run: pnpm --filter @cotal-ai/owner-session test
  */
 import { agentPromptDigestAsync, type AgentPrompt, type PromptContent, type PromptsOutput, type PromptState, type PromptSummary } from "@cotal-ai/core/agent-contract";
+import { readFileSync } from "node:fs";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { decodeFrame, FrameLog, joinHistory, type AguiEventLike, type SessionFrame } from "../src/frames.js";
 import { classifyOption, laterState, neutralise, plainOptions, promptRefusal, PromptList } from "../src/prompts.js";
@@ -233,6 +234,18 @@ const reply = (runtime: string, seq: number, open: PromptSummary[]): PromptsOutp
   ]);
   const titles = [...reused.values()].map((v) => v.title).sort();
   check("two runs that reuse a call id each keep their own view", JSON.stringify(titles) === '["First","Second"]', titles);
+}
+
+// the frames a seat writes for a run the app ended, with the usage block (connector-core's run-usage suite keeps this file equal to what its emitter writes)
+{
+  const frames = JSON.parse(readFileSync(new URL("../../../extensions/connector-core/smoke/fixtures/usage-run-frames.json", import.meta.url), "utf8")) as { events: { type: string; cotal?: { usage?: unknown } }[] }[];
+  const decoded = frames.map((part) => decodeFrame({ id: "m", ts: 5, channel: "events.local.a1", parts: [part], from: { id: "local.a1", name: "a1" } } as never));
+  const log = new FrameLog({ owner: "local", actor: "a1" });
+  for (const d of decoded) if (d) log.add(d);
+  check("usage: a frame carrying a run's usage block decodes whole, and the log orders and holds it without a gap or a refusal",
+    decoded.every((d) => d !== undefined) && JSON.stringify(decoded.flatMap((d) => d!.events.map((e) => e.type))) === '["RUN_STARTED","RUN_FINISHED"]'
+      && JSON.stringify(decoded.at(-1)!.events[0]) !== undefined && log.refused === 0 && log.gaps().length === 0, { refused: log.refused, gaps: log.gaps() });
+  check("usage: the usage block survives the reader unchanged on the closing event", JSON.stringify(decoded.at(-1)!.events.at(-1)) === JSON.stringify(frames.at(-1)!.events.at(-1)), decoded.at(-1)!.events);
 }
 
 finish();

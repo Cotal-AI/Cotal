@@ -3,9 +3,10 @@ import { join } from "node:path";
 import { principalKey } from "@cotal-ai/core";
 import {
   AguiEmitter, EventWal, FileSubjectFrontier, JsonlFileSource, StreamedParts, ensureEventWalDir, isCotalPayloadExcludedTool,
-  resolveEventsStateRoot, runError, runFinished, runStarted, toolCallArgs, toolCallEnd, toolCallResult,
+  markAppEnded, resolveEventsStateRoot, runError, runFinished, runStarted, runUsageMeta, toolCallArgs, toolCallEnd, toolCallResult,
   toolCallStart, toolResultMarker, type AguiEvent, type AgentConfig, type MeshAgent,
 } from "@cotal-ai/connector-core";
+import { claudeStep } from "./run-usage.js";
 import { record } from "./structured-transport.js";
 
 type Entry = { runId: string; events: AguiEvent[] };
@@ -79,6 +80,9 @@ export class StructuredRunEvents {
   private count = 0;
   private textBytes = 0;
   private open = false;
+  /** The model of the main agent's last response, and whether a subagent ran in this turn. */
+  private model: unknown;
+  private hasDelegated = false;
 
   constructor(private readonly threadId: string, private readonly runId: string, private readonly append: (events: AguiEvent[]) => void) {}
 
@@ -88,7 +92,27 @@ export class StructuredRunEvents {
     this.append([runStarted({ threadId: this.threadId, runId: this.runId, timestamp: Date.now() })]);
   }
 
-  close(outcome: "success" | "interrupted" | "failed"): void {
+  /**
+   * The turn's usage from the `result` frame, which covers this turn's main agent loop only. It rides
+   * only on the `RUN_FINISHED` of a turn the app ended with a successful `result`. A turn that ran a
+   * subagent reports none, whether a frame with a parent tool use showed it or the main loop's own
+   * `Task` or `Agent` call did. The frame's cost and per-model usage are running totals for the whole
+   * session, which cannot be cut into turns, so they are not used.
+   */
+  private usage(result: Record<string, unknown> | undefined): { cotal: NonNullable<ReturnType<typeof runUsageMeta>> } | Record<string, never> {
+    if (result === undefined || this.hasDelegated) return {};
+    const step = claudeStep(result.usage, this.model, this.messages.size > 0);
+    const cotal = step === undefined ? undefined : runUsageMeta([step]);
+    return cotal ? { cotal } : {};
+  }
+
+  /** A subagent ran in this turn, or frames past the limit were not read, so the result frame's counts may
+   *  not be the run's own calls alone and its last model may be stale: the turn reports no usage. */
+  delegated(): void {
+    this.hasDelegated = true;
+  }
+
+  close(outcome: "success" | "interrupted" | "failed", result?: Record<string, unknown>): void {
     if (!this.open) return;
     this.open = false;
     const timestamp = Date.now();
@@ -96,14 +120,19 @@ export class StructuredRunEvents {
     if (outcome === "failed") {
       this.append([runError({ timestamp, message: "Claude Code did not complete the turn." })]);
     } else {
-      this.append([runFinished({ threadId: this.threadId, runId: this.runId, timestamp,
+      const finished = runFinished({ threadId: this.threadId, runId: this.runId, timestamp, ...(outcome === "success" ? this.usage(result) : {}),
         outcome: outcome === "interrupted" ? { type: "interrupt", interrupts: [{ id: this.runId, reason: "Interrupted" }] } : { type: "success" },
-      })]);
+      });
+      this.append([outcome === "success" ? markAppEnded(finished) : finished]);
     }
   }
 
   frame(frame: Record<string, unknown>, reasoning: boolean): void {
-    if (!this.open || ++this.count > RUN_EVENTS_MAX) return;
+    if (!this.open) return;
+    if (++this.count > RUN_EVENTS_MAX) {
+      this.hasDelegated = true;
+      return;
+    }
     if (frame.parent_tool_use_id != null) return;
     const now = Date.now();
     if (frame.type === "stream_event") this.partial(record(frame.event), now, reasoning);
@@ -133,6 +162,7 @@ export class StructuredRunEvents {
     const id = message?.id;
     if (typeof id !== "string" || this.messages.has(id) || !Array.isArray(message?.content)) return;
     this.messages.add(id);
+    if (message.model !== "<synthetic>") this.model = message.model;
     for (const [i, value] of message.content.entries()) {
       const block = record(value);
       if (block?.type === "tool_use") { this.tool(block, now); continue; }
@@ -152,6 +182,7 @@ export class StructuredRunEvents {
 
   private tool(block: Record<string, unknown>, timestamp: number): void {
     if (typeof block.id !== "string" || typeof block.name !== "string" || this.tools.has(block.id)) return;
+    if (block.name === "Task" || block.name === "Agent") this.delegated();
     const toolCallId = `${this.runId}:${block.id}`;
     const payload = !isCotalPayloadExcludedTool(block.name);
     this.tools.set(block.id, { id: toolCallId, payload });

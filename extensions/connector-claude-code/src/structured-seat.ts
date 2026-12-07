@@ -175,7 +175,8 @@ export class StructuredSeat implements CommandDispatcher {
     const target = this.turnState;
     if (frame.type === "control_request") { this.prompts.request(frame, Boolean(target?.acknowledged && !target.terminal && !target.interrupted)); return; }
     if (frame.type === "control_cancel_request") { this.prompts.cancel(frame.request_id); return; }
-    if (frame.session_id !== this.threadId || frame.parent_tool_use_id != null || !target) return;
+    if (frame.session_id !== this.threadId || !target) return;
+    if (frame.parent_tool_use_id != null) { if (target.acknowledged && !target.terminal) target.event?.delegated(); return; }
     // The pinned CLI can send this boundary before it replays the command's user UUID.
     if (target.compact && !target.terminal && frame.type === "system" && frame.subtype === "compact_boundary" && record(frame.compact_metadata)?.trigger === "manual") {
       target.compact.manual = true;
@@ -196,7 +197,7 @@ export class StructuredSeat implements CommandDispatcher {
     }
     target.terminal = true;
     if (target.interrupted) target.stopped?.();
-    else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed");
+    else this.finish(target, frame.subtype === "success" && frame.is_error !== true ? "success" : "failed", frame);
   }
 
   close(): void {
@@ -251,10 +252,10 @@ export class StructuredSeat implements CommandDispatcher {
     target.ack.resolve();
   }
 
-  private finish(target: Turn, outcome: "success" | "interrupted" | "failed"): void {
+  private finish(target: Turn, outcome: "success" | "interrupted" | "failed", result?: Record<string, unknown>): void {
     clearTimeout(target.timer);
     this.prompts.finish();
-    target.event?.close(outcome);
+    target.event?.close(outcome, result);
     this.agent.releaseInFlight(target.delivered);
     this.turnState = undefined;
     if (target.compact) {

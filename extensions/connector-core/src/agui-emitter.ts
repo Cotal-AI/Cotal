@@ -19,6 +19,7 @@ import {
   AguiVocabularyError,
   aguiFrame,
   applyAguiEgressPolicy,
+  markAppEnded,
   extraPropertyPath,
   frozenBodyEgressVerdict,
   RUN_ERROR_EGRESS_MESSAGE,
@@ -27,10 +28,12 @@ import {
   runFinished,
   parseAguiFrame,
   payloadToolView,
+  usageDefect,
   withoutToolView,
   type AguiEvent,
   type AguiFrame,
   type CotalMeta,
+  type UsageDefect,
 } from "./agui.js";
 import type { DurableSource, SourceGap, SourceRead } from "./durable-source.js";
 import { WalCorruptError, type EventWal } from "./event-wal.js";
@@ -102,6 +105,9 @@ export interface EmitUnit {
 export interface HeldTerminal {
   timestamp: number;
   error?: { message: string; code?: string };
+  /** The app itself reported the turn complete, so the close may carry `cotal.usage`. Only a
+   *  `RUN_FINISHED` takes it: an error close never does. */
+  appEnded?: boolean;
 }
 
 /** A terminal with the position the source had reached when the connector reported it: the cursor
@@ -178,6 +184,16 @@ export class AguiBracketStateLost extends AguiVocabularyError {
   }
 }
 
+/** What each defect in a frozen frame's `cotal.usage` says, as the rest of the halt's sentence. */
+const USAGE_DEFECT_TEXT: Record<UsageDefect, string> = {
+  mark: "events carry `cotal.appEnded`, a mark that is never published.",
+  "off-finish": "`cotal.usage` rides on an event that is not a RUN_FINISHED, and usage is published only on the RUN_FINISHED of a run the app ended.",
+  "not-a-block": "`cotal.usage` is not an object, so it holds no counts.",
+  model: "`cotal.usage.model` is not a name this version publishes: only a name built from the public model families in usage-model.ts is, and anything else is left out.",
+  count: "`cotal.usage` holds a member that is not a count, or a count that is not a finite number that is not negative.",
+  empty: "`cotal.usage` is an empty block with no count, which this version never writes.",
+};
+
 /**
  * The emitter has stopped and will not publish again without operator action.
  *
@@ -188,7 +204,7 @@ export class AguiBracketStateLost extends AguiVocabularyError {
  */
 export class AguiEmitterHalted extends Error {
   constructor(
-    readonly reason: "duplicate-ack" | "cas-loss" | "egress-policy" | "egress-unreadable" | "egress-extra-property" | "egress-run-error",
+    readonly reason: "duplicate-ack" | "cas-loss" | "egress-policy" | "egress-unreadable" | "egress-extra-property" | "egress-run-error" | "egress-usage-model",
     message: string,
   ) {
     super(message);
@@ -854,6 +870,8 @@ export class AguiEmitter<T> {
     cotal?: CotalMeta;
     /** Close with `RUN_ERROR` carrying these instead of `RUN_FINISHED`. */
     error?: { message: string; code?: string };
+    /** The app itself reported the turn complete: `cotal.usage` may ride on the `RUN_FINISHED`. */
+    appEnded?: boolean;
   }): Promise<string | null> {
     if (this.halted) throw this.halted;
     if (this.wal.pending)
@@ -878,7 +896,7 @@ export class AguiEmitter<T> {
 
     // `RUN_ERROR` carries no `runId` and no `threadId` of its own — its schema is `message` plus an
     // optional `code` — so the run it closes is named by the frame's unit below, not by the event.
-    const event = o.error
+    const closing = o.error
       ? runError({
           message: RUN_ERROR_EGRESS_MESSAGE,
           timestamp: o.timestamp,
@@ -890,6 +908,9 @@ export class AguiEmitter<T> {
           timestamp: o.timestamp,
           ...(o.cotal ? { cotal: o.cotal } : {}),
         });
+    // The same egress policy a mapped batch passes: usage stays only on a finish the app ended, and an
+    // unfit model is reduced or left out here, so no close freezes what a replay would refuse.
+    const [event] = applyAguiEgressPolicy([o.appEnded ? markAppEnded(closing) : closing]) as [AguiEvent];
 
     // Validated on a clone first, exactly as a mapped batch is. The refusal that matters here is a
     // message or tool call still open under this run: either terminal while something it opened is
@@ -1066,7 +1087,8 @@ export class AguiEmitter<T> {
       throw new Error(
         `event emitter for ${this.channel}: a terminal is owed to run "${runId}" on a frontier that carries no source cursor; a run can only be open because a frame published it`,
       );
-    const error = runError({ message: RUN_ERROR_EGRESS_MESSAGE, timestamp: typeof finish.timestamp === "number" ? finish.timestamp : Date.now(), ...(finish.cotal ? { cotal: finish.cotal } : {}) });
+    // An error close carries no usage: a failed run reports nothing.
+    const error = runError({ message: RUN_ERROR_EGRESS_MESSAGE, timestamp: typeof finish.timestamp === "number" ? finish.timestamp : Date.now() });
     return { unit: { runId, events: [error], cursor: before }, rest: events.filter((_, i) => i !== at) };
   }
 
@@ -1137,6 +1159,45 @@ export class AguiEmitter<T> {
     this.brackets = next;
     frozen();
     await this.attempt({ id, E, body, retry: false });
+  }
+
+  /** The halt for a frozen frame that carries a property outside the closed schema, naming its path. */
+  private extraPropertyHalt(body: readonly unknown[], retry: boolean | undefined): AguiEmitterHalted {
+    // Re-scan to name the path. This is the error path; the cost is negligible.
+    let path = "(unknown)";
+    for (const part of body) {
+      if (!isAguiFramePart(part)) continue;
+      const p = extraPropertyPath(part as Record<string, unknown>);
+      if (p !== undefined) { path = p; break; }
+    }
+    return this.halt(
+      "egress-extra-property",
+      `event emitter for ${this.channel}: refusing to ${retry ? "republish a frozen" : "publish a"} ` +
+        `frame whose body carries an unknown property at \`${path}\` onto ${this.channel}. ` +
+        `The egress fence validates the whole envelope against a closed schema: known top-level ` +
+        `frame keys (kind, protocol, threadId, runId, epoch, seq, events) and known per-event ` +
+        `keys per type. A property outside that schema could carry tool output or other content ` +
+        `that bypasses the event-kind check. The body is not rewritten: the WAL froze it at ` +
+        `beginSend, and mutating it between disk and wire would break the recovery machine. ` +
+        `Clear the pending frame only as an explicit abandonment of this epoch.`,
+      JSON.stringify([this.channel, path]),
+    );
+  }
+
+  /** The halt for a frozen frame whose `cotal.usage` this version would not have written, naming what tripped it. */
+  private usageModelHalt(body: readonly unknown[], retry: boolean | undefined): AguiEmitterHalted {
+    let defect: UsageDefect | undefined;
+    for (const part of body) {
+      if (!isAguiFramePart(part)) continue;
+      for (const e of parseAguiFrame(part).events) defect ??= usageDefect(e);
+    }
+    return this.halt(
+      "egress-usage-model",
+      `event emitter for ${this.channel}: refusing to ${retry ? "republish a frozen" : "publish a"} frame whose ` +
+        `${USAGE_DEFECT_TEXT[defect ?? "count"]} The body is not rewritten: the WAL froze it at beginSend. ` +
+        `Clear the pending frame only as an explicit abandonment of this epoch.`,
+      this.channel,
+    );
   }
 
   /**
@@ -1229,27 +1290,8 @@ export class AguiEmitter<T> {
         this.channel,
       );
     }
-    if (egress === "extra-property") {
-      // Re-scan to name the path. This is the error path; the cost is negligible.
-      let path = "(unknown)";
-      for (const part of o.body) {
-        if (!isAguiFramePart(part)) continue;
-        const p = extraPropertyPath(part as Record<string, unknown>);
-        if (p !== undefined) { path = p; break; }
-      }
-      throw this.halt(
-        "egress-extra-property",
-        `event emitter for ${this.channel}: refusing to ${o.retry ? "republish a frozen" : "publish a"} ` +
-          `frame whose body carries an unknown property at \`${path}\` onto ${this.channel}. ` +
-          `The egress fence validates the whole envelope against a closed schema: known top-level ` +
-          `frame keys (kind, protocol, threadId, runId, epoch, seq, events) and known per-event ` +
-          `keys per type. A property outside that schema could carry tool output or other content ` +
-          `that bypasses the event-kind check. The body is not rewritten: the WAL froze it at ` +
-          `beginSend, and mutating it between disk and wire would break the recovery machine. ` +
-          `Clear the pending frame only as an explicit abandonment of this epoch.`,
-        JSON.stringify([this.channel, path]),
-      );
-    }
+    if (egress === "usage-model") throw this.usageModelHalt(o.body, o.retry);
+    if (egress === "extra-property") throw this.extraPropertyHalt(o.body, o.retry);
     let ack: { seq: number; duplicate: boolean };
     try {
       ({ ack } = await this.ep.multicastExpecting({

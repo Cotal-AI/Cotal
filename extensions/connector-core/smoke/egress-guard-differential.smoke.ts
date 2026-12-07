@@ -247,7 +247,7 @@ type Raw =
   | { shape: "boolean"; value: "ALLOW" | "REFUSE" | "THROW"; detail?: string }
   | {
       shape: "three-way";
-      value: "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content" | "THROW" | "NON-VERDICT";
+      value: "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content" | "usage-model" | "THROW" | "NON-VERDICT";
       detail?: string;
     };
 
@@ -260,7 +260,7 @@ type Raw =
  * comparison, because guessing publish would be worse, and counted so a named cell reds on it
  * rather than a reader having to notice a word in a log line.
  */
-const VERDICTS = new Set(["clean", "forbidden-kind", "unreadable", "extra-property", "run-error-content"]);
+const VERDICTS = new Set(["clean", "forbidden-kind", "unreadable", "extra-property", "run-error-content", "usage-model"]);
 let nonVerdicts: string[] = [];
 
 /** Explicit publish mapping. Three-way is never folded into a boolean. */
@@ -292,7 +292,7 @@ const bindRole = (mod: Record<string, unknown>, ref: string): Arm => {
         try {
           const v = fn(body);
           if (typeof v === "string" && VERDICTS.has(v)) {
-            return { shape: "three-way", value: v as "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content" };
+            return { shape: "three-way", value: v as "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content" | "usage-model" };
           }
           nonVerdicts.push(`${ref}: ${JSON.stringify(v)}`);
           return { shape: "three-way", value: "NON-VERDICT", detail: JSON.stringify(v)?.slice(0, 60) };
@@ -869,6 +869,26 @@ const DIVERGENT: DivergentRow[] = [
     axis: "allowed-kind",
     body: [frameOf([runError({ message: MARK, code: "fake", timestamp: 1 })])],
     expected: { [PREDECESSOR]: "ALLOW", HEAD: "run-error-content", [ADAPTER_FREE]: "ALLOW" },
+  },
+  // A frozen frame the egress policy would not have written: a model carrying an account id, usage that
+  // is not on a RUN_FINISHED, and the mark that is never published. Every predecessor publishes them.
+  {
+    name: "usage: a frozen RUN_FINISHED whose cotal.usage.model carries an account id",
+    axis: "allowed-kind",
+    body: [frameOf([runFinished({ threadId: THREAD, runId: RUN, timestamp: 1, cotal: { usage: { inputTokens: 1, model: "m-123456789012" } } })])],
+    expected: { [PREDECESSOR]: "ALLOW", HEAD: "usage-model", [ADAPTER_FREE]: "ALLOW" },
+  },
+  {
+    name: "usage: a frozen RUN_ERROR carrying usage",
+    axis: "allowed-kind",
+    body: [frameOf([runError({ message: "run failed", timestamp: 1, cotal: { usage: { inputTokens: 1 } } })])],
+    expected: { [PREDECESSOR]: "ALLOW", HEAD: "usage-model", [ADAPTER_FREE]: "ALLOW" },
+  },
+  {
+    name: "usage: a frozen RUN_FINISHED carrying the appEnded mark",
+    axis: "allowed-kind",
+    body: [frameOf([runFinished({ threadId: THREAD, runId: RUN, timestamp: 1, cotal: { appEnded: true } })])],
+    expected: { [PREDECESSOR]: "ALLOW", HEAD: "usage-model", [ADAPTER_FREE]: "ALLOW" },
   },
 ];
 

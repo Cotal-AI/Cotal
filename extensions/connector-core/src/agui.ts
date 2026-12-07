@@ -59,6 +59,7 @@ import type {
 // the envelope and all validation stay in this file — only the identity is in core. See
 // `packages/core/src/agui-kind.ts`.
 export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
+import { usageModel } from "./usage-model.js";
 import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
 
 /**
@@ -110,8 +111,10 @@ export interface CotalMeta {
   /** The harness's stop reason, on the event that carries one. */
   stopReason?: string;
   /**
-   * Model usage for the whole run, on the event that closes it (`RUN_FINISHED` or `RUN_ERROR`).
-   * The union has no step events, so the run terminal is the only boundary every connector shares.
+   * Model usage for the whole run, on the `RUN_FINISHED` that closes a run the app itself ended and on
+   * no other event: the egress policy removes it from a `RUN_ERROR`, an interrupted run and a close the
+   * connector made on its own. The union has no step events, so the run terminal is the only boundary
+   * every connector shares.
    *
    * Set only by a connector whose harness reports the numbers, and a count the harness does not
    * report is omitted rather than zeroed, so a reader can tell "none" from "unknown". The cache and
@@ -132,7 +135,13 @@ export interface CotalMeta {
     reasoningTokens?: number;
     /** The run's cost in US dollars. */
     costUsd?: number;
+    /** The model id the harness reported for the run. When a run used several, the one whose step
+     *  came last, which produced the final answer. */
+    model?: string;
   };
+  /** On a `RUN_FINISHED` for a run the app ended normally, so that `usage` may stay on it. Read by the
+   *  egress policy and removed there: it is never published. */
+  appEnded?: true;
   /** `tool_result.is_error` — AG-UI's result event has no error field of its own. */
   isError?: boolean;
   /** Subagent linkage. Deliberately NOT `parentRunId`, which is retry/edit lineage. */
@@ -1327,8 +1336,88 @@ function egressToolResultMarker(e: WithCotal<CustomEvent>): WithCotal<CustomEven
 export function applyAguiEgressPolicy(events: readonly AguiEvent[]): AguiEvent[] {
   return events
     .filter((e) => !isForbiddenEgressEventType((e as { type?: unknown }).type))
+    .map(withCheckedUsage)
     .map(withoutToolView)
     .map((e) => (e.type === AGUI_EVENT_TYPE.RUN_ERROR ? egressRunError(e as WithCotal<RunErrorEvent>) : isToolResultMarker(e) ? egressToolResultMarker(e) : e));
+}
+
+/**
+ * Say that `event` closes a run the app ended normally, so it may carry `cotal.usage`. The mark is a
+ * `cotal.appEnded` flag that lives only between a connector and the emitter: the egress policy removes
+ * it from every event, so it never goes on the wire, and it is a field of the event so that a
+ * connector that journals its events and maps them back keeps it. Only a `RUN_FINISHED` takes it: a
+ * failed run, an interrupted one and a close the connector makes on its own report nothing.
+ */
+export function markAppEnded<E extends AguiEvent>(event: E): E {
+  if (event.type !== AGUI_EVENT_TYPE.RUN_FINISHED) return event;
+  return { ...event, cotal: { ...(event as WithCotal<E>).cotal, appEnded: true } };
+}
+
+/** The event with `cotal` rebuilt from its members minus the ones `drop` names, and with no `cotal` at
+ *  all when nothing was left. */
+function withoutCotalKeys(e: AguiEvent, ...drop: (keyof CotalMeta)[]): AguiEvent {
+  const { cotal, ...event } = e as WithCotal<AguiEvent>;
+  if (cotal === undefined) return e;
+  const rest = Object.fromEntries(Object.entries(cotal).filter(([k]) => !drop.includes(k as keyof CotalMeta)));
+  return (Object.keys(rest).length > 0 ? { ...event, cotal: rest } : event) as AguiEvent;
+}
+
+/** The count members of `cotal.usage`, in the order they are written. */
+const USAGE_COUNTS = ["inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens", "costUsd"] as const;
+
+/** A count the block may carry: a finite number that is not negative. */
+const isCount = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+/** The usage block as it may leave: its known counts that are finite non-negative numbers, and its `model`
+ *  when {@link usageModel} accepts it. Anything else in it is dropped, and a block left with no member is
+ *  `undefined`. */
+function checkedUsage(usage: object): CotalMeta["usage"] | undefined {
+  const given = usage as Record<string, unknown>;
+  const out: Record<string, number | string> = {};
+  for (const key of USAGE_COUNTS) if (isCount(given[key])) out[key] = given[key] as number;
+  const model = usageModel(given.model);
+  if (model !== undefined) out.model = model;
+  return Object.keys(out).length > 0 ? (out as CotalMeta["usage"]) : undefined;
+}
+
+/**
+ * The event as it may leave. `cotal.usage` rides only on a `RUN_FINISHED` the connector marked
+ * `appEnded`; anywhere else it is removed, whatever flag another type of event was handed. On that event
+ * the block is rebuilt by {@link checkedUsage}, so an unfit `model` is reduced or left out with the counts
+ * kept, a member that is not a count is dropped, and a block left with no member is no block. The
+ * `appEnded` mark itself is removed from every event: it is never published.
+ */
+function withCheckedUsage(e: AguiEvent): AguiEvent {
+  const cotal = (e as WithCotal<AguiEvent>).cotal;
+  if (cotal === undefined) return e;
+  const usage = cotal.usage;
+  const bare = withoutCotalKeys(e, "appEnded", "usage");
+  if (usage === undefined || cotal.appEnded !== true || e.type !== AGUI_EVENT_TYPE.RUN_FINISHED || typeof usage !== "object" || usage === null) return bare;
+  const next = checkedUsage(usage);
+  if (next === undefined) return bare;
+  return { ...bare, cotal: { ...(bare as WithCotal<AguiEvent>).cotal, usage: next } } as AguiEvent;
+}
+
+/** What is wrong with an event's `cotal.usage`, in the words of the halt that refuses it, or `undefined` when nothing is. */
+export type UsageDefect = "mark" | "off-finish" | "not-a-block" | "model" | "count" | "empty";
+
+/** The defect in an event's `cotal.usage` that the emitter would not have written, or `undefined`: a
+ *  `cotal.appEnded` mark, which is never published; usage on an event that is not a `RUN_FINISHED`; a block
+ *  that is not an object; a `model` the rule does not emit; a count that is not a finite non-negative
+ *  number, or a member that is not a count; or a block with no member. */
+export function usageDefect(e: AguiEvent): UsageDefect | undefined {
+  const cotal = (e as WithCotal<AguiEvent>).cotal;
+  if (cotal === undefined || cotal === null || typeof cotal !== "object") return undefined;
+  if ("appEnded" in cotal) return "mark";
+  const usage = cotal.usage;
+  if (usage === undefined) return undefined;
+  if (e.type !== AGUI_EVENT_TYPE.RUN_FINISHED) return "off-finish";
+  if (usage === null || typeof usage !== "object") return "not-a-block";
+  const given = usage as Record<string, unknown>;
+  if (Object.keys(given).length === 0) return "empty";
+  if ("model" in given && usageModel(given.model) !== given.model) return "model";
+  const rebuilt = checkedUsage(usage);
+  return rebuilt !== undefined && Object.keys(given).length === Object.keys(rebuilt).length && Object.entries(rebuilt).every(([k, v]) => given[k] === v) ? undefined : "count";
 }
 
 /** An event with no `cotal.view`, and with no `cotal` at all when the view was all it held. */
@@ -1352,7 +1441,7 @@ export function payloadToolView(e: AguiEvent): AguiEvent {
 }
 
 /** What a frozen body is, as far as the egress policy can tell. */
-export type FrozenBodyEgressVerdict = "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content";
+export type FrozenBodyEgressVerdict = "clean" | "forbidden-kind" | "unreadable" | "extra-property" | "run-error-content" | "usage-model";
 
 /**
  * Classify a frozen body for egress. Used on retry, where the body is already on disk and must not
@@ -1434,6 +1523,9 @@ export function frozenBodyEgressVerdict(body: readonly unknown[]): FrozenBodyEgr
         // Every frame this version writes holds only the fixed shape, so anything else halts.
         for (const e of frame.events) {
           if (e.type === AGUI_EVENT_TYPE.RUN_ERROR && !isEgressRunError(e)) return "run-error-content";
+        }
+        for (const e of frame.events) {
+          if (usageDefect(e) !== undefined) return "usage-model";
         }
         // Closed-schema check: refuse any property not in the known set.
         // This is the fix for #1432: the fence previously checked only

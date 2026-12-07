@@ -297,8 +297,13 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    * caller cannot ask for the other afterwards because the run is no longer open. This holder does
    * not decide what counts as a failure — that is a claim about a harness, and it belongs at the
    * connector's own mapping site where the harness's record is in hand.
+   *
+   * **`appEnded` SAYS THE APP ITSELF REPORTED THE TURN COMPLETE**, such as Claude Code's `Stop`
+   * hook, and only then is the run's `cotal.usage` asked for and allowed on the `RUN_FINISHED`. A
+   * close the connector makes on its own, a shutdown, an interrupt or a failure never passes it,
+   * and an `error` makes it void, so none of them carries usage.
    */
-  closeRun(timestamp: number, error?: { message: string; code?: string }): Promise<void> {
+  closeRun(timestamp: number, error?: { message: string; code?: string }, appEnded?: boolean): Promise<void> {
     if (this.shut || this.boundPath === undefined) return Promise.resolve();
     // THE SOURCE POSITION IS TAKEN HERE, AT THE HOOK, whatever the plane's state: it is what names
     // the terminal's turn once the plane is up (see `AguiEmitter.queueTerminal`), and a position
@@ -306,7 +311,7 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     // issued now and awaited by whoever places the terminal; a position that cannot be read is
     // reported there, once, and the terminal dropped. The promise handed back resolves once the
     // position is read, for a hook that must reply only after that.
-    const terminal: HeldTerminal = { timestamp, ...(error ? { error } : {}) };
+    const terminal: HeldTerminal = { timestamp, ...(error ? { error } : {}), ...(appEnded && !error ? { appEnded } : {}) };
     let at: Promise<string>;
     try {
       at = Promise.resolve(this.hooks.sourceEnd(this.boundPath));
@@ -357,11 +362,11 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
    */
   private async closeOpenRun(emitter: AguiEmitter<T>, entry: ReportedTerminal): Promise<void> {
     const open = emitter.openRunId;
-    const cotal = open === undefined ? undefined : this.hooks.runMeta?.(open);
     const { terminal } = entry;
+    const cotal = open === undefined || !terminal.appEnded ? undefined : this.hooks.runMeta?.(open);
     let runId: string | null;
     try {
-      runId = await emitter.closeRun({ timestamp: terminal.timestamp, ...(cotal ? { cotal } : {}), ...(terminal.error ? { error: terminal.error } : {}) });
+      runId = await emitter.closeRun({ timestamp: terminal.timestamp, ...(cotal ? { cotal } : {}), ...(terminal.error ? { error: terminal.error } : {}), ...(terminal.appEnded ? { appEnded: true } : {}) });
     } catch (e) {
       // Held FIRST, ahead of anything the dying emitter still holds: this turn ended before any
       // the emitter is still waiting on.
