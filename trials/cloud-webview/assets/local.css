@@ -1,8 +1,0 @@
-body { background: #f8f2d8; margin: 0; padding: 16px; font: 16px sans-serif; }
-input, button { font: inherit; }
-#local-input { background: rgb(250, 180, 111); width: 150px; }
-#menu-button { display: block; margin-top: 12px; background: rgb(155, 225, 84); }
-#menu { position: absolute; z-index: 10; left: 245px; top: 140px; padding: 8px; background: #111; }
-#menu-item { width: 245px; height: 38px; background: rgb(241, 45, 158); }
-#terminal { width: 310px; height: 200px; background: #18252e; }
-#edge { position: fixed; top: 7px; left: 7px; width: 10px; height: 10px; background: rgb(0, 70, 255); }

@@ -1,0 +1,29 @@
+const propertyNames = value => value == null ? null : {
+  own: Object.getOwnPropertyNames(value),
+  prototype: Object.getOwnPropertyNames(Object.getPrototypeOf(value) ?? {}),
+};
+report('globals', {
+  __TAURI_INTERNALS__: typeof window.__TAURI_INTERNALS__,
+  isTauri: typeof window.isTauri,
+  ipc: typeof window.ipc,
+  chromeWebview: propertyNames(window.chrome?.webview),
+  webkitMessageHandlers: propertyNames(window.webkit?.messageHandlers),
+});
+
+if (location.pathname === '/paint') {
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    report('paint', {
+      entries: performance.getEntriesByType('paint').map(({ name, startTime }) => ({ name, startTime })),
+      secondAnimationFrameMs: performance.now(),
+      workerStartMs: performance.getEntriesByType('navigation')[0]?.workerStart,
+      controlled: !!navigator.serviceWorker?.controller,
+    });
+  }));
+  navigator.serviceWorker?.register('/worker.js').then(async () => {
+    await navigator.serviceWorker.ready;
+    if (!navigator.serviceWorker.controller) {
+      await new Promise(resolve => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+    }
+    report('worker', { controlled: !!navigator.serviceWorker.controller });
+  }).catch(error => report('worker', { error: error.name }));
+}

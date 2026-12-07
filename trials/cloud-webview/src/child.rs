@@ -1,0 +1,134 @@
+use crate::{emit, title, TrialResult};
+use serde_json::json;
+use std::{cell::RefCell, path::PathBuf};
+use tauri::Window;
+use wry::{dpi::{LogicalPosition, LogicalSize}, Rect, WebContext, WebView, WebViewBuilder};
+
+const SPLIT: f64 = 360.0;
+
+struct Child {
+    view: WebView,
+    _context: WebContext,
+    #[cfg(windows)]
+    host: Option<win_host::Host>,
+}
+
+thread_local! {
+    static CHILD: RefCell<Option<Child>> = const { RefCell::new(None) };
+    #[cfg(target_os = "linux")]
+    static FIXED: RefCell<Option<gtk::Fixed>> = const { RefCell::new(None) };
+}
+
+fn bounds(window: &Window, offset: f64) -> TrialResult<Rect> {
+    let size = window.inner_size()?.to_logical::<f64>(window.scale_factor()?);
+    Ok(Rect {
+        position: LogicalPosition::new(offset, 0.0).into(),
+        size: LogicalSize::new((size.width - SPLIT).max(1.0), size.height.max(1.0)).into(),
+    })
+}
+
+fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
+    let builder = WebViewBuilder::new_with_web_context(context)
+        .with_document_title_changed_handler(|value| title("site", value))
+        .with_navigation_handler(|url| {
+            let allowed = url.starts_with("http://127.0.0.1:") || url == "about:blank";
+            emit("navigation", json!({"url":url,"allowed":allowed}));
+            allowed
+        })
+        .with_on_page_load_handler(|phase, url| {
+            let phase = match phase { wry::PageLoadEvent::Started => "started", wry::PageLoadEvent::Finished => "finished" };
+            emit("load", json!({"phase":phase,"url":url}));
+        })
+        .with_new_window_req_handler(|url, _| {
+            emit("popup", json!({"url":url,"action":"deny"}));
+            wry::NewWindowResponse::Deny
+        });
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtDarwin;
+        match std::env::var("TRIAL_STORE").ok().and_then(|s| <[u8; 16]>::try_from(s.as_bytes()).ok()) {
+            Some(id) => builder.with_data_store_identifier(id),
+            None => builder.with_incognito(true),
+        }
+    };
+    builder
+}
+
+pub fn make(window: &Window, mode: &str) -> TrialResult {
+    discard();
+    let mut context = WebContext::new(Some(PathBuf::from(std::env::var("TRIAL_PROFILE")?)));
+    let builder = builder(&mut context);
+    #[cfg(windows)]
+    let host = if mode == "nested" { Some(win_host::Host::new(window)?) } else { None };
+    #[cfg(windows)]
+    let view = if let Some(host) = &host {
+        host.resize(window)?;
+        builder.with_bounds(bounds(window, 0.0)?).build_as_child(host)?
+    } else {
+        builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?
+    };
+    #[cfg(target_os = "linux")]
+    let view = if mode == "gtk" {
+        use wry::WebViewBuilderExtUnix;
+        let container = fixed(window)?;
+        builder.with_bounds(bounds(window, SPLIT)?).build_gtk(&container)?
+    } else {
+        builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?
+    };
+    #[cfg(target_os = "macos")]
+    let view = builder.with_bounds(bounds(window, SPLIT)?).build_as_child(window)?;
+    CHILD.with(|slot| slot.replace(Some(Child { view, _context: context, #[cfg(windows)] host })));
+    emit("created", json!({"mode":mode}));
+    Ok(())
+}
+
+pub fn discard() {
+    let old = CHILD.with(|slot| slot.take());
+    if old.is_some() {
+        drop(old);
+        emit("discarded", json!(true));
+    }
+}
+
+pub fn with_view<T>(f: impl FnOnce(&WebView) -> TrialResult<T>) -> TrialResult<T> {
+    CHILD.with(|slot| f(&slot.borrow().as_ref().ok_or("child view missing")?.view))
+}
+
+pub fn resize(window: &Window) -> TrialResult {
+    CHILD.with(|slot| {
+        if let Ok(child) = slot.try_borrow() {
+            if let Some(child) = &*child {
+                #[cfg(windows)]
+                if let Some(host) = &child.host {
+                    host.resize(window)?;
+                    child.view.set_bounds(bounds(window, 0.0)?)?;
+                    return Ok(());
+                }
+                child.view.set_bounds(bounds(window, SPLIT)?)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn fixed(window: &Window) -> TrialResult<gtk::Fixed> {
+    use gtk::prelude::*;
+    FIXED.with(|slot| {
+        if let Some(fixed) = &*slot.borrow() { return Ok(fixed.clone()); }
+        let native = window.gtk_window()?;
+        let local = window.default_vbox()?;
+        let layer = gtk::Overlay::new();
+        let fixed = gtk::Fixed::new();
+        native.remove(&local);
+        layer.add(&local);
+        layer.add_overlay(&fixed);
+        native.add(&layer);
+        layer.show_all();
+        slot.replace(Some(fixed.clone()));
+        Ok(fixed)
+    })
+}
+
+#[cfg(windows)]
+mod win_host;

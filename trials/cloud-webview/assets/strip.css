@@ -1,6 +1,0 @@
-body { margin: 0; background: #222a36; display: flex; }
-nav { box-sizing: border-box; width: 56px; height: 100vh; border-right: 1px solid #54677f; padding-top: 12px; }
-span { display: grid; place-items: center; margin: 0 auto 12px; width: 34px; height: 34px; border-radius: 8px; color: white; background: #3d4e65; font: 23px sans-serif; }
-span:first-child { background: #2362a5; }
-.stand-in { background: #e9edf4; border-color: #8997ab; }
-.stand-in small { display: block; text-align: center; color: #293849; font: 11px sans-serif; }

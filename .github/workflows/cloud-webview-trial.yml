@@ -2,11 +2,11 @@ name: Cloud webview trial
 
 on:
   push:
-    branches: ['verify/cloud-view-trial']
+    branches: ['trial/cloud-webview']
 
 concurrency:
   group: cloud-webview-trial-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -19,6 +19,9 @@ jobs:
         runner: [macos-15, windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      DO_NOT_TRACK: '1'
+      COTAL_TELEMETRY: 'off'
     defaults:
       run:
         shell: bash
@@ -32,16 +35,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev xvfb xauth openbox dbus-x11 python3-tk xdotool
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libxdo-dev libayatana-appindicator3-dev xvfb xauth openbox dbus-x11 python3-tk xdotool
       - name: Prepare trial assets and desktop input driver
         run: |
-          mkdir -p .deps icons assets/vendor results
-          cp ../../desktop/src-tauri/icons/icon.png ../../desktop/src-tauri/icons/icon.ico icons/
+          mkdir -p .deps icons results
           cp ../../desktop/src-tauri/Cargo.lock Cargo.lock
-          npm install --prefix .deps --no-audit --no-fund --ignore-scripts @xterm/xterm@5.5.0 @xterm/addon-fit@0.10.0
-          cp .deps/node_modules/@xterm/xterm/lib/xterm.js assets/vendor/
-          cp .deps/node_modules/@xterm/xterm/css/xterm.css assets/vendor/
-          cp .deps/node_modules/@xterm/addon-fit/lib/addon-fit.js assets/vendor/
           python -m venv .deps/venv
           if [[ "$RUNNER_OS" == Windows ]]; then
             source .deps/venv/Scripts/activate
@@ -49,19 +47,17 @@ jobs:
             source .deps/venv/bin/activate
           fi
           python -m pip install 'PyAutoGUI==0.9.54' 'Pillow==12.2.0'
+          python -c "from PIL import Image; image = Image.new('RGBA', (32, 32), (32, 96, 188, 255)); image.save('icons/icon.png'); image.save('icons/icon.ico')"
       - name: Build trial app
         run: cargo build --release
       - name: Give the macOS app a separate bundle identity
         if: runner.os == 'macOS'
         run: |
-          app='target/release/Cloud Webview Trial.app/Contents'
+          app='target/release/View Trial.app/Contents'
           mkdir -p "$app/MacOS"
           cp target/release/cloud-webview-trial "$app/MacOS/"
           cp Info.plist "$app/"
       - name: Drive webviews and capture results
-        env:
-          TRIAL_LANDING_PAGE: https://cotal.cloud/
-          TRIAL_SIGNED_OUT_PAGE: https://cotal.cloud/signin
         run: |
           python -I -c 'import ast, sys, tokenize; [(ast.parse(tokenize.open(path).read(), filename=path)) for path in sys.argv[1:]]' driver.py server.py
           if [[ "$RUNNER_OS" == Windows ]]; then
@@ -70,7 +66,7 @@ jobs:
             source .deps/venv/bin/activate
           fi
           if [[ "$RUNNER_OS" == Linux ]]; then
-            WEBKIT_DISABLE_COMPOSITING_MODE=1 xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
+            GDK_BACKEND=x11 WEBKIT_DISABLE_COMPOSITING_MODE=1 xvfb-run -a -s '-screen 0 1440x900x24' dbus-run-session -- bash -c 'openbox & exec python driver.py'
           else
             python driver.py
           fi
@@ -80,9 +76,10 @@ jobs:
           TRIAL_JOB_STATUS: ${{ job.status }}
         run: |
           mkdir -p results
-          if [[ ! -f results/result.json ]]; then
-            printf '{"platform":{"runner":"%s"},"driverError":"Build or driver did not produce evidence; job status: %s. See step logs."}\n' \
-              '${{ matrix.runner }}' "$TRIAL_JOB_STATUS" > results/result.json
+          os="$(printf '%s' "$RUNNER_OS" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! -f "results/results-$os.json" ]]; then
+            printf '{"platform":"%s","driverError":"Build or driver did not produce evidence; job status: %s. See step logs."}\n' \
+              "$os" "$TRIAL_JOB_STATUS" > "results/results-$os.json"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
