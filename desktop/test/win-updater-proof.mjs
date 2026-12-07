@@ -115,13 +115,14 @@ const ui = async (operation, targetId = '') => {
 };
 async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;
-  let last;
+  let last, lastGood;
   do {
-    try { last = await observe(); if (accept(last)) { record(name, last); return last; } }
+    try { last = await observe(); lastGood = last; if (accept(last)) { record(name, last); return last; } }
     catch (error) { last = { error: error.message }; }
     await delay(500);
   } while (Date.now() < deadline);
-  throw new Error(`${name} did not complete: ${JSON.stringify(last)}`);
+  record(`${name} timeout`, { last, lastGood });
+  throw new Error(`${name} did not complete: ${JSON.stringify({ last, lastGood })}`);
 }
 const launchApp = (args = []) => {
   const child = spawn(appExe, args, { env, detached: true, stdio: 'ignore', windowsHide: false });
@@ -330,9 +331,7 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   const occupied = await seat.spawn(previous.instanceId);
   seatStarted = true;
   const occupiedBirth = await processBirth(occupied.pid);
-  await ui('click', 'restart-update');
-  await until('occupied update verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-  await ui('click', 'restart-update');
+  await submitUpdate('occupied');
   const occupiedRefusal = await until('occupied update refused', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 20);
   assert.equal(occupiedRefusal.activeAgents, 1);
   assert.equal(await processBirth(occupied.pid), occupiedBirth);
@@ -340,12 +339,11 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   assert.equal((await call('daemon', 'status')).result.pid, before.result.pid);
   await seat.stop(previous.instanceId); seatStarted = false;
   await until('agent cleared', () => call('daemon', 'status'), reply => reply.ok && reply.result.agents?.every(row => row.state === 'read' && row.agents.length === 0));
+  await until('app returned after occupied refusal', () => ui('describe'), value => value.visible);
   await ui('settings');
   await ui('click', 'check-updates');
   await until('candidate after occupied refusal', () => ui('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
-  await ui('click', 'restart-update');
-  await until('idle retry verified', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
-  await ui('click', 'restart-update');
+  await submitUpdate('idle retry');
   const setup = await until('idle Manager update setup returned', async () => readSetupResult(), value => value?.toVersion === '0.164.9' && value.code === 0);
   const after = await call('daemon', 'status');
   const afterTasks = await Promise.all((await managerTaskProcesses()).map(async row => ({ ...row, birth: await processBirth(row.ProcessId) })));
@@ -366,6 +364,18 @@ async function proveIdleManagerUpdate(previous, processBirth) {
   const peer = await fixture.openPeer();
   assert.equal(await peer.exchangeMessage(agent.id, 'hosted-update:idle-restarted'), `${joined.pid}:hosted-update:idle-restarted`);
   writeFileSync(join(out, 'result.json'), JSON.stringify({ source: build.source, passed: true, idleManager: previous, setup }, null, 2));
+}
+async function submitUpdate(label) {
+  const previous = await ui('describe');
+  await ui('click', 'restart-update');
+  const state = await until(`${label} download or setup started`, async () => {
+    const setup = readSetupResult();
+    const current = await ui('describe').catch(() => null);
+    if (!current || current.pid !== previous.pid || !current.visible) return { started: true, setup };
+    const text = await ui('text', 'settings-update-summary').catch(() => '');
+    return { text };
+  }, value => value.started || value.text?.includes('downloaded and verified'));
+  if (!state.started) await ui('click', 'restart-update');
 }
 proof: try {
   assert.equal(existsSync(installDir), false, 'Hosted app destination must be absent');
