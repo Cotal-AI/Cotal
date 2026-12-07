@@ -8163,7 +8163,7 @@ Display labels are shared metadata for one concrete channel name in one user-aut
 are stored separately from access policy. No access rule reads a display label. Open and static
 credential spaces do not serve display labels.
 
-Revision 3 of `ai.cotal.auth` serves five untargeted, ephemeral commands with a reply expected:
+Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label commands with a reply expected:
 
 | Command | Input | Success data |
 | --- | --- | --- |
@@ -8172,6 +8172,7 @@ Revision 3 of `ai.cotal.auth` serves five untargeted, ephemeral commands with a 
 | `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
+| `label-purge` | `{channel}` | `{channel}` |
 
 The shapes are closed. A tag is `name` or `name:value`. Each component matches
 `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
@@ -8202,9 +8203,16 @@ After the ordinary edit checks, a broker-sealed restored store refuses edits wit
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
 unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
-again under the same name shows its labels. A channel purge clears its labels and prevents a write
-admitted before the purge from restoring them, even if its label set was already empty. A purge with
-unconfirmed label cleanup MUST report that uncertainty. Neither operation modifies access assignments.
+again under the same name shows its labels. On a user-auth space, the Auth service checks the
+signed-in caller's live `admin` purge right and clears labels before history or registry removal.
+The channel-purger credential has no label-store permission. The purge writes a fence, including
+for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
+audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
+label set before any removal; an empty or absent set can proceed without a label write. The success
+header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`. A space without Auth checks the
+native store before either deletion and follows the same restored rules. If label clearing is
+unconfirmed, a user-auth purge MUST leave history and registry alone and report the uncertainty.
+Neither operation modifies access assignments.
 Deleting a space removes its display label store, including its purge fences.
 
 The ordinary user-auth callout grants the five request subjects on the credential's issued

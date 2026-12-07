@@ -271,9 +271,9 @@ async function checkNodeChannels(server: string, space: string, sentinelCreds: s
   try {
     const { answer } = await describeEndpoint(nc, space, "auth", caller);
     const [registered] = answer.descriptor.clusters;
-    const commands = ["retire-lifecycle", "label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+    const commands = ["retire-lifecycle", "label-add", "label-remove", "label-set", "label-list", "label-list-many", "label-purge"];
     suite.check("the browser source matches the digest and full surface served by Auth", answer.public && answer.descriptor.clusters.length === 1 &&
-      registered?.digest === source.clusterDigest && source.document.revision === 4 &&
+      registered?.digest === source.clusterDigest && source.document.revision === 5 &&
       JSON.stringify(registered.commands) === JSON.stringify(commands) &&
       JSON.stringify(source.document.commands.map(row => row.name)) === JSON.stringify(commands), registered);
     const call = await resolveDisplayLabelCall(nc, space, { bearer, caller, connId: String(opts.name) }, "list");

@@ -538,8 +538,8 @@ try {
     const { full } = await openSpaceArtifacts();
     const cut = restore(full, false);
     await purgeAfterLabelCut(cut);
-  await checkOpenPurgeWithoutLabels();
-    assert.equal(cells, 9);
+    await checkOpenPurgeWithoutLabels();
+    assert.equal(cells, 10);
   } else if (process.argv.includes("--space-name-only")) {
     await dottedSpaceScenario();
     assert.equal(cells, 1);

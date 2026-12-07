@@ -3,6 +3,8 @@
 "@cotal-ai/cli": patch
 "@cotal-ai/core": patch
 "@cotal-ai/manager": patch
+"@cotal-ai/web": patch
+"@cotal-ai/workspace": patch
 "cotal-ai": patch
 ---
 
@@ -10,3 +12,4 @@ Add shared display labels for channels on user-auth meshes. People can list and 
 
 A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
 After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
+Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.

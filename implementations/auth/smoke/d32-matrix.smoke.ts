@@ -882,7 +882,7 @@ console.log("4. the auth endpoint rail profiles (piece 3)");
         `cotal.${S}.ep.v1.one.auth.retire-lifecycle.> auth`,
         `cotal.${S}.ep.v1.all.auth.retire-lifecycle.>`,
         `cotal.${S}.ep.v1.inst.auth.${RESP.instanceId}.retire-lifecycle.>`,
-        ...["label-add", "label-remove", "label-set", "label-list", "label-list-many"].flatMap(command => [
+        ...["label-add", "label-remove", "label-set", "label-list", "label-list-many", "label-purge"].flatMap(command => [
           `cotal.${S}.ep.one.auth.${command}.> auth`,
           `cotal.${S}.ep.all.auth.${command}.>`,
           `cotal.${S}.ep.inst.auth.${RESP.instanceId}.${command}.>`,

@@ -5253,7 +5253,7 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 4. 6 commands.
+Cluster `ai.cotal.auth`, revision 5. 7 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
@@ -5263,6 +5263,7 @@ Cluster `ai.cotal.auth`, revision 4. 6 commands.
 | [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
 | [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
 | [`label-list-many`](#auth-label-list-many)   | `tags`       | ephemeral | untargeted   |
+| [`label-purge`](#auth-label-purge)           | `admin`      | ephemeral | untargeted   |
 
 ### auth retire-lifecycle
 
@@ -5905,6 +5906,69 @@ Output schema:
 ```
 
 A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
+
+### auth label-purge
+
+Registered declaration:
+
+```json
+{
+  "name": "label-purge",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "admin",
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The NATS success header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`.
 
 ## registry
 

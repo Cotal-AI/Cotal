@@ -286,6 +286,12 @@ current labels before deciding what to do. Do not resend the edit blindly. The t
 throws `unsupported-version` before any command is sent. An older Auth service without display
 labels throws `unimplemented`; update the Auth service.
 
+`label-purge` takes `{ channel }` and returns `{ channel }`. It requires a signed-in caller with
+the live `admin` purge grant. The reply gives no label content, count or version. The NATS reply
+header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`. The second value confirms that
+the sealed store needed no write. A restored non-empty set is refused with `failed-precondition`
+and `not-executed`.
+
 On a restored mesh, both reads return `reply.data.restore` once at the top level of the result,
 including an empty batch. The browser caller exposes its type as `DisplayLabelRestore`. An edit in
 that state returns `failed-precondition` with outcome `not-executed` after the access checks.

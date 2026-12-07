@@ -52,6 +52,8 @@ for (const [endpoint, document, values] of sources) {
       lines.push('A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.', '');
     } else if (endpoint === 'auth' && ['label-add', 'label-remove', 'label-set'].includes(command.name)) {
       lines.push('After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.', '');
+    } else if (endpoint === 'auth' && command.name === 'label-purge') {
+      lines.push('The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The NATS success header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`.', '');
     }
     count++;
   }

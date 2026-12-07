@@ -644,8 +644,13 @@ channel registry bucket is no saved entry, so that remove is the same `no-op`. `
 still deletes that channel's retained messages. When the chat stream is not on the broker, that
 purge has nothing to delete. The saved entry is still removed, and the receipt says 0 messages
 were purged. In `--json`, `result.removed` says whether a saved entry was removed and
-`result.displayLabels` reports `kept`, `cleared` or `not-present`. If the history purge is confirmed
-but display label cleanup is unconfirmed, the command reports a partial outcome (exit 4). Neither
+`result.displayLabels` reports `kept`, `cleared`, `checked`, `not-present` or `restored-empty`.
+On a user-auth mesh, the Auth service clears the labels before the command removes history and
+metadata. If the clear cannot be confirmed, the command stops with exit 3 and prints a fresh
+`cotal tags list` command. A later history or metadata failure reports a partial outcome (exit 4),
+and repeating the purge can finish the removal. A restored space refuses a purge of a channel with
+saved labels before removing anything. A channel without saved labels can be purged without writing
+to the sealed store. Neither
 removal nor replay settings revoke grants or stop participants; future posts can create retained
 history again. A `set`, `defaults` or `remove` that the broker refuses for the credential's grant
 applied nothing, so it is refused with `PERMISSION_DENIED` (exit 2), naming the credential's profile,
