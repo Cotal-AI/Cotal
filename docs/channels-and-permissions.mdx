@@ -46,7 +46,7 @@ On a user-auth mesh, the Auth service checks the caller's live `admin` grant and
 before history or metadata is removed and again after both are gone. The channel-purger credential has no label-store permissions.
 A purge can finish an incomplete removal or clear labels kept by plain removal. After a restore,
 a saved label set blocks the purge. A channel with no saved labels can still be purged.
-Core teardown with the space's trust material removes its display label store. `cotal space delete`
+The read-only state of a restored space is recorded in the label store itself. Core teardown with the space's trust material removes its display label store. `cotal space delete`
 does not support user-auth spaces.
 
 After a restore, authorized people can still list labels on channels they can read. The broker

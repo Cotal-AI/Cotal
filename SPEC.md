@@ -8199,7 +8199,7 @@ restored space. Never-restored spaces omit `restore`. Unproved stream state fail
 After the ordinary edit checks, a broker-sealed restored store refuses edits with
 `failed-precondition`, outcome `not-executed`, and “Display labels are read-only in this restored space.”
 
-`labelVersion` starts at zero and advances once per committed edit or channel purge. A mutation
+`labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
 unchanged. A channel can hold up to 64 labels; a write over the byte bound is refused as a display
 label limit. Display label records do not expire. A channel removed without purge and created
