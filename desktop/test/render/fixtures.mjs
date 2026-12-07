@@ -1647,6 +1647,28 @@ export const scenarios = [
 
   // A real code-25 receipt, as the app reads it after Windows setup stopped partway: the handover stays
   // open, so the service reports SETUP_INTERRUPTED, and the updater still offers the same signed version.
+  ...[
+    [21, "Close programs using this installation before retrying: node.exe (5724). No files were replaced."],
+    [24, "Programs from this installation were still running when setup was ready to replace its files: node.exe (5724). No files were replaced. The previous version is still installed and its background service is running again."],
+    [25, "Setup could not replace a file and stopped partway. Run the installer again to finish."],
+  ].map(([code, reason]) => ({ name: `settings-update-refusal-${code}`, state: { installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update, recordApplyVersion: true,
+    ...(code === 25 ? { finishedStoppedUpdate: "0.161.0", statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } } : {}),
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: `Setup code ${code}: ${reason}` }, appUpdate: { phase: "available", version: "0.161.0" } },
+    act: async page => {
+      const button = code === 25 ? "Install again" : "Try again";
+      const homeAction = page.locator(code === 25 ? "#recover" : "#applied-update-retry");
+      assert.equal(await homeAction.isVisible(), true);
+      assert.equal(await homeAction.textContent(), button);
+      await page.click("#view-settings");
+    }, expect: async page => {
+      const button = code === 25 ? "Install again" : "Try again";
+      const summary = await page.locator("#applied-update").textContent();
+      assert.ok(summary.includes(button));
+      assert.equal(await page.locator("#settings-update-summary").textContent(), summary);
+      assert.equal(await page.locator("#restart-update").isVisible(), true);
+      assert.equal(await page.locator("#restart-update").textContent(), button);
+      if (code === 25) assert.equal(await page.locator("#check-updates").isVisible(), false);
+    } })),
   { name: "update-stopped-partway",
     state: { finishedStoppedUpdate: "0.161.0", installed: true, signedIn: true, connected: true, platform: "win32", arch: "x64", autoUpdates: true, update,
       recordApplyVersion: true, statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
