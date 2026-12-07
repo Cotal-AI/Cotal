@@ -6563,6 +6563,29 @@ above, so a view never appears beside a cut or withheld value. A reader MUST tre
 display data, never as the arguments, and MUST show a call that has no view, or a view that fails
 this shape, from its name, arguments and result.
 
+**Run usage.** A connector MAY add `cotal.usage` to the `RUN_FINISHED` event that closes a run the app
+ended itself, that is, a turn the app reported complete. It carries what the run's own model calls
+spent, as one object with these optional fields. `inputTokens` counts every prompt token the model read,
+cached or not. `cacheReadTokens` and `cacheWriteTokens` are parts of `inputTokens`. `outputTokens`
+counts every token the model generated, and `reasoningTokens` is a part of it. `costUsd` is the run's
+cost in US dollars. `model` is the model id the app reported for the run, the last step's when a run
+used several. Every count is for the run and never a running total for the session. Calls made by
+agents the run started, such as subagents, are not included, and a run that started one carries no
+`usage` where the app's own total could include them. A run that failed, was interrupted, or was
+closed by the connector on its own, such as at shutdown or after a restart, reports nothing, and the
+emitter MUST remove `usage` from every closing event that is not a `RUN_FINISHED` the app ended. A
+connector MUST leave out a field it cannot report correctly for the run and MUST NOT publish zero for
+one it does not know, and a run reports only when every model step that began has reported, never as a
+lower bound. A run that reports nothing carries no `usage`, and an object with no member is not
+published. A value of `model` is cut at its last `/`, which drops provider, project, account and
+organisation parts of a path or an ARN, and nothing after it, or an `arn:` value with no `/`, names no
+model. A value that begins `ft:` keeps `ft:` and its base model only. What is left is 1 to 128
+characters of `A-Z a-z 0-9 . _ : @ + -` with at most one `:` and no run of 12 or more digits, and a
+value that fails is left out with the counts kept. The emitter MUST apply this to every closing event
+it writes and MUST NOT halt on it. A reader MUST treat `usage` as display data and MUST NOT require
+it: a connector that does not report it, and a version that predates it, publish a closing event
+without it.
+
 The payload stream starts with the chat stream's canonical retention configuration, independently
 of any operator changes to chat retention. A full space backup includes the payload stream and
 restores its retained frames without changing their owner and actor subjects or read grants.
@@ -9281,6 +9304,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-07 | **A run the app ended reports what it spent (§13.19), additive.** A connector MAY add `cotal.usage` to the `RUN_FINISHED` that closes a run the app itself ended: input, cache read and write, output and reasoning tokens, a cost in US dollars, and the `model`, for the run's own model calls, never a session total and never a subagent's. A failed, interrupted or connector-closed run reports nothing, and the emitter removes `usage` from every other closing event. A `model` is cut at its last `/`, an `ft:` value keeps its base, and what is left is 1 to 128 characters with at most one `:` and no run of 12 digits, else it is left out with the counts kept. A reader treats the block as display data. No subject, cluster or digest changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |
