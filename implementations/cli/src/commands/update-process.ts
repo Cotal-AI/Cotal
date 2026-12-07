@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cmdSpawnSpec, beginGlobalUpdateChild, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
 import { compareSemver } from "../seed/reconcile.js";
@@ -19,6 +19,9 @@ export interface CommandResult {
   readonly scrub?: (text: string) => string;
   readonly stagingFailure?: Error;
   readonly missingVersion?: string | null;
+  /** The caller stopped this call through its abort signal. Its status and signal are the stop's, not npm's own answer. */
+  readonly stopped?: true;
+  readonly stopUnconfirmed?: true;
 }
 
 export class RegistryUnavailable extends Error {}
@@ -299,27 +302,71 @@ const STOP_REAP_MS = 1000;
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
+class ArchiveStopUnconfirmed extends Error {
+  constructor() { super("npm process group could not be confirmed stopped"); }
+}
+
+interface ArchiveGroupReader {
+  members(pgid: number): number[];
+  start(pid: number): string | undefined;
+}
+
+function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveGroupReader) {
+  const known = new Map<number, string>();
+  let exited = false;
+  child.once("exit", () => { exited = true; known.delete(pgid); });
+  const leaderStart = reader.start(pgid);
+  if (leaderStart === undefined) throw new ArchiveStopUnconfirmed();
+  const inspect = () => {
+    const members = reader.members(pgid);
+    const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
+      reader.start(pgid) === leaderStart;
+    let owned = false;
+    for (const pid of members) {
+      const token = reader.start(pid);
+      if (token === undefined) continue;
+      if (leaderOwned) known.set(pid, token);
+      if (known.get(pid) === token) owned = true;
+    }
+    if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
+    return { members, owned };
+  };
+  inspect();
+  return inspect;
+}
+
 function stopDetachedGroup(
   child: ChildProcess,
   pgid: number,
   label: string,
   initial: NodeJS.Signals,
   rejectClose: (error: unknown) => void,
+  inspect?: ReturnType<typeof archiveGroupCustody>,
 ): Promise<void> {
+  const members = () => {
+    if (!inspect) return processGroupMembers(pgid);
+    let state: ReturnType<typeof inspect>;
+    try { state = inspect(); } catch { throw new ArchiveStopUnconfirmed(); }
+    if (state.members.length && !state.owned) throw new ArchiveStopUnconfirmed();
+    return state.members;
+  };
   const signalGroup = (signal: NodeJS.Signals) => {
+    if (inspect && !members().length) return;
     try { process.kill(-pgid, signal); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
   };
   const stopping = (async () => {
     signalGroup(initial);
     const graceDeadline = performance.now() + STOP_GRACE_MS;
-    while (processGroupMembers(pgid).length && performance.now() < graceDeadline) {
+    while (performance.now() < graceDeadline) {
+      if (!members().length) return;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
-    if (processGroupMembers(pgid).length) signalGroup("SIGKILL");
+    if (!members().length) return;
+    signalGroup("SIGKILL");
     const deadline = performance.now() + STOP_REAP_MS;
-    while (processGroupMembers(pgid).length) {
-      if (performance.now() >= deadline) throw new Error(`could not stop ${label} npm process group ${pgid}`);
+    while (members().length) {
+      if (performance.now() >= deadline) throw inspect ? new ArchiveStopUnconfirmed() : new Error(`could not stop ${label} npm process group ${pgid}`);
       await new Promise(resolve => setTimeout(resolve, 25));
     }
   })();
@@ -343,11 +390,17 @@ function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], remove
   process.kill(process.pid, interrupted);
 }
 
-export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false): Promise<CommandResult> {
+/** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; elsewhere only the child process is stopped. A stopped
+ *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
+export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal, groupReader: ArchiveGroupReader = { members: processGroupMembers, start: defaultStartToken }): Promise<CommandResult> {
   let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
   let removeSignals: (() => void) | undefined;
+  let removeStop: (() => void) | undefined;
+  let stoppedByCaller = false;
   let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
+    if (stop?.aborted) return { status: null, stdout: "", stderr: "", stopped: true };
     const prefix = args.indexOf("--prefix");
     npm = npmInvocation(process.env, args, args[0] === "install" && prefix >= 0 ? args[prefix + 1] : undefined);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
@@ -360,6 +413,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     });
     let stdout = "", stderr = "", error: string | undefined;
     let stopping: Promise<void> | undefined;
+    let inspect: ReturnType<typeof archiveGroupCustody> | undefined;
     let rejectClose!: (cause: unknown) => void;
     const close = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolveClose, reject) => {
       rejectClose = reject;
@@ -374,6 +428,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
         try {
           writeFileSync(join(cache!, `.worker-${child.pid}`), "", { mode: 0o600, flag: "wx" });
           permitted = true;
+          if (stop && child.pid > 1) inspect = archiveGroupCustody(child, child.pid, groupReader);
           if (stopOnSignal) {
             const pgid = child.pid;
             const handlers = FORWARDED_SIGNALS.map(signal => {
@@ -386,9 +441,43 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
             });
             removeSignals = () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
           }
-        } catch (cause) { error = message(cause); }
+        } catch (cause) {
+          if (stop) { permitted = false; error = "npm process group identity could not be read"; }
+          else error = message(cause);
+        }
       }
-      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, launch.groupCleanup);
+      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, !stop && launch.groupCleanup);
+    }
+    if (stop) {
+      const stopChild = (): void => {
+        stoppedByCaller = true;
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        if (launch && child.pid !== undefined && child.pid > 1 && inspect) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose, inspect);
+        else if (launch) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          rejectClose(new ArchiveStopUnconfirmed());
+        }
+        else child.kill();
+      };
+      if (stop.aborted) stopChild();
+      else {
+        stop.addEventListener("abort", stopChild, { once: true });
+        removeStop = () => stop.removeEventListener("abort", stopChild);
+        child.once("exit", () => {
+          removeStop?.();
+          if (!stopping && inspect) {
+            try {
+              if (inspect().members.length) throw new ArchiveStopUnconfirmed();
+            } catch {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              rejectClose(new ArchiveStopUnconfirmed());
+            }
+          }
+        });
+      }
     }
     const result = await close;
     if (stopping) await stopping;
@@ -399,7 +488,7 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
     }
     return {
       ...result, signal: result.signal ?? interrupted ?? null, stdout, stderr,
-      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }),
+      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }), ...(stoppedByCaller ? { stopped: true as const } : {}),
     };
   } catch (error) {
     if (interrupted) {
@@ -407,8 +496,10 @@ export async function runNpmAsync(args: string[], cache?: string, stopOnSignal =
       await finishInterrupt(interrupted, removeSignals);
       removeSignals = undefined;
     }
-    return { status: null, stdout: "", stderr: "", error: message(error), scrub: npm?.config?.scrub };
+    const unconfirmed = stoppedByCaller || error instanceof ArchiveStopUnconfirmed;
+    return { status: null, stdout: "", stderr: "", error: unconfirmed ? "npm process group could not be confirmed stopped" : message(error), scrub: npm?.config?.scrub, ...(stoppedByCaller ? { stopped: true as const } : {}), ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
   } finally {
+    removeStop?.();
     removeSignals?.();
     npm?.config?.dispose();
   }

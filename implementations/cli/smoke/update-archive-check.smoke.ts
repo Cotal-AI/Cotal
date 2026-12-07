@@ -1,16 +1,18 @@
 /** The release archive check reads and downloads the first-party packages with a bounded number of npm processes at once, and
  * stays exactly as strict as when it ran them one batch after another: every package is read, every package's archive is
  * requested through npm with its own digest check, and the failure reported is the first in discovery order. Drives the real
- * checkReleaseArchives with an injected npm; starts no process and reaches no registry. Run: pnpm smoke:update-archive-check
+ * checkReleaseArchives with an injected npm; starts no process and reaches no registry, except the last cells, which put a stand-in
+ * npm that never exits on PATH and run the real runNpmAsync against it. Run: pnpm smoke:update-archive-check
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { updateStep, withUpdateTiming } from "@cotal-ai/workspace";
-import { checkReleaseArchives, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck } from "../src/commands/update-release.js";
-import type { CommandResult } from "../src/commands/update-process.js";
+import { defaultStartToken, processGroupMembers, processStartToken, updateStep, withUpdateTiming } from "@cotal-ai/workspace";
+import { checkReleaseArchives, ReleaseCheckTimedOut, ReleaseDateExcluded, ReleaseNotAvailable, startRecoveryArchiveCheck, waitForReleasePreflight } from "../src/commands/update-release.js";
+import { runNpmAsync, type CommandResult } from "../src/commands/update-process.js";
 import type { UpdateRuntime } from "../src/commands/update.js";
 
 const VERSION = "9.9.9";
@@ -268,6 +270,310 @@ const specsOf = (calls: Fake["calls"]): string[][] => calls.filter(call => call.
     if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome;
     rmSync(home, { recursive: true, force: true });
   }
+}
+
+// An npm process of the check that never exits. The stand-in npm below answers nothing and exits only when the cell releases it, so the check
+// can end only through a limit of its own. It runs through the real runNpmAsync, in the process group the real gate makes. The cells race the
+// check against a bound of their own, report what they saw, and always release the stand-in and stop its group, so a failing cell leaves no
+// process behind. The limits the check is given are `archiveViewLimitMs` and `archiveCacheLimitMs` on the runtime.
+if (process.platform === "win32") {
+  console.log("  - skipped on win32: hung npm cells. The limit on a release archive check's npm calls applies on Linux and macOS only; on Windows the check can still wait without end, so there is nothing to assert there.");
+} else {
+  const BOUND_MS = 6000;
+  const hangRoot = mkdtempSync(join(tmpdir(), "update-archive-hang-"));
+  const stubBin = join(hangRoot, "bin");
+  mkdirSync(stubBin, { recursive: true, mode: 0o700 });
+  symlinkSync(process.execPath, join(stubBin, "node"));
+  writeFileSync(join(stubBin, "npm"), `#!/usr/bin/env node
+const fs = require("node:fs");
+const cp = require("node:child_process");
+const dir = process.env.SMOKE_HANG_DIR;
+let pgid = null;
+if (process.platform === "linux") {
+  const stat = fs.readFileSync("/proc/self/stat", "utf8");
+  pgid = Number(stat.slice(stat.lastIndexOf(")") + 2).trim().split(" ")[2]);
+} else {
+  const out = cp.spawnSync("ps", ["-o", "pgid=", "-p", String(process.pid)], { encoding: "utf8" });
+  if (out.status === 0) pgid = Number(out.stdout.trim());
+}
+if (dir.includes("descendant")) {
+  cp.spawn(process.execPath, ["-e", \`const fs = require("node:fs"); process.on("SIGTERM", () => {}); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => { if (fs.existsSync(process.argv[2])) process.exit(0); }, 20);\`, dir + "/descendant-ready", dir + "/release"], { stdio: "ignore" });
+  while (!fs.existsSync(dir + "/descendant-ready")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+}
+fs.writeFileSync(dir + "/hung-" + process.pid, JSON.stringify({ pid: process.pid, pgid, args: process.argv.slice(2) }));
+while (!fs.existsSync(dir + "/release")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+process.stderr.write("npm error released by the test\\n");
+process.exit(1);
+`, { mode: 0o755 });
+
+  interface Hung { readonly pid: number; readonly pgid: number | null }
+  /** The stand-in npm processes that have started, from the record each writes. A record still being written is not counted yet. */
+  const hungChildren = (dir: string): Hung[] => readdirSync(dir).filter(name => name.startsWith("hung-")).flatMap(name => {
+    try { return [JSON.parse(readFileSync(join(dir, name), "utf8")) as Hung]; } catch { return []; }
+  });
+  const aliveIn = (children: readonly Hung[]): number => children.flatMap(child => child.pgid ? processGroupMembers(child.pgid) : []).length;
+  const waitFor = async (test: () => boolean, ms: number): Promise<boolean> => {
+    for (const end = Date.now() + ms; !test() && Date.now() < end;) await sleep(20);
+    return test();
+  };
+  /** Run a scenario with the stand-in npm first on PATH, then release it and stop whatever group is left, so nothing outlives the cell. */
+  const withHungNpm = async <T extends { pending: Promise<unknown> }>(name: string, scenario: (dir: string) => Promise<T>): Promise<T> => {
+    const dir = mkdtempSync(join(hangRoot, `${name}-`));
+    const saved = { PATH: process.env.PATH, SMOKE_HANG_DIR: process.env.SMOKE_HANG_DIR, TMPDIR: process.env.TMPDIR };
+    process.env.PATH = `${stubBin}${delimiter}${saved.PATH ?? ""}`;
+    process.env.SMOKE_HANG_DIR = dir;
+    process.env.TMPDIR = dir;
+    let result: T | undefined;
+    try { result = await scenario(dir); }
+    finally {
+      writeFileSync(join(dir, "release"), "1");
+      await result?.pending.catch(() => undefined);
+      await waitFor(() => aliveIn(hungChildren(dir)) === 0, BOUND_MS);
+      for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    }
+    return result!;
+  };
+  const outcomeOf = (work: Promise<unknown>) => work.then(() => ({ settled: "passed" as const }), (error: Error) => ({ settled: "refused" as const, error }));
+  const within = async <T>(work: Promise<T>): Promise<T | "hung"> => Promise.race([work, sleep(BOUND_MS).then(() => "hung" as const)]);
+
+  // Abort after the real child's exit listeners have run, before its close can settle runNpmAsync.
+  const exitRace = await withHungNpm("abort-after-exit", async dir => {
+    const controller = new AbortController();
+    const cache = mkdtempSync(join(dir, "cache-"));
+    const emit = ChildProcess.prototype.emit;
+    const kill = process.kill;
+    const signals: unknown[] = [];
+    let observedExit = false;
+    let pgid: number | undefined;
+    ChildProcess.prototype.emit = function (this: ChildProcess, event: string | symbol, ...args: unknown[]): boolean {
+      const emitted = Reflect.apply(emit, this, [event, ...args]) as boolean;
+      if (event === "exit" && pgid !== undefined && this.pid === pgid) {
+        observedExit = true;
+        controller.abort();
+      }
+      return emitted;
+    };
+    process.kill = (pid, signal) => {
+      if (pgid !== undefined && pid === -pgid) { signals.push(signal); return true; }
+      return kill(pid, signal);
+    };
+    const pending = runNpmAsync(["view", `cotal-ai@${VERSION}`], cache, false, controller.signal);
+    try {
+      assert(await waitFor(() => hungChildren(dir).length > 0, BOUND_MS), "stand-in started");
+      pgid = hungChildren(dir)[0]?.pgid ?? undefined;
+      assert(pgid !== undefined, "stand-in group identified");
+      writeFileSync(join(dir, "release"), "1");
+      assert(await within(pending) !== "hung", "npm call closed");
+      return { observedExit, signals, pending };
+    } finally {
+      writeFileSync(join(dir, "release"), "1");
+      await pending;
+      ChildProcess.prototype.emit = emit;
+      process.kill = kill;
+      for (const name of readdirSync(dir).filter(name => name.startsWith("hung-"))) rmSync(join(dir, name));
+    }
+  });
+  check("abort after exit: the real child's exit was observed", exitRace.observedExit);
+  check("abort after exit: no signal is sent to the reaped child's group", exitRace.signals.length === 0, exitRace.signals);
+
+  const defaultReader = await withHungNpm("default-reader", async dir => {
+    const cache = mkdtempSync(join(dir, "cache-"));
+    const controller = new AbortController();
+    const pending = runNpmAsync(["view", `cotal-ai@${VERSION}`], cache, false, controller.signal);
+    assert(await waitFor(() => hungChildren(dir).length > 0, BOUND_MS));
+    const group = hungChildren(dir)[0]?.pgid;
+    assert(group && defaultStartToken(group));
+    controller.abort();
+    const result = await within(pending);
+    return { result, pending };
+  });
+  check("default group reader confirms a real archive cancellation", defaultReader.result !== "hung" && defaultReader.result.stopped === true && defaultReader.result.stopUnconfirmed !== true, defaultReader.result);
+
+  const unknown = await withHungNpm("unknown-descendant", async dir => {
+    let term = false;
+    const signals: unknown[] = [];
+    const kill = process.kill;
+    process.kill = (pid, signal) => {
+      if (pid < 0) { signals.push(signal); if (signal === "SIGTERM") term = true; }
+      return kill(pid, signal);
+    };
+    let ownedCache: string | undefined;
+    const rt = { npmAsync: (args: string[], cache?: string, forward?: boolean, stop?: AbortSignal) => { ownedCache = cache; return runNpmAsync(args, cache, forward, stop, {
+      members: pgid => term && processStartToken(pgid) === undefined ? [process.pid] : processGroupMembers(pgid),
+      start: processStartToken,
+    }); }, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
+    const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
+    try {
+      const result = await within(pending);
+      assert(ownedCache);
+      const retained = existsSync(join(ownedCache, ".owner"));
+      const alive = aliveIn(hungChildren(dir));
+      writeFileSync(join(dir, "release"), "1");
+      assert(await waitFor(() => aliveIn(hungChildren(dir)) === 0, BOUND_MS));
+      rmSync(ownedCache, { recursive: true, force: true });
+      return { result, signals, pending, retained, alive };
+    } finally { process.kill = kill; }
+  });
+  check("unknown group members: check refuses without escalation", unknown.result !== "hung" && unknown.result.settled === "refused" && unknown.result.error.message.includes("could not be confirmed stopped"), unknown.result);
+  check("unknown group members: no SIGKILL", !unknown.signals.includes("SIGKILL"), unknown.signals);
+
+  const recycled = await withHungNpm("recycled-descendant", async dir => {
+    const controller = new AbortController();
+    const cache = mkdtempSync(join(dir, "cache-"));
+    let leader: number | undefined;
+    let leaderToken: string | undefined;
+    let exited = false;
+    const signals: unknown[] = [];
+    const kill = process.kill;
+    const emit = ChildProcess.prototype.emit;
+    ChildProcess.prototype.emit = function (this: ChildProcess, event: string | symbol, ...args: unknown[]): boolean {
+      const result = Reflect.apply(emit, this, [event, ...args]) as boolean;
+      if (event === "exit" && this.pid === leader) exited = true;
+      return result;
+    };
+    process.kill = (pid, signal) => {
+      if (leader !== undefined && pid === -leader) {
+        signals.push(signal);
+        if (signal === "SIGKILL") return true;
+      }
+      return kill(pid, signal);
+    };
+    const pending = runNpmAsync(["view", `cotal-ai@${VERSION}`], cache, false, controller.signal, {
+      members: pgid => { leader = pgid; return exited ? [pgid] : processGroupMembers(pgid); },
+      start: pid => {
+        if (exited && pid === leader) return leaderToken;
+        const token = processStartToken(pid);
+        if (pid === leader) leaderToken = token;
+        return token;
+      },
+    });
+    try {
+      assert(await waitFor(() => hungChildren(dir).length > 0, BOUND_MS));
+      controller.abort();
+      const result = await within(pending);
+      return { result, signals, pending, exited };
+    } finally {
+      writeFileSync(join(dir, "release"), "1");
+      await pending;
+      process.kill = kill;
+      ChildProcess.prototype.emit = emit;
+    }
+  });
+  check("recycled leader token: real exit observed and stop unconfirmed", recycled.exited && recycled.result !== "hung" && recycled.result.stopUnconfirmed === true);
+  const redFailures: string[] = [];
+  if (!(unknown.alive > 0 && unknown.retained)) redFailures.push("unknown group members: retain owner record while a member lives");
+  if (recycled.signals.includes("SIGKILL")) redFailures.push("recycled leader token: no SIGKILL");
+
+  {
+    for (const unconfirmed of [false, true]) {
+      let retainedCache: string | undefined;
+      const rt = { npmAsync: async (_args: string[], cache: string, _forward: boolean, stop: AbortSignal) => {
+        retainedCache = cache;
+        if (!stop.aborted) await new Promise<void>(resolve => stop.addEventListener("abort", () => resolve(), { once: true }));
+        return { ...failed(""), stopped: true, ...(unconfirmed ? { stopUnconfirmed: true } : {}) };
+      } } as unknown as UpdateRuntime;
+      const recovery = startRecoveryArchiveCheck(VERSION, rt);
+      await sleep(0);
+      const result = await outcomeOf(recovery.settle());
+      if (unconfirmed ? !(result.settled === "refused" && result.error.message.includes("could not be confirmed stopped")) : result.settled !== "passed") redFailures.push(`recovery cancellation: ${unconfirmed ? "unconfirmed stop refuses" : "confirmed stop stays silent"}`);
+      if (retainedCache) rmSync(retainedCache, { recursive: true, force: true });
+    }
+  }
+  check("archive stop safety regressions", redFailures.length === 0, redFailures);
+
+  {
+    const signals: AbortSignal[] = [];
+    const fixture = fake({ view: async () => { await sleep(150); return undefined; }, cache: async () => { await sleep(150); return ok(""); } });
+    const npm = fixture.rt.npmAsync;
+    fixture.rt.npmAsync = (args, cache, forward, stop) => {
+      if (stop) signals.push(stop);
+      return npm(args, cache, forward, stop);
+    };
+    fixture.rt.archiveViewLimitMs = 500;
+    fixture.rt.archiveCacheLimitMs = 500;
+    const started = performance.now();
+    await checkReleaseArchives(VERSION, fixture.rt);
+    check("healthy archive check takes longer than one call limit", performance.now() - started > 500);
+    await sleep(600);
+    check("healthy archive checks finish before their limits and never abort late", signals.length > 0 && signals.every(signal => !signal.aborted));
+  }
+
+  // The target's check reads cotal-ai and its npm never exits. The check is given a limit of 2 s on each npm call.
+  /** The check's private cache folders in the temporary directory. A folder that was there before the cell started is not the cell's. */
+  const checkFolders = (): string[] => readdirSync(tmpdir()).filter(name => name.startsWith("cotal-release-check-"));
+  const alone = await withHungNpm("alone-descendant", async dir => {
+    const rt = { npmAsync: runNpmAsync, archiveViewLimitMs: 2000 } as unknown as UpdateRuntime;
+    const foldersBefore = checkFolders();
+    const kill = process.kill;
+    const signals: unknown[] = [];
+    process.kill = (pid, signal) => { if (pid < 0) signals.push(signal); return kill(pid, signal); };
+    const pending = outcomeOf(checkReleaseArchives(VERSION, rt));
+    const first = await within(pending).finally(() => { process.kill = kill; });
+    const children = hungChildren(dir);
+    const descendant = Number(readFileSync(join(dir, "descendant-ready"), "utf8"));
+    return { first, children: children.length, descendant, signals, alive: aliveIn(children), left: checkFolders().filter(name => !foldersBefore.includes(name)), pending };
+  });
+  // The previous release's check has a child that never exits, and the target's preflight refuses. Its limits are far longer than this cell
+  // waits, so only abandoning it can end it; the update waits for it with settle() on every path out (update.ts, the finally after the preflight).
+  const abandoned = await withHungNpm("abandoned", async dir => {
+    const hungRt = { npmAsync: runNpmAsync, archiveViewLimitMs: 120_000, archiveCacheLimitMs: 120_000 } as unknown as UpdateRuntime;
+    const targetRun = fake({ view: async name => name === "cotal-ai" ? failed("target refusal") : undefined });
+    const targetRt = { ...targetRun.rt, out: () => {} } as UpdateRuntime;
+    const foldersBefore = checkFolders();
+    const recovery = startRecoveryArchiveCheck("8.8.8", hungRt);
+    const started = await waitFor(() => hungChildren(dir).length > 0, BOUND_MS);
+    let refused: Error | undefined;
+    try { await waitForReleasePreflight(VERSION, "8.8.8", targetRt, () => true); } catch (error) { refused = error as Error; }
+    const pending = recovery.settle();
+    const settled = await within(pending);
+    const children = hungChildren(dir);
+    return { started, refused, settled, children: children.length, alive: aliveIn(children), left: checkFolders().filter(name => !foldersBefore.includes(name)), pending };
+  });
+
+  try {
+    console.log(`  hung npm, target's check: ${alone.first === "hung" ? `still running after ${BOUND_MS} ms` : alone.first.settled}; npm processes alive: ${alone.alive}`);
+    console.log(`  hung npm, target refused: ${abandoned.settled === "hung" ? `settle() still waiting after ${BOUND_MS} ms` : "settle() returned"}; npm processes alive: ${abandoned.alive}`);
+    check("hung npm: the stand-in npm was started by the check", alone.children >= 1 && abandoned.started, { alone: alone.children, abandoned: abandoned.started });
+    check(`hung npm: a check whose npm never exits ends within ${BOUND_MS} ms, and ends refused, not passed`, alone.first !== "hung" && alone.first.settled === "refused", alone.first === "hung" ? "hung" : alone.first.settled);
+    const refusal = alone.first !== "hung" && alone.first.settled === "refused" ? alone.first.error : undefined;
+    check("hung npm: the refusal names the package that was being read", refusal?.message.includes("cotal-ai@9.9.9") === true, refusal?.message);
+    check("hung npm: the refusal is the timeout's own error, not a wait for the release or a registry outage, which would be retried or deferred", refusal instanceof ReleaseCheckTimedOut && !(refusal instanceof ReleaseNotAvailable) && refusal.constructor.name !== "RegistryUnavailable", refusal?.constructor.name);
+    check("hung npm: the refusal says which package was being read and for how long, in the agreed words", refusal?.message === "npm was still reading metadata for cotal-ai@9.9.9 after 2 seconds, so the release check was stopped", refusal?.message);
+    check("hung npm: no npm process is left running when the check refuses", alone.alive === 0, alone.alive);
+    check("hung npm: a separate SIGTERM-resistant descendant started", alone.descendant > 1);
+    check("hung npm: group SIGTERM escalated to group SIGKILL", alone.signals.includes("SIGTERM") && alone.signals.includes("SIGKILL"), alone.signals);
+    // These two assertions would pass on a check that never created a folder, and have no red of their own: the cells above are the red.
+    check("hung npm: no cotal-release-check folder is left in the temporary directory after the refusal", alone.left.length === 0, alone.left);
+    check("hung npm, target refused: no cotal-release-check folder is left in the temporary directory once settle() has returned", abandoned.left.length === 0, abandoned.left);
+    check("hung npm, target refused: the previous release's check had a child that never exited", abandoned.refused instanceof Error, abandoned.refused?.message);
+    check(`hung npm, target refused: settle() returns within ${BOUND_MS} ms, so the update is not held by a check nobody wants`, abandoned.settled !== "hung", "settle() did not return");
+    check("hung npm, target refused: no npm process is left running once settle() has returned", abandoned.alive === 0, abandoned.alive);
+  } finally { rmSync(hangRoot, { recursive: true, force: true }); }
+}
+
+{
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const fixture = fake({ cache: async () => { await sleep(30); return ok(""); } });
+  const npm = fixture.rt.npmAsync;
+  let calls = 0;
+  fixture.rt.archiveViewLimitMs = 1;
+  fixture.rt.archiveCacheLimitMs = 1;
+  fixture.rt.npmAsync = (args, cache, forward, stop) => {
+    assert.equal(stop, undefined);
+    calls++;
+    return npm(args, cache, forward, stop);
+  };
+  try {
+    Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+    await checkReleaseArchives(VERSION, fixture.rt);
+    check("Windows archive checks ignore limits and pass no abort signal", calls > 0);
+  } finally { Object.defineProperty(process, "platform", platform); }
+}
+
+// The words of the limits as a person reads them: the constants' own values, in natural units.
+{
+  const { ARCHIVE_VIEW_LIMIT_MS, ARCHIVE_CACHE_LIMIT_MS } = await import("../src/commands/update-release.js");
+  check("the limits are a backstop, not a speed bound: 60 seconds for a metadata read and 10 minutes for a group of archives", ARCHIVE_VIEW_LIMIT_MS === 60_000 && ARCHIVE_CACHE_LIMIT_MS === 600_000, { ARCHIVE_VIEW_LIMIT_MS, ARCHIVE_CACHE_LIMIT_MS });
 }
 
 console.log(`\n${passed} passed, 0 failed`);

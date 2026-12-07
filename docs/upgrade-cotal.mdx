@@ -481,6 +481,13 @@ Missing CLI release archives and missing target versions of installed first-part
 a ten-minute wait. If an installed extension's target version is still missing at the end, the
 command names it, exits with status 1 and leaves the installation unchanged. Try the update again
 after that version reaches the registry.
+Each npm call of the release archive check is also stopped if it runs for more than 60 seconds (a package's
+metadata) or 10 minutes (a group of archives). The command then names what npm was reading, leaves the installation
+unchanged and exits with status 1. Run it again.
+This limit applies on Linux and macOS. On Windows the check can still wait without end.
+On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
+If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
 If npm's install reports `ETARGET` for the selected latest `cotal-ai` version, the command
 reports that the release is still arriving and exits 0 without replacing packages or rolling back.
 This is a deferred update, not confirmation that the new version was installed. The next automatic
