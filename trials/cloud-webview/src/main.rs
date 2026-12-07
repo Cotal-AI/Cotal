@@ -135,6 +135,10 @@ fn setup(app: &mut tauri::App) -> TrialResult {
         .on_document_title_changed(|_, value| title("local", value))
         .build()?;
     let window = app.get_window("main").ok_or("main window missing")?;
+    #[cfg(windows)]
+    if std::env::var_os("TRIAL_FOCUS_BRIDGE").is_some() {
+        local.with_webview(|view| native::attach_local_focus(view.controller()))?;
+    }
     let listener = window.clone();
     window.on_window_event(move |event| {
         let result = match event {

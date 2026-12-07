@@ -213,6 +213,28 @@ def focus(app):
     return states
 
 
+def windows_focus_bridge(root, mode, items):
+    steps = items['22'] = {'done': 'Observe Tab crossing with both MoveFocusRequested handlers installed', 'observed': {}}
+    with serving() as (origin, _), App(root, root / 'focus-bridge', TRIAL_FOCUS_BRIDGE='1') as app:
+        app.start(mode, origin + '/')
+        for pane, reverse in [('local', False), ('site', False), ('local', True), ('site', True)]:
+            other = 'site' if pane == 'local' else 'local'
+            key = 'Shift+Tab' if reverse else 'Tab'
+            boundary = {'local': ('local-input', 'local-edge'), 'site': ('site-input', 'blank')}[pane][not reverse]
+            def cross():
+                click(app, pane)
+                command = 'local' if pane == 'local' else 'eval'
+                app.cmd(f"{command} document.getElementById('{boundary}').focus()")
+                before = app.state(pane)
+                if reverse:
+                    input_at('hotkey', 'shift', 'tab')
+                else:
+                    input_at('press', 'tab')
+                after = {side: app.state(side) for side in (pane, other)}
+                return {'before': before, 'after': after, 'crossed': before['hasFocus'] and after[other]['hasFocus']}
+            record(steps['observed'], f'{pane}-{key}', f'Focus {boundary} then send {key}', cross, app)
+
+
 def hide_show(app):
     def visibility(expected):
         deadline = time.monotonic() + 3
@@ -424,6 +446,11 @@ def run(root, result):
 
             new_views.run(root, mode, items, App, record)
         record(items, 'newViews', 'Run ten make/load/drop cycles', observe_new_views)
+        write_results(result)
+        if OS == 'windows':
+            record(items, 'focusBridge', 'Run Windows keyboard focus crossing', lambda: windows_focus_bridge(root, mode, items))
+        else:
+            items['22'] = unavailable('WebView2 controller focus bridge is Windows-only')
         write_results(result)
 
 

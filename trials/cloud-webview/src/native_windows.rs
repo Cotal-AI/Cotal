@@ -3,6 +3,37 @@ use serde_json::json;
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::core::{Interface, PWSTR};
 use wry::{WebView, WebViewExtWindows};
+use std::cell::RefCell;
+
+thread_local! {
+    static LOCAL_FOCUS: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+}
+
+pub fn attach_local_focus(controller: ICoreWebView2Controller) {
+    let result = focus_listener(&controller, "local");
+    emit("focus-hook", json!({"from":"local","error":result.err().map(|e| e.to_string())}));
+    LOCAL_FOCUS.with(|slot| slot.replace(Some(controller)));
+}
+
+fn focus_listener(controller: &ICoreWebView2Controller, from: &'static str) -> windows::core::Result<()> {
+    unsafe {
+        controller.add_MoveFocusRequested(&MoveFocusRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()); };
+            let mut reason = Default::default();
+            args.Reason(&mut reason)?;
+            let to = if from == "local" {
+                crate::child::with_view(|view| Ok(view.controller())).ok()
+            } else {
+                LOCAL_FOCUS.with(|slot| slot.borrow().clone())
+            };
+            let Some(to) = to else { return Ok(()); };
+            args.SetHandled(true)?;
+            let moved = to.MoveFocus(reason);
+            emit("focus-transfer", json!({"from":from,"reason":reason.0,"error":moved.err().map(|e| e.to_string())}));
+            Ok(())
+        })), &mut 0)
+    }
+}
 
 fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> windows::core::Result<String> {
     let mut value = PWSTR::null();
@@ -12,6 +43,10 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> windows::c
 
 pub fn attach(view: &WebView) -> TrialResult {
     let native = view.webview();
+    if std::env::var_os("TRIAL_FOCUS_BRIDGE").is_some() {
+        let result = focus_listener(&view.controller(), "site");
+        emit("focus-hook", json!({"from":"site","error":result.err().map(|e| e.to_string())}));
+    }
     if std::env::var_os("TRIAL_PRIVATE").is_some() {
         let env = view.environment().cast::<ICoreWebView2Environment7>();
         let folder = env.and_then(|env| text(|out| unsafe { env.UserDataFolder(out) }));
