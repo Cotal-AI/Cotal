@@ -90,6 +90,7 @@ When `run validate`, `run plan` or `run simulate` rejects an invalid cotal-lang 
 When `doctor auth` reports a credential finding with `OPERATION_FAILED`, regular telemetry records the code. The finding, renewal owner and local report stay on the machine.
 When a subscription falls outside `allowSubscribe`, the local diagnostic names the channels. The event
 reports the mismatch without the subscription or the allowed channels.
+When `history` refuses a channel the credential or identity may not read, the local refusal names the space, the channel and the credential's grant. The event reports `PERMISSION_DENIED` with fixed text that names none of them.
 When a service preset has never started, its refusal names the space locally. Telemetry records the
 code without the message or stack, including when `manager logs` names a missing log file.
 If a service exits before readiness and the CLI quotes its last log line, the event keeps the outcome and error code but omits the message and stack. This also applies when a restart reports the failed replacement.
