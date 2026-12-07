@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Part } from "@cotal-ai/core";
 import {
-  AguiEmitter, AguiEmitterHolder, BoundStartSource, DeltaMergedSource, EventWal, type AguiEvent, type EmitterEndpoint, type Merged,
+  AguiEmitter, AguiEmitterHolder, BoundStartSource, DeltaMergedSource, EventWal, streamSeed, type AguiEvent, type EmitterEndpoint, type Merged,
 } from "@cotal-ai/connector-core";
 import { createSuite, memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 import { OpenCode2SessionSource, type OpenCode2Message, type OpenCode2Record } from "../src/agui-source2.js";
@@ -70,7 +70,9 @@ async function seat(opts: { newest?: () => Promise<string | undefined>; httpMs?:
       async () => {
         const wal = await EventWal.open(walPath, { space: "oc", threadId: S, principal: "local.seat", subjectMayExist: frames.length > 0 });
         const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
-        mapper = createOpenCode2Mapper({ threadId: S, mintRunId: () => `run-${++minted}`, resumeRunId: brackets?.run, lostCompactionEnd: (id) => follower.lost(id) });
+        // A restarted plane starts with the log's run open and the stream state the journal and the log give, as plugin2 builds it.
+        const seed = await streamSeed(journalPath, wal.pending === null ? wal.frontier.sourceCursor : wal.pending.sourceCursor, brackets);
+        mapper = createOpenCode2Mapper({ threadId: S, mintRunId: () => `run-${++minted}`, resumeRunId: brackets?.run, seed, lostCompactionEnd: (id) => follower.lost(id) });
         return AguiEmitter.start<Merged<OpenCode2Record>>({
           endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(frames.length), source: afterCompaction(bound, () => follower.settle()), map: mapper.mapMerged,
         });
@@ -102,6 +104,12 @@ async function seat(opts: { newest?: () => Promise<string | undefined>; httpMs?:
     list, frames, warnings,
     raw: (ev: Parameters<typeof follower.event>[0]) => follower.event(ev),
     pump: async () => { await follower.settle(); await flush(); },
+    /** Text the model is streaming: the stream the plugin hands every event to, which journals the delta after a short delay. */
+    streamText: (assistantMessageID: string, ordinal: number, delta: string): void => {
+      const base = { sessionID: S, assistantMessageID, ordinal };
+      stream.event({ type: "session.text.started", created: Date.now(), data: base });
+      stream.event({ type: "session.text.delta", created: Date.now(), data: { ...base, delta } });
+    },
     /** The follower has journaled everything handed to it. */
     followerSettled: (): Promise<void> => follower.settle(),
     /** The execution event after idle, as `completeTurn` handles it: the out-of-band close only on an interrupt. */
@@ -114,18 +122,20 @@ async function seat(opts: { newest?: () => Promise<string | undefined>; httpMs?:
     /** Only the holder's queued work: what the plugin's loop leaves running between two events. */
     quiet: async (): Promise<void> => { await holder.settled(); await follower.settle(); await holder.settled(); },
     /** One durable event of the session, as the bus delivers it to a subscriber. */
-    feed: (type: string, data: Record<string, unknown> = {}, at: number = ++n) => {
+    feed: (type: string, data: Record<string, unknown> = {}, at: number = ++n, listed = true) => {
       n = Math.max(n, at);
       const id = `evt_${String(at).padStart(4, "0")}`;
       // OpenCode's projector writes the compaction's message when it projects the start.
       const message = typeof data.inputID === "string" ? data.inputID : `msg_${String(at).padStart(4, "0")}`;
-      if (type === "session.compaction.started" && data.sessionID === undefined && !list.some((m) => m.id === message))
+      if (listed && type === "session.compaction.started" && data.sessionID === undefined && !list.some((m) => m.id === message))
         list.push({ id: message, type: "compaction", status: "running", reason: data.reason, summary: "", time: { created: at } } as unknown as OpenCode2Message);
       // plugin2's order for every durable event: the flush is queued first, then the follower is handed the event.
       holder.flush(S);
       follower.event({ id, type, created: Date.now(), durable: { aggregateID: S, seq: at }, data: { sessionID: S, ...data } });
       return message;
     },
+    /** The compaction's message, listed by the app after its event, as a session read shows it from then on. */
+    list_compaction: (id: string): void => { list.push({ id, type: "compaction", status: "running", reason: "auto", summary: "", time: { created: 50 } } as unknown as OpenCode2Message); },
     /** The next id of a message in the session's list: fixed width, in the order things happen. */
     id: (): string => `msg_${String(++n).padStart(4, "0")}`,
     /** `closeRunOutOfBand`: the interrupted execution records no `idle`, so the holder closes the run. */
@@ -451,6 +461,49 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
+// ---- Fifth round, point 1: journaling a compaction edge must not carry text still pending under the compaction's anchor.
+{
+  const s = await seat();
+  s.list.push(user(s, 1));
+  const a = s.id();
+  await s.pump();
+  s.streamText(a, 0, "streamed words");
+  // The edge arrives while the delta waits in the journal's 250 ms window; the app lists the compaction later.
+  const c = s.feed("session.compaction.started", { reason: "auto" }, undefined, false);
+  s.list.push({ id: a, type: "assistant", time: { created: 2, streamed: 2, completed: 2 }, content: [{ type: "text", text: "streamed words" }] });
+  await s.pump();
+  await s.restart();
+  s.list_compaction(c);
+  s.list.push(idle(s));
+  await s.pump();
+  const said = flat(s.frames).filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => (e as unknown as { delta: string }).delta);
+  check("a delta pending when a compaction edge is journaled, then a plane restart before the edge's line is read: the words reach a reader once",
+    said.filter((t) => t === "streamed words").length === 1, said);
+  s.close();
+}
+
+// ---- Fifth round, point 2: a held compaction record never outlives its run.
+{
+  const s = await seat();
+  s.list.push(user(s, 1), step(s, 2, "before"));
+  await s.pump();
+  // An interrupted turn writes no idle. The app's `started` arrives, and the compaction's message is listed after it.
+  const c = s.feed("session.compaction.started", { reason: "auto" }, undefined, false);
+  await s.quiet();
+  await s.interrupt();
+  s.list_compaction(c);
+  s.list.push(user(s, 20), step(s, 21, "the next turn"), idle(s));
+  await s.pump();
+  const runs: string[][] = [];
+  for (const e of flat(s.frames)) {
+    if (e.type === "RUN_STARTED") runs.push([]);
+    if (e.type === "CUSTOM") runs.at(-1)?.push(label(e));
+  }
+  check("an interrupted turn closed while the app's compaction row is not listed yet: nothing of that attempt appears in a later run",
+    runs.length === 2 && runs[1]!.length === 0, runs);
+  s.close();
+}
+
 // ---- Across a restart nothing about compaction is stored, so the guarantee is the narrow one.
 {
   const s = await inTurn();
@@ -478,6 +531,6 @@ for (const [name, outcome, type, terminal] of [["failed", "failed", "session.com
   s.close();
 }
 
-const EXPECTED = 28;
+const EXPECTED = 30;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
