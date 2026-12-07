@@ -1,0 +1,118 @@
+/**
+ * A MEMBERSHIP WATCH ACROSS RECONNECTS, ON AN OPEN BROKER (every consumer delete is permitted, so the
+ * broker's consumer list is exact).
+ *
+ * Each cell has its own space. The broker is restarted on the same port and store where a cell needs the
+ * memory-backed membership bucket to be gone, and the space boot runs again by hand.
+ *
+ * Run: pnpm smoke:membership-watch-reconnect   (needs `nats-server` on PATH; local-only)
+ */
+import { randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CotalEndpoint, isReachable, membershipBucket, setupSpaceStreams, type MembershipChange } from "../src/index.js";
+import { pickFreePort } from "./_free-port.js";
+import { SMOKE_BROKER_TOKEN, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
+
+let pass = 0, fail = 0;
+const check = (name: string, cond: boolean, extra?: unknown) => {
+  if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); }
+};
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const until = async (pred: () => boolean, budgetMs: number): Promise<boolean> => {
+  const deadline = Date.now() + budgetMs;
+  while (Date.now() < deadline) { if (pred()) return true; await wait(50); }
+  return pred();
+};
+
+const PORT = await pickFreePort();
+const MON = await pickFreePort();
+const SERVERS = `nats://127.0.0.1:${PORT}`;
+const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
+let releaseBroker = (): void => {};
+const startBroker = (): ChildProcess => {
+  releaseBroker();
+  const p = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(PORT), "-m", String(MON), "-sd", join(dir, "js")], { stdio: "ignore" });
+  releaseBroker = teardownOnSignal(p, dir);
+  return p;
+};
+const reachable = async () => { for (let i = 0; i < 100; i++) { if (await isReachable(SERVERS)) return true; await wait(100); } return false; };
+let broker = startBroker();
+
+/** The consumers of one space's membership stream, as the broker lists them. */
+const consumersOf = async (space: string): Promise<string[]> => {
+  const jsz = await (await fetch(`http://127.0.0.1:${MON}/jsz?consumers=true&streams=true&accounts=true`)).json() as
+    { account_details?: { stream_detail?: { name: string; consumer_detail?: { name: string }[] }[] }[] };
+  return (jsz.account_details ?? []).flatMap((a) => a.stream_detail ?? [])
+    .filter((st) => st.name === `KV_${membershipBucket(space)}`).flatMap((st) => (st.consumer_detail ?? []).map((c) => c.name)).sort();
+};
+
+const restartBroker = async (): Promise<void> => {
+  await killAndAwaitExit(broker, "SIGTERM");
+  await wait(1_000);
+  broker = startBroker();
+  if (!(await reachable())) throw new Error("the restarted broker never came up");
+};
+
+const newSpace = async (label: string): Promise<string> => {
+  const space = `${label}-${randomUUID().slice(0, 8)}`;
+  await setupSpaceStreams({ servers: SERVERS, space });
+  return space;
+};
+
+const endpoints: CotalEndpoint[] = [];
+const newEndpoint = async (space: string): Promise<{ ep: CotalEndpoint; transportUp: () => boolean }> => {
+  const ep = new CotalEndpoint({
+    space, servers: SERVERS, consume: false, watchPresence: false, registerPresence: false,
+    card: { name: `watcher-${endpoints.length}`, kind: "endpoint" },
+  });
+  ep.on("error", () => { /* the outage's errors are expected; the cells grade the recovery */ });
+  ep.on("warning", () => {});
+  let up = false;
+  ep.on("transport", (state) => { up = state.connected; });
+  endpoints.push(ep);
+  await ep.start();
+  return { ep, transportUp: () => up };
+};
+
+try {
+  if (!(await reachable())) throw new Error(`fixture broker never came up on ${SERVERS}`);
+
+  // A watch re-armed after a restart onto an empty bucket whose caller throws from the empty replay's
+  // marker: every attempt that created a broker consumer must leave nothing behind.
+  {
+    const space = await newSpace("armfail");
+    const { ep, transportUp } = await newEndpoint(space);
+    let failNext = 0, thrown = 0, accepted = 0;
+    const handle = await ep.watchMembership((change: MembershipChange) => {
+      if (change.type !== "replayed") return;
+      if (failNext > 0) { failNext--; thrown++; throw new Error("caller failed on the replayed marker"); }
+      accepted++;
+    });
+    check("armfail: the watch is armed and holds one consumer", accepted === 1 && (await consumersOf(space)).length === 1, { accepted });
+    failNext = 2;
+    accepted = 0;
+    await restartBroker();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    const resumed = await until(() => accepted > 0, 30_000);
+    await wait(500);
+    const consumers = await consumersOf(space);
+    check("armfail: the caller's failures happened on re-arm attempts", thrown === 2 && transportUp(), { thrown });
+    check("armfail: the watch resumes once the caller stops failing", resumed, { accepted });
+    check("armfail: the stream holds exactly the resumed watch's consumer", consumers.length === 1, consumers);
+    await handle.stop();
+  }
+
+  console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
+} catch (e) {
+  fail++;
+  console.log(`  ✗ FAIL: ${(e as Error).message}`);
+} finally {
+  await Promise.allSettled(endpoints.map((ep) => ep.stop()));
+  await killAndAwaitExit(broker, "SIGKILL");
+  rmSync(dir, { recursive: true, force: true });
+  releaseBroker();
+}
+process.exit(fail === 0 ? 0 : 1);

@@ -1455,6 +1455,7 @@
     "smoke:presence-watch-stall": "tsx packages/core/smoke/presence-watch-stall.smoke.ts",
     "smoke:presence-broker-restart": "tsx packages/core/smoke/presence-broker-restart.smoke.ts",
     "smoke:membership-watch-broker-restart": "tsx packages/core/smoke/membership-watch-broker-restart.smoke.ts",
+    "smoke:membership-watch-reconnect": "tsx packages/core/smoke/membership-watch-reconnect.smoke.ts",
     "smoke:presence-watch-rebind": "tsx packages/core/smoke/presence-watch-rebind.smoke.ts",
     "smoke:presence-view-refill": "tsx packages/core/smoke/presence-view-refill.smoke.ts",
     "smoke:presence-read": "tsx packages/core/smoke/presence-read.smoke.ts",
