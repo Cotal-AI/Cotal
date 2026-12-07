@@ -129,7 +129,7 @@ try {
   const purgerCreds = await mintCreds(auth, newIdentity(), "purger");
   let refusal: unknown;
   try {
-    await clearChannel({ servers: server, space, channel: "fix", creds: purgerCreds });
+    await clearChannel({ servers: server, space, channel: "fix", creds: purgerCreds, staticLabelCreds });
   } catch (error) {
     refusal = error;
   }
