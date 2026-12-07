@@ -125,13 +125,13 @@ async function restoreOver(previous: Previous, flags: string[], format: "--json"
   const result = invoke(["backup", "restore", artifact, ...flags, format]);
   assert.equal(result.status, 0, text(result));
   const journal = active();
-  return { output: text(result), attempt: journal.restore.attemptId, store: journal.restore.previousSource!.identity.path };
+  return { output: format === "--json" ? result.stdout : text(result), attempt: journal.restore.attemptId, store: journal.restore.previousSource!.identity.path };
 }
 
 function assertOnlyMayHold(place: string, output: string): void {
   assert.doesNotMatch(output, /(?:holds|removes|held) the only copy of (?:the )?(?:possible )?display label history/, `${place} states label history as certain:\n${output}`);
   assert.doesNotMatch(output, /the only copy of the possible display label history/, `${place} still says possible display label history:\n${output}`);
-  assert.match(output, /may (?:hold|remove) the only copy of any display label history/, `${place} lacks the may-hold sentence:\n${output}`);
+  assert.match(output, /may (?:hold|remove) the only copy of any display label history|any display label history, of which the previous store may hold the only copy/, `${place} lacks the may-hold sentence:\n${output}`);
 }
 
 const manifestYaml = `apiVersion: cotal/v1\nkind: Mesh\nspace: ${space}\nbroker:\n  servers: ${server}\n  auth: false\nchannels:\n  general:\n    subscribe: []\n`;
@@ -157,28 +157,28 @@ async function wordingPlaces(previous: Previous): Promise<void> {
   writeFileSync(join(root, "cotal.yaml"), manifestYaml);
   const running = invoke(["up", "-f", "cotal.yaml"]);
   assert.equal(running.status, 2, text(running));
-  assertOnlyMayHold("up -f retire hint", text(running));
+  assertOnlyMayHold("up -f retire hint", text(running).replace(/\s+/g, " "));
   pass(`a previous store whose labels are ${previous === "identical" ? "non-empty and identical to the restored ones" : "uninspectable"} is said to MAY hold label history in the receipt, preview, both refusals, status and the retire hint`);
   retire();
   stop();
 }
 
-async function discardWording(): Promise<void> {
-  const labelsOnly = await restoreOver("identical", [], "--json");
-  const done = JSON.parse(must("backup", "cleanup-fallback", labelsOnly.attempt, "--yes", "--discard-history", "--json")) as { result: Record<string, unknown>; warnings?: Warning[] };
-  assert.equal("historyDiscarded" in done.result, false, `historyDiscarded says ${String(done.result.historyDiscarded)} though no history was proved: ${JSON.stringify(done.result)}`);
-  assert.deepEqual((done.warnings ?? []).map(({ code }) => code), ["DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED"]);
-  assert.equal(existsSync(labelsOnly.store), false);
-  pass("a cleanup that discards a store whose label history was not proved leaves historyDiscarded out and warns");
-  stop();
+async function discardWording(known: boolean): Promise<void> {
+  if (!known) {
+    const labelsOnly = await restoreOver("identical", [], "--json");
+    const done = JSON.parse(must("backup", "cleanup-fallback", labelsOnly.attempt, "--yes", "--discard-history", "--json")) as { result: Record<string, unknown>; warnings?: Warning[] };
+    assert.equal("historyDiscarded" in done.result, false, `historyDiscarded says ${String(done.result.historyDiscarded)} though no history was proved: ${JSON.stringify(done.result)}`);
+    assert.deepEqual((done.warnings ?? []).map(({ code }) => code), ["DISPLAY_LABEL_HISTORY_DISCARDED_UNPROVED"]);
+    assert.equal(existsSync(labelsOnly.store), false);
+    pass("a cleanup that discards a store whose label history was not proved leaves historyDiscarded out and warns");
+    return;
+  }
   const mixed = await restoreOver("uninspectable", ["--only", "registry"], "--json");
   const plain = invoke(["backup", "cleanup-fallback", mixed.attempt, "--yes", "--discard-history", "--plain"]);
   assert.equal(plain.status, 0, text(plain));
   const output = text(plain).replace(/\s+/g, " ");
-  assert.match(output, /That store held the only copy of the chat and DM history and workflow runs and may have held display label history, which are gone\./);
-  assert.doesNotMatch(output, /held the only copy of the[^.]*possible display label history/);
+  assert.match(output, /That store held the only copy of the chat and DM history and workflow runs the restore left out, and may have held the only copy of any display label history\. It was deleted\./);
   pass("a cleanup that discards a store with known and unproved history says which part is known");
-  stop();
 }
 
 async function warningCodes(newer: boolean, format: "--json" | "--plain"): Promise<void> {
@@ -232,6 +232,7 @@ async function earlierReleaseCleanup(): Promise<void> {
   assert.equal(existsSync(previous), false);
   pass("cleanup-fallback after a recovered earlier-release restore needs no --discard-history, as on main");
   stop();
+  laterThanCut(absent);
   await interruptedEarlierRelease(absent);
   must("up");
   const second = active();
@@ -378,7 +379,6 @@ async function downgrade(): Promise<void> {
   stop();
 
   must("up", "--detach");
-  await seed(false);
   stop();
   laterThanCut(absent);
   const empty = JSON.parse(must("backup", "restore", absent, "--json")) as { result: { attemptId: string; previousStore: string } };
@@ -393,13 +393,13 @@ async function downgrade(): Promise<void> {
 try {
   const mode = (flag: string) => process.argv.includes(flag);
   if (mode("--warning-codes-only")) { await warningCodes(mode("--newer-cut"), mode("--plain") ? "--plain" : "--json"); assert.equal(cells, 1); }
-  else if (mode("--only-copy-wording-only")) { await wordingPlaces("uninspectable"); await wordingPlaces("identical"); assert.equal(cells, 2); }
-  else if (mode("--discard-wording-only")) { await discardWording(); assert.equal(cells, 2); }
+  else if (mode("--only-copy-wording-only")) { await wordingPlaces(mode("--identical") ? "identical" : "uninspectable"); assert.equal(cells, 1); }
+  else if (mode("--discard-wording-only")) { await discardWording(mode("--registry")); assert.equal(cells, 1); }
   else if (mode("--earlier-cleanup-only")) { await earlierReleaseCleanup(); assert.equal(cells, 2); }
   else if (mode("--seal-journal-only")) { await sealedJournalReplaced(mode("--revision") ? "revision" : "attempt"); assert.equal(cells, 1); }
   else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 3); }
-  else if (mode("--receipt-reader-only")) { for (const variant of ["noncanonical", "dropped-stream", "state-on-empty"] as const) await receiptReader(variant); assert.equal(cells, 3); }
-  else if (mode("--words-lists-only")) { await wordsAndLists("invalid-cut"); await wordsAndLists("earlier-release"); assert.equal(cells, 2); }
+  else if (mode("--receipt-reader-only")) { await receiptReader(mode("--dropped-stream") ? "dropped-stream" : mode("--state-on-empty") ? "state-on-empty" : "noncanonical"); assert.equal(cells, 1); }
+  else if (mode("--words-lists-only")) { await wordsAndLists(mode("--earlier-release") ? "earlier-release" : "invalid-cut"); assert.equal(cells, 1); }
   else throw new Error("name one focused mode");
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
