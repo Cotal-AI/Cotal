@@ -8170,8 +8170,8 @@ Revision 3 of `ai.cotal.auth` serves five untargeted, ephemeral commands with a 
 | `label-add` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-remove` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
-| `label-list` | `{channel}` | `{channel, labelVersion, labels}` |
-| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}]}` |
+| `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
+| `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
 
 The shapes are closed. A tag is `name` or `name:value`. Each component matches
 `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
@@ -8189,6 +8189,14 @@ If the visible reply exceeds the broker limit, the entire call is refused as `re
 with detail `ai.cotal.tags.channel-label-batch-limit`. The client can request fewer names.
 An unavailable discovery or label-store read returns `unavailable` with detail
 `ai.cotal.tags.channel-label-read-failed`.
+
+In a restored space, a successful list or batch returns `restore` once at the top level, even
+when the batch contains no rows. The closed member is `{restored: true, readOnly: true, history,
+cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with milliseconds or
+`null` when the cut was not recorded or history started empty. These values are current in the
+restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
+After the ordinary edit checks, a broker-sealed restored store refuses edits with
+`failed-precondition`, outcome `not-executed`, and “Display labels are read-only in this restored space.”
 
 `labelVersion` starts at zero and advances once per committed edit or channel purge. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are

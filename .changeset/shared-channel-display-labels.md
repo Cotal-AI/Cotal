@@ -9,3 +9,4 @@
 Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
 
 A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
+After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.

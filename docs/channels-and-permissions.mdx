@@ -48,6 +48,9 @@ plain removal or to finish label cleanup from an incomplete purge.
 Core teardown with the space's trust material removes its display label store. `cotal space delete`
 does not support user-auth spaces.
 
+After a restore, authorized people can still list labels on channels they can read. The broker
+keeps the restored label store read-only, and the list shows its recorded cut or empty history.
+
 `general` has no special status. A subscription to it must be explicit.
 The default persona seeded by `cotal setup` starts with `subscribe: []`, `allowSubscribe: [">"]`, and `allowPublish: [">"]`.
 It joins no channel at boot but may join, read, and post channels on demand.

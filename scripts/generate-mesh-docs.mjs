@@ -48,6 +48,11 @@ for (const [endpoint, document, values] of sources) {
   lines.push('');
   for (const command of document.commands) {
     lines.push(`### ${endpoint} ${command.name}`, '', 'Registered declaration:', '', json(command), '', 'Input schema:', '', json(schema(command.inputDigest)), '', 'Output schema:', '', json(schema(command.outputDigest)), '');
+    if (endpoint === 'auth' && (command.name === 'label-list' || command.name === 'label-list-many')) {
+      lines.push('A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.', '');
+    } else if (endpoint === 'auth' && ['label-add', 'label-remove', 'label-set'].includes(command.name)) {
+      lines.push('After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.', '');
+    }
     count++;
   }
 }

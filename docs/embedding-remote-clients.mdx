@@ -286,6 +286,10 @@ current labels before deciding what to do. Do not resend the edit blindly. The t
 throws `unsupported-version` before any command is sent. An older Auth service without display
 labels throws `unimplemented`; update the Auth service.
 
+On a restored mesh, both reads return `reply.data.restore` once at the top level of the result,
+including an empty batch. The browser caller exposes its type as `DisplayLabelRestore`. An edit in
+that state returns `failed-precondition` with outcome `not-executed` after the access checks.
+
 ### Selected Manager caller
 
 `openBrowserManagerCaller` opens a Manager caller for ONE instance the person selected; there is no
@@ -324,6 +328,11 @@ connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps th
 and gives each visible channel the same labels and version as `label-list`. An omitted name may
 be absent or unreadable. If the service refuses the batch with `ai.cotal.tags.channel-label-batch-limit`,
 ask for fewer names.
+
+Successful reads omit `restore` before a space has been restored. In a restored space, `restore`
+contains `restored: true`, `readOnly: true`, `history` (`snapshot` or `empty`), and `cut` (a UTC
+timestamp with milliseconds or `null`). A null cut means either the snapshot cut was not recorded
+or history started empty, as indicated by `history`. The values are current in the restored space.
 
 ### Goal outcomes
 

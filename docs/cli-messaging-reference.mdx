@@ -718,6 +718,11 @@ a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown
 exits 3 and prints the `cotal tags list` command for the same channel and space, preserving
 `--server` if you supplied it. Run that command to see the current labels before trying another edit.
 
+After a restore, `list` shows that labels are read-only and reports the recorded backup cut, an
+unknown cut, or empty history. With `--json`, the `restore` member appears inside `result`.
+The listed values are current in the restored space. Edits there exit 2 with
+“Display labels are read-only in this restored space.”
+
 Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
 `--purge`, which clears them. On a user-auth mesh, you can use `--purge` on the same name to
 finish clearing labels after its history and metadata are gone.

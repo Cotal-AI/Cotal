@@ -5434,6 +5434,8 @@ Output schema:
 }
 ```
 
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
 ### auth label-remove
 
 Registered declaration:
@@ -5524,6 +5526,8 @@ Output schema:
 }
 ```
 
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
 ### auth label-set
 
 Registered declaration:
@@ -5604,6 +5608,8 @@ Output schema:
   }
 }
 ```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
 
 ### auth label-list
 
@@ -5740,6 +5746,8 @@ Output schema:
   }
 }
 ```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
 
 ### auth label-list-many
 
@@ -5895,6 +5903,8 @@ Output schema:
   }
 }
 ```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
 
 ## registry
 
