@@ -20,7 +20,7 @@ import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
-import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
+import { hasUnreadMappedUpdateManager, reportRunningManagers, runningAgentsRefusal } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
 import { boundedLinuxUpdater, recheckLinuxUpdate } from "./update-linux.js";
 import { legacyStopConsentHint, linuxUpdateStopConsent, releaseWatcherActivation, usesHostedGenerationWatcher, waitForLegacySeats } from "./update-watcher-admission.js";
@@ -965,7 +965,7 @@ const composed: Command = { ...command, async run(args) {
       if (usesHostedGenerationWatcher()) return deferForWorkflow(waitForLegacySeats, standaloneReconcile, deferActivation);
       const summary = blockedAgents.map(row => `${row.space}: ${row.describe}`).join("; ");
       const consent = await consentToStop(flags, () => summary);
-      if (!consent) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`, { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
+      if (!consent) throw runningAgentsRefusal(summary);
       const afterConsent = await consentWorkflow(true);
       if (afterConsent) return deferForWorkflow(afterConsent, standaloneReconcile, deferActivation);
       for (const row of blockedAgents) await row.stop();

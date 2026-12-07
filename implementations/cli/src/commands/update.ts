@@ -104,8 +104,8 @@ import {
   startRecoveryArchiveCheck,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, continuityStep, refusal, refusalCode, reportRunningManagers } from "./update-continuity.js";
-export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
+import { admitReconciliation, continuityStep, isRunningAgentsRefusal, refusal, refusalCode, reportRunningManagers } from "./update-continuity.js";
+export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport, runningAgentsRefusal } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { localUpdateManagers } from "../lib/update-managers.js";
@@ -916,7 +916,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
     if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt);
-    recordUpdateStepRefusal(targetVersion, continuityStep, refusalCode(e));
+    if (isRunningAgentsRefusal(e)) recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    else recordUpdateStepRefusal(targetVersion, continuityStep, refusalCode(e));
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }

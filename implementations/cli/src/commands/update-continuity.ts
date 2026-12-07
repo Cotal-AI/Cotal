@@ -110,6 +110,26 @@ export function refusal(e: unknown): string {
   return remedy === undefined ? text : `${text}\n\nNext\n  ${remedy}`;
 }
 
+const RUNNING_AGENTS = Symbol.for("cotal.update.runningAgentsRefusal");
+
+/** The refusal that says running agents hold the update: a hosted legacy Manager with agents, when nobody consented to stop them. It is the failure the
+ *  update entry has always thrown, with its message, code and remedy unchanged, and a non-enumerable marker that no output, envelope or telemetry reads.
+ *  The record tests the marker, never the words. */
+export function runningAgentsRefusal(summary: string): CommandFailure {
+  const failure = new CommandFailure("refused", "LIFECYCLE_BLOCKED", `cannot preserve running agents on this computer during update (${summary}); restarting would end them`,
+    { remedy: "save their work, then run `cotal update --self --stop-agents` to stop them and finish the update" });
+  Object.defineProperty(failure, RUNNING_AGENTS, { value: true, enumerable: false });
+  return failure;
+}
+
+/** Whether the error, or an error it was wrapped in, is the running-agents refusal. */
+export function isRunningAgentsRefusal(error: unknown): boolean {
+  for (let depth = 0, e = error; depth < 8 && typeof e === "object" && e !== null; depth++, e = (e as { cause?: unknown }).cause) {
+    if ((e as { [RUNNING_AGENTS]?: unknown })[RUNNING_AGENTS] === true) return true;
+  }
+  return false;
+}
+
 /** The stable code of an error that carries one by its type, and nothing for any other error: a code is never read from words. The daemon's endpoint
  *  refusal sets its own name, and the CLI cannot import its class without a cycle, so that name is the type check for it. */
 export function refusalCode(error: unknown): string | undefined {
@@ -153,7 +173,10 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStepRefusal(current, continuityStep, refusalCode(e));
+    if (rt.env.COTAL_AUTO_UPDATE === "1") {
+      if (isRunningAgentsRefusal(e)) recordUpdateDeferral(current, "waiting for agents to stop");
+      else recordUpdateStepRefusal(current, continuityStep, refusalCode(e));
+    }
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
