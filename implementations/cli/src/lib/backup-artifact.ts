@@ -503,6 +503,7 @@ export function inspectBackupArtifact(artifact: string, verify: boolean) {
     kind: verify ? "backup-integrity" as const : "backup-inspection" as const,
     directory: artifact, format: manifest.format, createdAt: manifest.createdAt,
     ...(manifest.displayLabels ? { displayLabels: manifest.displayLabels, sourceCutAt: manifest.sourceCutAt } : {}),
+    ...(manifest.displayLabels === "snapshot" ? { displayLabelCutAt: artifactDisplayLabelCut(manifest, false) } : {}),
     space: manifest.space, selection: manifest.selection, mode: manifest.mode,
     sourcePath: manifest.source.path, sourceGeneration: manifest.source.generation,
     authorityRecorded: manifest.authority !== undefined, authorityValidated: false,
