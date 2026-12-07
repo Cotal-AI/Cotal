@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync, type BigIntStats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
@@ -320,7 +320,7 @@ async function nativeInventoryFaults(withLabels: string, withoutLabels: string):
       assert.match(report, new RegExp(`${phase} inventory mismatch.*${fault === "missing" ? "missing" : "unexpected"} \\[${stream}\\]`));
       assert.equal(readMaintenanceJournal(root)?.state, "ready");
       assert.equal(existsSync(target), false);
-      const after = lstatSync(ready.source.path, { bigint: true });
+      const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
       assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
       assert.equal(await isReachable(server), false);
       pass(`${phase} refuses a real ${fault} native stream by name and rolls back before activation`);
@@ -593,15 +593,13 @@ async function inventoryScenarios(): Promise<void> {
 async function receiptScenarios(): Promise<void> {
   const { full, empty } = await openSpaceArtifacts();
   const undated = withoutLabelCut(empty);
-  for (const [path, history, expected] of [
-    [full, "snapshot", bodies], [empty, "snapshot", []], [undated, "snapshot", []],
-  ] as const) {
-    const cut = restore(path, history === "empty");
-    await assertSealed(expected, cut, history);
+  for (const [path, expected] of [[full, bodies], [empty, []], [undated, []]] as const) {
+    const cut = restore(path, false);
+    await assertSealed(expected, cut);
     retireRestore();
     stop();
-    readReceipt(path, cut, history === "empty");
-    await assertSealed(expected, cut, history);
+    readReceipt(path, cut, false);
+    await assertSealed(expected, cut);
     pass(`${path.split("/").at(-1)} standalone human receipt matches JSON and native store`);
     retireRestore();
     stop();
