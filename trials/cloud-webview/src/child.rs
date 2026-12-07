@@ -38,10 +38,10 @@ pub(crate) fn allowed(url: &str) -> bool {
     })
 }
 
-fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
+fn builder(context: Option<&mut WebContext>) -> WebViewBuilder<'_> {
     let download_root = std::env::var_os("TRIAL_ROOT").map(PathBuf::from);
     let surfaces = std::env::var_os("TRIAL_SURFACES").is_some();
-    let builder = WebViewBuilder::new_with_web_context(context)
+    let builder = context.map(WebViewBuilder::new_with_web_context).unwrap_or_else(WebViewBuilder::new)
         .with_document_title_changed_handler(|value| title("site", value))
         .with_navigation_handler(|url| {
             let allowed = allowed(&url);
@@ -80,13 +80,14 @@ fn builder(context: &mut WebContext) -> WebViewBuilder<'_> {
     } else { builder };
     #[cfg(target_os = "macos")]
     let builder = crate::native::configure(builder);
+    let builder = if std::env::var_os("TRIAL_PRIVATE").is_some() { builder.with_incognito(true) } else { builder };
     builder
 }
 
 pub fn make(window: &Window, mode: &str) -> TrialResult {
     discard();
     let mut context = WebContext::new(Some(PathBuf::from(std::env::var("TRIAL_PROFILE")?)));
-    let builder = builder(&mut context);
+    let builder = builder((std::env::var_os("TRIAL_NO_CONTEXT").is_none()).then_some(&mut context));
     #[cfg(windows)]
     let host = if mode == "nested" { Some(win_host::Host::new(window)?) } else { None };
     #[cfg(windows)]

@@ -12,6 +12,13 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> windows::c
 
 pub fn attach(view: &WebView) -> TrialResult {
     let native = view.webview();
+    if std::env::var_os("TRIAL_PRIVATE").is_some() {
+        let env = view.environment().cast::<ICoreWebView2Environment7>();
+        let folder = env.and_then(|env| text(|out| unsafe { env.UserDataFolder(out) }));
+        let root = std::env::var("TRIAL_ROOT").unwrap_or_default();
+        emit("private-data-folder", json!({"value":folder.as_ref().ok().filter(|v| v.starts_with(&root)),
+            "outsideTrialRoot":folder.as_ref().is_ok_and(|v| !v.starts_with(&root)),"error":folder.err().map(|e| e.to_string())}));
+    }
     let mut token = 0;
     unsafe {
         native.add_SourceChanged(&SourceChangedEventHandler::create(Box::new(|sender, args| {

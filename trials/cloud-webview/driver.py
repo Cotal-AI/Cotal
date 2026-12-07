@@ -33,7 +33,8 @@ class App:
             config.mkdir(exist_ok=True)
             (config / 'user-dirs.dirs').write_text(f'XDG_DOWNLOAD_DIR="{root / "Downloads"}"\n', encoding='utf-8')
             env['XDG_CONFIG_HOME'] = str(config)
-        self.child = subprocess.Popen([str(EXE)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        binary = env.pop('TRIAL_EXECUTABLE', str(EXE))
+        self.child = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       text=True, encoding='utf-8', errors='replace',
                                       env=dict(os.environ, TRIAL_ROOT=str(root), TRIAL_PROFILE=str(profile),
                                                TMPDIR=str(root), TMP=str(root), TEMP=str(root), **env))
@@ -411,6 +412,12 @@ def run(root, result):
             with serving(requests) as (origin, _):
                 menus.run(root, mode, origin, requests, item, App, record, capture, click_point, input_at, OS)
         record(items, 'menus', 'Run native context menu fixtures', observe_menus)
+        write_results(result)
+        def observe_private():
+            import private_view
+
+            private_view.run(root, mode, items, App, record, OS, EXE)
+        record(items, 'privateView', 'Run private profile persistence and default-folder probes', observe_private)
         write_results(result)
 
 

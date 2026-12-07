@@ -19,6 +19,8 @@ ASSETS = {
     '/ua-worker.js': ('ua-worker.js', 'text/javascript'),
     '/menu': ('menu.html', 'text/html'),
     '/menu.js': ('menu.js', 'text/javascript'),
+    '/private': ('private.html', 'text/html'),
+    '/private.js': ('private.js', 'text/javascript'),
 }
 
 
@@ -49,7 +51,8 @@ class Fixture(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in ASSETS:
             file, mime = ASSETS[path]
-            self.reply(Path(file).read_bytes(), mime)
+            headers = {'Set_Cookie': 'fixture_private=one; Path=/; Max-Age=86400'} if self.path == '/private?write=1' else {}
+            self.reply(Path(file).read_bytes(), mime, **headers)
         elif path == '/redirect-a':
             self.reply(b'', status=302, Location='/redirect-b')
         elif path == '/redirect-b':
