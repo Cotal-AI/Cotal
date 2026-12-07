@@ -23,6 +23,10 @@ const ps = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0',
 const installDir = join(process.env.LOCALAPPDATA, 'Cotal');
 const setupHome = join(process.env.LOCALAPPDATA, 'CotalSetup');
 const inflightRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-update-inflight.json');
+const listingArm = join(dirname(inflightRecord), 'desktop-hold-listing');
+const listingArmed = join(dirname(inflightRecord), 'desktop-listing-armed');
+const listingHeld = join(dirname(inflightRecord), 'desktop-listing-held');
+const readJobsExited = join(dirname(inflightRecord), 'desktop-read-jobs-exited');
 const appExe = join(installDir, 'cotal-desktop.exe');
 const node = join(installDir, 'node.exe');
 const runtime = join(installDir, 'runtime');
@@ -681,10 +685,25 @@ proof: try {
   // Explicit Restart to update still hands off to NSIS and surfaces the code-20 reason in Settings.
   await ui('click', 'restart-update');
   await until('verified update before occupied setup', () => ui('text', 'settings-update-summary'), text => text.includes('downloaded and verified'));
+  // Selecting Agent apps requests a listing regardless of the focus refresh's cache age.
+  rmSync(listingArmed, { force: true });
+  rmSync(listingHeld, { force: true });
+  rmSync(readJobsExited, { force: true });
+  writeFileSync(listingArm, '');
+  await ui('click', 'view-apps');
+  try {
+    await until('desktop-listing-held (plain agent app listing before Restart to update)', () => readFileSync(listingHeld, 'utf8'), route =>
+      ['service', 'local', 'other-copy', 'checking', 'foreground', 'unrecorded-service', 'no-user-services', 'version-conflict', 'older-service', 'no-inventory-result'].includes(route), 30_000);
+  } catch (error) {
+    record('listing latch state on failure', { 'desktop-listing-armed': existsSync(listingArmed) });
+    throw error;
+  }
+  await ui('settings');
   const beforeOccupied = receiptStartCount();
   await ui('click', 'restart-update');
 
   const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
+  assert.ok(existsSync(readJobsExited), 'read jobs were confirmed empty before installer handoff');
   assert.equal(occupiedSetup.activeAgents, 1);
   const postOccupiedApp = await until('N app relaunched visible after occupied setup refusal', () => ui('describe'), value => value.visible === true && value.pid !== preOccupiedApp.pid && value.birth !== preOccupiedApp.birth);
   assert.equal(installed(), '0.164.8');

@@ -10,6 +10,10 @@ export function nativeStub(scenario) {
   ];
   const callbacks = new Map(); let next = 0;
   const state = { ...scenario, accountRequests: [] };
+  if (state.relaunchWithOccupiedReceipt && sessionStorage.getItem("render-occupied-relaunch")) {
+    state.applyHold = false;
+    state.appReceipt = { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, code: 20, outcome: "refused" };
+  }
   if (state.trackOwnerTimer) {
     const schedule = window.setTimeout;
     window.setTimeout = function (callback, delay, ...args) {
@@ -132,6 +136,10 @@ export function nativeStub(scenario) {
           await new Promise(resolve => { window.__finishApps = resolve; });
         }
         if (state.appsHold) await new Promise(() => {});
+        if (state.cancelPlainListing && !request.refresh) {
+          state.cancelledListings = (state.cancelledListings ?? 0) + 1;
+          return fail("APP_READ_CANCELLED");
+        }
         return ok({ apps: state.agentApps ?? defaultApps, management: state.appManagement ?? (state.installed ? "service" : "local"), ...(state.serviceOwner ? { serviceOwner: state.serviceOwner } : {}), ...(request.refresh && state.refreshService ? { serviceRefresh: state.refreshService } : {}) });
       }
       if (request.op === "agent-app-install" || request.op === "agent-app-sign-in") {
@@ -1966,6 +1974,66 @@ export const scenarios = [
     assert.equal(await page.locator("#connection-description").textContent(), "Restarting the background service is taking longer than usual. Your agents keep running.");
     assert.equal(await page.locator("#recovery-panel").isVisible(), false, "no Repair");
     assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0);
+  } },
+  { name: "windows-update-cancelled-reads-stay-quiet-and-status-returns", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true, recordPaints: true, relaunchWithOccupiedReceipt: true,
+  }, expect: async page => {
+    await page.waitForFunction(() => window.__closeStatusWatch && window.__renderState.appsRequests?.length);
+    await page.click("#view-settings");
+    const before = await page.evaluate(() => ({
+      watch: window.__renderState.statusWatchRequests,
+      tray: window.__renderState.nativeConnection,
+      word: document.querySelector("#sidebar-status-word").textContent,
+      title: document.querySelector("#connection-title").textContent,
+    }));
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      const now = Date.now;
+      Date.now = () => now() + 31_000;
+      state.holdNextApps = true;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.waitForFunction(() => typeof window.__finishApps === "function");
+    await page.click("#restart-update");
+    await page.waitForFunction(() => typeof window.__releaseApply === "function");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      state.cancelPlainListing = true;
+      window.__finishApps();
+      window.__closeStatusWatch({ v: 1, event: "result", ok: false, error: { code: "APP_READ_CANCELLED" } });
+    });
+    await page.waitForFunction(() => window.__renderState.cancelledListings === 1);
+    await page.evaluate(() => {
+      // Finishing the cancelled listing updates the refresh timestamp too.
+      const now = Date.now;
+      Date.now = () => now() + 31_000;
+      window.dispatchEvent(new Event("focus"));
+    });
+    await page.waitForFunction(() => window.__renderState.cancelledListings === 2);
+    assert.deepEqual(await page.evaluate(() => ({
+      watch: window.__renderState.statusWatchRequests,
+      tray: window.__renderState.nativeConnection,
+      word: document.querySelector("#sidebar-status-word").textContent,
+      title: document.querySelector("#connection-title").textContent,
+    })), before, "cancelled reads leave Home and tray unchanged while apply is held");
+    assert.equal(await page.locator("#apps-message").textContent(), "");
+    assert.equal(await page.locator("#settings-message").textContent(), "");
+    await page.evaluate(() => {
+      const state = window.__renderState;
+      state.cancelPlainListing = false;
+      state.applyResult = { phase: "ready", version: "0.161.0" };
+      window.__releaseApply();
+    });
+    await page.waitForFunction(count => window.__renderState.statusWatchRequests > count, before.watch, { timeout: 5000 });
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), before.word);
+    // Code 20 restarts the process. Reload the page with the receipt the new renderer reads.
+    await page.evaluate(() => sessionStorage.setItem("render-occupied-relaunch", "1"));
+    await page.reload();
+    await page.waitForFunction(() => window.__renderState.statusWatchRequests > 0);
+    await page.click("#view-settings");
+    assert.match(await page.locator("#settings-update-summary").textContent(), /wasn't installed because an agent was using files it replaces/);
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), before.word);
   } },
   // A real Windows code 23 receipt while the service is ALREADY answering on the target: Repair needed must never be painted, not only gone at the end.
   { name: "windows-update-code-23-service-already-answering", state: { installed: true, signedIn: true, connected: true, platform: "win32", recordPaints: true,
