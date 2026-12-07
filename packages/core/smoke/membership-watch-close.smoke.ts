@@ -93,8 +93,33 @@ try {
     await wait(4_000);
     check("revoked: onClosed fires with the refusal as its reason", fired && /Permissions Violation/.test(closed[0]?.message + String((closed[0]?.cause as Error | undefined)?.message ?? "")), closed.map((e) => e.message));
     check("revoked: onClosed fires once and no further attempt is made", closed.length === 1 && storeRequests.length === requestsAtClose, { closed: closed.length, after: storeRequests.length - requestsAtClose });
+    const stopped = await Promise.race([handle.stop().then(() => true, () => false), wait(5_000).then(() => false)]);
+    check("revoked: stopping a closed watch resolves", stopped);
+  }
+
+  // (a2) The same revocation on the in-place reconnect path: the library reconnects the socket and presents the
+  // adopted credential, so the connection is the same object and the watch is re-armed under the narrower grant.
+  {
+    const id = newIdentity();
+    const admin = await mintCreds(auth, id, "admin", { expiresInSeconds: 3600 });
+    const probe = await mintCreds(auth, id, "probe", { expiresInSeconds: 3600 });
+    let revoked = false;
+    const { ep, storeRequests, nc } = await newEndpoint("revoked-in-place", async () => (revoked ? probe : admin), id);
+    const closed: Error[] = [];
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); }, (err) => { closed.push(err); });
+    await until(() => rows.some((c) => c.type === "replayed"), 5_000);
+    const socket = nc();
+    revoked = true;
+    await ep.reloadCreds();
+    await socket.reconnect();
+    const fired = await until(() => closed.length > 0, 10_000);
+    const requestsAtClose = storeRequests.length;
+    await wait(4_000);
+    check("revoked in place: onClosed fires once with the refusal as its reason, on the connection that was kept",
+      fired && closed.length === 1 && nc() === socket && /Permissions Violation/.test(closed[0]?.message + String((closed[0]?.cause as Error | undefined)?.message ?? "")), { closed: closed.map((e) => e.message), sameSocket: nc() === socket });
+    check("revoked in place: no further attempt is made", storeRequests.length === requestsAtClose, storeRequests.length - requestsAtClose);
     await handle.stop();
-    check("revoked: stopping a closed watch resolves", true);
   }
 
   // (b) The membership store is removed for good: the watch is closed once the bound has passed.
