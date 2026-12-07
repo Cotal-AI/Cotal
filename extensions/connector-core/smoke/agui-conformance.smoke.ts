@@ -627,12 +627,13 @@ refuses("a provider id reused across two observations is refused as a re-open",
   /re-opened "msg_provider_01" while already open/);
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// 5. THE `cotal.*` CUSTOM TABLE HOLDS ONE MEMBER, THE CONTENT-FREE TOOL RESULT MARKER
+// 5. THE `cotal.*` CUSTOM TABLE HOLDS TWO MEMBERS: THE CONTENT-FREE TOOL RESULT MARKER AND THE
+//    CONTEXT COMPACTION MARKER (its own cells are in agui-compaction.smoke.ts)
 // ─────────────────────────────────────────────────────────────────────────────────────────────
-// The name is spelled out rather than compared with the exported constant, because consumers key on
+// The names are spelled out rather than compared with the exported constants, because consumers key on
 // the literal and a renamed constant would otherwise pass against itself.
-c("the CUSTOM table holds only cotal.toolResult",
-  COTAL_CUSTOM_EVENTS.length === 1 && COTAL_CUSTOM_EVENTS[0] === "cotal.toolResult", COTAL_CUSTOM_EVENTS);
+c("the CUSTOM table holds only cotal.toolResult and cotal.context.compaction",
+  COTAL_CUSTOM_EVENTS.length === 2 && COTAL_CUSTOM_EVENTS[0] === "cotal.toolResult" && COTAL_CUSTOM_EVENTS[1] === "cotal.context.compaction", COTAL_CUSTOM_EVENTS);
 const marker = toolResultMarker({ toolCallId: "tc-done", isError: false, timestamp: TS });
 c("the real CustomEventSchema accepts the marker", CustomEventSchema.safeParse(marker).success === true,
   CustomEventSchema.safeParse(marker).error?.issues);

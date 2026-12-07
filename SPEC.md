@@ -6546,6 +6546,29 @@ does not fit, it replaces each whole payload value with a JSON cut marker contai
 `cotalPayloadCut: true`, `originalBytes` and a lowercase hexadecimal `sha256` digest of that value.
 It MUST NOT publish an opaque partial value. Metadata that still exceeds the limit fails loudly.
 
+**Context compaction marker.** A connector MAY publish the `CUSTOM` event `cotal.context.compaction`
+on the ordinary event channel, inside the run that was open when its app compacted the agent's
+context. Its `value` is `{ attemptId, phase, reason? }` and nothing more. `attemptId` is 1 to 128
+characters of `A-Z a-z 0-9 . _ : -` and is the same on the start and the end of one attempt. `phase`
+is `started`, `completed`, `failed` or `skipped`: `completed` means the conversation was replaced by
+its summary, `failed` means the compaction ended with an error, and `skipped` means it ended with the
+conversation unchanged. `reason` is `auto` or `manual`, and is left out where the app does not say.
+The marker never carries a summary, instructions, error text, token counts or `rawEvent`. A producer
+MUST refuse a marker outside this shape, and a reader MUST treat one that fails it as an unknown
+custom event. A compaction with no open run publishes nothing. The envelope and the protocol string
+do not change, and a reader that does not know the name keeps the frame.
+
+An emitter ends every attempt it started before it closes the run, with `completed`, `failed` or
+`skipped`, and gives no second end to an attempt it already ended. It ends an attempt as `skipped`
+only when the app reported no result for it. When the connector cannot tell how an attempt ended,
+for example because it could not record the app's end, the attempt gets no end from that emitter.
+Across an emitter restart the guarantee does not hold: a `started` may then have no end, and an end
+may repeat, because the restarted emitter keeps no memory of the attempts it published. An end
+phase may also arrive with no `started` before it, when the app's own end is the first thing the
+connector sees. A reader therefore treats an attempt whose run closed as ended, keeps the first
+`completed` or `failed` for an `attemptId`, and lets `completed` or `failed` replace an earlier
+`skipped`.
+
 **Tool call view.** A connector MAY add `cotal.view` to a `TOOL_CALL_ARGS` event on the payload
 rail: how that call reads to a person, so a client draws it without knowing the harness. It is the
 `ToolView` definition of `spec/cotal.schema.json` and is closed at every level: `kind` is one of
@@ -9281,6 +9304,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-07 | **A connector publishes context compaction inside a run (§13.19), additive.** The reviewed `cotal.*` `CUSTOM` names gain `cotal.context.compaction`, whose closed value is `{ attemptId, phase, reason? }` with `phase` one of `started`, `completed`, `failed` and `skipped`. It rides the event channel inside the open run, the frame envelope and protocol string are unchanged, and no registered schema in `spec/cotal.schema.json` changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |

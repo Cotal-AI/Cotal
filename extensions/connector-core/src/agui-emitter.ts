@@ -854,6 +854,8 @@ export class AguiEmitter<T> {
     cotal?: CotalMeta;
     /** Close with `RUN_ERROR` carrying these instead of `RUN_FINISHED`. */
     error?: { message: string; code?: string };
+    /** Events of the run that go in the closing frame, ahead of its terminal. */
+    before?: AguiEvent[];
   }): Promise<string | null> {
     if (this.halted) throw this.halted;
     if (this.wal.pending)
@@ -894,9 +896,12 @@ export class AguiEmitter<T> {
     // Validated on a clone first, exactly as a mapped batch is. The refusal that matters here is a
     // message or tool call still open under this run: either terminal while something it opened is
     // unclosed is a protocol violation, and it must surface as one rather than be published.
+    // `before` goes around `applyAguiEgressPolicy`, as the terminal does. The holder's `endOpen` hook fills it, and
+    // a mapper answers there only the compaction markers that end open attempts, which the policy keeps as they are.
+    const events = [...(o.before ?? []), event];
     const probe = this.brackets.clone();
     try {
-      probe.accept(event);
+      for (const e of events) probe.accept(e);
     } catch (err) {
       throw this.diagnoseBracket(err as Error);
     }
@@ -906,7 +911,7 @@ export class AguiEmitter<T> {
       threadId: this.threadId,
       epoch: this.wal.epoch,
       firstSeq: this.wal.frontier.seq + 1,
-      units: [{ runId, events: [event], cursor }],
+      units: [{ runId, events, cursor }],
       measure: (f) => this.measure(f),
       limit: this.ep.maxPayload,
     });
@@ -1067,7 +1072,11 @@ export class AguiEmitter<T> {
         `event emitter for ${this.channel}: a terminal is owed to run "${runId}" on a frontier that carries no source cursor; a run can only be open because a frame published it`,
       );
     const error = runError({ message: RUN_ERROR_EGRESS_MESSAGE, timestamp: typeof finish.timestamp === "number" ? finish.timestamp : Date.now(), ...(finish.cotal ? { cotal: finish.cotal } : {}) });
-    return { unit: { runId, events: [error], cursor: before }, rest: events.filter((_, i) => i !== at) };
+    // What the mapper put ahead of the finish, such as a compaction's end, belongs to the run being closed:
+    // it goes out before the error, inside that run, as it would ahead of a finish. This unit does not pass
+    // `applyAguiEgressPolicy` (the pump applies it to `rest`). A mapper puts only compaction markers and the
+    // stream ends of the turn ahead of a finish, and the policy drops and rewrites neither.
+    return { unit: { runId, events: [...events.slice(0, at), error], cursor: before }, rest: events.slice(at + 1) };
   }
 
   /** Measure a candidate frame EXACTLY as the wire will, at an upper bound over id and expectation.

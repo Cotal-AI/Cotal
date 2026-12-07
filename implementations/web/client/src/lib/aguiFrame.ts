@@ -36,6 +36,7 @@
 // `[unrenderable part kind "ag-ui.frame" ...]`, true and named, which is the honest-refusal property
 // that module exists for and the reason this is not a branch inside it.
 import { registerPartRenderer } from "./parts.js";
+import { CompactionLines, compactionLineOf, compactionOf } from "./compaction.js";
 import { toolResultOf } from "./toolResult.js";
 
 const KIND = "ag-ui.frame";
@@ -92,6 +93,7 @@ function flush(lines: string[], map: Map<string, string>, id: string, first: str
  *  parity suite. */
 export function renderEvents(events: unknown[]): string[] {
   const lines: string[] = [];
+  const compactions = new CompactionLines();
   const text = new Map<string, string>();
   const reasoning = new Map<string, string>();
   const toolName = new Map<string, string>();
@@ -172,7 +174,14 @@ export function renderEvents(events: unknown[]): string[] {
         // The tool result marker draws as the result line it stands in for: done or failed, and no
         // content, since it carries none. Any other shape stays a plain custom line.
         const marker = toolResultOf(e);
+        const compaction = compactionLineOf(e);
         if (marker !== undefined) emit(lines, RESULT_PREFIX, CONT, marker.isError ? "failed" : "done");
+        else if (compaction !== undefined) {
+          const m = compactionOf(e)!;
+          const put = compactions.place(m.attemptId, m.phase, lines.length);
+          if (put === "add") emit(lines, "• ", CONT, compaction);
+          else if (put !== "skip") lines[put.replace] = `• ${compaction}`;
+        }
         else emit(lines, "• ", CONT, `custom ${str(e.name) ?? "(unnamed)"}`);
         break;
       }

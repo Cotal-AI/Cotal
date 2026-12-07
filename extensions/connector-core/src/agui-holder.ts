@@ -17,7 +17,7 @@
  * `start()` reaches the broker — work that must not run for a session that never emits. First
  * `adopt` is the earliest moment the emitter is both constructible and needed.
  */
-import type { CotalMeta } from "./agui.js";
+import type { AguiEvent, CotalMeta } from "./agui.js";
 import { AguiEmitterHalted, type AguiEmitter, type HeldTerminal, type ReportedTerminal } from "./agui-emitter.js";
 import { haltCause, haltRetryReport } from "./agui-halt-cause.js";
 
@@ -79,6 +79,15 @@ export interface AguiEmitterHolderHooks {
    * instead of attributing its numbers to this one.
    */
   runMeta?: (runId: string) => CotalMeta | undefined;
+  /**
+   * Events that belong in the run's last frame, before its terminal, when {@link AguiEmitterHolder.closeRun}
+   * closes it out of band: the connector's mapper ends what it still holds open, such as a compaction,
+   * the way it does when a record closes the run. Asked inside the queued close, after every record
+   * before the terminal's position was read, and again if the close is retried, so it must not consume
+   * what it answers; `onRunClosed` is where the mapper lets go. `timestamp` is the terminal's own, so
+   * nothing it answers is later than the terminal in the same frame.
+   */
+  endOpen?: (runId: string, timestamp: number) => AguiEvent[];
 }
 
 /** Report an event-plane failure and the next retry, with a short summary for an unchanged halt. */
@@ -359,9 +368,10 @@ export class AguiEmitterHolder<T, StartContext = undefined> {
     const open = emitter.openRunId;
     const cotal = open === undefined ? undefined : this.hooks.runMeta?.(open);
     const { terminal } = entry;
+    const before = open === undefined ? undefined : this.hooks.endOpen?.(open, terminal.timestamp);
     let runId: string | null;
     try {
-      runId = await emitter.closeRun({ timestamp: terminal.timestamp, ...(cotal ? { cotal } : {}), ...(terminal.error ? { error: terminal.error } : {}) });
+      runId = await emitter.closeRun({ timestamp: terminal.timestamp, ...(cotal ? { cotal } : {}), ...(terminal.error ? { error: terminal.error } : {}), ...(before?.length ? { before } : {}) });
     } catch (e) {
       // Held FIRST, ahead of anything the dying emitter still holds: this turn ended before any
       // the emitter is still waiting on.
