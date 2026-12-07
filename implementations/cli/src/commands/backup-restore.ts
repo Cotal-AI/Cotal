@@ -39,7 +39,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   // artifact with no runs leaves the runs empty. Warn about history that may be missing from an
   // older artifact and about other accounts' streams left in the store the restore replaced.
   const registryOnly = result.selection === "registry";
-  const { onlyCopy, emptyNote, previousStore } = restoreHistory(result.root, result.attemptId);
+  const { onlyCopy, emptyNote, previousStore, warning: historyWarning } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
   const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId);
   const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
@@ -79,6 +79,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
     completeness: data.seatResume === "requested" ? "partial" : "complete",
     warnings: [
       ...(displayLabelWarning ? [displayLabelWarning] : []),
+      ...(historyWarning ? [historyWarning] : []),
       ...(data.seatResume === "requested" ? [{ code: "AGENT_READINESS_NOT_CHECKED", target: { space: result.space }, message: "Retained seats were offered to the manager's resume; whether each one joined is not checked." }] : []),
       ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
     ],

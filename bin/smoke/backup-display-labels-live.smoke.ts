@@ -412,6 +412,9 @@ try {
   } else if (process.argv.includes("--damaged-previous-only")) {
     await damagedPreviousStore(legacySource(), process.argv.includes("--fail-previous-clone"));
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--unknown-previous-only")) {
+    await damagedReceipt(legacySource(), true);
+    assert.equal(cells, 1);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -445,7 +448,7 @@ try {
   rmSync(home, { recursive: true, force: true });
 }
 
-async function damagedReceipt(path: string): Promise<void> {
+async function damagedReceipt(path: string, unreadable = false): Promise<void> {
   const journal = join(root, ".cotal", "maintenance", "v1", "journal.json");
   const copy = join(root, "active-journal.original");
   const preload = join(root, "damaged-receipt.cjs");
@@ -458,8 +461,11 @@ async function damagedReceipt(path: string): Promise<void> {
       const state = JSON.parse(fs.readFileSync(to, 'utf8'));
       if (state.state !== 'active') return;
       fs.copyFileSync(to, ${JSON.stringify(copy)});
-      state.launch.displayLabelCut = 'not a recorded cut';
-      fs.writeFileSync(to, JSON.stringify(state));
+      if (${unreadable}) fs.writeFileSync(to, '{');
+      else {
+        state.launch.displayLabelCut = 'not a recorded cut';
+        fs.writeFileSync(to, JSON.stringify(state));
+      }
     };
     require('node:module').syncBuiltinESMExports();
   `);
@@ -475,6 +481,11 @@ async function damagedReceipt(path: string): Promise<void> {
   assert.equal(report.result.journalState, "active");
   assert.equal(report.result.attemptId, active.restore.attemptId);
   assert.equal(report.result.displayLabels, undefined);
+  if (unreadable) {
+    assert.match(JSON.stringify(report.warnings), /display label history of the previous store is unknown/i);
+    pass("a completed restore names the unknown previous label history when the active journal cannot be read");
+    return;
+  }
   assert.match(report.warnings.find(({ code }: { code: string }) => code === "DISPLAY_LABEL_RECEIPT_UNAVAILABLE")?.message ?? "", /display label receipt.*invalid display label cut/i);
   pass("a damaged post-activation label receipt warns without failing the completed restore");
 }

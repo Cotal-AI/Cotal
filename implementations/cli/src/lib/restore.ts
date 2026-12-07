@@ -642,7 +642,7 @@ interface RestoreOnlyCopy {
 }
 
 /** The history evidence recorded for this attempt, including what remains only in the fallback. */
-export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string; previousStore?: string } {
+export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string; previousStore?: string; warning?: { code: string; target: { attemptId: string }; message: string } } {
   try {
     const journal = readMaintenanceJournal(root);
     if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) return {};
@@ -651,7 +651,9 @@ export function restoreHistory(root: string, attemptId: string): { onlyCopy?: Re
     const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore, previousLabelsUnreadable: "launch" in journal && journal.launch.previousLabelsUnreadable === true } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
     return { onlyCopy, emptyNote, previousStore };
-  } catch { return {}; }
+  } catch {
+    return { warning: { code: "PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN", target: { attemptId }, message: "The display label history of the previous store is unknown because the restore journal could not be read." } };
+  }
 }
 
 /** What a restore over a newer cut says about each run it rolled back ({@link restoreRolledBackRuns}):
