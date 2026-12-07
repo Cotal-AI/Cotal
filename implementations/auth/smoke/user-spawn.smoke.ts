@@ -187,10 +187,12 @@ const cliEnv = {
   COTAL_SKIP_CONNECTOR_SEED: "1",
   ...smokeTelemetryOff,
 };
-function cotal(args: string[], timeoutMs = 20_000, env: NodeJS.ProcessEnv = cliEnv): Promise<{ status: number | null; out: string; timedOut: boolean; launchError?: string }> {
+function cotal(args: string[], timeoutMs = 20_000, env: NodeJS.ProcessEnv = cliEnv): Promise<{ status: number | null; out: string; stdout: string; stderr: string; timedOut: boolean; launchError?: string }> {
   return new Promise((resolve) => {
     const child = spawn(TSX, [CLI_BIN, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
     let out = "";
+    let stdout = "";
+    let stderr = "";
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -198,10 +200,10 @@ function cotal(args: string[], timeoutMs = 20_000, env: NodeJS.ProcessEnv = cliE
         try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
       }
     }, timeoutMs);
-    child.stdout.on("data", (data: Buffer) => { out += data.toString(); });
-    child.stderr.on("data", (data: Buffer) => { out += data.toString(); });
-    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, out, timedOut, launchError: error.message }); });
-    child.on("close", (status) => { clearTimeout(timer); resolve({ status, out, timedOut }); });
+    child.stdout.on("data", (data: Buffer) => { out += data.toString(); stdout += data.toString(); });
+    child.stderr.on("data", (data: Buffer) => { out += data.toString(); stderr += data.toString(); });
+    child.on("error", (error) => { clearTimeout(timer); resolve({ status: null, out, stdout, stderr, timedOut, launchError: error.message }); });
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, out, stdout, stderr, timedOut }); });
   });
 }
 /** Run the real binary until `ready` appears in its output (or it exits, or the deadline), then
@@ -1068,6 +1070,18 @@ try {
     }
   } finally {
     sink.server.close();
+  }
+  // Without --json the refusal is the standard failure report on stderr, and stdout stays empty. The
+  // exit code is the same 2, because a command with a JSON output exits by its outcome either way.
+  for (const [label, flags] of [["--plain", ["--plain"]], ["human output", []]] as const) {
+    const result = await cliResult(["channel", "members", "general", ...flags, "--space", SPACE], undefined, { ...cliEnv, NO_COLOR: "1" });
+    const report = result.stderr.replace(/\x1b\[[0-9;]*m/g, "");
+    const lines = report.split("\n");
+    check(`channel members ${label} without the admin view exits 2 with the failure report on stderr only`,
+      !result.timedOut && result.status === 2 && result.stdout === "" &&
+      report.replace(/\s+/g, " ").includes('the exchange for actor "cli" (view "admin") was refused') &&
+      lines.some((line) => /\bCode\b/.test(line) && line.includes("PERMISSION_DENIED")) &&
+      lines.some((line) => /\bSpace\b/.test(line) && line.includes(SPACE)), result);
   }
   } finally {
     grantActor(dir, cliRow0); // subsequent manager tests still need the original spawn grant
@@ -2124,7 +2138,8 @@ try {
   // Eight hosted-enrollment checks include uncommitted attempts, changed authority and refused replay.
   // 76/165 -> 80/169: B1g's four channel view refusal cells. Measured in focus mode, inferred for the full run.
   // 80/169 -> 82/171: their two telemetry privacy cells.
-  const EXPECTED = endpointCliFocus ? 82 : 171;
+  // 82/171 -> 84/173: the --plain and human-output reports of that refusal.
+  const EXPECTED = endpointCliFocus ? 84 : 173;
   check(`every cell ran - ${EXPECTED} expected`, cells === EXPECTED + 1, `${cells} cells reported`);
 
   console.log(`\n${endpointCliFocus ? "USER-ENDPOINT CLI SMOKE" : "USER-SPAWN SMOKE"} ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
