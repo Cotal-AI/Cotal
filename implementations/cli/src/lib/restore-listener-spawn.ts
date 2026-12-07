@@ -3,6 +3,7 @@ import {
   NATS_PIDFILE,
   acquireMaintenanceLock,
   parsePid,
+  processesNaming,
   readMaintenanceJournal,
   readPidfile,
   rearmUnboundRestoreCommitIntent,
@@ -104,6 +105,24 @@ export function unreadableUnboundRestoreRefusal(root: string, attemptId: string,
   if (pin.kind === "gone" || pin.kind === "mismatch") return undefined;
   if (pin.kind === "no-pid") return unpublishedRefusal(attemptId, serverName, why);
   return livePidRefusal(attemptId, serverName, why, pin, pid);
+}
+
+/**
+ * An unbound restore starts a listener only when none it spawned still runs. An interrupted spawn may
+ * still be opening the restored store, so a process naming the attempt must be gone. When command lines
+ * cannot be read, the attempt's spawn mark and the published pid's creation-time pin decide. A recorded
+ * spawn with no published pid refuses. A pin that does not match is a reused pid and does not block.
+ */
+export function assertNoUnboundRestoreListener(prepared: { root: string; attemptId: string; serverName: string }): void {
+  const naming = process.env.COTAL_SMOKE_UNREADABLE_PROCESSES === "1"
+    ? { kind: "unreadable" as const, why: "process command lines were not read" }
+    : processesNaming(prepared.attemptId);
+  if (naming.kind === "unreadable") {
+    const refusal = unreadableUnboundRestoreRefusal(prepared.root, prepared.attemptId, prepared.serverName, naming.why);
+    if (refusal) throw new Error(refusal);
+  }
+  if (naming.kind === "pids" && naming.pids.length)
+    throw new Error(`restore attempt ${prepared.attemptId} re-entry has no bound listener proof, and process ${naming.pids.join(", ")} started for it still runs; stop it, then run \`${displayCmd()} up\` again; preserving recovery state`);
 }
 
 function unpublishedRefusal(attemptId: string, serverName: string, why: string): string {

@@ -40,7 +40,6 @@ import {
   rearmUnboundRestoreCommitIntent,
   localProcessOwnerStatus,
   parsePositiveIntegerFlag,
-  processesNaming,
   readMaintenanceJournal,
   restoreLeftOut,
   restoreOtherAccounts,
@@ -48,6 +47,9 @@ import {
   restoreRolledBackRuns,
   storeAccounts,
   readMaintenanceResumeDocument,
+  recordEarlierReleaseDegradedLabelSeal,
+  recordLabelSealOwed,
+  recordOwedLabelSealDone,
   recordEarlierReleaseLabelSeal,
   recordRestoreAttemptResources,
   recordRestoreManagerCommit,
@@ -131,6 +133,8 @@ export interface PreparedRestore {
   serverNonce: string;
   /** True only when reconstructed from durable commit/repair state after coordinator loss. */
   reentry: boolean;
+  /** Set on a restore that an earlier `up` left unfinished: its label storage is checked before it continues. */
+  labelRecovery?: true;
   journalState: "commit-intent" | "manager-committed" | "active" | "degraded";
   managerCommit?: ManagerCommitEvidence;
   listenerProof?: ListenerProof;
@@ -187,50 +191,95 @@ async function startTargetBroker(root: string, journal: RecoverableRestoreRecord
   return startIsolatedBroker({ root, storeDir: journal.restore.target.path, space: journal.space, mode: journal.mode, auth, deadline: new Date(Date.now() + RESTORE_TIMEOUT_MS), label: "restore", attemptId: journal.restore.attemptId, initialScope: { profile: "restore", scope: { operation: "validate", stream: displayLabelStream(journal.space) } } });
 }
 
+/** Runs `work` on a private broker over the stopped target. The first failure is the one reported, and
+ *  every failure names the label stream. */
+async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, work: (broker: IsolatedBroker) => Promise<void>): Promise<void> {
+  const stream = displayLabelStream(journal.space);
+  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was started`, { cause: error });
+  let broker: IsolatedBroker;
+  try { broker = await startTargetBroker(root, journal); }
+  catch (error) { throw named("the maintenance broker did not start", error); }
+  let failure: unknown;
+  try { await work(broker); } catch (error) { failure = error; }
+  try { await broker.stop(); } catch (error) { failure ??= named("the maintenance broker did not stop", error); }
+  if (failure) throw failure;
+}
+
 async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
-  const broker = await startTargetBroker(root, journal);
-  try {
-    await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state);
-  } catch (error) {
-    throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}; nothing was started`, { cause: error });
-  } finally { await broker.stop(); }
+  await onTargetBroker(root, journal, async (broker) => {
+    try { await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state); }
+    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}; nothing was started`, { cause: error }); }
+  });
+}
+
+async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord): Promise<void> {
+  const { displayLabelCut, displayLabelState } = journal.launch;
+  if (displayLabelState === undefined)
+    throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} did not record the state of its sealed label stream, so its seal cannot be checked; nothing was started`);
+  await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
+}
+
+function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord): void {
+  if (!attemptProcessesGone(root))
+    throw new Error(`${displayLabelStream(journal.space)}: a maintenance broker this root started may still hold ${journal.restore.target.path}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
 
 /** An interrupted restore of an earlier release journaled no label cut. On the stopped target, before any
  *  listener opens, its label stream is sealed empty (or accepted when that is exactly what a crash left),
  *  reopened cold and recorded in the journal; main's recovery then continues. */
-async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<RecoverableRestoreRecord> {
-  const broker = await startTargetBroker(root, journal);
-  try { await sealOrAcceptEmptyDisplayLabels(broker, journal.space); }
-  finally { await broker.stop(); }
+async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<void> {
+  await onTargetBroker(root, journal, (broker) => sealOrAcceptEmptyDisplayLabels(broker, journal.space));
   await coldLabelSealCheck(root, journal, null, undefined);
-  recordEarlierReleaseLabelSeal(lock);
-  return readMaintenanceJournal(root) as RecoverableRestoreRecord;
+  if (journal.state === "degraded") recordEarlierReleaseDegradedLabelSeal(lock);
+  else recordEarlierReleaseLabelSeal(lock);
 }
 
-/** Continue an interrupted restore: before any listener starts, the stopped target's label stream is
- *  reopened cold and held to the seal the journal recorded, by the check the restore itself ran. A
- *  listener that may still hold the store is left to the startup's own liveness refusal. */
-export async function resumeInterruptedRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<PreparedRestore> {
-  const listenerMayRun = () => {
-    if (journal.listenerProof && localProcessOwnerStatus(journal.listenerProof.processOwner) !== "dead") return true;
-    if (journal.listenerProof || journal.launch.listenerSpawn !== "started") return false;
-    const naming = processesNaming(journal.restore.attemptId);
-    return naming.kind !== "pids" || naming.pids.length > 0;
-  };
-  if (journal.launch.displayLabelCut === undefined && (journal.state === "commit-intent" || journal.state === "manager-committed") && !listenerMayRun())
-    return rehydratePreparedRestore(root, await recoverEarlierReleaseRestore(root, journal, lock));
-  const prepared = rehydratePreparedRestore(root, journal);
-  const { displayLabelCut, displayLabelState } = journal.launch;
-  if (displayLabelCut === undefined || journal.state === "active" || journal.state === "degraded" || listenerMayRun()) return prepared;
-  if (displayLabelState === undefined)
-    throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} did not record the state of its sealed label stream, so its seal cannot be checked; nothing was started`);
-  await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
-  return prepared;
+/** The label storage of a recovered restore, checked after the startup's own liveness checks showed that
+ *  nothing else holds the store and before any listener starts: the sealed stream this release recorded is
+ *  reopened cold; an earlier release's is sealed empty. */
+export async function completeRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: MaintenanceLock): Promise<void> {
+  if (!prepared.labelRecovery) return;
+  const journal = readMaintenanceJournal(prepared.root);
+  if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
+    throw new Error(`restore attempt ${prepared.attemptId}: its journal changed before its display label storage was checked; nothing was started`);
+  assertNoMaintenanceBroker(prepared.root, journal);
+  if (journal.launch.displayLabelCut !== undefined) return recordedSealCheck(prepared.root, journal);
+  const lock = heldLock ?? acquireMaintenanceLock(prepared.root);
+  try { await recoverEarlierReleaseRestore(prepared.root, journal, lock); }
+  finally { if (!heldLock) releaseMaintenanceLock(lock); }
+}
+
+/** An adopted listener keeps serving; a store of an earlier release that owes its seal records the debt. */
+export function deferRestoreLabelSeal(prepared: PreparedRestore, heldLock: MaintenanceLock): void {
+  if (!prepared.labelRecovery) return;
+  const journal = readMaintenanceJournal(prepared.root);
+  if (journal && "launch" in journal && journal.launch.displayLabelCut === undefined) recordLabelSealOwed(heldLock);
+}
+
+/** A restart of an active restore reopens its recorded label seal cold before the listener starts. One
+ *  of an earlier release that owes its seal is sealed empty and recorded; any other starts as it always did. */
+export async function assertActiveRestoreLabels(root: string, journal: RestoreActiveRecord, lock: MaintenanceLock): Promise<void> {
+  const owed = journal.launch.displayLabelSealOwed === true;
+  if (journal.launch.displayLabelCut === undefined && !owed) return;
+  assertNoMaintenanceBroker(root, journal);
+  if (!owed) return recordedSealCheck(root, journal);
+  await onTargetBroker(root, journal, (broker) => sealOrAcceptEmptyDisplayLabels(broker, journal.space));
+  await coldLabelSealCheck(root, journal, null, undefined);
+  recordOwedLabelSealDone(lock);
+}
+
+/** Continue an interrupted restore. Its label storage is checked later, by {@link completeRestoreLabelRecovery},
+ *  once the startup has shown that no listener or maintenance broker holds the store. */
+export function resumeInterruptedRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
+  return { ...rehydrateRestore(root, journal), labelRecovery: true };
 }
 
 export function rehydratePreparedRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
   assertRestoreLabelRecovery(root, journal);
+  return rehydrateRestore(root, journal);
+}
+
+function rehydrateRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
   const resume = readMaintenanceResumeDocument(root, journal.resume);
   const restoreOnly = launchString(journal.launch, "restoreOnly");
   if (restoreOnly !== "full" && restoreOnly !== "registry") throw new Error(`unsupported restored selection ${restoreOnly}`);
