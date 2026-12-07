@@ -22,6 +22,7 @@ export interface UpdateParticipantContext {
   label?: string;
   sessionHome?: string;
   sessionLifetimeSeconds?: number;
+  observePeerBearer?: () => void;
   participantRoute?: (broker: string) => Promise<{ url: string; close: () => Promise<void> }>;
   prepareRecords?: (context: { server: string; space: string; auth: Parameters<typeof mintCreds>[0]; owner: string }) => Promise<void>;
   observeHostedManager?: (reader: CotalEndpoint, peer: CotalEndpoint, watchLease: WatchLease) => void;
@@ -171,14 +172,16 @@ export async function prepareUpdateParticipant(context: UpdateParticipantContext
         card: { name: "update-lease-reader", kind: "endpoint" } });
       await reader.start();
       const bearer = async () => {
-        const token = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
-        assert(token.ok, "fixture IdP must issue a token to the peer");
-        const { token: idpToken } = await token.json() as { token: string };
+        const tokenResponse = await fetch(`${origin}/api/auth/token`, { headers: { authorization: `Bearer ${session}` } });
+        assert(tokenResponse.ok, "fixture IdP must issue a token to the peer");
+        const { token: idpToken } = await tokenResponse.json() as { token: string };
         const exchanged = await fetch(`${exchangeUrl}/exchange`, {
           method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken, actor: "cli" }),
         });
         assert(exchanged.ok, `fixture messaging exchange returned ${exchanged.status}`);
-        return (await exchanged.json() as { token: string }).token;
+        const { token } = await exchanged.json() as { token: string };
+        context.observePeerBearer?.();
+        return token;
       };
       peer = new CotalEndpoint({ space: account.space, servers: fixture.servers, sentinelCreds: bundle.sentinelCreds, bearer,
         lifecycleUid: cliLifecycle, channels: [], registerPresence: false, watchPresence: false, watchChannels: false,

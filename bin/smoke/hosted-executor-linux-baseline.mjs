@@ -121,6 +121,7 @@ function proveTelemetry(pid) {
   console.log(cell, 'DAEMON ENV', pid, ...expected);
 }
 let space, instance, reader, peer, watchLease, closeParticipant, ownsService, ownsEnvironment;
+let peerBearerAt = 0;
 const report = {};
 const initial = 'hosted_update_worker', fresh = 'hosted_update_new';
 const successorSeat = 'hosted_update_successor';
@@ -408,7 +409,7 @@ async function observeUpdate(before) {
     await exchange(before.seat, 'after');
     const events = readFileSync(join(work, 'seat-events.log'), 'utf8').trim().split('\n').map(JSON.parse);
     console.log(cell, 'SEAT TRANSPORT AND RENEWAL', JSON.stringify(events));
-    assert(!events.some(event => event.pid === before.seat.pid && event.kind === 'disconnect'), 'incumbent disconnected during update');
+    checkSeatTransport(events.filter(event => event.pid === before.seat.pid));
     console.log(cell, 'DAEMON ACTIVATED AT', Date.now());
   }
   await until(workerPids, rows => rows.length === 1 && Number(rows[0]) !== before.workers[0].pid);
@@ -436,6 +437,16 @@ async function observeUpdate(before) {
   assert.equal(newSeat.coreVersion, A, 'baseline keeps using the old connector core');
   await until(() => read(attempt), row => row.result === `updated to ${B}`, 120_000, 1000);
   if (nativeContinuity) await proveSuccessor(after.manager);
+}
+
+function checkSeatTransport(events) {
+  for (const [index, event] of events.entries()) {
+    if (event.kind !== 'disconnect') continue;
+    const bearer = events[index - 1];
+    const reconnected = events[index + 1];
+    assert(nativeContinuity && bearer?.kind === 'bearer-end' && bearer.ok && event.at - bearer.at <= 3000 &&
+      reconnected?.kind === 'connect' && reconnected.at - event.at <= 3000, 'incumbent disconnected outside a witnessed bearer renewal');
+  }
 }
 
 async function settleChecks(checks) {
@@ -727,6 +738,7 @@ async function proveSuccessor(manager) {
 }
 
 async function meshListings() {
+  if (nativeContinuity) return renewingMeshListings();
   const target = await resolveControlTarget({space}, 'control-caller-privileged', instance, {onRefusal: 'throw', readOnly: true});
   const opts = standaloneConnectOpts({tls: false, sentinelCreds: target.auth.sentinelCreds, bearer: target.auth.bearer});
   const nc = await dialerFor(target.server)({servers: target.server, ...opts, maxReconnectAttempts: 0});
@@ -752,6 +764,29 @@ async function meshListings() {
   } catch (error) { await nc.close(); throw error; }
 }
 
+async function renewingMeshListings() {
+  let epoch;
+  const transport = ({connected}) => {
+    const at = Date.now();
+    console.log(cell, 'MESH LISTING TRANSPORT', JSON.stringify({at, connected, recentBearer: at - peerBearerAt <= 3000}));
+  };
+  const listings = {
+    get epoch() { return epoch; },
+    close() { peer.off('transport', transport); },
+    async list() {
+      const {reply, responder} = await peer.invokeService('manager', 'ps', undefined, {instanceId: instance, deadlineMs: 3000});
+      assert(reply.ok, `mesh ps refused: ${reply.error?.code ?? 'unknown'}`);
+      assert.equal(responder.instanceId, instance);
+      epoch ??= responder.epoch;
+      assert.equal(responder.epoch, epoch, 'mesh listing responder epoch changed');
+      return reply.data;
+    },
+  };
+  peer.on('transport', transport);
+  try { await listings.list(); return listings; }
+  catch (error) { listings.close(); throw error; }
+}
+
 async function requireLiveListing(source, list, expected) {
   const rows = await list();
   assert(Array.isArray(rows), `${source} ps returned no inventory`);
@@ -767,6 +802,7 @@ try {
   await cli('ext', 'seed');
   closeParticipant = await prepareUpdateParticipant({env: {...env, COTAL_HOME: cotalHome, XDG_CONFIG_HOME: config}, project, cotalHome, report,
     label: `hosted-executor-${cell}`, sessionLifetimeSeconds: nativeContinuity ? 7200 : undefined,
+    observePeerBearer: () => { peerBearerAt = Date.now(); },
     observeHostedManager: (r, p, w) => {reader = r; peer = p; watchLease = w;}});
   ({space} = report.participant);
   writeConnector();
