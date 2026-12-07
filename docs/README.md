@@ -112,6 +112,8 @@ The guides and references the task pages link to for full detail.
 
 #### Build integrations
 
+A plugin that an embedder offers runs as a service endpoint. The five service pages in this table define it.
+
 | Page | Covers |
 |---|---|
 | [Authoring a connector](authoring-a-connector.mdx) | Add support for an agent application through Cotal's connector interface and extension loader. |
