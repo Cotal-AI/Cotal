@@ -514,6 +514,7 @@ function recordFallback(failed: string, previous: string | undefined, reason: st
   const now = Date.now();
   const existing = readJsonOrEmpty(path);
   delete existing.deferred;
+  delete existing.refusal;
   const automatic = readJsonOrEmpty(join(home, "update-settings.json")).auto !== false;
   const back = `Cotal ${failed} did not start, so Cotal went back to ${previous}. `;
   const result = previous === undefined ? `Cotal ${failed} did not start, and Cotal could not go back: ${reason}.`

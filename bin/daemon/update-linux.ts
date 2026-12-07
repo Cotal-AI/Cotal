@@ -42,7 +42,7 @@ function hasRuntimeLimit(r: Receipt): boolean {
 }
 
 interface Receipt { id: string; boot: string; slice: string; version: string; failures: number; limitMs: number; restoreOnly: boolean; deadline?: number; }
-interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: unknown; linuxInterrupted?: boolean; }
 const unit = ({ id }: Receipt) => `cotal-update-${id}.service`;
 const group = (r: Receipt) => `${r.slice}/${unit(r)}`;
 const description = ({ id }: Receipt) => `Cotal automatic update ${id}`;
@@ -241,5 +241,5 @@ function stoppedChangedUnit(r: Receipt, state: Map<string, string>, terminal: bo
 function recordInterruption(r: Receipt, reason: string, attempt = JSON.parse(readFileSync(attemptPath(), "utf8")) as Attempt): void {
   const failures = Math.max(attempt.failures, (attempt.version === r.version ? r.failures : 0) + 1);
   if (attempt.result === reason && attempt.failures === failures) return;
-  writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
+  writeSecretFileAtomic(attemptPath(), `${JSON.stringify({ ...attempt, failures, deferred: undefined, refusal: undefined, linuxInterrupted: true, result: reason, next: Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS) })}\n`);
 }

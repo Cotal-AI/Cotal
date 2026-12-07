@@ -661,3 +661,7 @@ export function failure(result: CommandResult, raw = false): string {
 export function message(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
+
+export function preflightDetail(error: unknown): string {
+  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
+}

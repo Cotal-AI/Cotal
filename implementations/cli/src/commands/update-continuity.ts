@@ -10,6 +10,7 @@ import {
   readPreparedSpaces,
   recordOperationWarning,
   recordUpdateDeferral,
+  recordUpdateStepRefusal,
   logicalExecutionEntry,
   resolveControlTarget,
   ConnectRefusal,
@@ -40,7 +41,7 @@ import { isMappedInstallManager, localUpdateManagers, recordedUpdateManagers, sk
 import { assertRecordIdentity, brokerAddressKey, brokerUrlKey } from "@cotal-ai/workspace";
 import { registryFailure } from "../lib/registry-errors.js";
 import { recordTelemetryFailure } from "../telemetry.js";
-import { message } from "./update-process.js";
+import { message, preflightDetail } from "./update-process.js";
 import type { UpdateRuntime } from "./update.js";
 
 /** The "no mesh running" target refusal: no recorded mesh on this machine, or every recorded mesh
@@ -101,6 +102,9 @@ async function stoppedController(d: MeshTargetErrorDetails, server: string | und
  *  every other surface shows. Render it the way `status` and `ps` do, dropping the rendered line's
  *  own `✗` because this one is already printed under the command's marker; a `ConnectRefusal`
  *  already carries that rendering as its message. Keep a CommandFailure's recovery step too. */
+/** The step name the record carries when the Manager continuity check refuses an automatic update. */
+export const continuityStep = "running-manager-continuity-check";
+
 export function refusal(e: unknown): string {
   const text = isWorkspaceTargetError(e)
     ? renderWorkspaceError({ kind: "target", error: e }).replace(/^✗ /, "")
@@ -138,7 +142,7 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
       return false;
     }
   } catch (e) {
-    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for agents to stop");
+    if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateStepRefusal(current, continuityStep, preflightDetail(e));
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);

@@ -196,6 +196,16 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
   saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
+/** Record an automatic attempt that a pre-replacement step refused, with the step and its reason. It is a deferral, so it counts no failure and
+ *  retries soon. The reason stays in `refusal` after a platform settler rewrites `result`, and describes only this attempt: the next writer drops it. */
+export function recordUpdateStepRefusal(version: string, step: string, detail: string): void {
+  if (process.env.COTAL_AUTO_UPDATE !== "1") return;
+  const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
+  const failures = previous?.version === version ? previous.failures ?? 0 : 0;
+  const text = `${step.replaceAll("-", " ")} refused: ${detail}`;
+  saveAttempt({ version, failures, deferred: text, result: text, refusal: { step, detail }, next: Date.now() + 60_000 });
+}
+
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
 export function recordUpdateReleaseHold(version: string, next: number): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;

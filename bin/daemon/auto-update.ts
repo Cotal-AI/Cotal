@@ -23,7 +23,7 @@ function reconciliationPending(version: string): boolean {
   }
 }
 
-interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
+interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: { step: string; detail: string }; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
   return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
@@ -266,7 +266,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     try {
       if (closed || host.eligible() !== true || !status().automatic) return;
       const linuxRestore = process.platform === "linux" && restoring && state.linuxInterrupted === true;
-      if (!linuxRestore) state = { ...state, deferred: undefined, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };
+      if (!linuxRestore) state = { ...state, deferred: undefined, refusal: undefined, result: restoring ? "finishing pending update restore" : `updating to ${latest}`, next: Date.now() + UPDATE_HOUR_MS };
       persist();
       if (process.platform === "win32") {
         try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }

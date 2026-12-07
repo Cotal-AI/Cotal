@@ -29,6 +29,7 @@ import {
   withChildUpdateParts,
   withUpdateTiming,
   recordUpdateDeferral,
+  recordUpdateStepRefusal,
   recordUpdateReleaseHold,
   recordUpdateRefusal,
   recordUpdateReplacement,
@@ -84,7 +85,7 @@ import {
   pinPosixGateIfNeeded,
   withPosixGateScratch,
   latestNotAvailable,
-  failure, message, withPlainUpdateOutput,
+  failure, message, preflightDetail, withPlainUpdateOutput,
 } from "./update-process.js";
 import {
   latestVersion,
@@ -103,7 +104,7 @@ import {
   startRecoveryArchiveCheck,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, refusal, reportRunningManagers } from "./update-continuity.js";
+import { admitReconciliation, continuityStep, refusal, reportRunningManagers } from "./update-continuity.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -904,10 +905,6 @@ export function verifyCurrentExtension(entry: InstalledExtension, generation: st
   return undefined;
 }
 
-function preflightDetail(error: unknown): string {
-  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
-}
-
 async function upgradeAndReconcile(targetVersion: string, current: string, rt: UpdateRuntime, target: Record<string, unknown>, preflightChanged: boolean, reportSelectionAccess = true): Promise<number> {
   try { await rt.preflightReplacement?.(); }
   catch (error) {
@@ -918,7 +915,8 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
   try {
     if (!rt.prepareExecution && await rt.reportRunningManager(target) === "legacy") { recordUpdateDeferral(targetVersion, "waiting for agents to stop"); return 1; }
   } catch (e) {
-    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt); recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+    if (isCommandFailure(e) && e.native?.code === "GENERATION_PENDING") return reportRestartAdmission(e, targetVersion, rt);
+    recordUpdateStepRefusal(targetVersion, continuityStep, preflightDetail(e));
     rt.err(c.red(`✗ running manager continuity check: ${refusal(e)}`));
     return 1;
   }
