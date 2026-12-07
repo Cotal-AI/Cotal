@@ -147,7 +147,7 @@ function restore(path: string, empty: boolean, ...flags: string[]): string | nul
   const notes = empty
     ? ["Display label history starts empty.", "The display label store is read-only."]
     : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
-  if (flags.includes("--accept-missing-source")) notes.push("No previous store was retained.");
+  if (flags.includes("--accept-missing-source") && manifest.selection !== "registry" && !flags.includes("--only")) notes.push("No previous store was retained.");
   console.log(`  ${path.split("/").at(-1)} JSON displayLabels: ${JSON.stringify(row.displayLabels)}`);
   assert.equal(row.displayLabels.cut, cut, "a label cut is never the artifact creation time or an unrelated registry cut");
   assert.deepEqual(row.displayLabels, { restored: true, readOnly: true, history: empty ? "empty" : "snapshot", cut, notes });
@@ -179,7 +179,7 @@ function readReceipt(path: string, cut: string | null, empty: boolean, ...flags:
   const expected = empty
     ? ["Display label history starts empty.", "The display label store is read-only."]
     : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
-  if (flags.includes("--accept-missing-source")) expected.push("No previous store was retained.");
+  if (flags.includes("--accept-missing-source") && manifestAt(path).selection !== "registry" && !flags.includes("--only")) expected.push("No previous store was retained.");
   const start = lines.indexOf(expected[0]!);
   assert.notEqual(start, -1, receipt);
   assert.deepEqual(lines.slice(start, start + expected.length), expected, receipt);
@@ -403,6 +403,9 @@ try {
   } else if (process.argv.includes("--invalid-label-subject-only")) {
     await invalidLabelSubject();
     assert.equal(cells, 2);
+  } else if (process.argv.includes("--disaster-receipt-only")) {
+    await disasterReceipts();
+    assert.equal(cells, 2);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -434,6 +437,25 @@ try {
   run("down", "--yes");
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+}
+
+async function disasterReceipts(): Promise<void> {
+  for (const format of ["--plain", "--json"]) {
+    if (format === "--plain") must("up", "--detach", "--open", "--server", server, "--space", space);
+    stop();
+    const path = backup(`registry-disaster${format}`, true);
+    const ready = readMaintenanceJournal(root);
+    assert.ok(ready?.state === "ready");
+    renameSync(ready.source.path, join(root, `preserved-disaster-source${format}`));
+    const result = run("backup", "restore", path, "--accept-missing-source", format);
+    assert.equal(result.status, 0, result.stderr);
+    await assertSealed([], null, "empty");
+    if (format === "--json") assert.equal(JSON.parse(result.stdout).result.previousStore, null);
+    const output = result.stdout + result.stderr;
+    assert.equal(output.match(/No previous store was retained\./g)?.length, 1, output);
+    pass(`a registry disaster ${format} receipt reports the missing previous store once`);
+    retireRestore();
+  }
 }
 
 async function invalidLabelSubject(): Promise<void> {
