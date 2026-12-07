@@ -6,14 +6,14 @@
  * auth callout and the serving listener's configuration.
  */
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { USER_TOKEN_VIEWS } from "@cotal-ai/auth";
 import { credsClaims, mintCreds, mintPublicUserJwt, newIdentity, permissionsFor, type SpaceAuth } from "@cotal-ai/core";
 import { DAEMON_ENDPOINT_BOOTSTRAPS, REMINTABLE_DAEMON_CREDS } from "@cotal-ai/workspace";
 import {
-  collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, namesIn, nonLiteralSites, objectsWithKeys, paramType,
+  BIN_EXCLUDED, binScripts, binSources, collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, namesIn, nonLiteralSites, objectsWithKeys, paramType,
   parseText, propertyReads, receivers, scopedSites, shippedSources, siteLabel, usesOf, type Parsed, type Site,
 } from "./_mint-source-census.js";
 
@@ -114,7 +114,9 @@ const BROKER_STARTS: readonly string[] = [
   "implementations/cli/src/lib/rolled-back-runs.ts :: inspectPreviousStore",
 ];
 
-function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; connect: Site[] } {
+interface Calls { mint: Site[]; publicJwt: Site[]; perms: Site[]; connect: Site[]; all: Site[] }
+
+function callsOf(sources: readonly Parsed[]): Calls {
   const mint = collectCalls(sources, "mintCreds", 2, 3);
   const publicJwt = collectCalls(sources, "mintPublicUserJwt", 2, 3);
   const perms = collectCalls(sources, "permissionsFor", 0, 3);
@@ -122,7 +124,18 @@ function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; 
     ...collectCalls(sources, "connectOrThrow", 1, 2), ...collectCalls(sources, "connectOrExit", 1, 2), ...collectCalls(sources, "connectTargetOrThrow", 1, 2),
     ...collectCalls(sources, "withScopedEndpoint", 1, 4), ...collectCalls(sources, "withDeliveryAdminEndpoint", 1, 4),
   ];
-  const all = [...mint, ...publicJwt, ...perms, ...connect];
+  return { mint, publicJwt, perms, connect, all: [...mint, ...publicJwt, ...perms, ...connect] };
+}
+
+function totals(label: string, sources: readonly Parsed[]): string {
+  const c = callsOf(sources), l = loginSites(sources);
+  const literal = c.mint.filter((s) => s.literal !== undefined).length;
+  const starts = usesOf(sources, ["startIsolatedBroker"]).filter((u) => u.kind === "call").length;
+  return `  ${label}: ${sources.length} files; ${c.mint.length} mintCreds (${literal} literal, ${c.mint.length - literal} not), ${c.publicJwt.length} mintPublicUserJwt, ${c.perms.length} permissionsFor, ${c.connect.length} connect helpers, ${l.added.length} addLogin, ${l.initial.length} initialScope, ${starts} startIsolatedBroker`;
+}
+
+function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; connect: Site[] } {
+  const { mint, publicJwt, perms, connect, all } = callsOf(sources);
   const literal = mint.filter((s) => s.literal !== undefined).length;
   console.log(`  read ${sources.length} shipped source files: ${mint.length} mintCreds calls (${literal} with a literal profile, ${mint.length - literal} without), ${publicJwt.length} mintPublicUserJwt, ${perms.length} permissionsFor, ${connect.length} profile-taking connect helpers`);
   const flagged = scopedSites(all).map(siteLabel);
@@ -148,6 +161,39 @@ function sourceCells(cell: CellFn, sources: readonly Parsed[]): { mint: Site[]; 
   const extra = listDiff([...found, "implementations/new/src/x.ts :: kind"], pinned);
   cell("control: one more non-literal mint site, added to what was found, is reported by the same comparison", extra.added.length === 1 && extra.removed.length === 0, extra);
   return { mint, connect };
+}
+
+/** The JavaScript under bin: the package's install, build and pack scripts. None is excluded; they are read like the TypeScript and listed here so a new one is looked at. */
+const BIN_EXCLUDED_PINNED: readonly string[] = ["bin/smoke", "bin/seeded-connectors"];
+const BIN_SCRIPTS: readonly string[] = ["bin/scripts/copy-seeded-connectors.mjs", "bin/scripts/desktop-command.cjs", "bin/scripts/pin-npm-node.cjs", "bin/scripts/write-seeded-installers.mjs"];
+
+/** The walk of bin: every .ts, .tsx and script under it but bin/smoke, read with the same calls and the same pins as the rest. */
+function binCells(cell: CellFn, old: readonly Parsed[], bin: readonly Parsed[], scripts: readonly Parsed[]): void {
+  console.log(totals("source set before this walk (packages, implementations, extensions)", old));
+  console.log(totals("bin (published cotal-ai: composition root and daemon, scripts included)", bin));
+  console.log("  examples/ is not walked: it is never published.");
+  console.log(`  excluded under bin: ${BIN_EXCLUDED.map((e) => `${e.dir} (${e.reason})`).join("; ")}`);
+  const calls = callsOf(bin), l = loginSites(bin);
+  const names = ["mintCreds", "mintPublicUserJwt", "permissionsFor", "addLogin", "startIsolatedBroker", "initialScope", "backupProfilePermissions", "restoreProfilePermissions", "IsolatedBroker"];
+  const hits = usesOf(bin, names).map((u) => `${u.file} :: ${u.name} (${u.kind})`);
+  const flagged = scopedSites(calls.all).map(siteLabel);
+  const lib = bin.filter((p) => p.file.endsWith(".ts") || p.file.endsWith(".tsx")).length;
+  cell(`bin: ${bin.length} files read (${lib} TypeScript, ${scripts.length} scripts), everything under bin but ${BIN_EXCLUDED.map((e) => e.dir).join(" and ")} (listed with their reasons above; examples/ is not walked because it is never published); no mint, permission, login or isolated-broker name is used there, so no profile, restore scope or backup scope can be minted from it (${calls.all.length} profile calls, ${l.added.length} addLogin, ${hits.length} uses of ${names.length} names)`,
+    lib > 100 && BIN_EXCLUDED.map((e) => e.dir).join() === BIN_EXCLUDED_PINNED.join() && BIN_EXCLUDED.every((e) => e.reason.length > 0) && scripts.map((p) => p.file).join() === BIN_SCRIPTS.join() && bin.every((p) => p.file.startsWith("bin/") && BIN_EXCLUDED.every((e) => !p.file.startsWith(`${e.dir}/`))) &&
+      calls.all.length === 0 && flagged.length === 0 && l.added.length === 0 && l.initial.length === 0 && hits.length === 0, { calls: calls.all.map(siteLabel), flagged, logins: l, hits });
+  const synthetic = [parseText("bin/daemon/synthetic.ts", 'async function f() { await mintCreds(auth, id, "restore", { restore: { operation: "initiate", stream } }); await mintCreds(auth, id, kind); await b.addLogin({ profile: "backup", scope: { operation: "snapshot" } }); }')];
+  const sc = callsOf(synthetic), sl = loginSites(synthetic);
+  const root = mkdtempSync(join(tmpdir(), "cotal-census-bin-"));
+  try {
+    for (const rel of ["bin/a.ts", "bin/daemon/b.tsx", "bin/smoke/c.ts", "bin/seeded-connectors/c.js", "bin/node_modules/d.ts", "bin/dist/e.ts", "bin/scripts/f.mjs", "bin/x.d.ts", "packages/g.ts"]) {
+      mkdirSync(join(root, rel, ".."), { recursive: true });
+      writeFileSync(join(root, rel), "export {};\n");
+    }
+    const walked = binSources(root).map((p) => p.file).join(), scriptsWalked = binScripts(root).map((p) => p.file).join();
+    cell(`control: a synthetic bin source with a restore mint, a non-literal mint and a backup login is flagged (${scopedSites(sc.all).length} scoped, ${nonLiteralSites(sc.all).length} non-literal, ${sl.added.length} login), and the walker keeps bin/a.ts, bin/daemon/b.tsx and bin/x.d.ts, reads bin/scripts/f.mjs, and drops bin/smoke, bin/seeded-connectors, node_modules and dist`,
+      scopedSites(sc.all).length === 1 && nonLiteralSites(sc.all).length === 1 && listDiff(sl.added, SCOPED_ADD_LOGIN).added.length === 1 &&
+        walked === "bin/a.ts,bin/daemon/b.tsx,bin/x.d.ts" && scriptsWalked === "bin/scripts/f.mjs", { walked, scriptsWalked });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
 function profilesOfCallers(sources: readonly Parsed[], connect: readonly Site[]): string[] {
@@ -314,7 +360,9 @@ function writerCells(cell: CellFn, sources: readonly Parsed[]): void {
 
 /** Run every cell of the section. `auth` is a real space authority used to drive the shipped mint, and `labelStream` the stream the scoped credential names. */
 export async function mintCensusCells(cell: CellFn, auth: SpaceAuth, labelStream: string): Promise<void> {
-  const sources = shippedSources(REPO);
+  const old = shippedSources(REPO), bin = binSources(REPO), scripts = binScripts(REPO);
+  const sources = [...old, ...bin, ...scripts];
+  binCells(cell, old, [...bin, ...scripts], scripts);
   const { connect } = sourceCells(cell, sources);
   resolutionCell(cell, sources, connect);
   commandCells(cell);

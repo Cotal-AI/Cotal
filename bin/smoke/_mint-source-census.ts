@@ -1,5 +1,5 @@
 /**
- * Reads the shipped source (src of packages/*, implementations/* and extensions/*) with the TypeScript
+ * Reads the shipped source (src of packages/*, implementations/* and extensions/*, and bin/ without the directories of BIN_EXCLUDED) with the TypeScript
  * parser and reports calls and identifier uses, so a census cell can say where a profile name can come
  * from. Nothing here restates a rule: it only collects what the files contain.
  */
@@ -31,14 +31,28 @@ export function parseText(file: string, text: string): Parsed {
   return { file, sf: ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, file.endsWith("x") ? ts.ScriptKind.TSX : ts.ScriptKind.TS) };
 }
 
-function listSources(dir: string, out: string[]): void {
+const SCRIPT_FILE = /\.(?:[cm]?js)$/;
+
+function listFiles(dir: string, out: string[], keep: (name: string) => boolean, skip: (path: string) => boolean = () => false): void {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) listSources(path, out);
-    else if (entry.isFile() && SOURCE_FILE.test(entry.name) && !NOT_SHIPPED.test(entry.name)) out.push(path);
+    if (skip(path)) continue;
+    if (entry.isDirectory()) listFiles(path, out, keep, skip);
+    else if (entry.isFile() && keep(entry.name)) out.push(path);
   }
 }
+
+const listSources = (dir: string, out: string[]): void => listFiles(dir, out, (name) => SOURCE_FILE.test(name) && !NOT_SHIPPED.test(name));
+const parseAll = (repo: string, paths: string[]): Parsed[] =>
+  paths.sort().map((path) => parseText(relative(repo, path).split(sep).join("/"), readFileSync(path, "utf8")));
+
+/** What the walk of bin leaves out, each with its reason. Nothing else under bin is skipped (node_modules, dist and .git are skipped everywhere). */
+export const BIN_EXCLUDED: ReadonlyArray<{ dir: string; reason: string }> = [
+  { dir: "bin/smoke", reason: "test suites, never published" },
+  { dir: "bin/seeded-connectors", reason: "generated at prepack and gitignored: a packed copy of the built extensions/*, whose sources are walked at their own paths" },
+];
+const excludedIn = (repo: string) => (path: string): boolean => BIN_EXCLUDED.some((e) => path === join(repo, ...e.dir.split("/")));
 
 /** Every shipped source file under `repo`. The smoke-kit package is test-only and never shipped, so it is left out. */
 export function shippedSources(repo: string): Parsed[] {
@@ -49,7 +63,25 @@ export function shippedSources(repo: string): Parsed[] {
       const src = join(repo, group, pkg.name, "src");
       if (statSync(src, { throwIfNoEntry: false })?.isDirectory()) listSources(src, paths);
     }
-  return paths.sort().map((path) => parseText(relative(repo, path).split(sep).join("/"), readFileSync(path, "utf8")));
+  return parseAll(repo, paths);
+}
+
+/**
+ * Every TypeScript source of the published `cotal-ai` package, the composition root and the machine daemon: all
+ * .ts and .tsx files under bin except bin/smoke. Nothing else is left out, test-looking names included.
+ * `examples/` is not walked anywhere because it is never published.
+ */
+export function binSources(repo: string): Parsed[] {
+  const paths: string[] = [];
+  listFiles(join(repo, "bin"), paths, (name) => SOURCE_FILE.test(name), excludedIn(repo));
+  return parseAll(repo, paths);
+}
+
+/** The JavaScript files under bin (outside the excluded directories): the package's install, build and pack scripts, which the TypeScript pattern does not match. They are read too. */
+export function binScripts(repo: string): Parsed[] {
+  const paths: string[] = [];
+  listFiles(join(repo, "bin"), paths, (name) => SCRIPT_FILE.test(name), excludedIn(repo));
+  return parseAll(repo, paths);
 }
 
 function each(node: ts.Node, visit: (n: ts.Node) => void): void {
