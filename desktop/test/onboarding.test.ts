@@ -57,7 +57,7 @@ const bundle = build({ root: fileURLToPath(new URL("..", import.meta.url)), logL
   const entry = output.output.find(file => file.type === "chunk" && file.isEntry);
   assert.ok(entry && "code" in entry); return entry.code;
 });
-async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
+async function app(options: { commandLineUnavailable?: boolean; takeCommandLineNote?: () => boolean; homeStatus?: Record<string, unknown>; serviceControl?: (request: Request) => Record<string, unknown> | undefined; relocated?: string; moveFails?: string; openFails?: string; installCode?: string; logoutError?: Frame["error"] | ((r: Request & Record<string, unknown>) => Frame["error"] | undefined); repairPlan?: Record<string, unknown>; repairApply?: Record<string, unknown>; removedAccount?: boolean; managerRefused?: boolean; seedFailed?: boolean; seedRepairFails?: boolean; managerStarting?: { reason: string; startedAgoMs: number }; recovery?: boolean; browserFailureAt?: number; copyFailure?: boolean; appReceipt?: AppUpdateReceipt; serviceRecord?: { target: string; outcome: string; code: number } | null; platform?: string; appVersion?: string; update?: UpdateStatus; nativeCheckError?: boolean; nativeCheckPending?: boolean; policyError?: boolean; appUpdate?: AppUpdate; autoUpdates?: boolean; registryLatest?: string; personal?: boolean; label?: string; kind?: string; account?: Record<string, unknown>; provider?: string; link?: string; installed?: boolean; installNotAnswering?: string | boolean; connected?: boolean; count?: number; serviceState?: string; loginReason?: string; setupCode?: string; statusError?: boolean | string; interrupted?: boolean; interruptedAbout?: boolean; runningAbout?: boolean; mismatch?: boolean; loading?: boolean; otherProviderFailed?: boolean; ownProviderFailed?: boolean; oldDaemon?: boolean; switched?: boolean; credentialsKept?: { space: string; path: string; reason: string }[] } = {}, managerRows?: Record<string, unknown>[]) {
   const html = readFileSync(new URL("../index.html", import.meta.url), "utf8").replace(/<script\b[^>]*><\/script>/g, "");
   const dom = new JSDOM(html, { url: "http://localhost/", pretendToBeVisual: true, runScripts: "outside-only" });
   const win = dom.window, doc = win.document as Document;
@@ -106,6 +106,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return options.appUpdate ?? { phase: "unconfigured" };
       }
       if (cmd === "app_update_receipt") return options.appReceipt;
+      if (cmd === "app_update_service_record") return options.serviceRecord ?? null;
       if (cmd === "app_update_apply") { applyArgs.push({ explicit: args.explicit }); return options.appUpdate ?? { phase: "unconfigured" }; }
       if (cmd === "move_to_applications") { moveArgs.push(args as Record<string, unknown>); if (options.moveFails) throw options.moveFails; return; }
       if (cmd === "open_installed_app") { if (options.openFails) throw options.openFails; return; }
@@ -744,6 +745,44 @@ test("a continuity loss reports the installed version and no update recovery but
     assert.equal(a.node("applied-update-retry").hidden, true);
     assert.equal(a.node("recovery-panel").hidden, true);
   } finally { a.dom.window.close(); }
+});
+
+// The updater recorded that it started the new service and it never answered, before this window listened: the window
+// reads the record when it opens, so it does not depend on having heard the event.
+test("a record written before the window listens still shows Repair needed with its one button", async () => {
+  const a = await app({ appVersion: "0.198.0", installed: true, statusError: "NOT_RUNNING", appReceipt: { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.198.0", outcome: "started-unconfirmed", code: 23 } });
+  try {
+    await settle();
+    assert.equal(a.node("connection-title").textContent, "Cotal couldn't finish updating");
+    assert.equal(a.node("connection-description").textContent, "Cotal 0.198.0 is installed, but its background service has not answered. Repair starts it.");
+    assert.equal(a.node("recovery-panel").hidden, false);
+    assert.equal(a.node("recover").textContent, "Repair");
+    assert.doesNotMatch(a.doc.body.textContent ?? "", /Couldn't restart the background service/);
+  } finally { a.dom.window.close(); }
+});
+
+// The record clears by itself: once a status frame answers on the target version, the same record no longer shows.
+test("a record is not shown once the service answers on the target version", async () => {
+  const a = await app({ appVersion: "0.198.0", installed: true, appReceipt: { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.198.0", outcome: "started-unconfirmed", code: 23 } });
+  try {
+    await settle();
+    assert.notEqual(a.node("connection-title").textContent, "Cotal couldn't finish updating");
+    assert.doesNotMatch(a.node("connection-description").textContent ?? "", /has not answered\. Repair starts it/);
+    assert.notEqual(a.node("sidebar-status-word").textContent, "Repair needed");
+  } finally { a.dom.window.close(); }
+});
+
+test("a record for another version is not shown, and no record keeps the update in progress", async () => {
+  const other = await app({ appVersion: "0.198.0", installed: true, appReceipt: { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: true }, serviceRecord: { target: "0.197.0", outcome: "started-unconfirmed", code: 23 } });
+  try {
+    await settle();
+    assert.notEqual(other.node("connection-title").textContent, "Cotal couldn't finish updating");
+  } finally { other.dom.window.close(); }
+  const none = await app({ appVersion: "0.198.0", installed: true, appReceipt: { schema: 1, from: "0.197.1", target: "0.198.0", phase: "installed", reopen: true } });
+  try {
+    await settle();
+    assert.notEqual(none.node("connection-title").textContent, "Cotal couldn't finish updating");
+  } finally { none.dom.window.close(); }
 });
 
 test("the terminal command note waits for Home after updating and appears on only one launch", async () => {

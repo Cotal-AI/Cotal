@@ -27,6 +27,21 @@ export interface AppUpdateReceipt {
   handoverUntil?: number;
 }
 
+/** What the native update session recorded about the service it started: the target and the two fields the window keys on. */
+export interface ServiceRecord { target: string; outcome: string; code: number }
+
+/** The receipt with the updater's record on it. The record belongs to one target; another version's is ignored, and the receipt is returned as it is. */
+export function withServiceRecord(receipt: AppUpdateReceipt | undefined, record: ServiceRecord | undefined | null): AppUpdateReceipt | undefined {
+  if (!receipt || !record || receipt.phase !== "installed" || record.target !== receipt.target) return receipt;
+  return { ...receipt, outcome: record.outcome, code: record.code };
+}
+
+const SERVICE_NOT_CONFIRMED = { outcome: "started-unconfirmed", code: 23 } as const;
+/** The updater started the new background service and recorded that it did not answer. Both fields say so; neither alone does. */
+export function serviceNotConfirmed(receipt: AppUpdateReceipt | undefined): boolean {
+  return receipt?.phase === "installed" && receipt.outcome === SERVICE_NOT_CONFIRMED.outcome && receipt.code === SERVICE_NOT_CONFIRMED.code;
+}
+
 export function continuityLoss(receipt: AppUpdateReceipt | undefined): string | undefined {
   if (receipt?.phase !== "installed" || receipt.outcome !== "updated-with-loss" || receipt.continuity?.state !== "lost") return;
   const lost = receipt.continuity.lost ?? [];
@@ -94,7 +109,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
 }
 
 /** Installed app bytes alone do not prove that the service has activated the target. */
-export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference): string | undefined {
+export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead = true): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
@@ -110,6 +125,9 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   if (appVersion !== receipt.target) return `Cotal ${receipt.target} has not been confirmed. Download the installer to finish updating.`;
   const loss = continuityLoss(receipt);
   if (loss) return loss;
+  // The updater's own record shows the one sentence Home shows, never the ordinary restarting line beside Repair needed.
+  const notConfirmed = restartWaitProgress(receipt, status, undefined, statusRead);
+  if (notConfirmed?.failed && serviceNotConfirmed(receipt)) return notConfirmed.text;
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
 
@@ -120,6 +138,11 @@ export function connectorRepairProgress(status: Record<string, unknown> | undefi
   if (manager) return { text: `Updating agent app connectors for ${manager.space}`, startedAt: Date.parse(manager.startupPhase.startedAt) };
 }
 
+const RESTARTING = "Restarting the background service…";
+const RESTARTING_KEPT = "Restarting the background service… Your agents keep running.";
+const RESTARTING_SLOWLY = "Restarting the background service is taking longer than usual.";
+const RESTARTING_KEPT_SLOWLY = "Restarting the background service is taking longer than usual. Your agents keep running.";
+
 export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined): { text: string; failed?: true } | undefined {
   if (receipt?.phase !== "installed") return;
   if (continuityLoss(receipt)) return;
@@ -127,7 +150,7 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   if (generation?.reason || generation?.waiting?.startsWith("activation failed:")) return { text: "Couldn't restart the background service.", failed: true };
   if (generation?.waiting && /workflow run/.test(generation.waiting)) return { text: "Waiting for a workflow to finish before restarting the background service." };
   if (generation?.waiting && /running agents|seat\(s\)/.test(generation.waiting)) return { text: "Waiting for running agents to finish before restarting the background service." };
-  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? "Restarting the background service… Your agents keep running." : "Restarting the background service…" };
+  if (generation?.waiting || status?.state !== "ready" || status.version !== receipt.target) return { text: receipt.continuity?.state === "pending" ? RESTARTING_KEPT : RESTARTING };
   if (receipt.continuity && receipt.continuity.state !== "preserved") return;
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
   const rows = (account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces).filter(row => row.desired && row.observed !== "removed on this computer");
@@ -147,6 +170,26 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
   const inventory = agentInventory(status);
   const inUse = (space: string) => names.length === 0 || names.includes(space);
   if (!inventory.available || inventory.unreadable.some(inUse) || inventory.agents.some(agent => inUse(agent.space) && !ready(agent.space)) || !Array.isArray(status.managers) || (names.length === 0 && !managers.every(launchReady))) return { text: "Checking agent apps…" };
+}
+
+/** What the window says while an installed update waits for its background service. `waitedMs` is how long status requests
+ *  have failed as the service not running, or undefined when none has. The wait alone never makes the restart failed:
+ *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
+ *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
+export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
+  const progress = appliedUpdateProgress(receipt, status);
+  if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) {
+    // No verdict from the record until one status read has completed, answered or ended by its own limit: the service may already be
+    // answering on the target, and Repair needed must not be painted for a moment first.
+    if (!statusRead) return { text: RESTARTING };
+    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
+  }
+  if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
+    if (progress.text === RESTARTING) return { text: RESTARTING_SLOWLY };
+    // The agents sentence stays only where the ordinary line already says it, from the same fact.
+    if (progress.text === RESTARTING_KEPT) return { text: RESTARTING_KEPT_SLOWLY };
+  }
+  return progress;
 }
 
 export type AutomaticUpdatePreference = boolean | "unreadable" | undefined;
