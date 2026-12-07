@@ -1,11 +1,14 @@
-import { assertValidChannel, dialerFor, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_UPGRADE, EpEnvelopeError, isConcreteChannel,
+import { assertValidChannel, dialerFor, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_UPGRADE, EpEnvelopeError, isAuthRejection, isConcreteChannel,
   resolveDisplayLabelCall, standaloneConnectOpts, unansweredRequest, validDisplayLabel, type Command, type EpAttributedReply,
   type FlagValues, type ParsedArgs, type Subcommand } from "@cotal-ai/core";
 import { CommandFailure, connectUserControlOrThrow, isConnectRefusal, jsonFlag, nativeEndpointRefusal, plainFlag, presentationOf,
   serverFlag, spaceFlag, writeResult, type Report } from "@cotal-ai/workspace";
 import { completingFlagValue, positionalsForCompletion } from "../lib/completion.js";
+import { targetWords } from "../lib/confirmation-required.js";
+import { shellWord } from "../lib/endpoint-errors.js";
 
 const flags = [spaceFlag, serverFlag, jsonFlag, plainFlag] as const;
+const labelRefusal = "You are not authorized to use display labels on that channel.";
 type Action = keyof typeof DISPLAY_LABEL_COMMANDS;
 type TagResult = { action: Action; channel: string; labelVersion: number; status?: "stored" | "unchanged"; labels?: string[] };
 
@@ -39,13 +42,15 @@ function view(result: TagResult): Report {
   return { sections: [{ title, blocks: labels ? [{ kind: "lines", lines: labels.length ? labels : ["No display labels."] }] : [] }] };
 }
 
-function failure(error: unknown, target: { space: string; channel: string }, action: Action, invoked: boolean, reply?: EpAttributedReply): CommandFailure {
+function failure(error: unknown, target: { space: string; channel: string }, action: Action, invoked: boolean, server?: string, reply?: EpAttributedReply): CommandFailure {
   const native = reply?.reply.error ?? (error instanceof EpEnvelopeError ? error.toEpError() : undefined);
   const detail = native && { code: native.code, outcome: native.outcome, detail: native.details };
   if (!invoked && unansweredRequest(error))
     return new CommandFailure("refused", "TARGET_UNAVAILABLE", "The auth service for display labels did not answer discovery.", { target, native: detail });
-  if (native?.outcome === "executed" && native.code === "permission-denied")
-    return new CommandFailure("refused", "PERMISSION_DENIED", native.message, { target, native: detail });
+  if (!invoked && (native?.code === "unavailable" || native?.code === "deadline-exceeded"))
+    return new CommandFailure("failed", "OPERATION_FAILED", native.message, { target, native: detail });
+  if (invoked && native?.code === "permission-denied" && (native.outcome === "not-executed" || native.outcome === "executed"))
+    return new CommandFailure("refused", "PERMISSION_DENIED", labelRefusal, { target, native: { code: native.code, outcome: native.outcome } });
   if (invoked && action === "list" && native?.details?.some(item => item.kind === DISPLAY_LABEL_READ_FAILED_DETAIL))
     return new CommandFailure("failed", "OPERATION_FAILED", "The display label request did not complete.", { target, native: detail });
   if (!invoked || native?.outcome === "not-executed") {
@@ -54,10 +59,12 @@ function failure(error: unknown, target: { space: string; channel: string }, act
     if (code) return new CommandFailure("refused", code, native!.message, { target, native: detail,
       ...(code === "PERMISSION_DENIED" && !reply ? { remedy: DISPLAY_LABEL_UPGRADE } : {}) });
   }
-  if (invoked && action !== "list" && native?.outcome !== "not-executed" && native?.outcome !== "executed")
-    return new CommandFailure("unknown", "OPERATION_UNKNOWN", "The display label change could not be confirmed.", { target, native: detail, remedy: "run cotal tags list to see the current labels" });
-  if (!invoked && !(error instanceof EpEnvelopeError))
-    return new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The auth service for display labels could not be reached.", { target });
+  if (invoked && action !== "list" && native?.outcome !== "not-executed" && native?.outcome !== "executed") {
+    const channel = shellWord(target.channel.startsWith("-") ? `#${target.channel}` : target.channel);
+    return new CommandFailure("unknown", "OPERATION_UNKNOWN", "The display label change could not be confirmed.", {
+      target, native: detail, remedy: `cotal tags list ${channel}${targetWords({ space: target.space, server })}`, remedyIsCommand: true,
+    });
+  }
   return new CommandFailure("failed", "OPERATION_FAILED", "The display label request did not complete.", { target, native: detail });
 }
 
@@ -72,16 +79,22 @@ async function run(args: ParsedArgs) {
   });
   const target = { space: connection.space, channel: input.channel };
   if (!connection.bearer || !connection.epCaller) throw new CommandFailure("refused", "AUTH_REQUIRED", DISPLAY_LABEL_UPGRADE, { target });
+  if (!connection.sentinelCreds)
+    throw new CommandFailure("refused", "AUTH_REQUIRED", "The space's sentinel credential is missing.", { target });
   const connectOpts = standaloneConnectOpts({ bearer: connection.bearer, sentinelCreds: connection.sentinelCreds, tls: connection.tls });
   const nc = await dialerFor(connection.server)({ servers: connection.server, ...connectOpts, reconnect: false })
-    .catch(error => { throw failure(error, target, action, false); });
+    .catch((error: unknown) => {
+      if (isAuthRejection(error))
+        throw new CommandFailure("refused", "AUTH_REQUIRED", "The broker rejected the credential for display labels.", { target });
+      throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "The broker for display labels could not be reached.", { target });
+    });
   let invoked = false, reply: EpAttributedReply | undefined;
   try {
     const call = await resolveDisplayLabelCall(nc, connection.space,
       { bearer: connection.bearer, caller: connection.epCaller, connId: String(connectOpts.name) }, action);
     invoked = true;
     reply = await call(input);
-    if (!reply.reply.ok) throw failure(undefined, target, action, invoked, reply);
+    if (!reply.reply.ok) throw failure(undefined, target, action, invoked, server, reply);
     const data = reply.reply.data as Omit<TagResult, "action">;
     if (data?.channel !== target.channel || !Number.isSafeInteger(data.labelVersion) || data.labelVersion < 0 ||
       (action === "list" ? !Array.isArray(data.labels) || !data.labels.every(validDisplayLabel) : data.status !== "stored" && data.status !== "unchanged"))
@@ -89,7 +102,7 @@ async function run(args: ParsedArgs) {
     writeResult(presentation, { command: "tags", target, result: { action, ...data }, noOp: data.status === "unchanged" }, view);
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
-    throw failure(error, target, action, invoked, reply);
+    throw failure(error, target, action, invoked, server, reply);
   } finally { await nc.close(); }
 }
 

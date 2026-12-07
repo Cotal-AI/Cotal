@@ -3,7 +3,8 @@ import type { createSuite } from "@cotal-ai/smoke-kit";
 type Bind = { instanceId: string; epoch: number };
 type Reply = { ok: boolean; data?: unknown; error?: { code: string; outcome?: string; details?: Record<string, unknown>[] } };
 type Result = { outcome?: string; reply?: Reply; thrown?: boolean; code?: string; message?: string };
-type OpenBudget = { deadline?: string; readTimeout?: number; hashSettled?: boolean; hashReads?: number; readAborted?: boolean };
+type HeldRead = { observed: (Result & { cancelled?: boolean }) | null; elapsedMs: number; deadlineMs: number; timeout?: number; reads: number };
+type OpenBudget = { deadline?: HeldRead; hashSettled?: boolean; hashReads?: number; readAborted?: HeldRead };
 export type ReviewResult = {
   allowed?: { openBudget?: OpenBudget; responder?: Bind; sent: { binds: unknown[] } };
   denied?: Record<string, { responder?: Bind; sent?: { binds: unknown[] } }>;
@@ -16,11 +17,15 @@ export type ReviewResult = {
 export function gradeReview(suite: ReturnType<typeof createSuite>, result: ReviewResult,
   fixture: { directStatus: number; wrapperFinished: boolean; channel: string }) {
   const budget = result.allowed?.openBudget;
-  suite.check("accepted-row read only gets the remaining 100 ms open budget", budget !== undefined &&
-    typeof budget.readTimeout === "number" && budget.readTimeout > 0 && budget.readTimeout < 100, budget);
+  const deadline = budget?.deadline;
+  suite.check("browser open times out while the accepted read is still pending", deadline?.observed?.code === "deadline-exceeded" &&
+    deadline.observed.outcome === "not-executed" && deadline.reads === 1 && deadline.timeout !== undefined &&
+    deadline.timeout > 0 && deadline.timeout < deadline.deadlineMs && deadline.elapsedMs < deadline.deadlineMs + 200, deadline);
   suite.check("cancelling an open during hashing settles promptly and sends no accepted-row read",
     budget?.hashSettled === true && budget.hashReads === 0, budget);
-  suite.check("cancelling an open during a failing accepted read preserves the cancellation reason", budget?.readAborted === true, budget);
+  const abort = budget?.readAborted;
+  suite.check("browser open cancels while the accepted read is still pending", abort?.observed?.cancelled === true &&
+    abort.reads === 1 && abort.elapsedMs < abort.deadlineMs / 2, abort);
   suite.check("browser wrapper's descendant completes its final profile write after the wrapper exits", fixture.wrapperFinished);
   suite.check("stock exchange refuses Origin and a named connection still needs the scoped request inbox",
     fixture.directStatus === 403 && result.inbox?.opened === false && !!result.inbox.violation?.match(/^_INBOX\./), { status: fixture.directStatus, inbox: result.inbox });

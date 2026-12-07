@@ -9,7 +9,8 @@ import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { authBrowserContractSource, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, loadServiceKeys, startAuthService } from "@cotal-ai/auth";
-import { buildClusterArtifacts, DISPLAY_LABEL_CONTRACTS, mintCreds, mintLifecycleUid, newIdentity, seedChannelRegistry, setupSpaceStreams } from "@cotal-ai/core";
+import { buildClusterArtifacts, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, EpEnvelopeError, mintCreds, mintLifecycleUid, newIdentity,
+  resolveDisplayLabelCall, seedChannelRegistry, setupSpaceStreams, standaloneConnectOpts } from "@cotal-ai/core";
 import { generateBrowserContracts } from "@cotal-ai/core/browser-validators-build";
 import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 import { processGroupMembers } from "@cotal-ai/workspace";
@@ -22,16 +23,13 @@ import { HIDDEN, LARGE, MAX_PAYLOAD, seedBatchRows, watchBatchReads } from "./br
 import { stageRetirementTarget } from "./browser-auth-labels-retirement.js";
 import { RELEASE_CHANNEL, revokeReadAfterCommit } from "./browser-auth-labels-access.js";
 import { gradeReview, type ReviewResult } from "./browser-auth-labels-review.js";
+import { nodeLabelBudget, nodeLabelReplies, overlappingLabelCluster, startLabelReplyFixture } from "./browser-auth-labels-replies.js";
 
 const suite = createSuite();
 const CHANNEL = "labels.shared";
 suite.check("the auth package exports its browser contract source", typeof authBrowserContractSource === "function");
 const source = authBrowserContractSource();
 const { document, closureDigest } = authClusterArtifacts();
-suite.check("the source matches the full registered revision 3 auth cluster", source.clusterDigest === closureDigest && document.revision === 3 &&
-  JSON.stringify(source.document) === JSON.stringify(document) &&
-  ["label-add", "label-list", "label-list-many", "label-remove", "label-set", "retire-lifecycle"].every(name =>
-    document.commands.some(row => row.name === name)));
 const generated = generateBrowserContracts([source]);
 const digests = new Set(document.commands.flatMap(row => [row.inputDigest, row.outputDigest]));
 suite.check("build-time generation includes each command's input and output closures", generated.clusters === 1 &&
@@ -40,7 +38,7 @@ suite.check("build-time generation includes each command's input and output clos
     return row?.inputDigest === contract.input.closureDigest && row.outputDigest === contract.output.closureDigest;
   }));
 await live();
-assert.equal(suite.passed() + suite.failed(), 33);
+assert.equal(suite.passed() + suite.failed(), 55);
 suite.finish();
 
 function browserExecutable() {
@@ -75,7 +73,11 @@ function close(server: Server): Promise<void> {
 async function buildPage() {
   // Keep the validators for both builds available to the page. Only the cluster document is stale.
   const old = buildClusterArtifacts({ ...document, revision: 1, commands: document.commands.filter(row => row.name === "retire-lifecycle") });
-  const stale = generateBrowserContracts([{ ...source, document: old.document, clusterDigest: old.closureDigest }]);
+  const overlap = overlappingLabelCluster(authClusterArtifacts());
+  const stale = generateBrowserContracts([
+    { ...source, document: old.document, clusterDigest: old.closureDigest },
+    { ...source, label: "fixture", document: overlap.document, clusterDigest: overlap.closureDigest },
+  ]);
   const bundle = await build({
     entryPoints: [fileURLToPath(new URL("./browser-auth-labels.page.mjs", import.meta.url))],
     bundle: true, format: "esm", platform: "browser", target: "es2022", write: false, metafile: true,
@@ -104,17 +106,22 @@ type Retirement = Awaited<ReturnType<typeof stageRetirementTarget>>;
 type BatchPrincipal = Parameters<typeof seedBatchRows>[2];
 type Calls = Partial<Record<string, Observation>>;
 type Sent = { label: number; nonClassLabel: number; binds: unknown[] };
+type InvalidName = { channel: string; valid: boolean; result: Observation; published: number };
 type BrowserResult = Observation & ReviewResult & {
-  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent; batch: Batch; retirement: Observation };
+  allowed?: Observation & { mismatch: Observation; before: { describe: number; label: number }; caller: unknown; calls: Calls; sent: Sent;
+    batch: Batch; retirement: Observation; invalidNames: InvalidName[] };
   denied?: Record<string, Observation & { calls?: Calls; sent?: Sent }>;
   violations?: string[];
+  fixtureReplies?: Observation & { replies?: Observation[]; older?: Observation[]; timeout?: Observation;
+    scoped?: (Observation & { names?: string[]; capability?: string })[] };
 };
 
-async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string; retirement: Retirement["config"] },
+async function driveBrowser(browser: string, script: string, config: { space: string; wsServers: string; sentinelCreds: string; channel: string;
+  retirement: Retirement["config"]; replies: Awaited<ReturnType<typeof startLabelReplyFixture>>["browser"] },
   exchange: (kind: string) => Promise<Response>, seedBatch: (principal: BatchPrincipal) => Promise<void>,
   restartAuth: () => Promise<void>, marker: string): Promise<BrowserResult> {
   assert.ok(process.platform === "linux" || process.platform === "darwin", "browser smoke requires owned process-group observation");
-  const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers}; base-uri 'none'; form-action 'none'`;
+  const csp = `default-src 'none'; script-src 'self'; connect-src 'self' ${config.wsServers} ${config.replies.wsServers}; base-uri 'none'; form-action 'none'`;
   let resolve!: (result: BrowserResult) => void;
   let reject!: (error: unknown) => void;
   const promise = new Promise<BrowserResult>((accept, refuse) => { resolve = accept; reject = refuse; });
@@ -247,6 +254,42 @@ function grade(result: BrowserResult) {
   const published = [allowed?.sent, denied?.["no-tags"]?.sent, denied?.["no-read"]?.sent];
   suite.check("the page publishes each allowed or denied command once, on the issued class rail",
     published.every((sent, i) => sent?.label === (i === 0 ? 7 : 4) && sent.nonClassLabel === 0), published);
+  for (const [i, channel] of invalidChannelNames().entries()) {
+    const invalid = allowed?.invalidNames?.[i];
+    suite.check(`the generated browser schema refuses ${channel} before publish`, invalid?.channel === channel &&
+      invalid.valid === false && invalid.result.code === "bad-request" && invalid.result.outcome === "not-executed" && invalid.published === 0, invalid);
+  }
+}
+
+function invalidChannelNames() { return [`.${CHANNEL}`, `${CHANNEL}.bad..name`, `${CHANNEL}.`]; }
+
+async function checkNodeChannels(server: string, space: string, sentinelCreds: string, response: Response, caller: { owner: string; actor: string; uid: string }) {
+  assert.equal(response.status, 200);
+  const { token: bearer } = await response.json() as { token: string };
+  const opts = standaloneConnectOpts({ bearer, sentinelCreds, tls: false });
+  const nc = await dialerFor(server)({ servers: server, ...opts, reconnect: false });
+  try {
+    const { answer } = await describeEndpoint(nc, space, "auth", caller);
+    const [registered] = answer.descriptor.clusters;
+    const commands = ["retire-lifecycle", "label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+    suite.check("the browser source matches the digest and full surface served by Auth", answer.public && answer.descriptor.clusters.length === 1 &&
+      registered?.digest === source.clusterDigest && source.document.revision === 3 &&
+      JSON.stringify(registered.commands) === JSON.stringify(commands) &&
+      JSON.stringify(source.document.commands.map(row => row.name)) === JSON.stringify(commands), registered);
+    const call = await resolveDisplayLabelCall(nc, space, { bearer, caller, connId: String(opts.name) }, "list");
+    let published = 0;
+    const publish = nc.publish.bind(nc);
+    nc.publish = (subject, data, options) => {
+      if (subject.includes(".auth.label-list.")) published++;
+      return publish(subject, data, options);
+    };
+    for (const channel of invalidChannelNames()) {
+      const before = published;
+      const observation = await Promise.resolve().then(() => call({ channel })).catch((error: unknown) => error);
+      suite.check(`the Node client refuses ${channel} before publish`, observation instanceof EpEnvelopeError &&
+        observation.code === "bad-request" && observation.outcome === "not-executed" && published === before, { observation, published: published - before });
+    }
+  } finally { await nc.close(); }
 }
 
 function gradeBatch(batch: Batch | undefined, reads: string[]) {
@@ -313,21 +356,68 @@ async function live() {
         };
         const direct = await exchange("allowed", origin);
         const expected = people.get("allowed")!;
+        const missingActor = await fetch(`${service.publicUrl}/exchange`, { method: "POST",
+          headers: { "content-type": "application/json" }, body: JSON.stringify({ idpToken: expected.token }) });
+        suite.check("the public human exchange requires an actor", missingActor.status === 400 &&
+          /actor: string/.test(await missingActor.text()), missingActor.status);
+        await checkNodeChannels(fx.servers, space, sentinelCreds, await exchange("allowed"), { ...expected, actor: "web" });
         const retirement = await stageRetirementTarget(account, fx.servers, expected.owner);
+        const replies = await startLabelReplyFixture(CHANNEL);
         try {
+          const node = await nodeLabelReplies(replies, CHANNEL);
           const marker = join(fx.dir, "browser-writer-finished");
           const restartAuth = async () => { await service.close(); service = await bootAuth(); };
-          const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config },
+          const result = await driveBrowser(browser, script, { space, wsServers, sentinelCreds, channel: CHANNEL, retirement: retirement.config, replies: replies.browser },
             exchange, principal => seedBatchRows(account, fx.servers, principal), restartAuth, marker);
+          gradeReplies(node, result.fixtureReplies, replies.seen);
+          const budget = await nodeLabelBudget(replies);
+          suite.check("slow Node discovery leaves only the remaining budget for the accepted read", budget.result instanceof EpEnvelopeError &&
+            budget.result.code === "deadline-exceeded" && budget.result.outcome === "not-executed" &&
+            budget.readCount === 1 && budget.timeout !== undefined && budget.timeout > 0 && budget.timeout < 500 &&
+            budget.elapsedMs < budget.deadlineMs + 250, budget);
           grade(result);
           gradeBatch(result.allowed?.batch, reads);
           await gradeRetirement(result, retirement);
           gradeReview(suite, result, { directStatus: direct.status, wrapperFinished: existsSync(marker), channel: CHANNEL });
           await checkAudit(account, fx.servers, result, { owner: expected.owner, actor: "web", uid: expected.uid });
-        } finally { await retirement.close(); }
+        } finally { try { await replies.close(); } finally { await retirement.close(); } }
       } finally { await service.close(); }
     } finally { await fx.close(); }
   } finally { await close(idp); }
+}
+
+function gradeReplies(node: unknown[], browser: BrowserResult["fixtureReplies"], seen: string[]) {
+  const wanted = ["label-list", "label-add", "label-list", "label-add", ...Array<string>(4).fill("label-list-many"), "label-add"];
+  suite.check("the fixture service received all nine label calls", JSON.stringify(seen.filter(name => name.startsWith("label-"))) === JSON.stringify(wanted), seen);
+  for (const [i, action] of ["list", "add"].entries()) {
+    const error = node[i];
+    suite.check(`Node refuses a wrong-channel ${action} reply`, error instanceof EpEnvelopeError && error.code === "internal" &&
+      error.outcome === (action === "add" ? "unknown" : undefined) && error.message.includes("does not match the request"), error);
+  }
+  const observations = browser?.replies ?? [];
+  for (const [i, scenario] of ["wrong-channel list", "wrong-channel add", "unrequested batch", "repeated batch", "reordered batch"].entries()) {
+    const error = observations[i];
+    suite.check(`browser refuses a ${scenario} reply`, error?.thrown === true && error.code === "internal" &&
+      error.outcome === (i === 1 ? "unknown" : undefined) && error.message?.includes("does not match the request") === true, error ?? browser);
+  }
+  const valid = observations[5];
+  suite.check("browser accepts a batch that omits an earlier requested channel", valid?.outcome === "replied" && valid.reply?.ok === true &&
+    JSON.stringify(valid.reply.data) === JSON.stringify({ channels: [{ channel: CHANNEL, labelVersion: 1, labels: [] }] }), valid ?? browser);
+  for (const [i, host] of ["current", "also has revision 1"].entries()) {
+    const older = browser?.older?.[i];
+    suite.check(`revision 1 Auth tells the browser host (${host}) to update the service`, older?.code === "unimplemented" &&
+      older.outcome === "not-executed" && /update the auth service/i.test(older.message ?? "") &&
+      seen.filter(name => name === "older:describe").length >= 2 && !seen.some(name => name.startsWith("older:label-")), older);
+  }
+  const [partial, overlap] = browser?.scoped ?? [];
+  suite.check("browser open names a visible command missing from its registered cluster", partial?.thrown === true &&
+    partial.code === "failed-precondition" && partial.outcome === "not-executed" &&
+    !!partial.message?.includes("label-absent") && partial.message.includes(closureDigest), partial);
+  suite.check("each browser cluster keeps its own visible commands", overlap?.capability === "tags" &&
+    JSON.stringify(overlap.names) === JSON.stringify(["label-list", "retire-lifecycle"]), overlap);
+  const timeout = browser?.timeout;
+  suite.check("a browser edit with no reply throws an unknown outcome", timeout?.thrown === true &&
+    timeout.code === "deadline-exceeded" && timeout.outcome === "unknown" && timeout.unanswered === true, timeout);
 }
 
 async function gradeRetirement(result: BrowserResult, fixture: Retirement) {

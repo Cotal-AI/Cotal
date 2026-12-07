@@ -17,10 +17,11 @@
  * read back, so an accepted goal is followed and reconciled and never submitted again.
  */
 import { credsAuthenticator, tokenAuthenticator, wsconnect, type NatsConnection } from "@nats-io/nats-core";
+import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
 import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
-import type { EpCaller } from "./endpoint-subjects.js";
+import { AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { GoalRef, GoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith } from "./endpoint-goal-follow.js";
@@ -119,11 +120,14 @@ function contractOf(set: BrowserContractSet, closureDigest: string): CompiledCon
  * name. Any cluster or closure the host did not generate refuses the WHOLE surface.
  */
 export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ digest: string; commands: readonly string[] }> }, set: BrowserContractSet): Map<string, ResolvedCommand> {
-  const visible = new Set(descriptor.clusters.flatMap((cl) => cl.commands));
   const surface = new Map<string, ResolvedCommand>();
   for (const cl of descriptor.clusters) {
     const doc = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
     if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
+    const visible = new Set(cl.commands);
+    const absent = cl.commands.find(name => !doc.commands.some(cmd => cmd.name === name));
+    if (absent !== undefined)
+      throw new EpEnvelopeError("failed-precondition", `describe lists command "${absent}" but its registered cluster ${cl.digest} does not declare it (SPEC 13.7)`, undefined, "not-executed");
     for (const cmd of doc.commands) {
       if (!visible.has(cmd.name)) continue;
       surface.set(cmd.name, {
@@ -154,6 +158,9 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
   });
   if (instanceId !== undefined && responder.instanceId !== instanceId)
     throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${instanceId}; refused`);
+  if (endpoint === AUTH_ENDPOINT && answer.public && answer.descriptor.clusters.some(({ document }) =>
+    document?.urn === "ai.cotal.auth" && document.revision === 1))
+    throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
   const service: ResolvedService = {
     endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller, responder,
     commands: browserServiceSurface(answer.descriptor, opts.contracts), ...(instanceId !== undefined ? { pinnedInstanceId: instanceId } : {}),

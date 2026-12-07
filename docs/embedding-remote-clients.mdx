@@ -250,11 +250,15 @@ At build time, pass `[authBrowserContractSource()]` from `@cotal-ai/auth` to
 `generateBrowserContracts`. Bundle the generated `contracts` export. Regenerate it when the auth
 cluster changes.
 
-Have your backend forward the person's IdP proof to `/exchange` with `view` omitted and return that
-person's bearer to the page. The exchange rejects requests with `Origin`, so the backend sends its
-own request without forwarding that header. The backend's credential cannot replace the person's proof.
+From your backend, send `POST /exchange` to the stock public Auth endpoint with `Content-Type:
+application/json` and a JSON body such as `{ "idpToken": "<person's IdP proof>", "actor": "web" }`.
+Use the actor granted to the person and omit `view`. The exchange rejects `Origin`; leave that header
+out. The loopback endpoint also requires its local exchange capability. The person's IdP proof
+is required on either endpoint.
 
-Open the broker WebSocket with the person's bearer and the space's callout sentinel credential.
+Return the exchange's `token`, `owner` and `exp` to the page. Use `act.actor` and `act.lifecycleUid`
+from the bearer claims as `actor` and `uid`. Open the broker WebSocket with the person's bearer
+and the space's callout sentinel credential.
 Derive `connId` with `userInboxConnId(owner, actor)`. Set the NATS connection `name` to `connId`
 and `inboxPrefix` to `_INBOX_${connId}`.
 Call `openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
@@ -274,10 +278,13 @@ order, omitting unreadable or absent channels. A batch that exceeds the reply li
 refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
 refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
 `permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
-after an edit commits, the same error code can carry `executed`. Use `reply.error.outcome` to decide
-whether to make another edit. For `unknown`, check the state before deciding. The top-level
+after an edit commits, the same error code can carry `executed`. For an `error-reply`, read
+`reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
+with `outcome: "unknown"` on the exception. If either form reports `unknown`, list the channel's
+current labels before deciding what to do. Do not resend the edit blindly. The top-level
 `refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
-throws `unsupported-version` before any command is sent.
+throws `unsupported-version` before any command is sent. An older Auth service without display
+labels throws `unimplemented`; update the Auth service.
 
 ### Selected Manager caller
 

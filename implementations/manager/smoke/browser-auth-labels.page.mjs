@@ -56,6 +56,33 @@ async function calls(caller, channel) {
   return result;
 }
 
+async function fixtureReplies(cfg) {
+  const { wsServers, instanceId, ...options } = cfg.replies;
+  const nc = await wsconnect({ servers: wsServers, maxReconnectAttempts: 0 });
+  try {
+    const caller = await openBrowserEndpointCaller({ ...options, nc, endpoint: "auth", route: "class", contracts });
+    const replies = [];
+    for (const [command, args] of [["label-list", { channel: cfg.channel }], ["label-add", { channel: cfg.channel, tag: "triage" }],
+      ...["unrequested-case", "repeated-case", "reordered-case", "omitted-case"].map(name => ["label-list-many", { channels: [name, cfg.channel] }])]) {
+      replies.push(await observe(() => caller.invoke(command, args)));
+    }
+    const older = await Promise.all([contracts, oldContracts].map(hostContracts => observe(async () => {
+      const old = await openBrowserEndpointCaller({ nc, space: options.space, endpoint: "auth", instanceId,
+        caller: { ...options.caller, actor: "older_auth" }, contracts: hostContracts });
+      return old.invoke("label-list", { channel: cfg.channel });
+    })));
+    const scopedContracts = { clusters: { ...contracts.clusters, ...oldContracts.clusters },
+      validators: { ...contracts.validators, ...oldContracts.validators } };
+    const scoped = await Promise.all(["partial", "overlap"].map(actor => observe(async () => {
+      const handle = await openBrowserEndpointCaller({ nc, space: options.space, endpoint: "auth", instanceId,
+        caller: { ...options.caller, actor }, contracts: scopedContracts });
+      return { names: [...handle.service.commands.keys()].sort(), capability: handle.service.commands.get("label-list")?.capability };
+    })));
+    const timeout = await observe(() => caller.invoke("label-add", { channel: cfg.channel, tag: "missing-reply" }, { deadlineMs: 200 }));
+    return { replies, older, scoped, timeout };
+  } finally { await nc.close(); }
+}
+
 async function exercise() {
   const cfg = await (await fetch("/config")).json();
   const allowed = await observe(() => session("allowed", cfg, async ({ options, sent }) => {
@@ -65,11 +92,19 @@ async function exercise() {
     });
     const before = { ...sent };
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
+    const invalidNames = [];
+    for (const channel of [`.${cfg.channel}`, `${cfg.channel}.bad..name`, `${cfg.channel}.`]) {
+      const before = sent.label;
+      const valid = caller.service.commands.get("label-list").contract.input.validate({ channel });
+      const result = await observe(() => caller.invoke("label-list", { channel }));
+      invalidNames.push({ channel, valid, result, published: sent.label - before });
+      sent.label = before;
+    }
     const edits = await calls(caller, cfg.channel);
     const batch = await batchCalls(caller, options.nc, cfg, sent, observe);
     const retirement = await observe(() => attemptRetirement(options.nc, cfg, options.caller, caller));
     const openBudget = await checkOpenBudget({ ...options, contracts });
-    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, responder: caller.service.responder };
+    return { mismatch, before, caller: caller.caller, calls: edits, sent, batch, retirement, openBudget, invalidNames, responder: caller.service.responder };
   }));
   const denied = {};
   for (const kind of ["no-tags", "no-read"]) {
@@ -87,7 +122,7 @@ async function exercise() {
     const caller = await openBrowserEndpointCaller({ ...options, contracts });
     return checkClassHandoff(caller, options, contracts, cfg.channel, sent, observe);
   }));
-  return { allowed, denied, violations, inbox, release, handoff };
+  return { allowed, denied, violations, inbox, release, handoff, fixtureReplies: await observe(() => fixtureReplies(cfg)) };
 }
 
 const result = await observe(exercise);

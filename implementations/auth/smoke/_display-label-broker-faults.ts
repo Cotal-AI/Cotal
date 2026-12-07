@@ -177,8 +177,10 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
       const tag = `ack-lost-${format.slice(2)}`;
       const result = await cli("tags", "add", channel, tag, "--space", space, format);
       const failure = format === "--json" ? JSON.parse(result.out.trim()) : undefined;
+      const readback = `cotal tags list ${channel} --space ${space}`;
       check(`CLI ${format} exit 3 names a fresh list after a real broker ACK is lost`, result.code === 3 &&
-        /run cotal tags list/.test(result.out) && (!failure || failure.outcome === "unknown" && failure.error?.code === "OPERATION_UNKNOWN" && failure.result === null), result);
+        (failure ? failure.error?.remedy === readback && failure.outcome === "unknown" &&
+          failure.error?.code === "OPERATION_UNKNOWN" && failure.result === null : result.out.includes(readback)), result);
       const current = await cli("tags", "list", channel, "--space", space, "--json");
       check(`CLI ${format} lost ACK stored one edit and never replayed`, current.code === 0 && current.out.includes(tag) &&
         acks === (format === "--json" ? 2 : 1), { current, acks });

@@ -188,7 +188,7 @@ export async function describeEndpoint(
 /** The describe answer shape a caller reads (a subset — the fields the resolver needs). */
 interface DescribeAnswer {
   public: boolean;
-  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[] }[] };
+  descriptor: { endpoint: string; owner: string; clusters: { digest: string; commands: string[]; document?: Record<string, unknown> }[] };
 }
 
 /** How many times a call is re-issued after a `not-executed` bind refusal. Every
