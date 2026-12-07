@@ -126,7 +126,9 @@ async function purgeAfterLabelCut(cut: string | null): Promise<void> {
     assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 1);
     return (await manager.streams.info(name)).state;
   });
-  const { outcome, result } = JSON.parse(must("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json"));
+  const receipt = must("channel", "remove", "team.ops", "--purge", "--yes", "--space", space, "--json");
+  assert.doesNotMatch(receipt, /display label/i);
+  const { outcome, result } = JSON.parse(receipt);
   assert.equal(outcome, "ok");
   assert.deepEqual({ action: result.action, name: result.name, purged: result.purged, removed: result.removed }, {
     action: "remove", name: "team.ops", purged: 1, removed: true,
@@ -137,7 +139,7 @@ async function purgeAfterLabelCut(cut: string | null): Promise<void> {
     assert.equal((await manager.streams.info(`CHAT_${space}`)).state.messages, 0);
     assert.deepEqual((await manager.streams.info(name)).state, before);
   });
-  pass("stock channel purge reports the removed message and registry entry and preserves the sealed label rows");
+  pass("channel purge leaves sealed label rows untouched and claims nothing about display labels");
 }
 function restore(path: string, empty: boolean, ...flags: string[]): string | null {
   const command = ["backup", "restore", path, ...flags];
@@ -424,6 +426,11 @@ try {
   } else if (process.argv.includes("--open-receipt-only")) {
     await openLabelReceipt(legacySource());
     assert.equal(cells, 2);
+  } else if (process.argv.includes("--purge-boundary-only")) {
+    const { full } = await openSpaceArtifacts();
+    const cut = restore(full, false);
+    await purgeAfterLabelCut(cut);
+    assert.equal(cells, 9);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);

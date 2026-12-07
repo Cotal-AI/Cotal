@@ -410,6 +410,7 @@ one of these three outcomes:
 This space runs without authentication: any client can replace the display label store.
 
 A restored label is the value in the restored space, and cannot create a channel or grant access.
+Until display labels ship, a channel purge leaves the sealed store's rows in place.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
