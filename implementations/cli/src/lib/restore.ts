@@ -89,7 +89,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPreactivationInventory, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -723,6 +723,22 @@ export function restoreLaunch(root: string, flags: RestoreFlags, journal: Mainte
   return { launch: { root, targetPath, space: journal.space, mode: journal.mode, server, host, runtime, ...(maxFileStore !== undefined ? { maxFileStore } : {}) } satisfies RestoreLaunch, resume, preservedRuntime: runtimes[0], source };
 }
 
+async function openRestoreTarget(
+  options: Parameters<typeof startIsolatedBroker>[0],
+  accept: (broker: IsolatedBroker) => void,
+): Promise<IsolatedBroker> {
+  const lock = acquireMaintenanceLock(options.root);
+  try {
+    const broker = await startIsolatedBroker(options);
+    accept(broker);
+    recordRestoreAttemptResources(lock, {
+      owners: [broker.brokerOwner, broker.watchdogOwner],
+      ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })),
+    });
+    return broker;
+  } finally { releaseMaintenanceLock(lock); }
+}
+
 /** Recheck the validated launch under the operation lock, before staging. `progress` receives the
  *  seat admission lines, which `backup restore` routes to stderr to keep stdout for its receipt. */
 export async function prepareRestore(root: string, flags: RestoreFlags, validateLaunch?: (launch: RestoreLaunch, controller: boolean) => Promise<void>, { progress, presentation = "rich" }: { progress?: (line: string) => void; presentation?: Presentation } = {}): Promise<PreparedRestore> {
@@ -967,25 +983,12 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     removeOwnedDirectory(quarantine.path, quarantine.identity);
     quarantine = undefined;
 
-    lock = acquireMaintenanceLock(root);
-    broker = await startIsolatedBroker({
-      root,
-      storeDir: targetPath,
-      space: journal.space,
-      mode: journal.mode,
-      auth,
-      deadline,
-      label: "restore",
-      initialScope: { profile: "restore", scope: { operation: "initiate", stream: wanted[0] } },
-      attemptId,
-    });
-    recordRestoreAttemptResources(lock, {
-      owners: [broker.brokerOwner, broker.watchdogOwner],
-      ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })),
-    });
-    releaseMaintenanceLock(lock);
-    lock = undefined as never;
-    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true);
+    const brokerOptions = { root, storeDir: targetPath, space: journal.space, mode: journal.mode, auth, deadline, label: "restore" as const, attemptId };
+    const acceptBroker = (started: IsolatedBroker) => (broker = started);
+    const startTarget = (operation: "initiate" | "validate", stream: string) =>
+      openRestoreTarget({ ...brokerOptions, initialScope: { profile: "restore", scope: { operation, stream } } }, acceptBroker);
+    broker = await startTarget("initiate", wanted[0]);
+    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false, targetPath);
     if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space);
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
@@ -995,6 +998,15 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       if (wanted.includes(record.stream)) await applyRecordedAge(broker, journal.space, record);
     const restoredDefault = restoredRuns ? await readRegistryDefault(broker, journal.space) : undefined;
     await assertPreactivationInventory(broker, journal.space, wanted);
+    await broker.stop();
+    broker = undefined;
+    const label = displayLabelStream(journal.space);
+    try {
+      broker = await startTarget("validate", label);
+      await assertPersistedDisplayLabelSeal(broker, journal.space, artifact, onlyRegistry);
+    } catch (error) {
+      throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}`, { cause: error });
+    }
     await broker.stop();
     broker = undefined;
     const labelsOmitted = !wanted.includes(displayLabelStream(journal.space));

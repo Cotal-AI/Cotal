@@ -384,7 +384,13 @@ async function missingSourceJson(path: string): Promise<void> {
 }
 
 try {
-  if (process.argv.includes("--trust-receipt-only")) {
+  if (process.argv.includes("--seal-metadata-only")) {
+    must("up", "--detach", "--open", "--server", server, "--space", space);
+    await seed("full");
+    stop();
+    await sealMetadataFailure(backup("full"));
+    assert.equal(cells, 1);
+  } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
     stop();
@@ -458,6 +464,7 @@ async function openSpaceArtifacts(): Promise<{ full: string; registry: string; e
 
 async function openSpaceScenarios(): Promise<void> {
   const { full, registry, empty, absent } = await openSpaceArtifacts();
+  await sealMetadataFailure(full);
   corruptions(full);
   await nativeInventoryFaults(full, absent);
   const invalidPhase = { quarantine: empty, target: absent } as const;
@@ -483,6 +490,37 @@ async function openSpaceScenarios(): Promise<void> {
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
   await missingSourceJson(registry);
+}
+
+async function sealMetadataFailure(full: string): Promise<void> {
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  const target = join(root, "unwritable-seal-target");
+  const args = ["backup", "restore", full, "--store-dir", target, "--json"];
+  const result = invoke(args, `seal-metadata:${name}`);
+  if (result.status === 0) {
+    await broker(async (_, manager) => {
+      const { config, state } = await manager.streams.info(name);
+      assert.equal(state.messages, bodies.length);
+      await assertLabelRows(manager, bodies);
+      assert.equal(config.sealed, false, "expected the fault to leave the cold-opened stream unsealed");
+    });
+    assert.fail(`${name}: restore activated with the saved rows but without the seal after a metadata write failure`);
+  }
+  const report = result.stdout + result.stderr;
+  assert.match(report, new RegExp(`${name}: could not establish read-only restore storage:.*(?:cold reopen|meta\\.inf|is a directory|permission denied)`));
+  assert.equal(await isReachable(server), false);
+  assert.equal(existsSync(target), false);
+  const after = readMaintenanceJournal(root);
+  assert.ok(after?.state === "ready");
+  assert.deepEqual(after.source, ready.source);
+  must("up", "--detach");
+  await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(name)).state.messages, bodies.length);
+    await assertLabelRows(manager, bodies);
+  });
+  stop();
+  pass("a seal metadata write failure refuses restore before activation and preserves the source rows");
 }
 
 function assertLabelCleanupConsent(): void {
