@@ -46,8 +46,50 @@ def remove_after_discard(folder, started):
 
 
 def open_page(app, mode, name, url):
-    app.cmd(f'make {mode} {name}')
+    app.cmd(' '.join(part for part in ('make', mode, name) if part))
     app.page('site', 'private-ready', app.cmd('load ' + url))
+
+
+def fixed_folder(root, mode, items, App, record, os_name):
+    item = items['36'] = {'done': 'Reuse one Windows private profile directory within one app process', 'observed': {}}
+    if os_name != 'windows':
+        item['observed'] = {'status': 'not measurable here', 'reason': 'Windows-only WebView2 data-folder probe'}
+        return
+    steps = item['observed']
+    with serving() as (origin, _), App(root, root / 'fixed-private-folder', TRIAL_PRIVATE='1') as app:
+        item['process'] = {'name': App.process_name, 'id': app.child.pid}
+        url = origin + '/private'
+        for index in range(1, 12):
+            delay = 2 if index == 11 else 0
+            sample = {'requestedWaitMs': delay * 1000}
+            marker = json.dumps(uuid4().hex)
+
+            def cycle():
+                app.wait('setup', seconds=20)
+                try:
+                    open_page(app, mode, '', url)
+                    sample['writer'] = app.page('site', 'fixed-folder-state',
+                                                app.cmd(f'eval window.trialFixedFolder(true, {marker})'))
+                    boundary = app.cmd('drop')
+                    app.wait('discarded', after=boundary)
+                    if delay:
+                        time.sleep(delay)
+                    open_page(app, mode, '', url)
+                    sample['reader'] = app.page('site', 'fixed-folder-state',
+                                                app.cmd(f'eval window.trialFixedFolder(false, {marker})'))
+                finally:
+                    if app.child.poll() is None:
+                        app.cmd('drop')
+
+            entry = record(steps, str(index), 'Write, drop, recreate with the same folder, then read without writing', cycle, app)
+            entry['observed'] = sample
+            events = entry['events']
+            discard = next((e for e in events if e['kind'] == 'discarded'), None)
+            if discard and 'writer' in sample:
+                following_make = next((e for e in events if e['nativeMs'] >= discard['nativeMs']
+                                       and e['kind'] == 'command-start' and e['data']['name'] == 'make'), None)
+                if following_make:
+                    sample['dropToMakeMs'] = following_make['nativeMs'] - discard['nativeMs']
 
 
 def pairs(app, folder, mode, origin, observed, record, os_name):

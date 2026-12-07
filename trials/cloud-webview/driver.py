@@ -488,6 +488,9 @@ def run(root, result):
         def observe_private_isolation():
             import private_isolation
 
+            record(items, 'fixedPrivateFolder', 'Run the same-process fixed-folder private probe',
+                   lambda: private_isolation.fixed_folder(root, mode, items, App, record, OS))
+            write_results(result)
             private_isolation.run(root, mode, items, App, record, OS)
         record(items, 'privateIsolation', 'Run private child isolation, native reads, and marker scans', observe_private_isolation)
         write_results(result)

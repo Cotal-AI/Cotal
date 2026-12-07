@@ -31,6 +31,24 @@ window.trialPair = write => {
   const cookies = document.cookie.split('; ');
   report('pair-cookies', { response: cookies.includes('__Host-fixture-view=1'), script: cookies.includes('fixture_script=1') });
 };
+window.trialFixedFolder = (write, marker) => {
+  const observation = {};
+  try {
+    if (write) document.cookie = 'fixture_round=' + marker + '; Path=/; Max-Age=86400';
+    const cookie = document.cookie.split('; ').find(entry => entry.startsWith('fixture_round='));
+    observation.cookie = { present: !!cookie, matchesWriter: cookie === 'fixture_round=' + marker };
+  } catch (error) {
+    observation.cookie = { error: error.name };
+  }
+  try {
+    if (write) localStorage.setItem('fixture-round', marker);
+    const value = localStorage.getItem('fixture-round');
+    observation.localStorage = { present: value !== null, matchesWriter: value === marker };
+  } catch (error) {
+    observation.localStorage = { error: error.name };
+  }
+  report('fixed-folder-state', observation);
+};
 window.trialMarker = async marker => {
   const operations = {
     cookie: () => document.cookie.split('; ').includes('__Host-fixture-view=' + marker),
