@@ -484,6 +484,12 @@ mod configured {
         }
     }
 
+    #[cfg(feature = "updater-e2e")]
+    fn record_drain_timeout(app: &AppHandle, names: &[&str]) -> Result<(), String> {
+        let dir = app.path().app_config_dir().map_err(|_| "Updater proof could not locate its diagnostic directory.")?;
+        crate::app_activity::write_drain_timeout_record(&dir, names)
+    }
+
     pub async fn apply(app: AppHandle, state: &Updates, explicit: bool) -> Result<UpdateView, String> {
         let _gate = match state.gate.try_lock() {
             Ok(guard) => guard,
@@ -526,6 +532,13 @@ mod configured {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             while !activity.drained()? {
                 if tokio::time::Instant::now() >= deadline {
+                    #[cfg(feature = "updater-e2e")]
+                    {
+                        // Requests can finish between the drain check and the snapshot.
+                        // Record that as an empty list without changing the refusal.
+                        let names = activity.request_names()?;
+                        record_drain_timeout(&app, &names)?;
+                    }
                     return waiting(&app, state, "An app operation is still running. Finish it, then choose Restart to update.");
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
