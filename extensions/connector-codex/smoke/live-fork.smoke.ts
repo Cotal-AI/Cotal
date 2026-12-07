@@ -28,7 +28,7 @@ import type { LaunchOpts } from "@cotal-ai/core";
 import { createSuite, skipSuite } from "@cotal-ai/smoke-kit";
 import { findRollout } from "../src/agui-rollout.js";
 import { approvedCodexForkLaunch, forkApprovedCodexBundle, takeApprovedCodexFork } from "../src/approved-fork.js";
-import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV, parseForkBundle, readForkBundle } from "../src/fork-bundle.js";
+import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV, parseForkBundle, readForkBundle } from "../src/fork-bundle.js";
 import { codexForkSource } from "../src/fork-source.js";
 import { captureCodexSavedSession, listCodexSavedSessions } from "../src/saved-sessions.js";
 import { codexConnector } from "../src/extension.js";
@@ -196,7 +196,7 @@ try {
   const stage = (mode: number, revision = String(proof.revision)) => {
     const file = join(mkdtempSync(join(root, "artifact-")), FORK_FILE_NAME);
     writeFileSync(file, staged!.text, { mode });
-    Object.assign(process.env, { [FORK_FILE_ENV]: file, [FORK_REVISION_ENV]: revision });
+    Object.assign(process.env, { [CODEX_FORK_FILE_ENV]: file, [CODEX_FORK_REVISION_ENV]: revision });
     return file;
   };
   const here = process.cwd();
@@ -206,7 +206,7 @@ try {
   try {
     const file = stage(0o600);
     taken = takeApprovedCodexFork();
-    check("the host consumes its artifact once", taken?.sourceId === source && !existsSync(file) && process.env[FORK_FILE_ENV] === undefined && takeApprovedCodexFork() === undefined);
+    check("the host consumes its artifact once", taken?.sourceId === source && !existsSync(file) && process.env[CODEX_FORK_FILE_ENV] === undefined && takeApprovedCodexFork() === undefined);
     stage(0o644);
     try { takeApprovedCodexFork(); } catch (e) { badMode = (e as Error).message; }
     stage(0o600, "f".repeat(64));

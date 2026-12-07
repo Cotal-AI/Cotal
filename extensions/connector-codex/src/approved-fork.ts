@@ -3,7 +3,7 @@ import { basename, isAbsolute, join, sep } from "node:path";
 import { LOCAL_FORK_SNAPSHOT_MAX_BYTES as MAX_BYTES, type LaunchOpts } from "@cotal-ai/core";
 import { askAppServer } from "./app-server-once.js";
 import { findRollout } from "./agui-rollout.js";
-import { FORK_FILE_ENV, FORK_FILE_NAME, FORK_REVISION_ENV, parseForkBundle, type ForkBundle } from "./fork-bundle.js";
+import { CODEX_FORK_FILE_ENV, FORK_FILE_NAME, CODEX_FORK_REVISION_ENV, parseForkBundle, type ForkBundle } from "./fork-bundle.js";
 
 const INVALID = "codex connector: approved fork source does not match this launch";
 /** The Manager's store name for a live seat's source, and the store a saved listing names. */
@@ -35,10 +35,10 @@ export function approvedCodexForkLaunch(opts: LaunchOpts): { text: string; revis
 /** Read and consume the one-shot private artifact in the seat's host. The expected digest rides
  *  separately, and the snapshot is checked against this process's own working directory. */
 export function takeApprovedCodexFork(): ForkBundle | undefined {
-  const path = process.env[FORK_FILE_ENV];
-  const revision = process.env[FORK_REVISION_ENV];
-  delete process.env[FORK_FILE_ENV];
-  delete process.env[FORK_REVISION_ENV];
+  const path = process.env[CODEX_FORK_FILE_ENV];
+  const revision = process.env[CODEX_FORK_REVISION_ENV];
+  delete process.env[CODEX_FORK_FILE_ENV];
+  delete process.env[CODEX_FORK_REVISION_ENV];
   if (path === undefined && revision === undefined) return undefined;
   if (!path || !isAbsolute(path) || basename(path) !== FORK_FILE_NAME || !revision || process.platform !== "linux") throw new Error(INVALID);
   try {
