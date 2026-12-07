@@ -1,4 +1,4 @@
-import { registry, resolveAuthProvider, type AuthProvider, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
+import { LockTimeoutError, registry, resolveAuthProvider, type AuthProvider, type AuthSpaceCatalogResult, type FlagSpec, type FlagValues, type ParsedArgs, type SpaceCatalogConsumer } from "@cotal-ai/core";
 import {
   CommandFailure,
   checkIdpUrl,
@@ -71,6 +71,28 @@ export class CatalogPreparationError extends Error {
   }
 }
 
+/** A catalog sync that another process still held when the lock's wait ran out; the command did
+ *  nothing. The lock does not fence the files it guards, so its file may be removed only once the
+ *  process in the way has stopped. A process this system cannot confirm as the one that took the lock,
+ *  because its record has no start token, as on Windows, is not named as one to stop. A live reclaimer
+ *  holds the `.reclaim` sentinel, and the stale lock under it is reclaimed once that file is gone. */
+export class CatalogLockRefusal extends CatalogPreparationError {
+  constructor(timeout: LockTimeoutError) {
+    const { path, owner: { pid, start }, reclaiming, waitMs } = timeout;
+    const file = reclaiming ? `${path}.reclaim` : path;
+    const nothing = "this command did not refresh or apply any catalog";
+    const unconfirmed = start === undefined;
+    super(unconfirmed
+      ? `the space catalog sync lock was still in use after ${Math.round(waitMs / 1000)}s; its record names process ${pid}, which cannot be confirmed as the process that took it; ${nothing}`
+      : `process ${pid} ${reclaiming ? "is clearing a stale space catalog sync lock and did not finish" : "holds the space catalog sync and did not release it"} within ${Math.round(waitMs / 1000)}s; ${nothing}`,
+    "DEPENDENCY_UNAVAILABLE", unconfirmed
+      ? `retry once the other sync finishes; if process ${pid} is not a cotal process, the lock was left behind: remove ${file} only if the file remains`
+      : `retry once process ${pid} finishes; if it is wedged, stop it first, then remove ${file} only if the file remains`);
+    this.name = "CatalogLockRefusal";
+    this.cause = timeout;
+  }
+}
+
 function syncCommand(idp: string | undefined, launcher = "cotal"): string {
   return `${launcher} sync${idp === undefined ? "" : ` --idp ${shellWord(idp)}`}`;
 }
@@ -131,7 +153,7 @@ export async function prepareCatalogCommand(args: ParsedArgs, diagnostics = fals
     ...(force ? { force: true } : {}),
     validate: validateCatalogSnapshot,
     apply: (result) => void diffs.push(consumeCatalogResult(result, force)),
-  });
+  }).catch((e: unknown) => { throw e instanceof LockTimeoutError ? new CatalogLockRefusal(e) : e; });
   catalogDiagnostics = results;
   if (results.every((r) => r.state === "no-catalog" && r.snapshot === undefined)) return;
   const vanished = diffs.map((d) => d.selectionInvalidated).filter((s): s is string => Boolean(s));

@@ -144,6 +144,13 @@ the session. The registry is reconciled under the provider's catalog lock, and a
 reconciliation was interrupted is reconciled again by the next refresh before it counts as fresh or
 not modified.
 
+A command that prepares the catalog before it runs waits up to 30 seconds for another process's
+sync. It then stops before it does anything. A command with a JSON output refuses with
+`DEPENDENCY_UNAVAILABLE` (exit 2), and other commands exit 1. The message names the process in the
+way. The lock does not fence the files it guards, so the next step stops that process before the
+lock file is removed, and removes the file only if it remains. When the lock's record cannot confirm
+which process took it, as on Windows, the next step names no process to stop.
+
 ### Registration pins
 
 The user-auth registration document may include one closed policy object:

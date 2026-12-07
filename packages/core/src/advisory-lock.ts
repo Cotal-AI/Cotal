@@ -66,6 +66,22 @@ export interface AcquireOptions {
   readonly onTimeout?: (owner: LockOwner) => Error;
 }
 
+/** The default error when the wait bound elapses with the lock still live-held. It carries what a
+ *  caller needs to explain the wait: the lock, the live record in the way, and whether that record is a
+ *  holder of the lock itself or a reclaimer holding its `.reclaim` sentinel over a stale record. Its
+ *  name stays `Error` and its fields are not enumerable, so printing or serializing it shows what the
+ *  plain error it replaces showed. */
+export class LockTimeoutError extends Error {
+  declare readonly path: string;
+  declare readonly owner: LockOwner;
+  declare readonly reclaiming: boolean;
+  declare readonly waitMs: number;
+  constructor(message: string, path: string, owner: LockOwner, reclaiming: boolean, waitMs: number) {
+    super(message);
+    Object.defineProperties(this, { path: { value: path }, owner: { value: owner }, reclaiming: { value: reclaiming }, waitMs: { value: waitMs } });
+  }
+}
+
 /** Read one Linux process snapshot. The remainder starts at field 3 (state). */
 function processStatFields(pid: number): string[] | undefined {
   try {
@@ -321,16 +337,17 @@ export function acquireLock(path: string, opts: AcquireOptions = {}): HeldLock {
     if (result.kind === "acquired") return result.held;
     if (result.kind === "retry") continue;
     const left = deadline - Date.now();
-    if (left <= 0) throw lockTimeoutError(path, opts, result.owner, waitMs);
+    if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
     sleepSync(Math.min(result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs, left));
   }
 }
 
-function lockTimeoutError(path: string, opts: AcquireOptions, owner: LockOwner, waitMs: number): Error {
+function lockTimeoutError(path: string, opts: AcquireOptions, { kind, owner }: { kind: "held" | "reclaiming"; owner: LockOwner }, waitMs: number): Error {
   return opts.onTimeout?.(owner) ??
-    new Error(
+    new LockTimeoutError(
       `${opts.label ?? "a lock"} is held by a live process (pid ${owner.pid}) and did not release within ${Math.round(waitMs / 1000)}s - retry, or if it is wedged, remove ${path}`,
+      path, owner, kind === "reclaiming", waitMs,
     );
 }
 
@@ -352,7 +369,7 @@ export async function acquireLockAsync(path: string, opts: AcquireOptions = {}):
     if (result.kind === "acquired") return result.held;
     if (result.kind === "retry") continue;
     const left = deadline - Date.now();
-    if (left <= 0) throw lockTimeoutError(path, opts, result.owner, waitMs);
+    if (left <= 0) throw lockTimeoutError(path, opts, result, waitMs);
     if (!waiting) { waiting = true; opts.onWait?.(); }
     const interval = result.kind === "reclaiming" ? reclaimPollMs(pollMs) : pollMs;
     await new Promise<void>((resolve) => setTimeout(resolve, Math.min(interval, left)));
