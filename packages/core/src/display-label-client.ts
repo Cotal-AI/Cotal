@@ -7,7 +7,7 @@ import { invokeCommand, resolveService } from "./endpoint-invoke.js";
 import { AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import { registryListingCaller } from "./registry-client.js";
 
-export const DISPLAY_LABEL_UPGRADE = "Update the auth service and check your tags grant, then sign in again or restart your managed agent.";
+export const DISPLAY_LABEL_UPGRADE = "Display labels require a supported auth service and your own signed-in session with tags and channel read access.";
 
 /** Prepare a single bound call on the ordinary user credential's accepted generation. */
 export async function resolveDisplayLabelCall(nc: NatsConnection, space: string, credential: { bearer: string; connId: string; caller: EpCaller },

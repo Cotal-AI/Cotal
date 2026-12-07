@@ -4,7 +4,9 @@ import { channelBucket, channelInAllow, chatStream, chatSubject, displayLabelCha
 import { JetStreamApiCodes, type JetStreamManager } from "@nats-io/jetstream";
 import { labelPermissionDenied, labelRequestCaller, readDisplayLabelAuthority, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
 import type { openDisplayLabels } from "./display-labels.js";
-import { assertWithinSpawnerGrant, findActorUnified, SpawnerGrantRefusal } from "./ledger.js";
+import { withManagedGrantTransaction } from "./ledger.js";
+import { captureGrantOccurrence } from "./managed-parent-admission.js";
+import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
 
 type Store = Awaited<ReturnType<typeof openDisplayLabels>>;
 type LabelRow = { channel: string; labelVersion: number; labels: string[] };
@@ -43,7 +45,7 @@ function denied(): EpEnvelopeError {
 }
 
 async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channel: string): Promise<boolean> {
-  const access = await readDisplayLabelAuthority(deps, ctx, caller, channel).catch(error => {
+  const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel }).catch(error => {
     if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
   });
@@ -56,12 +58,14 @@ async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, cal
 function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[]) {
   try {
     deps.refuse();
-    const current = findActorUnified(deps.dir, caller.owner, caller.actor);
-    if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
-      !channels.every(name => channelInAllow(current.allowSubscribe, name))) throw denied();
-    if (current.kind === "managed-agent") assertWithinSpawnerGrant(deps.dir, current, "exchange");
+    withManagedGrantTransaction(deps.dir, ({ read }) => {
+      const current = read(caller.owner, caller.actor);
+      if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
+        !isIndependentDelegationRoot(current) || !captureGrantOccurrence(deps.dir, caller) ||
+        !channels.every(name => channelInAllow(current.allowSubscribe, name))) throw denied();
+    });
   } catch (error) {
-    if (error instanceof SpawnerGrantRefusal || error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
+    if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
   }
 }

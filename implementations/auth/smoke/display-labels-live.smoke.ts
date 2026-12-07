@@ -13,7 +13,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { chatSubject, createSpaceAuth, dialerFor, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, resolveService, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -39,7 +39,8 @@ const dir = userAuthStateDir(root, space);
 const store = workspaceSecretStore(root);
 const channel = "labels.shared";
 const deadlineMs = 4000;
-const commands = ["label-add", "label-remove", "label-set", "label-list"];
+const commands = ["label-add", "label-remove", "label-set", "label-list", "label-list-many"];
+const denial = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to use display labels on that channel." };
 
 async function cli(...args: string[]) {
   assertSmokeSandboxDown(sandbox, args, { cwd: root, env });
@@ -95,7 +96,10 @@ async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
   connections.push(nc);
   const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
   assert.ok(issued, "ordinary user-auth listing issuance already exists");
-  const service = await resolveService(nc, space, "auth", caller, { optionalCommands: commands, commands, deadlineMs });
+  const { answer, responder } = await describeEndpoint(nc, space, "auth", caller, { deadlineMs });
+  const service = { endpoint: "auth", owner: answer.descriptor.owner, caller, responder,
+    commands: new Map(commands.map(command => [command, { command, contract: DISPLAY_LABEL_CONTRACTS[command as keyof typeof DISPLAY_LABEL_CONTRACTS],
+      class: "ephemeral", capability: "tags", modes: [], targeted: false }])) };
   return { nc, issued, service, call: (command: string, args: Record<string, unknown>, useIssued = true) =>
     invokeCommand(nc, space, service, command, args, { deadlineMs, noInstanceRepair: true, ...(useIssued ? { caller: issued } : {}) }) };
 }
@@ -138,18 +142,31 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
   }
 }
 
-async function checkManaged(parent: EpCaller) {
-  const { owner } = parent, actor = newIdentity().id, uid = mintLifecycleUid();
-  const grant = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor,
-    lifecycleUid: uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
-    parent: `${owner}.${parent.actor}`, custody: { kind: "foreground" }, fresh: true });
-  try {
-    const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
-    const result = await managed.call("label-add", { channel, tag: "managed" });
-    suite.check("the real managed exchange can edit with delegated tags", result.reply.ok &&
-      (result.reply.data as { status?: unknown }).status === "stored", result.reply);
-    await managed.nc.close();
-  } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
+async function checkManaged(parent: EpCaller, person: Awaited<ReturnType<typeof connectAs>>) {
+  const expected = { channel, labelVersion: 4, labels: ["status:new"] };
+  const names = ["negative regression for an unproved managed root", "managed child with parent", "alias-only managed row"];
+  const replies: unknown[] = [];
+  for (const [index, name] of names.entries()) {
+    const { owner } = parent, actor = newIdentity().id, uid = mintLifecycleUid();
+    const grant = await cotalAuthProvider.grantAgent({ store, dir, space, broker: { server }, owner, actor,
+      lifecycleUid: uid, scope: ["tags"], allowSubscribe: [channel], allowPublish: [],
+      ...(index === 0 ? {} : { parent: `${owner}.${parent.actor}` }), custody: { kind: "foreground" }, fresh: true });
+    try {
+      const managed = await connectIssued({ owner, actor, uid }, { owner, actor, actorToken: grant.actorToken });
+      const result = await managed.call("label-add", { channel, tag: "managed" });
+      replies.push(result.reply.error);
+      const stored = await person.call("label-list", { channel });
+      suite.check(name, !result.reply.ok && result.reply.error?.code === denial.code && result.reply.error.outcome === denial.outcome && result.reply.error.message === denial.message &&
+        JSON.stringify(stored.reply.data) === JSON.stringify(expected), { reply: result.reply, stored: stored.reply });
+      for (const command of ["label-list", "label-list-many"]) {
+        const reply = await managed.call(command, command === "label-list" ? { channel } : { channels: [channel] });
+        suite.check(`${name}: direct ${command} refused`, !reply.reply.ok &&
+          reply.reply.error?.code === denial.code && reply.reply.error.outcome === denial.outcome && reply.reply.error.message === denial.message, reply.reply);
+      }
+      await managed.nc.close();
+    } finally { await cotalAuthProvider.revokeAgent({ dir, owner, actor, lifecycleUid: uid }); }
+  }
+  suite.check("all managed provenance refusals are identical", replies.every(reply => JSON.stringify(reply) === JSON.stringify(replies[0])), replies);
 }
 
 async function checkHistory(expected: readonly EpCaller[]) {
@@ -255,7 +272,7 @@ try {
   const a = grant(alpha, "cli", [], [">"]);
   const old = await connectAs(alpha, a);
   const upgrade = await cli("tags", "list", channel, "--json");
-  suite.check("an older credential is refused with sign-in guidance", upgrade.code === 2 && /sign in again/i.test(upgrade.out), upgrade);
+  suite.check("an older credential is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
   const seed = await cli("channel", "set", channel, "--desc", "Shared display labels", "--plain");
   assert.equal(seed.code, 0, seed.out);
@@ -279,8 +296,8 @@ try {
   await checkPrivateNamespace(first.nc);
   const forged = await first.call("label-add", { channel, tag: "forgery", owner: b.owner }).catch((e: unknown) => e);
   suite.check("label command rejects a body-supplied identity", (forged as { code?: string }).code === "bad-request");
-  await checkManaged(a);
-  for (const command of commands) {
+  await checkManaged(a, first);
+  for (const command of commands.filter(command => command !== "label-list-many")) {
     const args = { channel, ...(command === "label-list" ? {} : { tag: "test:refused" }) };
     suite.check(`${command}: no tags, despite a live describe and channel access`, await refused(noTags.call(command, args)));
     suite.check(`${command}: tags without channel read`, await refused(limited.call(command, args)));
@@ -302,8 +319,8 @@ try {
   const recreate = await cli("channel", "set", channel, "--desc", "Recreated channel", "--plain");
   assert.equal(recreate.code, 0, recreate.out);
   const restored = await cli("tags", "list", channel, "--json");
-  suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":5/.test(restored.out) &&
-    /"labels":\["managed","status:new"\]/.test(restored.out), restored);
+  suite.check("plain removal preserves labels and version on name reuse", restored.code === 0 && /"labelVersion":4/.test(restored.out) &&
+    /"labels":\["status:new"\]/.test(restored.out), restored);
   await checkPurge();
   await checkPartialPurge(a);
   await checkDisplayLabelBrokerFaults(origin, await idpTokenFor(alpha), await idpTokenFor(beta), suite.check, home, cli);

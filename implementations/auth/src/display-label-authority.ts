@@ -1,12 +1,15 @@
 import {
-  EpEnvelopeError, TAGS_CAPABILITY, actorLedgerSource, assertCredentialIdTail, channelInAllow,
-  channelRoute, credRowKey, epAuthBucket, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject,
+  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, EpEnvelopeError, TAGS_CAPABILITY,
+  actorLedgerSource, assertCredentialIdTail, channelInAllow, channelRoute, credRowKey,
+  epAuthBucket, epRequestGrantRows, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject, patternInAllow,
   readPluginChannelSpaceState, type EpServeContext, type HeldIssuerSession, type IssuedCaller, type IssuedSourceRef,
 } from "@cotal-ai/core";
 import type { JetStreamManager } from "@nats-io/jetstream";
 import { authorizeNativeCredential, type ConnectReader } from "./connect-reader.js";
-import { assertWithinSpawnerGrant, findActorUnified, ledgerActorSourceIsLive, SpawnerGrantRefusal } from "./ledger.js";
+import { ledgerActorSourceIsLive, withManagedGrantTransaction } from "./ledger.js";
 import { observeGate, type LifecycleRegistry } from "./lifecycle-registry.js";
+import { captureGrantOccurrence } from "./managed-parent-admission.js";
+import { isIndependentDelegationRoot } from "./managed-parent-edge.js";
 import type { DisplayLabelAccess } from "./display-labels.js";
 
 export interface DisplayLabelAuthorityDeps {
@@ -19,7 +22,7 @@ export interface DisplayLabelAuthorityDeps {
   refuse(): void;
 }
 
-export const labelPermissionDenied = "You are not authorized to use display labels on that channel. Check the tags and channel read grants, then sign in again or restart your managed agent.";
+export const labelPermissionDenied = "You are not authorized to use display labels on that channel.";
 
 const sameSource = (a: IssuedSourceRef, b: IssuedSourceRef) => a.space === b.space && a.bucket === b.bucket && a.key === b.key;
 
@@ -32,18 +35,19 @@ export function labelRequestCaller(ctx: EpServeContext): IssuedCaller {
   return caller;
 }
 
-export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channel: string): Promise<DisplayLabelAccess> {
+export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, request?: { subject?: string; channel: string }): Promise<DisplayLabelAccess> {
   const { space, dir } = deps;
   const { owner, actor, uid } = caller;
   const denied = { mode: "user", authenticated: true, tags: false, read: null } as const;
   deps.refuse();
-  await readPluginChannelSpaceState(deps.records, space);
+  const { state: { enabled } } = await readPluginChannelSpaceState(deps.records, space);
   const actorSource = actorLedgerSource(space, owner, actor, uid);
   let sawActor = false, sawRoot = false;
   const { evidence } = await deps.issuer.run((session) => session.store.resolve({ space, ...caller }, async (source) => {
     if (sameSource(source, actorSource)) {
       sawActor = true;
-      return ledgerActorSourceIsLive(dir)(source);
+      try { return ledgerActorSourceIsLive(dir)(source); }
+      catch { return false; }
     }
     if (source.bucket !== epAuthBucket(space) || source.space !== space || !source.key.startsWith(`cred.${uid}.`)) return false;
     const credid = assertCredentialIdTail(source.key.split(".")[2], "display label root credential");
@@ -52,17 +56,32 @@ export async function readDisplayLabelAuthority(deps: DisplayLabelAuthorityDeps,
     sawRoot = true;
     return true;
   }));
-  if (!sawActor || !sawRoot || !ctx.requestSubject || !issuedPermitsSubject(evidence.permissions.publish, ctx.requestSubject)) return denied;
-  const current = findActorUnified(dir, owner, actor);
-  if (current?.lifecycleUid !== uid || !current.scope.includes(TAGS_CAPABILITY)) return denied;
-  if (current.kind === "managed-agent") {
-    try { assertWithinSpawnerGrant(dir, current, "exchange"); }
-    catch (error) { if (error instanceof SpawnerGrantRefusal) return denied; throw error; }
-  }
-  const route = channelRoute(space, "*", "*", channel, "legacy").subject;
-  const issuedRead = issuedPermitsPattern(evidence.permissions.subscribe, route);
-  const read = issuedRead && channelInAllow(current.allowSubscribe, channel)
-    ? { lifecycleUid: uid, current: current.allowSubscribe, issued: [channel], pluginChannelsEnabled: false } : null;
+  if (!sawActor || !sawRoot) return denied;
+  if (request) {
+    if (!request.subject || !issuedPermitsSubject(evidence.permissions.publish, request.subject)) return denied;
+  } else if (![...Object.values(DISPLAY_LABEL_COMMANDS), DISPLAY_LABEL_LIST_MANY].every(command =>
+    epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command }, caller).every(pattern =>
+      issuedPermitsPattern(evidence.permissions.publish, pattern)))) return denied;
+  const canRead = (name: string) => issuedPermitsPattern(evidence.permissions.subscribe,
+    channelRoute(space, "*", "*", name, "legacy").subject);
+  const eligible = currentDisplayLabelGrant(dir, caller, enabled, canRead, request?.channel);
   deps.refuse();
-  return { mode: "user", authenticated: true, tags: true, read, principalKind: current.kind === "interactive" ? "person" : "agent" };
+  if (!eligible) return denied;
+  const read = request && canRead(request.channel) && channelInAllow(eligible.allowSubscribe, request.channel, enabled) ? { lifecycleUid: uid, current: eligible.allowSubscribe, issued: [request.channel], pluginChannelsEnabled: enabled } : null;
+  return { mode: "user", authenticated: true, tags: true, read, principalKind: "person" };
+}
+
+function currentDisplayLabelGrant(dir: string, caller: IssuedCaller, enabled: boolean,
+  canRead: (channel: string) => boolean, channel?: string) {
+  try {
+    return withManagedGrantTransaction(dir, ({ read }) => {
+      const row = read(caller.owner, caller.actor);
+      if (row?.lifecycleUid !== caller.uid || !row.scope.includes(TAGS_CAPABILITY)) return undefined;
+      const occurrence = captureGrantOccurrence(dir, caller);
+      if (!occurrence) return undefined;
+      if (channel === undefined && !row.allowSubscribe.some(name => patternInAllow(row.allowSubscribe, name, enabled) && canRead(name))) return undefined;
+      if (isIndependentDelegationRoot(row)) return row;
+      return undefined;
+    });
+  } catch { return undefined; }
 }

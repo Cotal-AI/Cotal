@@ -242,7 +242,7 @@ function grade(result: BrowserResult) {
     const noRead = denied?.["no-read"]?.calls?.[name];
     suite.check(`${name} without channel read returns a service refusal before execution`, noRead?.outcome === "error-reply" &&
       noRead.reply?.ok === false && noRead.reply.error?.code === "permission-denied" && noRead.reply.error.outcome === "not-executed" &&
-      noRead.reply.error.message.includes("Check the tags and channel read grants"), noRead ?? denied?.["no-read"]);
+      noRead.reply.error.message === "You are not authorized to use display labels on that channel.", noRead ?? denied?.["no-read"]);
   }
   const published = [allowed?.sent, denied?.["no-tags"]?.sent, denied?.["no-read"]?.sent];
   suite.check("the page publishes each allowed or denied command once, on the issued class rail",

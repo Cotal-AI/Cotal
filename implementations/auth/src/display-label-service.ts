@@ -33,7 +33,7 @@ function labelHandler(deps: DisplayLabelAuthorityDeps, labels: Awaited<ReturnTyp
     let disposition: "executed" | "not-executed" | "unknown" = "not-executed";
     const authority: DisplayLabelAuthority = async (request, use) => {
       disposition = request.outcome ?? "not-executed";
-      const access = await readDisplayLabelAuthority(deps, ctx, caller, request.channel)
+      const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel: request.channel })
         .catch(error => { throw namedAuthorityError(error, disposition); });
       return use(access);
     };
