@@ -104,7 +104,7 @@ import {
   startRecoveryArchiveCheck,
   waitForReleasePreflight,
 } from "./update-release.js";
-import { admitReconciliation, continuityStep, refusal, reportRunningManagers } from "./update-continuity.js";
+import { admitReconciliation, continuityStep, refusal, reportRunningManagers, RunningAgentsVerdict } from "./update-continuity.js";
 export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers, readUpdateManagerContinuity, readManagerContinuity, printLegacyReport } from "./update-continuity.js";
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
@@ -1069,14 +1069,15 @@ async function upgradeAndReconcile(targetVersion: string, current: string, rt: U
       if (hangup) { execution.discard?.(); return 129; }
       updateStep("stage-preinstall"); await execution.preflight(target);
       if (hangup) { execution.discard?.(); return 129; }
-      updateStep("stage-manager"); if (await rt.reportRunningManager(target) === "legacy") throw new Error("running Manager requires a restart that cannot preserve its agents");
+      updateStep("stage-manager"); if (await rt.reportRunningManager(target) === "legacy") throw new RunningAgentsVerdict();
       if (hangup) { execution.discard?.(); return 129; }
       rt.out(`✓ new version installed and verified (${((Date.now() - prepareStarted) / 1000).toFixed(1)} s)`);
     } catch (error) {
       try { execution?.discard?.(); } catch { /* an unpublished copy left behind selects nothing */ }
       if (hangup) return 129;
       if (!execution && deferStagingFailure(error, targetVersion, rt, preflightChanged || repairedSelection)) return 0;
-      recordUpdateDeferral(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`);
+      if (error instanceof RunningAgentsVerdict) recordUpdateDeferral(targetVersion, `staged pre-install check refused: ${preflightDetail(error)}`);
+      else recordUpdateStepRefusal(targetVersion, "staged-pre-install-check", preflightDetail(error), "staged pre-install check");
       rt.err(`staged pre-install check refused: ${message(error)}; no installed packages were replaced`);
       return 1;
     }

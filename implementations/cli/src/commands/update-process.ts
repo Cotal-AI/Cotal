@@ -662,6 +662,54 @@ export function message(value: unknown): string {
   return value instanceof Error ? value.message : String(value);
 }
 
+// Escape sequences in their 7-bit and 8-bit forms, then every other control character. A two-byte "ESC c" is a sequence too.
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]|\u009b[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[0-~]|\u001b/g;
+const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+// A block with no end line is cut text, and is a credential to its last character.
+const CREDENTIAL = /-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)|\beyJ[\w.-]*|\bS[A-Z2-7]{57}\b/gi;
+// A value after an auth word. The value is replaced only when a ":" or "=" stands between the word and the value, with white space and quotes
+// allowed around it, so a sentence such as "auth failed" or "the token was refused" keeps its words. After "Authorization" a scheme word is part
+// of the value. A cookie header carries its later pairs, after each ";". The scheme words "Bearer", "Basic" and "Digest" also take a value with
+// no separator, but only when the next word is at least 16 characters of the base64 or base64url alphabet, with dots allowed inside it, so
+// "Bearer eyJ..." goes and "basic check" stays. A secret written as plain prose after an auth word, with no separator, is not recognised.
+// A value is a run of plain characters and quoted runs, up to white space. After "Authorization" a scheme word is part of the value,
+// and the parameters of "Digest" run to the end of the line. A name may carry a prefix of letters ("accessToken", "x-api-key").
+const PIECE = String.raw`(?:[^\s"']|"[^"]*(?:"|$)|'[^']*(?:'|$))`;
+const VALUE = String.raw`${PIECE}+(?:(?<=;)\s+[\w.-]+=${PIECE}*)*`;
+const NAME = String.raw`(?:[a-z]+[-_]?)?(?:authorization|bearer|basic|token|auth[-_]?token|auth|password|passwd|secret|api[-_]?key|cookie|credential|private[-_]?key)`;
+const AUTH_VALUE = new RegExp(String.raw`(?<![A-Za-z0-9])(authorization|${NAME})([\s"']*[:=][:=\s]*)(?:(?:basic|bearer|digest)[ \t]+)?(?:${VALUE})`, "gi");
+const DIGEST_PARAMETERS = /(authorization[\s"']*[:=][:=\s"']*digest)[ \t]+[^\r\n]*/gi;
+const SCHEME_VALUE = /(?<![A-Za-z0-9])(bearer|basic|digest)(\s+)[A-Za-z0-9+/_-]{16,}(?:\.[A-Za-z0-9+/_-]+)*={0,2}(?![\w+/=-])/gi;
+// An address with a scheme, up to white space, a quote or a marker.
+const ADDRESS = /(?<![\w+.-])[a-z][\w+.-]*:\/\/[^\s<>"'`]+/gi;
+// user:password@ in front of a host, with or without a scheme.
+const USERINFO = /^([("'[<]*)[^:@/"'<>([]+:[^@/"'<>]*@(?=[\w.[-])/;
+// A path is a drive, a UNC share, a root or the home marker followed by whole segments, so a space inside a folder name stays inside the path.
+const PATH = /(?<![\w])(?:[A-Za-z]:[\\/]|\\\\|\/|<home>[\\/])(?:[^\\/\r\n,;"'<>|]+[\\/])*[^\s\\/,;"'<>|)\]}]*/g;
+
+// A block that spans lines is replaced over the whole text. The other rules run line by line, so a quote that is never closed ends with its line.
+const credentials = (text: string): string => text.replace(CREDENTIAL, "<redacted>").split("\n").map(line => line.replace(DIGEST_PARAMETERS, "$1 <redacted>")
+  .replace(AUTH_VALUE, "$1$2<redacted>").replace(SCHEME_VALUE, "$1$2<redacted>").replace(/\S+/g, word => word.replace(USERINFO, "$1<redacted>@"))).join("\n");
+
+/** The running account's own home folder, as written and as resolved, so a home with a space in its name is replaced whole. */
+function homeFolder(): RegExp | undefined {
+  const homes = new Set<string>();
+  try { const home = homedir(); homes.add(home); homes.add(realpathSync.native(home)); } catch { /* there is no home to name */ }
+  const parts = [...homes].map(home => home.replace(/[\\/]+$/, "")).filter(home => home.length > 1 && !/^[A-Za-z]:$/.test(home))
+    .map(home => home.split(/[\\/]/).map(part => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[\\\\/]"));
+  return parts.length ? new RegExp(`(?<!\\w|[A-Za-z]:)(?:${parts.join("|")})(?=$|[\\\\/\\s,;"')\\]}:])`, process.platform === "win32" ? "gi" : "g") : undefined;
+}
+
+/** A one-line reason that is safe to keep in the update record and to show in `cotal daemon status`: no control character or escape sequence,
+ *  no credential, no path and no address, no leading failure mark of an inner message, cut to 500 characters without splitting a surrogate
+ *  pair. The credential rules run before the lines are joined and again after, so a join neither hides nor makes a shape. A credential that is
+ *  wrapped across two lines is not recognised. */
 export function preflightDetail(error: unknown): string {
-  return message(error).replace(/[\r\n\u001b]+/g, " ").replace(/(?:[A-Za-z]:[\\/]|\/)[^\s,;"']+/g, "<config path>").slice(0, 500);
+  // The error text is not bounded, so every step is linear: lines are split and trimmed one by one, and an address cannot start inside a word.
+  // An address goes first and whole: its user, password and query are part of it, and a credential rule that ran first would leave a marker inside it.
+  const clean = message(error).replace(ANSI, "").replace(CONTROL, "").replace(/\t/g, " ").replace(/^\s*[✗✘✖×]\s*/, "").replace(ADDRESS, "<url>");
+  const text = credentials(credentials(clean).split(/[\r\n]+/).map(line => line.trim()).filter(Boolean).join(" "))
+    .replace(homeFolder() ?? /(?!)/g, "<home>").replace(PATH, "<config path>");
+  const cut = text.slice(0, 500);
+  return /[\ud800-\udbff]$/.test(cut) && text.length > 500 ? cut.slice(0, -1) : cut;
 }

@@ -30,7 +30,7 @@ try {
   process.env.npm_config_prefix = prefix;
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before Windows handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, refusal: undefined, result: "automatic updates disabled before Windows handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
     done = true; drained = true;
   } else {
     const activation = await captureWindowsAutomaticActivation(custody.receipt.nonce);

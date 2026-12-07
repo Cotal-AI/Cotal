@@ -102,9 +102,6 @@ async function stoppedController(d: MeshTargetErrorDetails, server: string | und
  *  every other surface shows. Render it the way `status` and `ps` do, dropping the rendered line's
  *  own `✗` because this one is already printed under the command's marker; a `ConnectRefusal`
  *  already carries that rendering as its message. Keep a CommandFailure's recovery step too. */
-/** The step name the record carries when the Manager continuity check refuses an automatic update. */
-export const continuityStep = "running-manager-continuity-check";
-
 export function refusal(e: unknown): string {
   const text = isWorkspaceTargetError(e)
     ? renderWorkspaceError({ kind: "target", error: e }).replace(/^✗ /, "")
@@ -112,6 +109,14 @@ export function refusal(e: unknown): string {
   const remedy = e instanceof CommandFailure ? e.remedy : undefined;
   return remedy === undefined ? text : `${text}\n\nNext\n  ${remedy}`;
 }
+
+/** The staged route's own verdict that a running Manager needs a restart that cannot keep its agents. It is the one refusal there that means agents. */
+export class RunningAgentsVerdict extends Error {
+  constructor() { super("running Manager requires a restart that cannot preserve its agents"); }
+}
+
+/** The step name the record carries when the Manager continuity check refuses an automatic update. */
+export const continuityStep = "running-manager-continuity-check";
 
 export function reportUncheckedPreparedRecords(rt: UpdateRuntime, target: Record<string, unknown>): void {
   if (["server", "creds", "on"].some(key => typeof target[key] === "string")) return;

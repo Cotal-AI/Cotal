@@ -112,7 +112,7 @@ export function cleanLaunchUpdate(): "pending" | "failed" | "completed" | "absen
     const attempt = JSON.parse(source.toString("utf8"));
     if (!Number.isInteger(attempt.failures) || attempt.failures < 0) throw new Error("automatic update failure budget is invalid");
     // The receipt captures the prior count. Repeating after a partial cleanup cannot count twice.
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, failures: launchUpdateFailureCount(attempt.failures, recorded.failures), result: "launchd updater exited without confirming completion; retrying automatically", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, refusal: undefined, failures: launchUpdateFailureCount(attempt.failures, recorded.failures), result: "launchd updater exited without confirming completion; retrying automatically", next: Date.now() + UPDATE_HOUR_MS })}\n`);
   }
   assertSystemdSource(recorded.source, recorded.sha256, true);
   rmSync(launchUpdateResultPath(), { force: true });

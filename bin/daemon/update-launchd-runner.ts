@@ -12,7 +12,7 @@ const attemptPath = join(homeCotalDir(), "update-attempt.json");
 try {
   if (!readUpdateSettings().auto || process.env.COTAL_NO_UPDATE_CHECK === "1") {
     const attempt = JSON.parse(readFileSync(attemptPath, "utf8"));
-    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
+    writeSecretFileAtomic(attemptPath, `${JSON.stringify({ ...attempt, refusal: undefined, result: "automatic updates disabled before launchd handoff", next: Date.now() + UPDATE_HOUR_MS })}\n`);
   } else {
     const log = openPrivateAppend(join(homeCotalDir(), "update-attempt.log"));
     let code: number | null;

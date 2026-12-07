@@ -9,7 +9,7 @@ import type { DaemonUpdateStatus } from "./protocol.js";
 import { checkInstalledRegistry } from "../update-registry.js";
 import { cleanWindowsUpdate, startWindowsUpdate } from "./update-windows.js";
 import { readWindowsActivation, windowsActivationDeferred } from "./update-windows-result.js";
-import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause } from "@cotal-ai/workspace";
+import { WINDOWS_INTERRUPTED_UPDATE, readWindowsUpdatePause, rewriteAttempt } from "@cotal-ai/workspace";
 import { cleanLaunchUpdate, startLaunchUpdate } from "./update-launchd.js";
 import { observeAsyncWrite, observeWrite, type ObserveWrite } from "./write-observation.js";
 import { cleanLinuxUpdate, linuxUpdateReceipt, linuxUpdateTimeout, linuxUpdateUnresolved, startLinuxUpdate } from "./update-linux.js";
@@ -26,7 +26,7 @@ function reconciliationPending(version: string): boolean {
 interface Attempt { version?: string; failures: number; result: string; next: number; deferred?: string; refusal?: { step: string; detail: string }; linuxInterrupted?: boolean; fallback?: UpdateFallback; lastAttemptTiming?: unknown; }
 function idleAttempt(state: Attempt, error: unknown): Attempt {
   const reason = error instanceof Error ? error.message : String(error);
-  return { ...state, result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 };
+  return rewriteAttempt(state, { result: isWorkflowUpdateWait(reason) ? reason : `waiting for idle Managers: ${reason}`, next: Date.now() + 60_000 });
 }
 async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () => Promise<string | undefined>): Promise<Attempt> {
   if (!read || !isWorkflowUpdateWait(state.result)) return state;
@@ -34,7 +34,7 @@ async function refreshWorkflowAttempt(state: Attempt, file: string, read?: () =>
   if (reason === state.result) return state;
   try {
     const recorded = JSON.parse(readFileSync(file, "utf8"));
-    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return { ...state, result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." };
+    if (recorded.version === state.version && recorded.result === state.result && recorded.next === state.next) return rewriteAttempt(state, { result: reason ?? "Hosted workflow finished. Waiting for the next update attempt." });
   } catch { /* Leave an unreadable or removed attempt untouched. */ }
   return state;
 }
@@ -51,7 +51,7 @@ function settledAttempt(before: Attempt, recorded: Attempt, ended: { code: numbe
   const result = failures >= 2 ? failureLimit(recorded.version ?? target) : recorded.result === before.result
     ? `updater ended with ${ended.code ?? "a signal"}: ${ended.output.trim().split("\n").filter(Boolean).slice(-3).join(" ").slice(0, 400)}`
     : recorded.result;
-  return { ...recorded, failures, result, next: Math.max(recorded.next, Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS)) };
+  return rewriteAttempt(recorded, { failures, result, next: Math.max(recorded.next, Date.now() + (failures >= 2 ? UPDATE_DAY_MS : UPDATE_HOUR_MS)) });
 }
 interface UpdateHost {
   version: string;
@@ -125,7 +125,7 @@ function linuxHandoff(host: UpdateHost, state: Attempt, latest: string, restore:
     const detail = (error as { stderr?: string }).stderr?.trim().split("\n").at(-1) ?? (error instanceof Error ? error.message : "unknown native error");
     const result = `systemd automatic update handoff refused: ${detail}`;
     host.report(result);
-    return { pending, unresolved: pending ? linuxUpdateUnresolved : undefined, state: pending ? undefined : { ...state, result, next: Date.now() + UPDATE_HOUR_MS } };
+    return { pending, unresolved: pending ? linuxUpdateUnresolved : undefined, state: pending ? undefined : rewriteAttempt(state, { result, next: Date.now() + UPDATE_HOUR_MS }) };
   }
 }
 
@@ -209,7 +209,7 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         if (custody !== "absent") state = readAttempt(file);
       } catch (error) {
         launchdPending = true;
-        state = { ...state, result: `launchd automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}; retrying observation automatically`, next: Date.now() + UPDATE_HOUR_MS };
+        state = rewriteAttempt(state, { result: `launchd automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}; retrying observation automatically`, next: Date.now() + UPDATE_HOUR_MS });
         persist(); host.report(state.result);
         return false;
       }
@@ -220,13 +220,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
         const custody = observeWrite(observe, home, cleanWindowsUpdate);
         if (custody === "pending") return false;
         windowsPending = false;
-        if (custody === "paused") { state = { ...state, result: WINDOWS_INTERRUPTED_UPDATE, next: Number.MAX_SAFE_INTEGER }; persist(); return false; }
+        if (custody === "paused") { state = rewriteAttempt(state, { result: WINDOWS_INTERRUPTED_UPDATE, next: Number.MAX_SAFE_INTEGER }); persist(); return false; }
         const recorded = custody === "absent" ? observeWrite(observe, home, () => recoverAttempt(file, state, host.report)) : readAttempt(file);
         const cleared = recorded.next === Number.MAX_SAFE_INTEGER && recorded.result === WINDOWS_INTERRUPTED_UPDATE;
-        state = cleared ? { ...recorded, next: 0, result: "Windows automatic update interruption cleared" } : recorded;
+        state = cleared ? rewriteAttempt(recorded, { next: 0, result: "Windows automatic update interruption cleared" }) : recorded;
         if (cleared || custody !== "absent") persist();
       } catch (error) {
-        state = { ...state, result: `Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + UPDATE_HOUR_MS };
+        state = rewriteAttempt(state, { result: `Windows automatic update custody unresolved: ${error instanceof Error ? error.message : String(error)}`, next: Date.now() + UPDATE_HOUR_MS });
         persist(); host.report(state.result); return false;
       }
     }
@@ -253,13 +253,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
     if (host.eligible() !== true || !status().automatic) return;
     if (closed) return;
     const latest = restoring ? recovery!.target : cached?.latest;
-    if (!latest || !restoring && cached?.error) { state = { ...state, result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }; persist(); return; }
+    if (!latest || !restoring && cached?.error) { state = rewriteAttempt(state, { result: cached?.error ?? "registry check unavailable", next: Date.now() + UPDATE_HOUR_MS }); persist(); return; }
     if (!restoring) {
       const reconciling = !retiring && !newerUpdate(latest, host.version) && reconciliationPending(host.version);
       if (state.version !== latest) state = { version: latest, failures: 0, result: "new release observed", next: 0, ...(state.fallback ? { fallback: state.fallback } : {}), lastAttemptTiming: state.lastAttemptTiming };
-      if (state.failures >= 2) { state = { ...state, result: state.result.startsWith(linuxUpdateTimeout) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }; persist(); return; }
-      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = { ...state, result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }; persist(); return; }
-      if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = { ...state, result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }; persist(); return; }
+      if (state.failures >= 2) { state = rewriteAttempt(state, { result: state.result.startsWith(linuxUpdateTimeout) || fallbackFor(state, latest) ? state.result : failureLimit(latest), next: Date.now() + UPDATE_DAY_MS }); persist(); return; }
+      if (!retiring && !reconciling && !newerUpdate(latest, host.version)) { state = rewriteAttempt(state, { result: "up to date", next: Date.now() + UPDATE_DAY_MS + Math.random() * UPDATE_HOUR_MS }); persist(); return; }
+      if (!retiring && !reconciling && Date.now() - (cached?.firstSeenAt ?? Date.now()) < UPDATE_HOUR_MS) { state = rewriteAttempt(state, { result: "waiting for release hold", next: (cached?.firstSeenAt ?? Date.now()) + UPDATE_HOUR_MS }); persist(); return; }
     }
     try { await host.prepare(); }
     catch (error) { state = idleAttempt(state, error); persist(); return; }
@@ -270,13 +270,13 @@ export function automaticUpdates(host: UpdateHost, observe?: ObserveWrite): { st
       persist();
       if (process.platform === "win32") {
         try { windowsPending = true; observeWrite(observe, home, () => startWindowsUpdate(state.failures)); }
-        catch (error) { state = { ...state, result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }; persist(); host.report(state.result); }
+        catch (error) { state = rewriteAttempt(state, { result: updateHandoffRefusal("Windows", error), next: Date.now() + UPDATE_HOUR_MS }); persist(); host.report(state.result); }
         return;
       }
       if (process.platform === "darwin") {
         try { launchdPending = true; observeWrite(observe, home, () => startLaunchUpdate(state.failures)); }
         catch (error) {
-          state = { ...state, result: updateHandoffRefusal("launchd", error), next: Date.now() + UPDATE_HOUR_MS };
+          state = rewriteAttempt(state, { result: updateHandoffRefusal("launchd", error), next: Date.now() + UPDATE_HOUR_MS });
           persist(); host.report(state.result);
         }
         return;

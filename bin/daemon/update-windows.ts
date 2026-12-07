@@ -125,7 +125,9 @@ export function cleanWindowsUpdate(): "absent" | "pending" | "paused" | "failed"
       const result = attempt.failures > r.failures && typeof attempt.result === "string" && attempt.result.startsWith("Windows automatic update refused:")
         ? attempt.result
         : "Windows automatic updater was interrupted; retrying automatically";
-      writeSecretFileAtomic(path, `${JSON.stringify({ ...attempt, failures: Math.max(attempt.failures, r.failures + 1), result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
+      // The refused text is the runner's own and the child's reason explains it, so it stays; the interrupted text replaces it and the reason goes.
+      const kept = result === attempt.result ? attempt : { ...attempt, refusal: undefined };
+      writeSecretFileAtomic(path, `${JSON.stringify({ ...kept, failures: Math.max(attempt.failures, r.failures + 1), result, next: Date.now() + UPDATE_HOUR_MS })}\n`);
     }
     writeSecretFileAtomic(pausePath(), "null\n");
     rmSync(receiptPath()); rmSync(r.source);

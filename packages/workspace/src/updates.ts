@@ -197,13 +197,20 @@ export function recordUpdateDeferral(version: string, reason: string, registry =
 }
 
 /** Record an automatic attempt that a pre-replacement step refused, with the step and its reason. It is a deferral, so it counts no failure and
- *  retries soon. The reason stays in `refusal` after a platform settler rewrites `result`, and describes only this attempt: the next writer drops it. */
-export function recordUpdateStepRefusal(version: string, step: string, detail: string): void {
+ *  retries soon. `words` is how the text names the step when its dashes are not all word breaks. The reason stays in `refusal` after a platform settler rewrites `result`, and describes only this attempt: the next writer drops it. */
+export function recordUpdateStepRefusal(version: string, step: string, detail: string, words = step.replaceAll("-", " ")): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
   const failures = previous?.version === version ? previous.failures ?? 0 : 0;
-  const text = `${step.replaceAll("-", " ")} refused: ${detail}`;
+  const text = `${words} refused: ${detail}`;
   saveAttempt({ version, failures, deferred: text, result: text, refusal: { step, detail }, next: Date.now() + 60_000 });
+}
+
+/** A refusal explains the deferred text of one attempt, so it lives as long as that text. A rewrite of an attempt record that changes its result
+ *  or touches its deferred text drops the refusal; a rewrite that only moves a time keeps both. */
+export function rewriteAttempt<T extends { result: string; deferred?: string; refusal?: unknown }>(attempt: T, change: Partial<T>): T {
+  const text = ("result" in change && change.result !== attempt.result) || "deferred" in change;
+  return { ...attempt, ...change, ...(text ? { refusal: undefined } : {}) };
 }
 
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
