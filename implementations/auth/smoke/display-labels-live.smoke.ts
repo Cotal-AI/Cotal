@@ -202,7 +202,7 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
       const refusal = await callLabelPurge(space, c, name);
       const unchanged = await jsm.streams.getMessage(stream, { last_by_subj: subject });
       suite.check("the same channel-purger credential clears one channel under live admin and is refused after withdrawal", success.ok &&
-        JSON.stringify(success.data) === JSON.stringify({ channel: name }) && !refusal.ok &&
+        JSON.stringify(success.data) === JSON.stringify({ channel: name, result: "cleared" }) && !refusal.ok &&
         JSON.stringify(refusal.error) === JSON.stringify({ code: "permission-denied", message: "You are not authorized to purge that channel.", outcome: "not-executed" }) &&
         !!entry && unchanged?.seq === entry.seq && Buffer.from(unchanged.data).equals(Buffer.from(entry.data)), { success, refusal });
     } finally { await reader.close(); }
@@ -396,7 +396,11 @@ try {
       const person = await connectAs(beta, limited);
       try { return (await person.call("label-list", { channel })).reply; }
       finally { await person.nc.close(); }
-    }));
+    }), async name => {
+      const person = await connectAs(alpha, caller);
+      try { return await callLabelPurge(space, person, name); }
+      finally { await person.nc.close(); }
+    });
   } else await checkOrdinaryLabels(alpha, beta, grant);
 } catch (error) {
   suite.check("display labels live fixture completed", false, error);
@@ -408,7 +412,7 @@ try {
   else suite.check("fixture shutdown confirmed", false, stop);
 }
 const restoredCase = process.env.COTAL_SMOKE_RESTORED_LABELS;
-const expected = backupCase === "paired" ? 23 : backupCase ? 4
+const expected = backupCase === "paired" ? 26 : backupCase ? 4
   : (process.argv[2] ? 111 : 108) + (restoredCase === "edits" ? 30 : restoredCase ? 13 : 1) + 8;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
@@ -505,7 +509,8 @@ async function checkPurgeEndpoint(first: Awaited<ReturnType<typeof connectAs>>, 
   finally { await reader.close(); }
 }
 
-async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import("@cotal-ai/core").EndpointReply>) {
+async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import("@cotal-ai/core").EndpointReply>,
+  purge?: (channel: string) => Promise<{ ok: boolean; data?: unknown }>) {
   const { checkDisplayLabelBackup, checkPairedLabelRestore } = await import("./_display-label-backup.js");
   const seed = await cli("channel", "set", channel, "--desc", "Saved label channel", "--plain");
   assert.equal(seed.code, 0, seed.out);
@@ -513,8 +518,8 @@ async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import(
   assert.ok(keys);
   const options = { server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check };
   if (backupCase === "paired") {
-    assert.ok(refused);
-    await checkPairedLabelRestore({ ...options, root, caller, refused, idpUrl: base });
+    assert.ok(refused && purge);
+    await checkPairedLabelRestore({ ...options, root, caller, refused, purge, idpUrl: base });
   } else {
     assert.equal(backupCase, "first-write");
     await checkDisplayLabelBackup(options);

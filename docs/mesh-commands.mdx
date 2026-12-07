@@ -5918,7 +5918,7 @@ Registered declaration:
   "targeted": false,
   "capability": "admin",
   "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
-  "outputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60"
+  "outputDigest": "sha256:61e08a4269963f7b8cc9cf96c4cd4e5e30b262500531495427c54d86f69513f9"
 }
 ```
 
@@ -5952,7 +5952,8 @@ Output schema:
   "type": "object",
   "additionalProperties": false,
   "required": [
-    "channel"
+    "channel",
+    "result"
   ],
   "properties": {
     "channel": {
@@ -5963,12 +5964,18 @@ Output schema:
       "not": {
         "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
       }
+    },
+    "result": {
+      "enum": [
+        "cleared",
+        "restored-empty"
+      ]
     }
   }
 }
 ```
 
-The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The NATS success header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`.
+The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The success reply member `result` is `cleared` or `restored-empty`.
 
 ## registry
 

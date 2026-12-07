@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from "node:util";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
-import { clearChannel, isReachable, isStreamNotFound, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
+import { assertOutputValid, clearChannel, DISPLAY_LABEL_CONTRACTS, isReachable, isStreamNotFound, mintLifecycleUid, type DisplayLabelEdit, type EpCaller, type IssuedCaller } from "@cotal-ai/core";
 import { awaitBrokerReady, createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import type { DisplayLabelAccess, DisplayLabelAuthority, DisplayLabelBoundary,
@@ -169,6 +169,20 @@ async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string
     suite.check(`${channel}: purge leaves the same name in another space alone`,
       typeof separate !== "string" && separate.version === 1 && isDeepStrictEqual(separate.labels, ["separate"]), separate);
   }
+}
+
+function purgeReplyShape() {
+  const { validate } = DISPLAY_LABEL_CONTRACTS["label-purge"].output;
+  const verdicts = [
+    [{ channel: "c", result: "cleared" }, true], [{ channel: "c", result: "restored-empty" }, true],
+    [{ channel: "c" }, false], [{ channel: "c", result: "removed" }, false], [{ channel: "c", result: "cleared", labelVersion: 1 }, false],
+  ].map(([reply, ok]) => {
+    let refusal: { code?: string; message?: string } | undefined;
+    try { assertOutputValid(validate, reply); } catch (error) { refusal = error as { code?: string; message?: string }; }
+    return { reply, ok, refused: refusal?.code === "internal" && !!refusal.message?.startsWith("output does not validate against the pinned output schema") };
+  });
+  suite.check("the label-purge reply is accepted exactly as {channel, result} and every other shape is refused by the output validator",
+    verdicts.length === 5 && verdicts.every(v => v.ok !== v.refused), verdicts);
 }
 
 async function setRace({ cell, hook }: Fixture, labels: Store) {
@@ -372,13 +386,14 @@ try {
   await foreign(fx, labels);
   await unknown(fx, labels);
   await purgeFences(fx, labels, servers);
+  purgeReplyShape();
 } catch (error) {
   suite.check("display label smoke", false, error);
 } finally {
   await nc?.close();
   await killAndAwaitExit(broker);
   cleanup();
-  const expected = 136;
+  const expected = 137;
   const count = suite.passed() + suite.failed();
   if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
   suite.finish();

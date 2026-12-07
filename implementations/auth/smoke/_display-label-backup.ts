@@ -74,6 +74,7 @@ export async function checkDisplayLabelBackup(opts: Parameters<typeof labelBacku
 type PairedOptions = Parameters<typeof labelBackupFixture>[0] & {
   root: string;
   refused: () => Promise<EndpointReply>;
+  purge: (channel: string) => Promise<{ ok: boolean; data?: unknown }>;
   caller: EpCaller;
   idpUrl: string;
 };
@@ -224,6 +225,10 @@ async function checkRestoredPurgeEmpty(opts: PairedOptions, fixture: ReturnType<
   const before = await fixture.inspect(jsm => jsm.streams.info(fixture.stream));
   await fixture.command("channel", "set", name, "--desc", "No saved labels", "--space", opts.space);
   await fixture.command("send", "--channel", name, "retained without labels", "--space", opts.space);
+  const direct = await opts.purge(name);
+  const unwritten = await fixture.inspect(jsm => jsm.streams.info(fixture.stream));
+  opts.check(`${phase}: the label-purge reply for an empty restored channel is exactly {channel, result}`, direct.ok &&
+    isDeepStrictEqual(direct.data, { channel: name, result: "restored-empty" }) && isDeepStrictEqual(unwritten.state, before.state), direct);
   const purge = await opts.cli("channel", "remove", name, "--purge", "--yes", "--space", opts.space, "--plain");
   const after = await fixture.inspect(jsm => jsm.streams.info(fixture.stream));
   opts.check(`${phase}: production purger deletes history and metadata for an absent label key without writing`, purge.code === 0 &&

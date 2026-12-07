@@ -8172,7 +8172,7 @@ Revision 5 of `ai.cotal.auth` serves six untargeted, ephemeral display label com
 | `label-set` | `{channel, tag}` | `{channel, labelVersion, status}` |
 | `label-list` | `{channel}` | `{channel, labelVersion, labels, restore?}` |
 | `label-list-many` | `{channels}` | `{channels: [{channel, labelVersion, labels}], restore?}` |
-| `label-purge` | `{channel}` | `{channel}` |
+| `label-purge` | `{channel}` | `{channel, result}` |
 
 The shapes are closed. A tag is `name` or `name:value`. Each component matches
 `[a-z0-9][a-z0-9_-]{0,63}`. `label-set` requires the valued form and replaces all valued labels
@@ -8209,7 +8209,7 @@ The channel-purger credential has no label-store permission. The purge writes a 
 for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
 audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
 label set before any removal; an empty or absent set can proceed without a label write. The success
-header `Cotal-Display-Label-Purge` is `cleared` or `restored-empty`. A space without Auth checks the
+reply member `result` is `cleared` or `restored-empty`. A space without Auth checks the
 native store before either deletion and follows the same restored rules. If label clearing is
 unconfirmed, a user-auth purge MUST leave history and registry alone and report the uncertainty.
 Neither operation modifies access assignments.

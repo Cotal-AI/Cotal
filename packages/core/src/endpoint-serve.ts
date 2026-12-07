@@ -19,7 +19,6 @@
  * grant or the principal's own identity.
  */
 import type { Msg, NatsConnection, Subscription } from "@nats-io/transport-node";
-import { headers, type MsgHdrs } from "@nats-io/nats-core";
 import type { ContractValidator } from "./contract-validator.js";
 import { spacePrefix } from "./subjects.js";
 import {
@@ -76,8 +75,6 @@ export interface EpServeContext {
   /** After output validation, prepare a final synchronous check which can replace the held reply
    *  with a refusal. No asynchronous work runs between invoking that check and publishing. */
   beforeReply?: (prepare: () => Promise<() => void>) => void;
-  /** Reply transport metadata, published only if the response is successful. */
-  successHeader?: (name: string, value: string) => void;
 }
 
 const describeContexts = new WeakMap<EpServeContext, DescribeRequestContext>();
@@ -296,7 +293,6 @@ interface RouteSteps<P extends ParsedEpRequest | ParsedEpPrincipalRequest, C, D 
     parsed: P; env: EndpointRequest; def: D; subject: string; original: unknown; receivedAtMonotonicMs: number;
     obligations: readonly GuardObligation[] | undefined; replyFits: (data: unknown, ceiling: number) => boolean;
     beforeReply: (prepare: () => Promise<() => void>) => void;
-    successHeader: (name: string, value: string) => void;
   }): C;
   /** The reply subject, derived from this process and the parsed request. */
   replySubject(parsed: P): string;
@@ -337,7 +333,6 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   let prepareRelease: (() => Promise<() => void>) | undefined;
   let releasing = false;
   let reply: EndpointReply;
-  let replyHeaders: MsgHdrs | undefined;
   try {
     const original: unknown = JSON.parse(dec.decode(msg.data));
     env = parseEndpointRequest(original);
@@ -363,7 +358,6 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
     const ctx = steps.context({
       parsed, env, def, subject: msg.subject, original, receivedAtMonotonicMs, obligations,
       beforeReply: (prepare) => { prepareRelease = prepare; },
-      successHeader: (name, value) => { (replyHeaders ??= headers()).set(name, value); },
       replyFits: (data, ceiling) => {
         const maxPayload = nc.info?.max_payload;
         if (!Number.isSafeInteger(maxPayload) || maxPayload === undefined || maxPayload <= 0)
@@ -423,7 +417,7 @@ async function runRequest<P extends ParsedEpRequest | ParsedEpPrincipalRequest, 
   if (steps.mayReply?.() === false) return;
   const replySubject = steps.replySubject(parsed);
   try {
-    nc.publish(replySubject, bytes, reply.ok && replyHeaders ? { headers: replyHeaders } : undefined);
+    nc.publish(replySubject, bytes);
   } catch (err) {
     // The publish itself refused the message — a reply over the broker's `max_payload` is the
     // reachable case, and a VALID payload can reach here now that the §13.8 validate budget
@@ -712,11 +706,11 @@ export function serveEndpoint(
         await assertTargetCurrent(env, opts.resolveTarget);
       return obligations;
     },
-    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply, successHeader }) => {
+    context: ({ parsed, env, def, subject, original, receivedAtMonotonicMs, obligations, replyFits, beforeReply }) => {
       const ctx: EpServeContext = {
         identity, subject: parsed, requestSubject: subject, request: env, receivedAtMonotonicMs,
         ...(obligations !== undefined ? { obligations } : {}),
-        replyFits, beforeReply, successHeader,
+        replyFits, beforeReply,
       };
       if (def.command === "describe" && needsDescribeContext) {
         const observed = parseDescribeObservation(space, subject, original);

@@ -52,14 +52,13 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
     const service = { endpoint: AUTH_ENDPOINT, owner: answer.descriptor.owner, caller, responder,
       commands: new Map([[command, { command, contract: DISPLAY_LABEL_CONTRACTS[command], class: "ephemeral", capability: "admin", targeted: false, modes: [] }]]) };
     invoked = true;
-    const { reply, labelPurge } = await invokeCommand(nc, space, service, command, { channel }, { caller: issued, noInstanceRepair: true });
+    const { reply } = await invokeCommand(nc, space, service, command, { channel }, { caller: issued, noInstanceRepair: true });
     if (!reply.ok) {
       const outcome = reply.error.outcome ?? "unknown";
       throw new ChannelLabelPurgeError(outcome, reply.error.code, outcome === "unknown"
         ? "Display label clearing could not be confirmed." : reply.error.message);
     }
-    if (!labelPurge) throw new EpEnvelopeError("internal", "The display label purge reply has no completion receipt.", undefined, "unknown");
-    return labelPurge;
+    return (reply.data as { result: "cleared" | "restored-empty" }).result;
   } catch (error) {
     if (error instanceof ChannelLabelPurgeError) throw error;
     const native = error instanceof EpEnvelopeError ? error : undefined;

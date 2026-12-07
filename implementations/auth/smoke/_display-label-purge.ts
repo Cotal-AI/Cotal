@@ -10,9 +10,8 @@ const command = "label-purge";
 const denied = { code: "permission-denied", outcome: "not-executed", message: "You are not authorized to purge that channel." };
 
 export function callLabelPurge(space: string, c: Caller, channel: string) {
-  const contract = DISPLAY_LABEL_CONTRACTS["label-list"].input;
   const commands = new Map(c.service.commands);
-  commands.set(command, { command, contract: { input: contract, output: contract },
+  commands.set(command, { command, contract: DISPLAY_LABEL_CONTRACTS[command],
     class: "ephemeral", capability: "admin", targeted: false, modes: [] });
   return invokeCommand(c.nc, space, { ...c.service, commands }, command, { channel },
     { caller: c.issued, noInstanceRepair: true, deadlineMs: 4000 })
@@ -39,7 +38,7 @@ export async function checkLabelPurgeCommand({ check, space, channel, reader, ad
     const stored = await row();
     const value = stored?.json<{ labels: string[]; version: number; generation: number; audit: unknown }>();
     check(`label-purge clears and advances the ${step === 1 ? "labelled" : "empty"} channel fence`,
-      reply.ok === true && isDeepStrictEqual(reply.data, { channel }) && !!stored && stored.seq > revision &&
+      reply.ok === true && isDeepStrictEqual(reply.data, { channel, result: "cleared" }) && !!stored && stored.seq > revision &&
       value?.version === version + step && value.generation === value.version && isDeepStrictEqual(value.labels, []) &&
       isDeepStrictEqual(value.audit, { operation: "purge", principal: { kind: "endpoint-caller", ...admin.issued } }),
       { reply, value });
