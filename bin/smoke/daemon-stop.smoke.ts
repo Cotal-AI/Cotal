@@ -19,7 +19,7 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { CommandFailure, exitCode } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
@@ -79,7 +79,7 @@ if (process.platform === "linux") {
   Object.assign(env, {
     HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: join(root, "cotal"),
     XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: join(root, "rt"), XDG_STATE_HOME: join(root, "state"),
-    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+    PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
   });
   const operations = (): string[] => existsSync(calls)
     ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => (JSON.parse(line) as { operation: string }).operation)

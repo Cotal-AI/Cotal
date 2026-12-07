@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveOnPath } from "@cotal-ai/workspace";
-import { createSuite, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, killAndAwaitExit, skipSuite, smokeTelemetryEnv, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { planInstalledPathRefresh, renderDaemonUnit } from "../daemon/install.js";
 import { launchAgentService } from "../daemon/install-darwin.js";
@@ -73,7 +73,7 @@ const env: NodeJS.ProcessEnv = {
 
 const callCli = (args: string[], cwd: string, customEnv = env): Promise<{ code: number; stdout: string; stderr: string }> =>
   new Promise(resolve => {
-    execFile(process.execPath, [cli, ...args], { env: customEnv, cwd, timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+    execFile(process.execPath, [cli, ...args], { env: smokeTelemetryEnv(customEnv), cwd, timeout: 120_000, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
       const code = error && typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : error ? 1 : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
@@ -214,7 +214,7 @@ try {
       };
       const callCorruptCli = (args: string[]) =>
         new Promise<{ code: number; stdout: string; stderr: string }>(resolve => {
-          execFile(process.execPath, [corruptCli, ...args], { env: corruptEnv, cwd: corruptHome, timeout: 60_000, windowsHide: true }, (error, stdout, stderr) => {
+          execFile(process.execPath, [corruptCli, ...args], { env: smokeTelemetryEnv(corruptEnv), cwd: corruptHome, timeout: 60_000, windowsHide: true }, (error, stdout, stderr) => {
             const code = error && typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : error ? 1 : 0;
             resolve({ code, stdout: String(stdout), stderr: String(stderr) });
           });
@@ -295,7 +295,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 const out = execFileSync(process.env.LATE_HARNESS_BIN, ["--version"], { encoding: "utf8" }).trim();
 const command = JSON.parse(process.env.COTAL_BEARER_CMD);
-const bearer = () => new Promise((resolve, reject) => execFile(command[0], command.slice(1), { windowsHide: true }, (err, stdout) => err ? reject(err) : resolve(stdout.trim())));
+const bearer = () => new Promise((resolve, reject) => execFile(command[0], command.slice(1), { env: { ...process.env, ...${JSON.stringify(smokeTelemetryOff)} }, windowsHide: true }, (err, stdout) => err ? reject(err) : resolve(stdout.trim())));
 const ep = new CotalEndpoint({
   space: process.env.COTAL_SPACE,
   servers: process.env.COTAL_SERVERS,
@@ -382,7 +382,7 @@ for (const item of items) {
   const serviceEnv: NodeJS.ProcessEnv = { ...env, PATH: pinnedServicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" };
   setProfile(`export PATH=${JSON.stringify(callerPath)}\n`);
   check("the later account PATH entry is not pinned into the service", !pinnedServicePath.split(":").includes(newPath));
-  daemon = spawn(process.execPath, [cli, "daemon", "serve"], { env: serviceEnv, cwd: home, stdio: ["ignore", "pipe", "pipe"] });
+  daemon = spawn(process.execPath, [cli, "daemon", "serve"], { env: smokeTelemetryEnv(serviceEnv), cwd: home, stdio: ["ignore", "pipe", "pipe"] });
   let daemonErr = "";
   daemon.stderr?.on("data", chunk => { daemonErr += String(chunk); });
 

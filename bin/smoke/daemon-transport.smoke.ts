@@ -34,6 +34,7 @@ import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { mkSecretDir } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
+import { smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { EndpointRefusal, assertSocketPathFits, checkDir, daemonPaths, type DaemonPaths } from "../daemon/endpoint.js";
 import { serveDaemon, type RunningDaemon, type ServeOptions } from "../daemon/server.js";
 import { EmptyLifetimeRefusal, isStoppingLifetime, queryDaemon, type ClientCounters } from "../daemon/client.js";
@@ -277,7 +278,7 @@ try {
     {
       const home = realpathSync(privateDir("daemon state"));
       const bin = join(import.meta.dirname, "..", "dist", "cotal.js");
-      const env = { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" };
+      const env = smokeTelemetryEnv({ ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" });
       const run = (verb: string, path: string, ...flags: string[]) => spawnSync(process.execPath, [
         bin, "daemon", verb, "--daemon-home", path, "--plain", ...flags,
       ], { cwd: root, env, encoding: "utf8", timeout: 60_000 });

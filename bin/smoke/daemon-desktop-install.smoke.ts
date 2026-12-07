@@ -7,7 +7,7 @@ import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { peerCredentials } from "@cotal-ai/seat";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { filterDesktopApplicationPath, windowsApplicationPath } from "../daemon/desktop-path.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { queryDaemon } from "../daemon/client.js";
@@ -63,7 +63,7 @@ async function requestFrames(target: Isolated, body: string | Record<string, unk
   const payload = typeof body === "string" ? { op: body } : body;
   const label = String(payload.op);
   return await new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, "daemon", "desktop"], { cwd: target.dir, env: target.env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [cli, "daemon", "desktop"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
@@ -96,7 +96,7 @@ function checkInstallation(target: Isolated): void {
 
 function cliInstall(target: Isolated) {
   return spawnSync(process.execPath, [cli, "daemon", "install", "--json"], {
-    cwd: target.dir, env: target.env, encoding: "utf8", timeout: 15_000,
+    cwd: target.dir, env: smokeTelemetryEnv(target.env), encoding: "utf8", timeout: 15_000,
   });
 }
 
@@ -126,7 +126,7 @@ function runReceiptEdit(target: Isolated, entry: string, operation: string, prel
     const install = await import(${JSON.stringify(moduleUrl)});
     const paths = ${JSON.stringify(paths)};
     ${operation}
-  `], { cwd: target.dir, env, encoding: "utf8", timeout: 15_000 });
+  `], { cwd: target.dir, env: smokeTelemetryEnv(env), encoding: "utf8", timeout: 15_000 });
 }
 
 function checkRuntimeRebind(target: Isolated): void {
@@ -213,7 +213,7 @@ async function checkRestartLog(): Promise<void> {
   const target = isolated("log-restart");
   const paths = daemonPaths(target.env, target.env.COTAL_HOME);
   const logPath = join(paths.state, "daemon.log");
-  const env = { ...target.env, COTAL_DAEMON_NATIVE_SERVICE: "1", COTAL_SKIP_CONNECTOR_SEED: "1" };
+  const env = smokeTelemetryEnv({ ...target.env, COTAL_DAEMON_NATIVE_SERVICE: "1", COTAL_SKIP_CONNECTOR_SEED: "1" });
   const args = [cli, "daemon", "serve"];
   const held = excludeLifetime(paths.lock);
   try {
@@ -250,7 +250,7 @@ async function checkRepairReclaimsSocket(): Promise<void> {
   const paths = daemonPaths(target.env, target.env.COTAL_HOME);
   const installed = cliInstall(target);
   assert.equal(installed.status, 0, installed.stderr || installed.stdout);
-  const original = spawn(process.execPath, [nativeEntry, "daemon", "serve"], { cwd: target.dir, env: target.env, stdio: "ignore" });
+  const original = spawn(process.execPath, [nativeEntry, "daemon", "serve"], { cwd: target.dir, env: smokeTelemetryEnv(target.env), stdio: "ignore" });
   const pidFile = join(target.dir, "started-pid");
   try {
     const deadline = Date.now() + 15_000;
@@ -455,7 +455,7 @@ for (const profile of [".bash_profile", ".bashrc", ".zprofile", ".zshrc", ".prof
 }
 const terminalRefused = spawnSync(process.execPath, [cli, "daemon", "install", "--dry-run", "--json"], {
   cwd: relativePath.dir,
-  env: { ...relativePath.env, PATH: relativeLoginPath },
+  env: smokeTelemetryEnv({ ...relativePath.env, PATH: relativeLoginPath }),
   encoding: "utf8",
   timeout: 15_000,
 });
@@ -482,7 +482,7 @@ try {
   const deadline = Date.now() + 10_000;
   while (!operations(relativePath.calls).includes("start") && Date.now() < deadline) await sleep(50);
   assert.ok(operations(relativePath.calls).includes("start"), "relative-PATH install reached native start");
-  relDaemon = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: relativePath.dir, env: relativePath.env, stdio: ["ignore", "ignore", "pipe"] });
+  relDaemon = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: relativePath.dir, env: smokeTelemetryEnv(relativePath.env), stdio: ["ignore", "ignore", "pipe"] });
   relDaemonExit = new Promise<void>((resolve, reject) => { relDaemon!.once("error", reject); relDaemon!.once("close", () => resolve()); });
   const relFrames = await relInstalling;
   const progressFrame = relFrames.find((frame) => frame.event === "setup-progress");
@@ -533,7 +533,7 @@ try {
   const deadline = Date.now() + 10_000;
   while (!operations(control.calls).includes("start") && Date.now() < deadline) await sleep(50);
   assert.ok(operations(control.calls).includes("start"), "recording fixture received start");
-  daemon = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: control.dir, env: control.env, stdio: ["ignore", "ignore", "pipe"] });
+  daemon = spawn(process.execPath, [cli, "daemon", "serve"], { cwd: control.dir, env: smokeTelemetryEnv(control.env), stdio: ["ignore", "ignore", "pipe"] });
   let diagnostics = "";
   daemon.stderr?.on("data", (chunk: Buffer) => { diagnostics += chunk.toString(); });
   daemonExit = new Promise<void>((resolve, reject) => { daemon!.once("error", reject); daemon!.once("close", () => resolve()); });
@@ -579,7 +579,7 @@ console.log("installed and stopped: status names the stopped service, not a miss
 // launch timestamp is strictly older than the install attempt and must not be reported.
 const staleLock = excludeLifetime(join(control.dir, "cotal", "daemon", "daemon.lock"));
 try {
-  spawnSync(process.execPath, [nativeEntry, "daemon", "serve"], { cwd: control.dir, env: control.env, stdio: "ignore", timeout: 10_000 });
+  spawnSync(process.execPath, [nativeEntry, "daemon", "serve"], { cwd: control.dir, env: smokeTelemetryEnv(control.env), stdio: "ignore", timeout: 10_000 });
 } finally {
   staleLock.release();
 }

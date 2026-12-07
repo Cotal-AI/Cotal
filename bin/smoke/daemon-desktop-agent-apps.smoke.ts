@@ -13,7 +13,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
 import { withAppMutation } from "../daemon/agent-app-admission.js";
@@ -80,7 +80,7 @@ const claudeStub = `case "$1 $2" in\n  "--version ") echo "9.8.7 (Claude Code)";
 
 function request(target: Isolated, body: Record<string, unknown>, timeoutMs = 120_000, spawned?: (child: ReturnType<typeof spawn>) => void): Promise<Frame[]> {
   return new Promise((resolve, reject) => {
-    const child = spawn(node, [cli, "daemon", "desktop"], { env: target.env, cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(node, [cli, "daemon", "desktop"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: ["pipe", "pipe", "pipe"] });
     spawned?.(child);
     let out = "", err = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`timed out: ${JSON.stringify(body)}\n${out}\n${err}`)); }, timeoutMs);
@@ -106,7 +106,7 @@ async function waitFor<T>(read: () => T | Promise<T>, what: string, signal?: Abo
 
 function launchService(target: Isolated, servicePath = target.env.PATH) {
   const child = spawn(node, [cli, "daemon", "serve"], {
-    env: { ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" },
+    env: smokeTelemetryEnv({ ...target.env, PATH: servicePath, COTAL_DAEMON_NATIVE_SERVICE: "1" }),
     cwd: target.dir, stdio: ["ignore", "ignore", "ignore"],
   });
   const exited = once(child, "exit");
@@ -270,7 +270,7 @@ async function startupDuringInstall() {
   let running: ReturnType<typeof launchService> | undefined;
   try {
     await waitFor(() => existsSync(join(target.home, ".installer-entered")), "held local installer");
-    const start = spawnSync(node, [cli, "daemon", "start"], { env: target.env, cwd: target.dir, encoding: "utf8", timeout: 10_000 });
+    const start = spawnSync(node, [cli, "daemon", "start"], { env: smokeTelemetryEnv(target.env), cwd: target.dir, encoding: "utf8", timeout: 10_000 });
     check(start.status === 0 && native.actions().join() === "start", `CLI start submitted through fixture systemd during install: ${start.stderr}`);
     native.setState("activating");
     running = launchService(target);
@@ -539,7 +539,7 @@ async function standardCells() {
   // Cell 7: when the app's process ends mid sign-in, the harness's process group ends with it.
   {
     writeFileSync(join(target.home, ".local", "bin", "codex"), `#!/bin/sh\ncase "$1 $2" in\n  "--version ") echo "codex-cli 0.1.0";;\n  "login status") exit 1;;\n  "login ") echo "Starting local login server"; exec sleep 600;;\nesac\n`, { mode: 0o700 });
-    const app = spawn("/bin/sh", ["-c", `printf '%s\\n' '{"op":"agent-app-sign-in","name":"codex"}' | "$0" "$1" daemon desktop > /dev/null 2>&1 & wait`, node, cli], { env: target.env, cwd: target.dir, stdio: "ignore" });
+    const app = spawn("/bin/sh", ["-c", `printf '%s\\n' '{"op":"agent-app-sign-in","name":"codex"}' | "$0" "$1" daemon desktop > /dev/null 2>&1 & wait`, node, cli], { env: smokeTelemetryEnv(target.env), cwd: target.dir, stdio: "ignore" });
     const deadline = Date.now() + 30_000;
     const sleepers = () => readdirSync("/proc").filter(pid => /^\d+$/.test(pid)).filter(pid => { try { return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(`HOME=${target.home}`) && readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "sleep"; } catch { return false; } });
     if (process.platform === "linux") {
@@ -570,7 +570,7 @@ async function routingCells(target: Isolated) {
     const nativeState = join(target.dir, "native-state");
     writeFileSync(nativeState, "activating\n");
     writeFileSync(join(target.dir, "native", "systemctl"), `#!/bin/sh\nif [ "$*" = "--user show-environment" ]; then printf 'HOME=%s\\nXDG_CONFIG_HOME=%s\\n' "$HOME" "$XDG_CONFIG_HOME"; exit 0; fi\nif [ "$*" = "--user show --no-pager --property=ActiveState --value cotal-daemon.service" ]; then cat "${nativeState}"; exit $?; fi\nprintf '%s\\n' "$*" >> "${systemctlCalls}"\nexit 99\n`, { mode: 0o700 });
-    const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: target.env, encoding: "utf8" });
+    const identity = spawnSync(node, ["--input-type=module", "-e", `import { installedDaemonIdentity } from ${JSON.stringify(new URL("../dist/daemon/install.js", import.meta.url).href)}; installedDaemonIdentity({ state: process.argv[1] }, undefined, process.argv.slice(2));`, paths.state, node, cli, "daemon", "serve"], { env: smokeTelemetryEnv(target.env), encoding: "utf8" });
     check(identity.status === 0, `fixture identity is readable: ${identity.stderr}`);
     const activating = resultOf(await request(target, { op: "agent-app-install", name: "claude" }));
     check(!activating.ok && activating.error?.native?.code === "APP_OWNER_CHECKING", "systemd activation without a socket or lock never falls back");
