@@ -59,14 +59,14 @@ async function terminal(f: Fixture, expected: Expected, requester = person as ty
   const before = await f.read();
   const { reason, blocker, phase = "projected" } = expected;
   const proof = { phase, revision: expected.revision === undefined ? basis?.revision : expected.revision,
-    at: before.head.now, predecessor: before.position, ...(phase === "projected" ? { ceiling: decisionCap } : {}) };
+    at: before.head.now, predecessor: before.position + 1, ...(phase === "projected" ? { ceiling: decisionCap } : {}) };
   const payload = expected.unchanged ? { kind: "unchanged", ...proof } : { kind: "stop", reason, ...proof, ...(blocker ? { blocker } : {}) };
   const application = expected.application ?? (expected.unchanged ? unchanged() : expected.reason === "B"
     ? blocked(expected.blocker.id) : reply(originalId, expected.reason));
   assert.deepEqual(await decide(f, original, basis), expected.unchanged
     ? { kind: "unchanged", terminal: payload, application }
     : { kind: "stopped", reason, terminal: payload, application });
-  const selected = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+  const selected = { position: before.position + 2, head: { ...before.head, lastTime: before.head.now,
     fence: before.head.fence + (reason === "A" ? 1 : 0),
     registrations: { ...before.head.registrations, [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
   const handoff = afterHandoff?.();
@@ -131,9 +131,9 @@ async function targetProjection(broker: HostedAuthFixture, account: HostedAuthAc
     assert.deepEqual(await f.read(), before);
     assert.deepEqual(f.relinquished, [original.attempt]);
     assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
+    assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1,
       registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", reason: "A",
-        phase: "before-target", at: before.head.now, predecessor: before.position, revision } } } } });
+        phase: "before-target", at: before.head.now, predecessor: before.position + 1, revision } } } } });
     assert.deepEqual(await f.call(person, "observe", "recover"), reply("recover", "A"));
   });
 }
@@ -269,11 +269,11 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
       const before = await f.read();
       const basis = await pin(f);
       const payload = { kind: "stop", reason: "S", phase: "projected", revision, ceiling: decisionCap,
-        at: before.head.now, predecessor: before.position };
+        at: before.head.now, predecessor: before.position + 1 };
       assert.deepEqual(await decide(f, original, basis), readable
         ? { kind: "stopped", reason: "S", terminal: payload, application: reply(originalId, "S") }
         : { kind: "unresolved", application: reply(originalId, "U") });
-      const after = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+      const after = { position: before.position + 2, head: { ...before.head, lastTime: before.head.now,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: payload } } } };
       assert.deepEqual(await f.read(), after);
       assert.equal(f.terminalSends(), 1);
@@ -302,9 +302,9 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.read(), before);
     assert.equal(f.terminalSends(), 0);
     assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
-    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1,
+    assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, fence: before.head.fence + 1,
       registrations: { [first.key]: { ...before.head.registrations[first.key], terminal: { kind: "stop", reason: "A",
-        phase: "before-target", at: before.head.now, predecessor: before.position, revision } } } } });
+        phase: "before-target", at: before.head.now, predecessor: before.position + 1, revision } } } } });
   });
   await scenario(broker, account, { capacity: 1 }, async (f) => {
     await terminal(f, { reason: "S" }, person, previousRevision);
@@ -324,9 +324,9 @@ async function decisionAck(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(await f.call(agent, "submit", "byte-full", undefined, revision, "x".repeat(Math.min(room, 4096))), reply("byte-full", "V"));
     assert.deepEqual(await f.read(), before);
     f.routeTo(person);
-    const payload = { kind: "stop", phase: "projected", reason: "S", at: before.head.now, predecessor: before.position, revision, ceiling: decisionCap };
+    const payload = { kind: "stop", phase: "projected", reason: "S", at: before.head.now, predecessor: before.position + 1, revision, ceiling: decisionCap };
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "stopped", reason: "S", terminal: payload, application: reply(originalId, "S") });
-    assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head,
+    assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head,
       registrations: { ...before.head.registrations, [original.key]: { ...row, terminal: payload } } } });
   });
 }
@@ -338,9 +338,9 @@ async function handoff(broker: HostedAuthFixture, account: HostedAuthAccount) {
     f.beforeHandoff(f.restoreHistory);
     const before = await f.read();
     assert.deepEqual(await decide(f, original, await pin(f)), { kind: "unresolved", application: reply(originalId, "U") });
-    const after = { position: before.position + 1, head: { ...before.head, lastTime: before.head.now,
+    const after = { position: before.position + 2, head: { ...before.head, lastTime: before.head.now,
       registrations: { [original.key]: { ...before.head.registrations[original.key], terminal: { kind: "stop", reason: "F",
-        phase: "failed-target", at: before.head.now, predecessor: before.position, revision } } } } };
+        phase: "failed-target", at: before.head.now, predecessor: before.position + 1, revision } } } } };
     assert.deepEqual(await f.read(), after);
     assert.deepEqual(f.relinquished, [original.attempt]);
     assert.deepEqual(await f.call(person, "observe", "late-f"), reply("late-f", "F"));

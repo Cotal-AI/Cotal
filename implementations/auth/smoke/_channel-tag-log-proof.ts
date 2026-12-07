@@ -1,0 +1,88 @@
+import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { logDigest } from "../src/channel-tag-log-records.js";
+import type { RequestLogAuthority, RequestLogCut, RequestLogLimits, RequestLogPlacement, RequestLogPoint, RequestLogWitness } from "../src/channel-tag-log-proof.js";
+
+// STAND-IN: the witness remains outside the file-broker restore domain. It records facts about
+// possible native positions and bytes, and never chooses a gate result.
+export class FixtureWitness implements RequestLogWitness {
+  private claimed: RequestLogPlacement | undefined;
+  private tip: RequestLogPoint | undefined;
+  private pending = new Map<string, RequestLogPoint>();
+  private externalRecords = new Map<string, { seq: number; digest: string }>();
+  private drained = new Map<number, number>();
+  refuseReads = false;
+
+  claim(placement: RequestLogPlacement) {
+    if (this.claimed) return false;
+    this.claimed = placement;
+    return true;
+  }
+
+  begin(previous: RequestLogPoint | null, point: RequestLogPoint) {
+    if (previous && this.externalRecords.has(previous.id) && previous.seq > (this.tip?.seq ?? 0)) return false;
+    if (!this.matchesPlacement(point) || !isDeepStrictEqual(previous, this.tip ?? null) || this.pending.has(point.id)) return false;
+    this.pending.set(point.id, point);
+    return true;
+  }
+
+  settle(point: RequestLogPoint, result: "landed" | "excluded") {
+    if (!isDeepStrictEqual(this.pending.get(point.id), point)) return;
+    if (result === "landed" && point.seq === (this.tip?.seq ?? 0) + 1) this.tip = point;
+    this.pending.delete(point.id);
+  }
+
+  private matchesPlacement(point: RequestLogPoint) {
+    return point.account === this.claimed?.account && point.space === this.claimed.space && point.incarnation === this.claimed.incarnation;
+  }
+
+  noteExternal(id: string, seq: number, body: string) { this.externalRecords.set(id, { seq, digest: logDigest(body) }); }
+
+  external(point: RequestLogPoint, body: Uint8Array) {
+    const recorded = this.externalRecords.get(point.id);
+    return !!recorded && recorded.seq === point.seq && recorded.digest === logDigest(body);
+  }
+
+  certifyDrained(nextSequence: number, epoch: number) { this.drained.set(nextSequence, epoch); }
+  excludes(nextSequence: number, epoch: number) { return this.drained.get(nextSequence) === epoch; }
+
+  check(prefix: readonly RequestLogPoint[], epoch: number) {
+    const tip = prefix.at(-1), previous = this.tip;
+    if (this.refuseReads || !tip || !this.matchesPlacement(tip) || previous && !isDeepStrictEqual(prefix[previous.seq - 1], previous)) return false;
+    if (prefix.slice(previous?.seq ?? 0).some(point => !this.externalRecords.has(point.id) && !isDeepStrictEqual(this.pending.get(point.id), point))) return false;
+    if ([...this.pending.values()].some(point => point.seq > tip.seq && !this.excludes(point.seq, epoch))) return false;
+    this.tip = tip;
+    for (const [id, point] of this.pending) if (point.seq <= tip.seq || this.excludes(point.seq, epoch)) this.pending.delete(id);
+    return true;
+  }
+}
+
+// STAND-IN: fixture time, budget and revocable owner/epoch through native acceptance.
+export class RequestFixtureAuthority implements RequestLogAuthority {
+  readonly witness = new FixtureWitness();
+  private epoch = 1;
+  private accepting = 0;
+  private abandoned = new Set<string>();
+  private now: number | null = 1000;
+  terminalAllowed = true;
+  beforeAccept?: (cut: RequestLogCut) => Promise<void>;
+
+  constructor(private readonly capacity: RequestLogLimits) {}
+
+  read() { return { epoch: this.epoch, now: this.now ?? 1000 }; }
+  setTime(now: number | null) { if (now !== this.now) { assert.equal(this.accepting, 0); this.now = now; } }
+  budget(limits: RequestLogLimits) { return isDeepStrictEqual(limits, this.capacity); }
+  forgetOwner(owner: string) { this.abandoned.add(owner); }
+  advanceEpoch() { assert.equal(this.accepting, 0); this.epoch++; }
+  excludes(oldEpoch: number, epoch: number, owner: string) { return epoch === this.epoch && oldEpoch <= epoch && this.abandoned.has(owner); }
+
+  async accept<T>(cut: RequestLogCut, append: () => Promise<T>): Promise<T | "authority"> {
+    await this.beforeAccept?.(cut);
+    if (cut.epoch !== this.epoch || cut.kind !== "cleanup" && (cut.at === null || cut.at !== this.now)) return "authority";
+    if (cut.kind === "terminal" && !this.terminalAllowed) return "authority";
+    if (cut.row && (cut.kind === "registration" || cut.kind === "prepare" || cut.kind === "terminal") && this.abandoned.has(cut.row.owner)) return "authority";
+    this.accepting++;
+    try { return await append(); }
+    finally { this.accepting--; }
+  }
+}

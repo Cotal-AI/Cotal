@@ -134,12 +134,12 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
         details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: blocking.id }],
       } } } : reply(original.transportId, scenario.stop === "B" ? "K" : scenario.stop, scenario.windowEnd);
       const terminal = { kind: "stop", reason: scenario.stop, phase: "projected", revision: (before.head.policy as {revision: string}).revision, ceiling: "cap-2",
-        at: before.head.now, predecessor: before.position, ...(blocking ? { blocker: blocking } : {}),
+        at: before.head.now, predecessor: before.position + 1, ...(blocking ? { blocker: blocking } : {}),
         ...(scenario.windowEnd === undefined ? {} : { windowEnd: scenario.windowEnd }) };
       assert.deepEqual(seen, { kind: "stopped", reason: scenario.stop, terminal, application });
       assert.equal(f.releases(), 1);
       assert.equal(f.terminalSends(), 1);
-      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, lastTime: before.head.now, registrations: {
+      assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, lastTime: before.head.now, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } });
       if (blocking) {
@@ -172,9 +172,9 @@ export async function exercise(broker: HostedAuthFixture, account: HostedAuthAcc
     if (scenario.consulted) assert.deepEqual(checked, scenario.consulted);
     assert.deepEqual(after.head.policy, before.head.policy, "no assignment, rule, revision, grant, or effect edit");
     assert.deepEqual(f.relinquished, []);
-    assert.equal(after.position - before.position, scenario.stop ? 1 : 0, "only the optional Stop appends after preparation");
+    assert.equal(after.position - before.position, scenario.stop ? 2 : 0, "only the optional Stop and its marker append after gate preparation");
     const streamAfter = (await f.manager.streams.info(f.stream)).state;
-    assert.equal(streamAfter.messages, streamBefore.messages + (scenario.stop ? 1 : 0), "no extra audit, charge or effect records");
+    assert.equal(streamAfter.messages, streamBefore.messages + (scenario.stop ? 2 : 0), "no extra audit, charge or effect records");
     assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
   } finally { await f.close(); }
 }

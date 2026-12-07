@@ -1,0 +1,76 @@
+import { randomUUID } from "node:crypto";
+import { appendRequestLog, ChannelTagStoreUnavailable, readRequestLog, terminalFits, type LogBinding, type RequestLogHistory } from "./channel-tag-log-broker.js";
+import { logDigest, rawTagPolicy, validateLogTerminal } from "./channel-tag-log-records.js";
+import { operationStamp } from "./channel-tag-input.js";
+import { liveFloor, recoveryRows, type ChannelTagAppendResult, type Recovery, type Registration, type RegistrationHead } from "./channel-tag-store.js";
+import { tagPolicyRevision, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+
+export async function publishPreparedTerminal(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
+  key: string, row: Registration, recovery: boolean,
+): Promise<ChannelTagAppendResult> {
+  const original = history.snapshot!;
+  if (!recovery && (history.rows.get(row.attempt)?.marker || history.rows.get(row.attempt)?.recovery)) return "unknown";
+  const markerId = randomUUID(), terminalId = randomUUID();
+  const markerHead = recovery ? { ...original.head, fence: original.head.fence + 1 } : original.head;
+  const terminalHead = { ...head, registrations: { ...head.registrations, [key]: {
+    ...head.registrations[key]!, terminal: { ...head.registrations[key]!.terminal!, predecessor: original.revision + 1 },
+  } } };
+  if (row.terminal?.predecessor !== original.revision || !validateLogTerminal(markerHead, terminalHead, key, original.revision + 2, recovery)) {
+    throw new Error("ChannelTagTransitionUnproved: cannot prepare a terminal on this registration");
+  }
+  const ref = row.attempt, epoch = bound.epoch;
+  if (!terminalFits(bound, terminalHead, original.revision + 1, ref, markerId, terminalId)) return "unavailable";
+  const event = { kind: recovery ? "recovery" as const : "prepare" as const, epoch, ref,
+    terminalId, digest: logDigest(JSON.stringify(terminalHead)) };
+  const binding = original.head.registrations[key];
+  const prepared = await appendRequestLog(bound, history, markerHead, event, markerId, binding);
+  if (prepared !== "landed") return prepared === "moved" ? "unknown" : prepared;
+  const current = await readRequestLog(bound);
+  if (current.snapshot?.revision !== original.revision + 1 || current.points.at(-1)?.id !== `${bound.placement.incarnation}:${markerId}`) return "unknown";
+  return appendRequestLog(bound, current, terminalHead, { kind: "terminal", epoch, ref }, terminalId, binding);
+}
+
+export async function recoverRequestLog(bound: LogBinding, abandoned: Recovery): Promise<"reconciled" | "owed"> {
+  try {
+    let history = await readRequestLog(bound);
+    const snapshot = history.snapshot!;
+    const rows = recoveryRows(snapshot.head, abandoned);
+    if (!rows.length && "basis" in abandoned && abandoned.basis >= snapshot.revision) return "owed";
+    for (const [key, row] of rows) {
+      const progress = await recoverRow(bound, history, key, row);
+      if (!progress) return "owed";
+      history = progress;
+    }
+    return "reconciled";
+  } catch (error) {
+    if (error instanceof ChannelTagStoreUnavailable) return "owed";
+    throw error;
+  }
+}
+
+async function recoverRow(bound: LogBinding, history: RequestLogHistory, key: string, row: Registration) {
+  const allocation = history.rows.get(row.attempt);
+  if (!allocation) return undefined;
+  if (!allocation.slots) return history;
+  const previous = history.snapshot!, { head } = previous, { now } = head;
+  const floor = liveFloor(head);
+  if (!row.terminal) {
+    const stamp = operationStamp(row.operationId)!;
+    if (allocation.recovery || floor === undefined || stamp < floor || now === null || !Number.isSafeInteger(head.fence + 1)
+      || !bound.proofs.authority.excludes(allocation.epoch, bound.epoch, row.owner)
+      || allocation.marker && history.snapshot!.revision === allocation.marker.position
+        && !bound.proofs.witness.excludes(allocation.marker.position + 1, bound.epoch)) return undefined;
+    const terminal: ChannelTagTerminal = { kind: "stop", phase: "before-target", reason: "A", at: now,
+      predecessor: previous.revision, revision: tagPolicyRevision(rawTagPolicy(head)) };
+    const after = { ...head, lastTime: now, fence: head.fence + 1, registrations: { ...head.registrations, [key]: { ...row, terminal } } };
+    await publishPreparedTerminal(bound, history, after, key, after.registrations[key]!, true);
+    history = await readRequestLog(bound);
+  }
+  const current = history.snapshot!.head, state = history.rows.get(row.attempt);
+  if (!state?.recovery || !current.registrations[key]?.terminal) return undefined;
+  if (!state.cleanup) {
+    await appendRequestLog(bound, history, current, { kind: "cleanup", epoch: bound.epoch, ref: row.attempt }, undefined, row);
+    history = await readRequestLog(bound);
+  }
+  return history.rows.get(row.attempt)?.cleanup ? history : undefined;
+}

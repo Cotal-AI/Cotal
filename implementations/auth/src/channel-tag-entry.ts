@@ -231,7 +231,7 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
     const row: Registration = { v: 1, operationId: id, writer, input, ceiling, selectedAt: head.now!, attempt, owner: authority.owner, fence: head.fence };
     const store = authority.store;
     const requester = structuredClone(request.requester);
-    const result = await store.append(snapshot, { ...head, registrations: { ...head.registrations, [coordinate]: row } });
+  const result = await store.append(snapshot, { ...head, registrations: { ...head.registrations, [coordinate]: row } });
     if (result === "landed") {
       const original: Registered = { kind: "registered", attempt, key: coordinate, writer, requester: request.requester, transportId: request.transportId };
       firstCreators.set(original, { authority, store, row: structuredClone(row), predecessor: snapshot.revision,
@@ -243,7 +243,12 @@ async function create(authority: EntryAuthority, request: Scope, writer: Standin
       authority.relinquish({ key: coordinate, attempt, basis: snapshot.revision });
       return handoff(authority, request, phase, () => "U");
     }
-    snapshot = await authority.store.read();
+    const moved = await store.read();
+    if (store.preparedTerminals && moved && moved.revision <= snapshot.revision) {
+      authority.relinquish({ key: coordinate, attempt, basis: snapshot.revision });
+      return handoff(authority, request, phase, () => "U");
+    }
+    snapshot = moved;
   }
 }
 

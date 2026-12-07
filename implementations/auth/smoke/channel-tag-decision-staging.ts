@@ -24,9 +24,9 @@ async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const seen = await decide(f, original, basis).catch((error: unknown) => error);
       if (denied) {
         const terminal = { kind: "stop", reason: "P", phase: "projected", ceiling: "cap-2", revision: "7",
-          at: before.head.now, predecessor: before.position };
+          at: before.head.now, predecessor: before.position + 1 };
         assert.deepEqual(seen, { kind: "stopped", reason: "P", terminal, application: reply(original.transportId, "P") });
-        assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, registrations: {
+        assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } });
         assert.deepEqual(trace, [], "an earlier gate runs before G6");
@@ -48,7 +48,7 @@ async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
       }
       const after = await f.read();
       assert.deepEqual(after.head.policy, before.head.policy, "no policy, tag or revision change");
-      assert.equal((await f.manager.streams.info(f.stream)).state.messages, before.position + Number(denied), "no audit or charge");
+      assert.equal((await f.manager.streams.info(f.stream)).state.messages, before.position + 2 * Number(denied), "no audit or charge");
       assert.deepEqual((await f.manager.streams.list().next()).map((entry) => entry.config.name), [f.stream]);
     } finally { await f.close(); }
   }
@@ -142,9 +142,9 @@ async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount)
         ...controls.map((control) => ["inspect", control] as const)];
       if (variant === "native-refuses") {
         const terminal = { kind: "stop", reason: "K", phase: "projected", ceiling: "cap-2", revision: "7",
-          at: before.head.now, predecessor: before.position };
+          at: before.head.now, predecessor: before.position + 1 };
         assert.deepEqual(seen, { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
-        assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+        assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1, registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } });
         expectedTrace.push(["retire", close, operation]);
@@ -163,7 +163,7 @@ async function withdrawal(broker: HostedAuthFixture, account: HostedAuthAccount)
         assert.equal(f.releases(), 0);
       }
       assert.deepEqual(trace, expectedTrace);
-      await assertNoEdit(f, before, Number(variant === "native-refuses"));
+      await assertNoEdit(f, before, 2 * Number(variant === "native-refuses"));
     } finally { await f.close(); }
   }
 }
@@ -250,16 +250,16 @@ async function partialInstalls(broker: HostedAuthFixture, account: HostedAuthAcc
       const basis = await pin(f), before = await f.read();
       const operation = operationOf(f, original, before);
       const terminal = { kind: "stop", reason: "K", phase: "projected", ceiling: "cap-2", revision: "7",
-        at: before.head.now, predecessor: before.position };
+        at: before.head.now, predecessor: before.position + 1 };
       assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
-      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+      assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } });
       assert.deepEqual(await f.call(alice, "observe", "retry", undefined, "7"), reply("retry", "K"));
       assert.deepEqual(trace, [["generations"], ...controls.map((control) => ["register", control, operation]),
         ...controls.map((control) => ["acquire", control, operation]), ["generations"], ...controls.map((control) => ["inspect", control]),
         ...controls.slice(0, 2).map((control) => ["retire", control, operation])]);
-      await assertNoEdit(f, before, 1);
+      await assertNoEdit(f, before, 2);
     } finally { await f.close(); }
   }
 }
@@ -287,16 +287,16 @@ async function firstUse(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const operation = operationOf(f, original, before);
       const reason = variant === "unknown" ? "K" : "A";
       const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7",
-        at: before.head.now, predecessor: before.position };
+        at: before.head.now, predecessor: before.position + 1 };
       assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason, terminal, application: reply(original.transportId, reason) });
-      assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+      assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } });
       const owned = variant === "path" ? intents.filter((_, index) => index !== 1) : intents;
       assert.deepEqual(trace, [["generations"], ...intents.map((control) => ["register", control, operation]),
         ...intents.map((control) => ["acquire", control, operation]), ["generations"], ...intents.map((control) => ["inspect", control]),
         ...owned.map((control) => ["retire", control, operation])]);
-      await assertNoEdit(f, before, 1);
+      await assertNoEdit(f, before, 2);
     } finally { await f.close(); }
   }
 }
@@ -330,20 +330,20 @@ async function revisionMovement(broker: HostedAuthFixture, account: HostedAuthAc
       assert(moved);
       const reason = { stale: "S", blocker: "B", unknown: "K", form: "P" }[variant] as "S" | "B" | "K" | "P";
       const terminal = { kind: "stop", reason, ...(variant === "form" ? { phase: "before-target" } : { phase: "projected", ceiling: "cap-2" }),
-        revision: variant === "unknown" ? null : "8", at: moved.head.now, predecessor: moved.position,
+        revision: variant === "unknown" ? null : "8", at: moved.head.now, predecessor: moved.position + 1,
         ...(variant === "blocker" ? { blocker: { id: "03", incarnation: "rule-03" } } : {}) };
       const application = reason === "B" ? { kind: "reply", reply: { v: 1, id: original.transportId, ok: false, error: {
         code: "permission-denied", message: "tag edit blocked by rule 03", outcome: "not-executed",
         details: [{ kind: "ai.cotal.access.tag-edit-rule", ruleId: "03" }],
       } } } : reply(original.transportId, reason);
       assert.deepEqual(seen, { kind: "stopped", reason, terminal, application });
-      assert.deepEqual(await f.read(), { position: moved.position + 1, head: { ...moved.head, fence: moved.head.fence + 1, registrations: {
+      assert.deepEqual(await f.read(), { position: moved.position + 2, head: { ...moved.head, fence: moved.head.fence + 1, registrations: {
         [original.key]: { ...moved.head.registrations[original.key], terminal },
       } } });
       assert.deepEqual(trace, [["generations"], ...intents.map((intent) => ["register", intent, operation]),
         ...intents.map((intent) => ["acquire", intent, operation]), ...intents.map((intent) => ["inspect", intent]),
         ...intents.map((intent) => ["retire", intent, operation])]);
-      await assertNoEdit(f, moved, 1);
+      await assertNoEdit(f, moved, 2);
     } finally { await f.close(); }
   }
 }
@@ -393,13 +393,13 @@ async function decidingLedger(broker: HostedAuthFixture, account: HostedAuthAcco
       if (variant === "open") await assertReady(original, 4, before, true);
       else {
         const reason = variant === "spent" ? "W" : "K";
-        const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7", at: 2100, predecessor: before.position + 1,
+        const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7", at: 2100, predecessor: before.position + 2,
           ...(reason === "W" ? { windowEnd: 4 } : {}) };
         assert.deepEqual(await decide(f, original, await pin(f)), { kind: "stopped", reason, terminal, application: reply(original.transportId, reason, 4) });
-        assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, now: 2100, lastTime: 2100, registrations: {
+        assert.deepEqual(await f.read(), { position: before.position + 3, head: { ...before.head, now: 2100, lastTime: 2100, registrations: {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } });
-        await assertNoEdit(f, before, 2);
+        await assertNoEdit(f, before, 3);
         if (reason === "W") {
           await f.editFixtureHead((head) => ({ ...head, now: 4100, lastTime: 4100 }));
           assert.deepEqual(await f.call(alice, "submit", "old-id", operationId, "7"), reply("old-id", "W", 4));
@@ -449,15 +449,15 @@ async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAut
         await assertNoEdit(f, moved, 0);
       } else {
         const reason = variant === "lost" ? "A" : "K";
-        const terminal = { kind: "stop", reason, phase: "continuity", at: moved.head.now, predecessor: moved.position, revision: "7" };
+        const terminal = { kind: "stop", reason, phase: "continuity", at: moved.head.now, predecessor: moved.position + 1, revision: "7" };
         assert.deepEqual(seen, expires ? { kind: "expired", application: variant === "expire" ? reply(original.transportId, "T") : silent }
           : { kind: "stopped", reason, application: silent, terminal });
-        assert.deepEqual(await f.read(), { position: moved.position + 1, head: { ...moved.head, fence: moved.head.fence + 1,
+        assert.deepEqual(await f.read(), { position: moved.position + (expires ? 1 : 2), head: { ...moved.head, fence: moved.head.fence + 1,
           ...(expires ? { floor: 1001 } : { registrations: { [original.key]: { ...moved.head.registrations[original.key], terminal } } }),
         } });
         assert.deepEqual(trace, [...initialTrace, ...controls.map((intent) => ["inspect", intent]),
           ...controls.map((intent) => ["retire", intent, operation])]);
-        await assertNoEdit(f, moved, 1);
+        await assertNoEdit(f, moved, expires ? 1 : 2);
       }
       assert.deepEqual(f.projections, []);
     } finally { await f.close(); }
@@ -489,9 +489,9 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const installed = [["generations"], ...controls.map((intent) => ["register", intent, operation]),
         ...controls.map((intent) => ["acquire", intent, operation])];
       const selected = variant.startsWith("ack") ? [...installed, ["generations"], ...controls.map((intent) => ["inspect", intent])] : installed;
-      const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position,
+      const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position + Number(variant !== "earlier-terminal"),
         ...(variant === "owner" ? { phase: "before-target", reason: "A" } : { phase: "projected", ceiling: "cap-2", reason: "K" }) };
-      const decided = { position: before.position + 1, head: { ...before.head, fence: before.head.fence + 1, registrations: {
+      const decided = { position: before.position + (variant === "owner" ? 3 : variant === "earlier-terminal" ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } };
       if (variant === "ack-readable" || variant === "earlier-terminal") {
@@ -500,7 +500,7 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
         assert.deepEqual(await f.read(), decided);
         assert.deepEqual(trace, [...selected, ...(variant === "earlier-terminal" ? controls.map((intent) => ["inspect", intent]) : []),
           ...(variant === "earlier-terminal" ? controls : controls.slice(0, 2)).map((intent) => ["retire", intent, operation])]);
-        await assertNoEdit(f, before, 1);
+        await assertNoEdit(f, before, variant === "earlier-terminal" ? 1 : 2);
         continue;
       }
       assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
@@ -516,7 +516,7 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       assert.deepEqual(await f.call(alice, "observe", "recovered", undefined, "7"), reply("recovered", variant === "ack" ? "K" : "A"));
       assert.deepEqual(trace, [...selected, ["intents"], ...controls.map((intent) => ["inspect", intent]),
         ...(variant === "ack" ? controls.slice(0, 2) : controls).map((intent) => ["retire", intent, operation])]);
-      await assertNoEdit(f, before, 1);
+      await assertNoEdit(f, before, variant === "owner" ? 3 : 2);
     } finally { await f.close(); }
   }
 }
@@ -557,9 +557,9 @@ async function heldOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
       if (variant !== "exact") {
         const reason = variant === "lineage-changed" ? "A" : "K";
         const terminal = { kind: "stop", reason, phase: "projected", ceiling: "cap-2", revision: "7",
-          at: before.head.now, predecessor: before.position };
+          at: before.head.now, predecessor: before.position + 1 };
         assert.deepEqual(seen, { kind: "stopped", reason, terminal, application: reply(original.transportId, reason) });
-        assert.deepEqual(await f.read(), { position: before.position + 1, head: { ...before.head, fence: before.head.fence + Number(reason === "A"),
+        assert.deepEqual(await f.read(), { position: before.position + 2, head: { ...before.head, fence: before.head.fence + Number(reason === "A"),
           registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } },
         } });
       } else {
@@ -579,7 +579,7 @@ async function heldOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
         assert.equal(f.releases(), 0);
       }
       assert.deepEqual(trace, expectedTrace);
-      await assertNoEdit(f, before, Number(variant !== "exact"));
+      await assertNoEdit(f, before, 2 * Number(variant !== "exact"));
     } finally { await f.close(); }
   }
 }

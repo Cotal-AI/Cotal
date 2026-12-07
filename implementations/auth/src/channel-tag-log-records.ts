@@ -1,0 +1,181 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
+import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
+import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
+import { isTagAttemptId } from "./tag-store-broker.js";
+
+export const transitionHeader = "Cotal-Tag-Transition";
+export const promisedSlots = 4;
+// Every admission leaves one shared berth for a monotone floor/fence control.
+export const commonControlSlots = 1;
+export const logDigest = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
+export const rawTagPolicy = (head: RegistrationHead): unknown => (head as RegistrationHead & { policy?: unknown }).policy;
+export const sameLogBytes = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+
+type Marker = { kind: "prepare" | "recovery"; ref: string; epoch: number; terminalId: string; digest: string };
+export type RequestLogEvent = Marker | { kind: "registration" | "terminal" | "cleanup"; epoch: number; ref: string }
+  | { kind: "genesis" | "control"; epoch: number } | { kind: "external"; epoch: number };
+
+export function encodeLogEvent(event: RequestLogEvent): string {
+  const { kind, epoch } = event;
+  const start = `${kind}:${epoch}`;
+  if (kind === "prepare" || kind === "recovery") return `${start}:${event.ref}:${event.terminalId}:${event.digest}`;
+  return "ref" in event ? `${start}:${event.ref}` : start;
+}
+
+export function decodeLogEvent(text: string): RequestLogEvent | undefined {
+  const [kind, epochText, ref, terminalId, digest, extra] = text.split(":");
+  const epoch = Number(epochText);
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || String(epoch) !== epochText || extra !== undefined) return undefined;
+  if (kind === "genesis" || kind === "control" || kind === "external") return ref === undefined ? { kind, epoch } : undefined;
+  if (!isTagAttemptId(ref)) return undefined;
+  if (kind === "registration" || kind === "terminal" || kind === "cleanup") return terminalId === undefined ? { kind, epoch, ref } : undefined;
+  if ((kind === "prepare" || kind === "recovery") && isTagAttemptId(terminalId) && digest && /^[a-f0-9]{64}$/.test(digest)) {
+    return { kind, epoch, ref, terminalId, digest };
+  }
+  return undefined;
+}
+
+type NativeMarker = Marker & { position: number; id: string };
+export type RequestAllocation = Readonly<{
+  key: string; epoch: number; slots: number; marker?: NativeMarker; recovery?: NativeMarker; cleanup?: true;
+}>;
+export type RequestAllocations = ReadonlyMap<string, RequestAllocation>;
+
+function exactStanding(head: RegistrationHead, row: Registration): boolean {
+  const writer = row.writer;
+  if (!writer || !nonempty(writer.interval)) return false;
+  if (writer.kind === "person") {
+    return isPersonId(writer.id) && head.members[JSON.stringify(writer.id)] === writer.interval
+      && isDeepStrictEqual(writer, { kind: "person", id: writer.id, interval: writer.interval });
+  }
+  const link = head.agents[writer.lifecycle];
+  return writer.kind === "agent" && isLifecycle(writer.lifecycle) && isAgentId(writer.id) && isPersonId(writer.member)
+    && nonempty(writer.link) && head.members[JSON.stringify(writer.member)] === writer.interval
+    && link?.id === writer.id && link.link === writer.link && isDeepStrictEqual(link.member, writer.member)
+    && isDeepStrictEqual(writer, { kind: "agent", id: writer.id, lifecycle: writer.lifecycle, link: writer.link,
+      member: writer.member, interval: writer.interval });
+}
+
+export function logChanges(previous: RegistrationHead, next: RegistrationHead) {
+  if (!next.registrations || typeof next.registrations !== "object" || Array.isArray(next.registrations)) return undefined;
+  const changed = Object.entries(next.registrations).filter(([key, row]) => !sameLogBytes(previous.registrations[key], row));
+  const absent = Object.keys(previous.registrations).some(key => !Object.hasOwn(next.registrations, key));
+  return absent ? undefined : changed;
+}
+
+function exactPolicyHead(previous: RegistrationHead, next: RegistrationHead, fields: Partial<RegistrationHead>) {
+  return sameLogBytes({ ...previous, ...fields }, next);
+}
+
+function validateReg(previous: RegistrationHead, next: RegistrationHead, key: string, row: Registration) {
+  const floor = liveFloor(previous), stamp = operationStamp(row.operationId);
+  return !Object.hasOwn(previous.registrations, key) && isTagAttemptId(row.attempt) && nonempty(row.owner)
+    && boundedTagReference(row.ceiling) && isChannelTagTuple(row.input) && row.writer && exactStanding(previous, row)
+    && key === registrationKey(row.writer, row.operationId) && row.selectedAt === previous.now && row.fence === previous.fence
+    && floor !== undefined && stamp !== undefined && stamp >= floor && stamp <= row.selectedAt
+    && Number.isSafeInteger(previous.capacity) && Object.keys(next.registrations).length <= previous.capacity!
+    && Object.keys(row).length === 9 && ["v", "operationId", "writer", "input", "ceiling", "selectedAt", "attempt", "owner", "fence"]
+      .every(field => Object.hasOwn(row, field)) && row.v === 1
+    && exactPolicyHead(previous, next, { registrations: { ...previous.registrations, [key]: row } });
+}
+
+export function validateLogTerminal(previous: RegistrationHead, next: RegistrationHead, key: string, position: number, recovery: boolean) {
+  const original = previous.registrations[key], row = next.registrations[key];
+  if (!original || !row || original.terminal !== undefined || original.stop !== undefined || original.decision !== undefined) return false;
+  const terminal = verifiedTagTerminal(row, { head: next, revision: position, indexProved: true });
+  if (!terminal || terminal === "unknown" || terminal.at !== previous.now || terminal.predecessor !== position - 1
+    || terminal.revision !== tagPolicyRevision(rawTagPolicy(previous))) return false;
+  const floor = liveFloor(previous), stamp = operationStamp(row.operationId);
+  if (floor === undefined || stamp === undefined || stamp < floor || stamp > terminal.at) return false;
+  if (recovery && (terminal.kind !== "stop" || terminal.phase !== "before-target" || terminal.reason !== "A")) return false;
+  const requiredFence = !recovery && (terminal.phase === "continuity" || terminal.kind === "stop" && terminal.reason === "A");
+  const delta = next.fence - previous.fence;
+  return Number.isSafeInteger(next.fence) && (requiredFence ? delta === 1 : delta === 0 || !recovery && delta === 1)
+    && exactPolicyHead(previous, next, { fence: next.fence, lastTime: terminal.at,
+      registrations: { ...previous.registrations, [key]: { ...original, terminal } } });
+}
+
+function validateControl(previous: RegistrationHead, next: RegistrationHead) {
+  if (sameLogBytes(previous, next) || next.now !== previous.now || !Number.isSafeInteger(next.fence)
+    || next.fence < previous.fence || next.fence > previous.fence + 1) return false;
+  const oldFloor = liveFloor(previous), newFloor = liveFloor(next);
+  return oldFloor !== undefined && newFloor !== undefined && next.floor >= previous.floor && newFloor >= oldFloor
+    && (next.lastTime === previous.lastTime || next.lastTime === next.now)
+    && exactPolicyHead(previous, next, { floor: next.floor, horizon: next.horizon, lastTime: next.lastTime, fence: next.fence });
+}
+
+function validateMarker(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead, event: Marker,
+  existing: RequestAllocation, position: number, id: string,
+) {
+  const row = previous.registrations[existing.key];
+  const floor = liveFloor(previous), stamp = operationStamp(row?.operationId);
+  if (existing.recovery || !row || row.stop || row.terminal || floor === undefined || stamp === undefined || stamp < floor
+    || event.terminalId === id.split(":").at(-1)) return false;
+  const recovery = event.kind === "recovery";
+  if (recovery) {
+    if (event.epoch < existing.epoch || !Number.isSafeInteger(previous.fence + 1)
+      || !exactPolicyHead(previous, next, { fence: previous.fence + 1 })) return false;
+  } else if (existing.marker || event.epoch !== existing.epoch || !sameLogBytes(previous, next)) return false;
+  const marker = { ...event, position, id };
+  rows.set(event.ref, { ...existing, slots: existing.slots - 1, ...(recovery ? { recovery: marker } : { marker }) });
+  return true;
+}
+
+function applyRowEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead, next: RegistrationHead,
+  event: Exclude<RequestLogEvent, { kind: "genesis" | "control" | "external" }>, position: number, id: string, previousId: string, digest: string) {
+  const existing = rows.get(event.ref);
+  if (event.kind === "registration") {
+    const changed = logChanges(previous, next);
+    const [key, row] = changed?.[0] ?? [];
+    if (existing || changed?.length !== 1 || key === undefined || !row || event.ref !== row.attempt || !validateReg(previous, next, key, row)) return false;
+    rows.set(event.ref, { key, epoch: event.epoch, slots: promisedSlots });
+    return true;
+  }
+  if (!existing || existing.slots < 1) return false;
+  const { key } = existing;
+  if (event.kind === "prepare" || event.kind === "recovery") {
+    return validateMarker(rows, previous, next, event, existing, position, id);
+  }
+  const marker = existing.recovery ?? existing.marker;
+  if (event.kind === "terminal") {
+    if (!marker || marker.epoch !== event.epoch || marker.position !== position - 1 || marker.id !== previousId
+      || marker.terminalId !== id.split(":").at(-1) || marker.digest !== digest
+      || !validateLogTerminal(previous, next, key, position, !!existing.recovery)) return false;
+    rows.set(event.ref, { ...existing, slots: existing.recovery ? 1 : 0 });
+    return true;
+  }
+  if (event.kind !== "cleanup") return false;
+  if (!existing.recovery || event.epoch < existing.recovery.epoch || !previous.registrations[key]?.terminal || existing.cleanup
+    || !sameLogBytes(previous, next)) return false;
+  rows.set(event.ref, { ...existing, cleanup: true, slots: 0 });
+  return true;
+}
+
+export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: RegistrationHead | undefined, next: RegistrationHead,
+  event: RequestLogEvent, position: number, id: string, previousId: string | undefined, digest: string) {
+  if (event.kind === "genesis") return !previous && position === 1 && next.registrations && Object.keys(next.registrations).length === 0
+    && (next as RegistrationHead & { policyVersion?: unknown }).policyVersion === 1 && liveFloor(next) !== undefined
+    && next.fence === 0 && Number.isSafeInteger(next.capacity) && next.capacity! >= 0;
+  if (!previous || !previousId) return false;
+  if (event.kind === "control") return validateControl(previous, next);
+  if (event.kind === "external") {
+    const changes = logChanges(previous, next);
+    if (!changes || changes.length > 1 || next.floor < previous.floor || next.fence < previous.fence || next.capacity !== previous.capacity) return false;
+    // Explicit, independently attested evidence used by the retained decision fixtures.
+    const externalBytes = ["policy", "policyVersion", "now", "lastTime", "horizon", "floor", "members", "agents", "fence", "registrations"];
+    const fixed = (head: RegistrationHead) => Object.entries(head).filter(([field]) => !externalBytes.includes(field));
+    if (!sameLogBytes(fixed(previous), fixed(next))) return false;
+    for (const [key, row] of changes) {
+      const { terminal, stop, decision, ...binding } = row;
+      const ref = rows.get(row.attempt);
+      const original = previous.registrations[key];
+      if (!ref || !original || original.terminal || original.stop || !sameLogBytes(binding, original) || !(terminal || stop && decision)
+        || terminal && verifiedTagTerminal(row, { head: next, revision: position, indexProved: true }) === "unknown") return false;
+      rows.set(row.attempt, { ...ref, slots: 0 });
+    }
+    return true;
+  }
+  return "ref" in event && applyRowEvent(rows, previous, next, event, position, id, previousId, digest);
+}

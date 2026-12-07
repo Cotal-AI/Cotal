@@ -1,8 +1,8 @@
-import { JetStreamApiError, type JetStreamManager, type StoredMsg, type StreamInfo } from "@nats-io/jetstream";
+import { JetStreamApiError, type JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { isCasLoss, isWellFormedUnicode, parseAgentUid, assertLifecycleToken } from "@cotal-ai/core";
 import { operationStamp, type ChannelTagTuple } from "./channel-tag-input.js";
-import { tagPolicyRevision, verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
+import { verifiedTagTerminal, type ChannelTagTerminal } from "./channel-tag-terminal.js";
 
 export type PersonId = readonly [issuer: string, sub: string];
 export type Standing =
@@ -45,7 +45,8 @@ export interface ChannelTagEntryStore {
   historyProved(snapshot: RegistrationSnapshot): boolean;
   read(): Promise<RegistrationSnapshot | undefined>;
   append(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
-  readonly orderedTerminals?: true;
+  readonly preparedTerminals?: true;
+  recover?(abandoned: Recovery): Promise<"reconciled" | "owed">;
 }
 
 export const channelTagHeadKey = "entry.v1";
@@ -101,12 +102,9 @@ function readHead(raw: unknown, space: string): RegistrationHead | undefined {
   return raw as unknown as RegistrationHead;
 }
 
-interface PinnedHead {
-  unavailable(cause?: unknown): never;
-  verifyStream(info: StreamInfo): void;
-  verifyHead(raw: unknown): void;
-  readProof(info: StreamInfo, message: StoredMsg, snapshot: RegistrationSnapshot): void;
-  update(snapshot: RegistrationSnapshot, head: RegistrationHead): Promise<ChannelTagAppendResult>;
+export function decodeRegistrationHead(bytes: Uint8Array, space: string, revision: number): RegistrationSnapshot | undefined {
+  const head = readHead(JSON.parse(decoder.decode(bytes)), space);
+  return head && { head, revision, indexProved: provedIndex(head) };
 }
 
 /** Open a provisioned, dedicated KV head. The trusted composition must attest the head's history
@@ -114,38 +112,28 @@ interface PinnedHead {
 export function openChannelTagEntryStore(options: {
   manager: JetStreamManager; bucket: string; space: string; created: string;
   historyProved: (snapshot: RegistrationSnapshot) => boolean;
-} & ({ kv: Pick<KV, "update">; pinned?: never } | { pinned: PinnedHead; kv?: never })): ChannelTagEntryStore {
+  kv: Pick<KV, "update">;
+}): ChannelTagEntryStore {
   const stream = `KV_${options.bucket}`;
   const subject = `$KV.${options.bucket}.${channelTagHeadKey}`;
   return {
-    ...(options.pinned ? { orderedTerminals: true as const } : {}),
     async read() {
       let info, message, value: unknown;
       try {
         info = await options.manager.streams.info(stream);
-      } catch (cause) { return options.pinned?.unavailable(cause); }
-      options.pinned?.verifyStream(info);
+      } catch { return undefined; }
       if (info.created !== options.created || info.config.storage !== "file" || info.config.max_age !== 0) return undefined;
       try {
         message = await options.manager.streams.getMessage(stream, { last_by_subj: subject });
         if (message && message.subject === subject && !message.header?.get("KV-Operation") && !message.header?.get("Nats-Marker-Reason")) {
           value = JSON.parse(decoder.decode(message.data));
         }
-      } catch (cause) { return options.pinned?.unavailable(cause); }
-      options.pinned?.verifyHead(value);
+      } catch { return undefined; }
       const head = readHead(value, options.space);
-      if (!head || !message || !integer(message.seq) || !message.seq) return options.pinned?.unavailable();
-      const snapshot = { head, revision: message.seq, indexProved: provedIndex(head) };
-      if (options.pinned) {
-        try { info = await options.manager.streams.info(stream); }
-        catch (cause) { return options.pinned.unavailable(cause); }
-        options.pinned.verifyStream(info);
-        options.pinned.readProof(info, message, snapshot);
-      }
-      return snapshot;
+      if (!head || !message || !integer(message.seq) || !message.seq) return undefined;
+      return { head, revision: message.seq, indexProved: provedIndex(head) };
     },
     async append(snapshot, head) {
-      if (options.pinned) return options.pinned.update(snapshot, head);
       const { kv } = options;
       return channelTagAppendResult(() => kv.update(channelTagHeadKey, JSON.stringify(head), snapshot.revision), snapshot.revision);
     },
@@ -182,20 +170,25 @@ export function rejectStamp(head: RegistrationHead, stamp: number): "V" | "I" | 
 
 export async function changeRegistrationHorizon(store: ChannelTagEntryStore, horizon: number): Promise<void> {
   if (!integer(horizon) || !horizon) throw new TypeError("Registration horizon must be a positive integer in milliseconds");
+  let predecessor = 0;
   for (;;) {
     const snapshot = await store.read();
     if (!snapshot || !store.historyProved(snapshot)) throw new Error("Registration history is unproved");
+    if (store.preparedTerminals && snapshot.revision <= predecessor) throw new Error("Registration horizon successor is unproved");
+    predecessor = snapshot.revision;
     const { head } = snapshot;
     const oldFloor = liveFloor(head);
     if (oldFloor === undefined || head.now === null) throw new Error("Registration clock is unproved");
-    const result = await store.append(snapshot, { ...head, horizon, floor: Math.max(oldFloor, head.now - horizon + 1) });
+    const floor = Math.max(oldFloor, head.now - horizon + 1);
+    if (store.preparedTerminals && horizon === head.horizon && floor === head.floor) return;
+    const result = await store.append(snapshot, { ...head, horizon, floor });
     if (result === "landed") return;
     if (result !== "moved") throw new Error(`Registration horizon update: ${result}`);
   }
 }
 
 export type AbandonedAppend = { key: string; attempt: string; basis: number };
-type Recovery = AbandonedAppend | { owner: string };
+export type Recovery = AbandonedAppend | { owner: string };
 
 export function terminalRefusal(row: Registration, snapshot: RegistrationSnapshot): "A" | "F" | "P" | "K" | "unknown" | undefined {
   if (row.decision === undefined && (row.stop === "A" || row.stop === "F" || row.stop === undefined)) return row.stop;
@@ -208,7 +201,7 @@ export function terminalRefusal(row: Registration, snapshot: RegistrationSnapsho
   return "unknown";
 }
 
-function recoveryRows(head: RegistrationHead, abandoned: Recovery): [string, Registration][] {
+export function recoveryRows(head: RegistrationHead, abandoned: Recovery): [string, Registration][] {
   return Object.entries(head.registrations).filter(([key, row]) => "attempt" in abandoned
     ? key === abandoned.key && row.attempt === abandoned.attempt : row.owner === abandoned.owner);
 }
@@ -218,6 +211,7 @@ function recoveryRows(head: RegistrationHead, abandoned: Recovery): [string, Reg
 export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
   abandoned: Recovery,
 ): Promise<"reconciled" | "owed"> {
+  if (store.recover) return store.recover(abandoned);
   for (;;) {
     const snapshot = await store.read();
     if (!snapshot || !store.historyProved(snapshot)) return "owed";
@@ -234,13 +228,8 @@ export async function recoverChannelTagEntries(store: ChannelTagEntryStore,
     if (!fenceAppend && !stillLive.length) return "reconciled";
     if (!Number.isSafeInteger(head.fence + 1)) return "owed";
     const registrations = { ...head.registrations };
-    for (const [key, row] of stillLive) {
-      registrations[key] = store.orderedTerminals ? { ...row, terminal: { kind: "stop", reason: "A", phase: "before-target",
-        at: head.now!, predecessor: revision, revision: tagPolicyRevision((head as RegistrationHead & { policy?: unknown }).policy) } }
-        : { ...row, stop: "A" };
-    }
-    const result = await store.append(snapshot, { ...head, lastTime: stillLive.length && store.orderedTerminals ? head.now! : head.lastTime,
-      fence: head.fence + 1, registrations });
+    for (const [key, row] of stillLive) registrations[key] = { ...row, stop: "A" };
+    const result = await store.append(snapshot, { ...head, fence: head.fence + 1, registrations });
     if (result === "unknown" || result === "unavailable") return "owed";
     if (result === "landed") return floor === undefined ? "owed" : "reconciled";
   }

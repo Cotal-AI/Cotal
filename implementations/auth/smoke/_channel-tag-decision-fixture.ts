@@ -11,6 +11,9 @@ import { continueOriginalChannelTagEntry, enterChannelTagWrite, type EntryAuthor
 import type { ChannelTagDecisionEvidence } from "../src/channel-tag-gates.js";
 import type { PinnedChannelTagSpace } from "../src/channel-tag-policy.js";
 import { openChannelTagEntryStore, type AbandonedAppend, type ChannelTagAppendResult, type RegistrationHead, type RegistrationSnapshot } from "../src/channel-tag-store.js";
+import { tagAppendHeaders } from "../src/tag-store-broker.js";
+import { transitionHeader } from "../src/channel-tag-log-records.js";
+import { RequestFixtureAuthority } from "./_channel-tag-log-proof.js";
 
 export const person = { kind: "person", id: ["https://id.example", "alice"] } as const;
 export const agent = { kind: "agent", lifecycle: "a".repeat(26) } as const;
@@ -60,7 +63,7 @@ function orderedFixtureAuthority() {
   };
 }
 
-async function openConnection(broker: HostedAuthFixture, account: HostedAuthAccount) {
+export async function openConnection(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const identity = newIdentity();
   const jwt = await encodeUser("tag-decision-fixture", fromPublic(identity.id), fromPublic(account.accountPublicKey), {}, {
     signer: fromSeed(new TextEncoder().encode(account.auth.account.signingSeed)),
@@ -71,16 +74,17 @@ async function openConnection(broker: HostedAuthFixture, account: HostedAuthAcco
 
 export type FixtureHead = RegistrationHead & { policyVersion: number; policy: unknown; incarnation: string };
 async function seedFixtureHead(manager: JetStreamManager, js: JetStreamClient, space: string, stream: string, subject: string, incarnation: string,
-  seed?: Seed,
+  connection: Parameters<NonNullable<typeof policyModule>["provisionChannelTagPolicyStore"]>[0], seed?: Seed,
 ) {
+  const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: seed?.capacity ?? 8,
+    members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy: { ...policy, ...seed?.policy },
+  };
+  if (policyModule) return { created: await policyModule.provisionChannelTagPolicyStore(connection, head, limitsFor(seed)) };
   const info = await manager.streams.add({ name: stream, subjects: [subject], storage: StorageType.File,
     retention: RetentionPolicy.Limits, discard: DiscardPolicy.New, max_msgs_per_subject: 16,
     max_msg_size: seed?.maxHeadBytes ?? 512 * 1024, deny_delete: true, deny_purge: true,
     metadata: { cotal_tag_incarnation: incarnation },
   });
-  const head: FixtureHead = { v: 1, policyVersion: 1, incarnation, space, now: 1000, lastTime: 1000, horizon: 100, floor: 0, capacity: seed?.capacity ?? 8,
-    members: { [memberKey]: "interval-1" }, agents: { [agent.lifecycle]: agentLink }, registrations: {}, fence: 0, policy: { ...policy, ...seed?.policy },
-  };
   await js.publish(subject, JSON.stringify(head), { msgID: `${incarnation}:${randomUUID()}`, expect: { streamName: stream, lastSubjectSequence: 0 } });
   return info;
 }
@@ -114,7 +118,12 @@ const defaultEvidence: ChannelTagDecisionEvidence = {
   reportScope: () => ({ registration: true, decision: true, current: true }),
   baseSupport: () => defaultBase,
 };
-type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base> };
+type Seed = { policy?: PolicySeed; capacity?: number; maxHeadBytes?: number; maxRetainedMessages?: number; maxRetainedBytes?: number;
+  evidence?: Partial<ChannelTagDecisionEvidence>; base?: Partial<Base> };
+function limitsFor(seed?: Seed) {
+  return { maxMessages: seed?.maxRetainedMessages ?? 64, maxBytes: seed?.maxRetainedBytes ?? 48 * 1024 * 1024,
+    maxMessageSize: seed?.maxHeadBytes ?? 512 * 1024 };
+}
 
 export async function fixture(broker: HostedAuthFixture, account: HostedAuthAccount, seed?: Seed) {
   const writer = await openConnection(broker, account);
@@ -123,9 +132,12 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   const bucket = `cotal_tag_operations_${account.space}`;
   const stream = `KV_${bucket}`, subject = `$KV.${bucket}.entry.v1`;
   const incarnation = randomUUID();
-  const js = jetstream(writer.nc);
+  const js = jetstream(inspector.nc);
   const kv = await new Kvm(writer.nc).open(bucket);
-  const { created } = await seedFixtureHead(manager, js, account.space, stream, subject, incarnation, seed);
+  const placementAuthority = new RequestFixtureAuthority(limitsFor(seed));
+  const proofs = { authority: placementAuthority, witness: placementAuthority.witness };
+  const placement = { account: account.accountPublicKey, space: account.space, incarnation, proofs };
+  const { created } = await seedFixtureHead(manager, js, account.space, stream, subject, incarnation, { ...placement, ...writer }, seed);
   const ordered = orderedFixtureAuthority();
   const owner = "fixture-owner";
   let minimum = 1, history = true, safe: Requester | null = null, releases = 0, selectionOwner: string | null = owner;
@@ -138,7 +150,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   };
   // STAND-IN: non-rollback witness belongs to this fixture and is shared by separately opened connections.
   const historyProved = ({ revision }: RegistrationSnapshot) => history && revision >= minimum;
-  const openOptions = { account: account.accountPublicKey, space: account.space, created, incarnation, historyProved,
+  const openOptions = { ...placement, created, historyProved,
     withExclusiveSelection: <T>(run: (currentOwner: () => string | null) => Promise<T>) => ordered(() => run(() => selectionOwner)),
     decisionEvidence: evidence,
   };
@@ -147,7 +159,7 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     store: pinnedStore ?? openChannelTagEntryStore({ manager, kv, bucket, space: account.space, created, historyProved }),
     owner, registrationCeiling: () => "cap-1",
     project: (channel, ceiling, cut) => { projections.push(`${cut}:${channel}:${ceiling}`); return visibility; },
-    relinquish: (ticket) => { relinquished.push(ticket.attempt); abandoned.push(ticket); },
+    relinquish: (ticket) => { relinquished.push(ticket.attempt); abandoned.push(ticket); placementAuthority.forgetOwner(owner); },
     atHandoff: async (requester, release) => {
       releases++;
       const before = beforeRelease;
@@ -163,8 +175,18 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
   };
   const editHere = async (edit: (head: FixtureHead, position: number) => FixtureHead) => {
     const { head, position } = await read();
-    minimum = (await js.publish(subject, JSON.stringify(edit(head, position)), { msgID: `${incarnation}:${randomUUID()}`,
-      expect: { streamName: stream, lastSubjectSequence: position } })).seq;
+    const next = edit(head, position), encoded = JSON.stringify(next), id = `${incarnation}:${randomUUID()}`;
+    const previous = await manager.streams.getMessage(stream, { seq: position });
+    const headers = tagAppendHeaders(stream, id, position, previous?.header?.get("Nats-Msg-Id"));
+    headers.set(transitionHeader, `external:${placementAuthority.read().epoch}`);
+    placementAuthority.witness.noteExternal(id, position + 1, encoded);
+    minimum = (await js.publish(subject, encoded, { headers, retries: 1 })).seq;
+    placementAuthority.setTime(next.now);
+    if (pinnedStore && next.policyVersion === 1) {
+      await pinnedStore.read().catch((cause: unknown) => {
+        if (!(cause instanceof Error) || !cause.message.includes("rolled back")) throw cause;
+      });
+    }
   };
   const editFixtureHead = (edit: Parameters<typeof editHere>[0]) => ordered(() => editHere(edit));
   const editPolicyHere = (patch: PolicySeed) => editHere((head) => ({ ...head, policy: { ...head.policy as typeof policy, ...patch } }));
@@ -195,12 +217,14 @@ export async function fixture(broker: HostedAuthFixture, account: HostedAuthAcco
     return result;
   };
   const close = async () => {
-    try { await manager.streams.delete(stream); }
+    try { await manager.streams.delete(stream).catch((cause: unknown) => {
+      if (!(cause instanceof Error) || !/stream not found/i.test(cause.message)) throw cause;
+    }); }
     finally { await Promise.all([writer.nc.close(), inspector.nc.close()]); }
   };
-  return { authority, pinnedStore, openOptions, inspector, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
+  return { authority, pinnedStore, openOptions, writer, inspector, placementAuthority, manager, js, stream, subject, read, register, editFixtureHead, call, ordered, close,
     projections, relinquished, releases: () => releases, withholdHistory: () => { history = false; }, routeTo: (requester: Requester | null) => { safe = requester; },
-    loseOwner: () => { selectionOwner = null; }, abandoned, editPolicyHere, editHere,
+    loseOwner: () => { selectionOwner = null; placementAuthority.forgetOwner(owner); }, abandoned, editPolicyHere, editHere,
     editPolicy: (patch: PolicySeed) => ordered(() => editPolicyHere(patch)),
     beforeHandoff: (callback: NonNullable<typeof beforeRelease>) => { beforeRelease = callback; },
     setVisibility: (next: Visibility) => { visibility = next; },

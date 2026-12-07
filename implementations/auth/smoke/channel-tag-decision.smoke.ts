@@ -21,9 +21,9 @@ function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaite
   const row = head.registrations[original.key];
   assert(row);
   const registrations = control.stop ? { ...head.registrations, [original.key]: {
-    ...row, terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: head.now, predecessor: position, revision },
+    ...row, terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: head.now, predecessor: position + 1, revision },
   } } : head.registrations;
-  assert.deepEqual(after, { position: position + (control.stop || control.floor !== undefined ? 1 : 0), head: {
+  assert.deepEqual(after, { position: position + (control.stop ? 2 : Number(control.floor !== undefined)), head: {
     ...head, registrations, fence: head.fence + (control.fenced ? 1 : 0), floor: control.floor ?? head.floor,
     lastTime: control.stop || control.floor !== undefined ? head.now : head.lastTime,
   } }, "whole head, exact policy bytes, one Reg, terminal count, and no effect records");
@@ -144,7 +144,7 @@ async function firstCutCase(broker: HostedAuthFixture, account: HostedAuthAccoun
     const before = await f.read();
     const outcome = expected(original);
     assert.deepEqual(await decide(f, original, staged ?? await pin(f)), control.stop ? { ...outcome as object,
-      terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: before.head.now, predecessor: before.position, revision },
+      terminal: { kind: "stop", reason: control.stop, phase: "continuity", at: before.head.now, predecessor: before.position + 1, revision },
     } : outcome);
     assertAfter(before, await f.read(), original, control);
     assert.deepEqual(f.projections, [], "the pre-gate cut never projects a target");

@@ -219,6 +219,7 @@ async function appendTerminal(store: ChannelTagEntryStore, cut: LiveCut, key: st
   if (!Number.isSafeInteger(fence)) return { kind: "unresolved", basis };
   const result = await appendCut(store, snapshot, { ...head, lastTime: at, fence,
     registrations: { ...head.registrations, [key]: { ...row, terminal: chosen } } });
+  if (store.preparedTerminals) chosen = { ...chosen, predecessor: basis + 1 };
   if (result === "landed") await cleanup?.(fence);
   if (result !== "landed" && cleanup) {
     const current = await readCut(store);

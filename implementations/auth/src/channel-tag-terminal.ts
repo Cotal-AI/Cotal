@@ -15,6 +15,8 @@ export type ChannelTagTerminal =
 
 export const boundedTagReference = (value: unknown): value is string => typeof value === "string"
   && /^[A-Za-z0-9_.:-]{1,256}(?![\s\S])/.test(value);
+// Every terminal fits this growth bound except its exact decimal policy revision.
+export const channelTagTerminalGrowth = 1024;
 export const isRuleId = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{1,256}(?![\s\S])/.test(value);
 export function tagPolicyRevision(raw: unknown): string | null {
   if (!raw || typeof raw !== "object" || !("v" in raw) || raw.v !== 1 || !("revision" in raw)) return null;
