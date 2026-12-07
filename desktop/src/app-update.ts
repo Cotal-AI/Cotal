@@ -109,7 +109,7 @@ export function stoppedPartwayRecovery(receipt: AppUpdateReceipt | undefined, up
 }
 
 /** Installed app bytes alone do not prove that the service has activated the target. */
-export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference): string | undefined {
+export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appVersion: string | undefined, status: Record<string, unknown> | undefined, automatic?: AutomaticUpdatePreference, statusRead = true): string | undefined {
   if (!receipt) return undefined;
   // The helper's own message names processes, which belong in Details, not on this row (rule 0).
   if (updateStillClosing(receipt)) return `Cotal ${receipt.target} wasn't installed because a Cotal command or program is still running from this installation.${rollbackConfirmed(receipt) ? " Nothing changed." : ""} Close it, then choose Try again.`;
@@ -126,7 +126,7 @@ export function appliedUpdateSummary(receipt: AppUpdateReceipt | undefined, appV
   const loss = continuityLoss(receipt);
   if (loss) return loss;
   // The updater's own record shows the one sentence Home shows, never the ordinary restarting line beside Repair needed.
-  const notConfirmed = restartWaitProgress(receipt, status, undefined);
+  const notConfirmed = restartWaitProgress(receipt, status, undefined, statusRead);
   if (notConfirmed?.failed && serviceNotConfirmed(receipt)) return notConfirmed.text;
   return appliedUpdateProgress(receipt, status)?.text ?? `Updated to Cotal ${receipt.target}.`;
 }
@@ -176,9 +176,14 @@ export function appliedUpdateProgress(receipt: AppUpdateReceipt | undefined, sta
  *  have failed as the service not running, or undefined when none has. The wait alone never makes the restart failed:
  *  only a fact from the updater does (a recorded activation failure, a generation reason). After 30 s the ordinary
  *  restarting line says it is taking longer; a more specific line from the daemon is kept as it is. */
-export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined): { text: string; failed?: true } | undefined {
+export function restartWaitProgress(receipt: AppUpdateReceipt | undefined, status: Record<string, unknown> | undefined, waitedMs: number | undefined, statusRead = true): { text: string; failed?: true } | undefined {
   const progress = appliedUpdateProgress(receipt, status);
-  if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
+  if (receipt && serviceNotConfirmed(receipt) && status?.version !== receipt.target) {
+    // No verdict from the record until one status read has completed, answered or ended by its own limit: the service may already be
+    // answering on the target, and Repair needed must not be painted for a moment first.
+    if (!statusRead) return { text: RESTARTING };
+    return { text: `Cotal ${receipt.target} is installed, but its background service has not answered. Repair starts it.`, failed: true };
+  }
   if (progress && !progress.failed && waitedMs !== undefined && waitedMs >= 30_000) {
     if (progress.text === RESTARTING) return { text: RESTARTING_SLOWLY };
     // The agents sentence stays only where the ordinary line already says it, from the same fact.
