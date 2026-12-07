@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import {
   drainAndClose,
   anycastStoreDefinition,
-  assertValidChannel,
   canonicalBackupStreamConfig,
   historyLimitOf,
   historyLimitRestoreStaging,
@@ -11,16 +10,13 @@ import {
   consumerConfigFromCheckpoint,
   deliveryBucket,
   displayLabelStream,
-  displayLabelBucket,
   displayLabelStreamConfig,
-  DISPLAY_LABEL_KEY_PREFIX,
   DISPLAY_LABEL_RESTORE_EMPTY,
   DISPLAY_LABEL_RESTORE_PREFIX,
   DISPLAY_LABEL_RESTORE_UNKNOWN_CUT,
   downloadStreamSnapshot,
   finalizeStreamRestore,
   initiateStreamRestore,
-  isConcreteChannel,
   LEASE_TTL_MS,
   managerBucket,
   MANAGER_LEASE_TTL_MS,
@@ -48,6 +44,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
+import { validateStoredLabelSubjects } from "./display-label-store.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -211,32 +208,9 @@ async function validateRestoredStream(
     if (info.state.consumer_count !== expectedConsumers)
       throw new Error(`${record.stream} has ${info.state.consumer_count} consumers after restore; expected ${expectedConsumers}`);
     if (record.stream === displayLabelStream(space) && info.state.messages !== 0)
-      await validateRestoredLabelSubjects(nc, space, record.state.messages);
+      await validateStoredLabelSubjects(nc, space, record.state.messages, RESTORE_TIMEOUT_MS);
   } finally {
     await drainAndClose(nc).catch(() => {});
-  }
-}
-
-/** Native restore substitutes the requested config; separately prove the retained subjects belong to it. */
-async function validateRestoredLabelSubjects(nc: Awaited<ReturnType<typeof connectIsolatedBroker>>, space: string, messages: number): Promise<void> {
-  const name = displayLabelStream(space);
-  const prefix = `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}`;
-  const seen = new Set<string>();
-  let count = 0;
-  for (let offset = 0; count < messages; offset = seen.size) {
-    const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ subjects_filter: ">", offset }), { timeout: RESTORE_TIMEOUT_MS });
-    const page = JSON.parse(reply.string()) as { state?: { subjects?: Record<string, number> }; error?: unknown };
-    if (page.error || !page.state?.subjects) throw new Error(`${name}: broker did not return label subjects`);
-    for (const [subject, rows] of Object.entries(page.state.subjects)) {
-      const channel = subject.slice(prefix.length);
-      if (!subject.startsWith(prefix) || !isConcreteChannel(channel) || seen.has(subject) || !Number.isSafeInteger(rows) || rows < 1)
-        throw new Error(`${name}: unexpected or duplicate stored label subject`);
-      try { assertValidChannel(channel); }
-      catch { throw new Error(`${name}: stored label subject is not a valid concrete channel`); }
-      seen.add(subject);
-      count += rows;
-    }
-    if (seen.size === offset || count > messages) throw new Error(`${name}: broker did not account for all stored label rows`);
   }
 }
 

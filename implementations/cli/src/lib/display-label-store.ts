@@ -1,5 +1,7 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
+import { assertValidChannel, displayLabelBucket, displayLabelStream, DISPLAY_LABEL_KEY_PREFIX, isConcreteChannel } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
 
 /** Read the stopped clone before the broker has a chance to skip or modify a damaged stream. */
 export function hasDisplayLabelFiles(store: string, account: string, stream: string): boolean {
@@ -14,4 +16,27 @@ export function hasDisplayLabelFiles(store: string, account: string, stream: str
     }
   }
   return true;
+}
+
+/** Prove that the retained rows are all under concrete channel keys. */
+export async function validateStoredLabelSubjects(nc: NatsConnection, space: string, messages: number, timeout: number): Promise<void> {
+  const name = displayLabelStream(space);
+  const prefix = `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}`;
+  const seen = new Set<string>();
+  let count = 0;
+  for (let offset = 0; count < messages; offset = seen.size) {
+    const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ subjects_filter: ">", offset }), { timeout });
+    const page = JSON.parse(reply.string()) as { state?: { subjects?: Record<string, number> }; error?: unknown };
+    if (page.error || !page.state?.subjects) throw new Error(`${name}: broker did not return label subjects`);
+    for (const [subject, rows] of Object.entries(page.state.subjects)) {
+      const channel = subject.slice(prefix.length);
+      if (!subject.startsWith(prefix) || !isConcreteChannel(channel) || seen.has(subject) || !Number.isSafeInteger(rows) || rows < 1)
+        throw new Error(`${name}: unexpected or duplicate stored label subject`);
+      try { assertValidChannel(channel); }
+      catch { throw new Error(`${name}: stored label subject is not a valid concrete channel`); }
+      seen.add(subject);
+      count += rows;
+    }
+    if (seen.size === offset || count > messages) throw new Error(`${name}: broker did not account for all stored label rows`);
+  }
 }

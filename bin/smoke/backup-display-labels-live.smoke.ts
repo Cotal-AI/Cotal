@@ -400,6 +400,9 @@ try {
   } else if (process.argv.includes("--older-label-cut-only")) {
     await fallbackWithNewerLabels();
     assert.equal(cells, 1);
+  } else if (process.argv.includes("--invalid-label-subject-only")) {
+    await invalidLabelSubject();
+    assert.equal(cells, 2);
   } else if (process.argv.includes("--trust-receipt-only")) {
     await trustDrift();
     must("up", "--detach", "--open", "--server", server, "--space", space);
@@ -431,6 +434,24 @@ try {
   run("down", "--yes");
   rmSync(root, { recursive: true, force: true });
   rmSync(home, { recursive: true, force: true });
+}
+
+async function invalidLabelSubject(): Promise<void> {
+  must("up", "--detach", "--open", "--server", server, "--space", space);
+  const outside = `$KV.cotal_display_labels_${space}.unexpected.key`;
+  await broker(async (nc, manager) => {
+    await manager.streams.add(displayLabelStreamConfig(space));
+    assert.equal((await jetstream(nc).publish(outside, Buffer.from(bodies[0]))).stream, name);
+  });
+  stop();
+  refuseCreate("invalid label subject", new RegExp(`${name}: unexpected or duplicate stored label subject`));
+  must("up", "--detach");
+  await broker(async (_, manager) => {
+    assert.equal((await manager.streams.info(name)).state.messages, 1);
+    const row = await manager.streams.getMessage(name, { seq: 1 });
+    assert.equal(row?.subject, outside);
+    assert.deepEqual(Buffer.from(row!.data), Buffer.from(bodies[0]));
+  });
 }
 
 async function fallbackWithNewerLabels(): Promise<void> {

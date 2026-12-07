@@ -57,7 +57,7 @@ import { assertControllerBrokerConfig } from "../lib/controller-restore.js";
 import { refuseControllerCut } from "../lib/stack-journal.js";
 import { authorityFingerprint } from "../lib/maintenance-files.js";
 import { attemptProcessesGone, connectIsolatedBroker, createAttemptClone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "../lib/isolated-broker.js";
-import { hasDisplayLabelFiles } from "../lib/display-label-store.js";
+import { hasDisplayLabelFiles, validateStoredLabelSubjects } from "../lib/display-label-store.js";
 import { cotalRoot } from "../lib/paths.js";
 import { heldClaim, movedFolderRefusal, preservedSourceState, restoreNextStep } from "../lib/restore.js";
 import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
@@ -241,9 +241,11 @@ async function collectInventory(nc: NatsConnection, space: string, selected: Spa
   let displayLabelCutAt: string | null | undefined;
   if (present) {
     const message = await nc.request(`$JS.API.STREAM.INFO.${labelStream}`, "{}", { timeout: 10_000 });
-    const info = JSON.parse(message.string()) as { config?: Record<string, unknown> };
-    if (!info.config) throw new Error(`${labelStream}: broker did not return stream config`);
+    const info = JSON.parse(message.string()) as { config?: Record<string, unknown>; state?: Record<string, unknown> };
+    if (!info.config || !info.state) throw new Error(`${labelStream}: broker did not return stream config and state`);
     validateCanonicalBackupStreamConfig(space, labelStream, info.config, { allowRestoredDisplayLabels: true });
+    const state = validateBackupStreamState(info.state);
+    await validateStoredLabelSubjects(nc, space, state.messages, OPERATION_TIMEOUT_MS);
     if (displayLabels === "snapshot") displayLabelCutAt = restoredDisplayLabelCut(info.config);
   }
   const held = artifactStreams({ format: BACKUP_MANIFEST_FORMAT, space, selection: selected, mode, displayLabels }, inventory);
