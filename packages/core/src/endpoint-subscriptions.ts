@@ -42,6 +42,13 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   }
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
+/** The kind of a failure: the name and code of the innermost error in its cause chain. */
+function errorClass(err: unknown): string {
+  let inner = err as { name?: string; code?: unknown; cause?: unknown } | undefined;
+  for (let i = 0; i < 6 && inner?.cause !== undefined && inner.cause !== null; i++) inner = inner.cause as typeof inner;
+  return `${inner?.name ?? "Error"}/${String(inner?.code ?? "")}`;
+}
+
 export type MembershipFeedWatch = {
   onChange: (change: MembershipChange) => void;
   onClosed?: (err: Error) => void;
@@ -53,9 +60,10 @@ export type MembershipFeedWatch = {
   arm: Promise<void>;
   streamCreated?: string;
   retired?: { stream: string; name: string }[];
-  reconnectRearm?: object;
-  recheck?: boolean;
-  retryAbort?: AbortController;
+  dirty?: boolean;
+  running?: boolean;
+  wake?: AbortController;
+  reportedClass?: string;
   stopPromise?: Promise<void>;
   resolveStop?: () => void;
   rejectStop?: (err: unknown) => void;
@@ -481,7 +489,7 @@ export class EndpointSubscriptions {
     return { stop: async () => {
       if (watch.stopPromise) return watch.stopPromise;
       watch.stopped = true;
-      watch.retryAbort?.abort();
+      watch.wake?.abort();
       watch.stopPromise = new Promise<void>((resolve, reject) => {
         watch.resolveStop = resolve;
         watch.rejectStop = reject;
@@ -659,9 +667,13 @@ export class EndpointSubscriptions {
       try {
         await watch.arm;
         this.finishMembershipWatchStop(watch);
+        watch.reportedClass = undefined;
       } catch (err) {
-        this.emit("error", err as Error);
-        this.startMembershipWatchRetry(watch, 1);
+        // The retry is armed before anything is reported: an emit with no listener throws, and it must not be
+        // able to stop the watch from being re-armed or fail the rebuild.
+        watch.reportedClass = errorClass(err);
+        this.requestMembershipWatchPass(watch);
+        try { this.emit("error", err as Error); } catch { /* no error listener: the retry reports through warning */ }
       }
     }));
   }
@@ -671,68 +683,86 @@ export class EndpointSubscriptions {
    *  resubscribed it and nothing was lost. Otherwise the broker restarted and took the membership bucket
    *  and the consumer with it, and the bucket is back only once the space boot has run. The watch then
    *  keeps its current consumer until a replacement is armed, so a failed attempt leaves the client's own
-   *  recovery in place. A failed attempt repeats on the reconnection pause until it succeeds, the watch
-   *  or endpoint stops, or the connection is replaced. One chain runs per watch and connection. */
+   *  recovery in place. */
   rearmMembershipWatchesAfterReconnect(): void {
-    for (const watch of this.conn.membershipFeedWatches) this.startMembershipWatchRetry(watch, 0);
+    for (const watch of this.conn.membershipFeedWatches) this.requestMembershipWatchPass(watch);
   }
 
-  /** Run the retry chain of one watch on the current connection unless one already runs on it. A reconnect
-   *  that lands while the chain runs asks it for another pass, because what the pass armed may be gone, and
-   *  ends the pause the chain may be sleeping in so that the pass starts at once. */
-  private startMembershipWatchRetry(watch: MembershipFeedWatch, firstAttempt: number): void {
-    const nc = this.conn.nc;
-    if (!nc || watch.stopped) return;
-    if (watch.reconnectRearm === nc) {
-      watch.recheck = true;
-      const woken = watch.retryAbort;
-      watch.retryAbort = new AbortController();
-      woken?.abort();
-      return;
-    }
-    watch.retryAbort?.abort();
-    watch.reconnectRearm = nc;
-    watch.recheck = false;
-    watch.retryAbort = new AbortController();
-    void this.runMembershipWatchRetry(watch, nc, firstAttempt)
-      .catch(() => {})
-      .finally(() => { if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined; });
+  /** The one thing a trigger does: mark the watch dirty and wake its runner. A reconnect, a rebuild that
+   *  failed to re-arm, and a failed pass that wants another one all come through here. It starts the runner
+   *  when none is running and never compares connections. */
+  private requestMembershipWatchPass(watch: MembershipFeedWatch): void {
+    if (watch.stopped) return;
+    watch.dirty = true;
+    watch.wake?.abort();
+    if (watch.running) return;
+    watch.running = true;
+    void this.runMembershipWatch(watch);
   }
 
-  /** The decision to end the chain and the release of its claim on the connection are one synchronous step,
-   *  so a reconnect cannot land between them and leave its request for another pass unread. */
-  private async runMembershipWatchRetry(watch: MembershipFeedWatch, nc: ConnectionState["nc"], firstAttempt: number): Promise<void> {
-    for (let first = firstAttempt; ; first = 0) {
-      await this.retryMembershipWatchRearm(watch, nc, first);
-      if (!watch.recheck || watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc) {
-        if (watch.reconnectRearm === nc) watch.reconnectRearm = undefined;
-        return;
+  /** The runner of one watch: one loop, running while the watch is dirty. It clears `dirty` before each pass
+   *  and clears `running` in the same synchronous step in which it reads `dirty` as false, so a trigger lands
+   *  either before that step (and is read) or after it (and starts a new runner). A failed pass sets the
+   *  watch dirty again and sleeps on the reconnection pause, which a trigger ends at once. */
+  private async runMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
+    let failures = 0;
+    try {
+      for (;;) {
+        if (!watch.dirty || watch.stopped || this.lifecycle.stopped || !this.conn.nc || this.conn.nc.isClosed()) {
+          // Without a connection the rebuild that is about to replace it re-arms the watch itself.
+          watch.running = false;
+          return;
+        }
+        watch.dirty = false;
+        let failed = false;
+        try {
+          await this.reviveMembershipWatch(watch);
+          failures = 0;
+          watch.reportedClass = undefined;
+        } catch (err) {
+          failed = true;
+          this.reportRearmFailure(watch, err);
+        }
+        if (watch.dirty) { failures = 0; continue; }
+        if (!failed) continue;
+        watch.dirty = true;
+        watch.wake = new AbortController();
+        await this.parts.reconnection.membershipPause(failures++, watch.wake.signal);
+        if (watch.wake.signal.aborted) failures = 0;
       }
-      watch.recheck = false;
+    } catch (err) {
+      watch.running = false;
+      this.warn(err as Error);
     }
   }
 
-  private async retryMembershipWatchRearm(watch: MembershipFeedWatch, nc: ConnectionState["nc"], firstAttempt: number): Promise<void> {
-    const replaced = watch.consumer;
-    for (let attempt = firstAttempt; ; attempt++) {
-      if (attempt > 0) await this.parts.reconnection.membershipPause(attempt - 1, watch.retryAbort?.signal);
-      if (watch.stopped || this.lifecycle.stopped || this.conn.nc !== nc || watch.consumer !== replaced) return;
-      try { await this.reviveMembershipWatch(watch, replaced); return; }
-      catch (err) {
-        if (attempt === firstAttempt && !watch.stopped && this.conn.nc === nc) this.warn(new Error(`membership watch not re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
-      }
-    }
+  /** Report a failed re-arm once for a run of failures, and again when the kind of failure changes, so a
+   *  permanent failure does not hide behind a transient one that came first. A success starts a new run. */
+  private reportRearmFailure(watch: MembershipFeedWatch, err: unknown): void {
+    if (watch.stopped) return;
+    const kind = errorClass(err);
+    if (watch.reportedClass === kind) return;
+    watch.reportedClass = kind;
+    this.warn(new Error(`membership watch not fully re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
   }
 
   private warn(err: Error): void {
     try { this.emit("warning", err); } catch { /* a throwing listener must not end the retry */ }
   }
 
-  private reviveMembershipWatch(watch: MembershipFeedWatch, replaced: PushConsumer | undefined): Promise<void> {
+  /** One pass: delete what an earlier pass retired and could not delete, arm a replacement when the consumer
+   *  or the store is gone, and fail the pass while a retired consumer is still on the broker, so that the
+   *  next pass deletes it. A consumer is never deleted twice in one pass. */
+  private reviveMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
     watch.arm = watch.arm.catch(() => {}).then(async () => {
-      if (watch.stopped || watch.consumer !== replaced) return;
-      if (await this.membershipWatchIntact(watch)) return;
-      await this.replaceMembershipWatch(watch);
+      if (watch.stopped) return;
+      let leftover: unknown;
+      if (watch.retired?.length) {
+        try { await this.deleteRetiredMembershipConsumers(watch); } catch (err) { leftover = err; }
+      }
+      if (!(await this.membershipWatchIntact(watch))) await this.replaceMembershipWatch(watch);
+      if (leftover !== undefined) throw leftover;
+      if (watch.retired?.length) throw new Error("a retired membership consumer could not be deleted yet");
     });
     return watch.arm;
   }
@@ -764,7 +794,7 @@ export class EndpointSubscriptions {
     const gone: MembershipFeedWatch = { ...watch, ...previous, retired: undefined };
     try {
       await this.disarmMembershipWatch(gone);
-      await this.deleteRetainedMembershipConsumer(gone);
+      if (!previous.consumer) await this.deleteRetainedMembershipConsumer(gone);
     } catch (err) { this.warn(err as Error); }
     this.keepRetiredIdentity(watch, gone);
   }
