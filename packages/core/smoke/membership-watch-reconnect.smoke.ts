@@ -362,6 +362,33 @@ try {
     await ep.stop();
   }
 
+  // The consumer check after a reconnect asks the broker for the stream and the consumer, and nothing else.
+  {
+    const space = await newSpace("count");
+    const stream = `KV_${membershipBucket(space)}`;
+    const sent: string[] = [];
+    let counting = false;
+    const { ep, transportUp, nc } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (counting) sent.push(subject.replace(/\.oc_[A-Za-z0-9_]+$/, ".<consumer>"));
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    counting = true;
+    await nc().reconnect();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 10_000);
+    await wait(2_500);
+    counting = false;
+    check("count: an intact reconnect costs one stream status and one consumer info per watch", JSON.stringify([...sent].sort()) === JSON.stringify([`$JS.API.CONSUMER.INFO.${stream}.<consumer>`, `$JS.API.STREAM.INFO.${stream}`].sort()), sent);
+    await handle.stop();
+    await ep.stop();
+  }
+
   console.log(`\nMEMBERSHIP-WATCH-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
   fail++;
