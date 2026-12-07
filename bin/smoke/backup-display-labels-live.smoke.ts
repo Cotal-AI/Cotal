@@ -2,15 +2,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { displayLabelStreamConfig, eventPayloadStream, spaceBackupInventory } from "@cotal-ai/core";
-import { readMaintenanceJournal } from "@cotal-ai/workspace";
+import { displayLabelStreamConfig, eventPayloadStream, isReachable, spaceBackupInventory } from "@cotal-ai/core";
+import { authDir, loadSoleSpaceAuth, readMaintenanceJournal, rotateSystemCreds } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { jetstream, jetstreamManager, PubHeaders } from "@nats-io/jetstream";
 import { connect, headers } from "@nats-io/transport-node";
 import type { BackupManifest } from "../../implementations/cli/src/lib/backup-artifact.js";
+import { signedConnector } from "../../packages/core/smoke/_snapshot-ack.js";
 
 const worktree = resolve(import.meta.dirname, "../..");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "cotal-label-backup-root-")));
@@ -34,9 +35,9 @@ staleCas.set(PubHeaders.ExpectedLastSubjectSequenceHdr, String(bodies.length));
 let cells = 0;
 const pass = (label: string) => { cells++; console.log(`  ✓ ${label}`); };
 
-function invoke(args: string[], fault?: string) {
-  const options = { cwd: root, env: fault ? { ...env, COTAL_SMOKE_FAIL_RESTORE_STREAM: fault } : env, encoding: "utf8" as const, timeout: 90_000 };
-  assertSmokeSandboxDown(sandbox, args, options);
+function invoke(args: string[], fault?: string, cwd = root, anchor = sandbox) {
+  const options = { cwd, env: fault ? { ...env, COTAL_SMOKE_FAIL_RESTORE_STREAM: fault } : env, encoding: "utf8" as const, timeout: 90_000 };
+  assertSmokeSandboxDown(anchor, args, options);
   return spawnSync(process.execPath, [join(worktree, "bin/dist/cotal.js"), ...args], options);
 }
 
@@ -70,11 +71,15 @@ async function broker<T>(fn: (nc: Awaited<ReturnType<typeof connect>>, manager: 
   finally { await nc.close(); }
 }
 
-async function assertSealed(expected: readonly string[], cut: string): Promise<void> {
+async function assertSealed(expected: readonly string[], cut: string | null, history: "snapshot" | "empty" = "snapshot"): Promise<void> {
   await broker(async (nc, manager) => {
     const { config, state } = await manager.streams.info(name);
     assert.equal(config.sealed, true);
-    assert.equal(config.description, `Cotal restored display labels; read-only; cut ${cut}`);
+    const description = history === "empty"
+      ? "Cotal restored display labels; read-only; history started empty at restore"
+      : `Cotal restored display labels; read-only; ${cut === null ? "snapshot cut not recorded" : `cut ${cut}`}`;
+    assert.equal(config.description, description);
+    console.log(`  broker description: ${config.description}`);
     assert.equal(state.messages, expected.length);
     const write = jetstream(nc);
     for (const [key, revision] of [[subject, expected.length], [absentKey, 0]] as const) {
@@ -90,21 +95,107 @@ async function assertSealed(expected: readonly string[], cut: string): Promise<v
     for (const [index, bytes] of expected.entries()) {
       const stored = await manager.streams.getMessage(name, { seq: index + 1 });
       assert.equal(stored?.subject, subject);
-      assert.equal(Buffer.from(stored!.data).toString(), bytes);
+      assert.deepEqual(Buffer.from(stored!.data), Buffer.from(bytes));
     }
   });
 }
 
-function restore(path: string, empty: boolean, ...flags: string[]): string {
-  const row = JSON.parse(must("backup", "restore", path, "--json", ...flags)).result;
+function restore(path: string, empty: boolean, ...flags: string[]): string | null {
+  const command = ["backup", "restore", path, ...flags];
+  const row = JSON.parse(must(...command, "--json")).result;
   const manifest = manifestAt(path);
-  const cut = new Date((empty ? undefined : manifest.displayLabelCutAt) ?? manifest.sourceCutAt ?? manifest.createdAt).toISOString();
-  assert.deepEqual(row.displayLabels, { restored: true, readOnly: true, cut, notes: [
-    ...(empty ? ["Display label history starts empty."] : []), `Restored display labels are read-only (cut: ${cut}).`,
-  ] });
+  const recorded = manifest.displayLabelCutAt === undefined ? manifest.sourceCutAt : manifest.displayLabelCutAt;
+  const cut = empty || recorded == null ? null : new Date(recorded).toISOString();
+  const notes = empty
+    ? ["Display label history starts empty.", "The display label store is read-only."]
+    : [cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`];
+  if (flags.includes("--accept-missing-source")) notes.push("No previous store was retained.");
+  console.log(`  ${path.split("/").at(-1)} JSON displayLabels: ${JSON.stringify(row.displayLabels)}`);
+  assert.equal(row.displayLabels.cut, cut, "a label cut is never the artifact creation time or an unrelated registry cut");
+  assert.deepEqual(row.displayLabels, { restored: true, readOnly: true, history: empty ? "empty" : "snapshot", cut, notes });
+  if (flags.includes("--accept-missing-source")) {
+    assert.equal(row.previousStore, null);
+    const journal = readMaintenanceJournal(root);
+    assert.ok(journal?.state === "active");
+    assert.equal(journal.restore.previousSource, undefined);
+    console.log("  missing-source JSON previousStore: null");
+  }
   assert.equal(row.recreatedEmpty.includes(name), empty);
   assert.equal(row.restored.includes(name), !empty);
+  if (!flags.includes("--accept-missing-source")) {
+    const journal = readMaintenanceJournal(root);
+    assert.ok(journal?.state === "active");
+    assert.equal(row.previousStore, journal.restore.previousSource?.identity.path);
+  }
   return cut;
+}
+
+async function trustDrift(): Promise<void> {
+  const project = realpathSync(mkdtempSync(join(root, "trust-project-")));
+  const anchor = recordSmokeSandbox({ root: project, cotalHome: home, xdgConfigHome: configDir });
+  const address = `nats://127.0.0.1:${await freePort()}`;
+  const authSpace = `${space}_auth`;
+  const config = displayLabelStreamConfig(authSpace);
+  const key = `$KV.cotal_display_labels_${authSpace}.channel.team.ops`;
+  const cli = (...args: string[]) => invoke(args, undefined, project, anchor);
+  const succeeds = (...args: string[]) => {
+    const result = cli(...args);
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  try {
+    succeeds("up", "--detach", "--server", address, "--space", authSpace);
+    succeeds("channel", "set", "team.ops", "--desc", "survives trust drift", "--space", authSpace);
+    const auth = loadSoleSpaceAuth(authDir(project));
+    assert.ok(auth);
+    const fixture = await signedConnector(auth, "label_backup_fixture", {
+      pub: { allow: ["$JS.API.INFO", key, `$JS.API.STREAM.CREATE.${config.name}`, `$JS.API.STREAM.INFO.${config.name}`] },
+      sub: { allow: ["_INBOX_label_backup_fixture.>"] },
+    });
+    const writer = await fixture(address);
+    try {
+      await (await jetstreamManager(writer)).streams.add(config);
+      assert.equal((await jetstream(writer).publish(key, Buffer.from(bodies[0]))).stream, config.name);
+    } finally { await writer.close(); }
+    succeeds("down", "--preserve-state");
+    const artifact = join(project, "trust-drift");
+    succeeds("backup", "create", artifact);
+    const manifest = manifestAt(artifact);
+    assert.equal(manifest.displayLabels, "snapshot");
+    assert.equal(manifest.streams.find((entry) => entry.stream === config.name)?.state.messages, 1);
+    assert.ok(manifest.authority);
+    const before = readMaintenanceJournal(project);
+    assert.ok(before?.state === "ready");
+    const source = lstatSync(before.source.path, { bigint: true });
+    const target = join(project, "unwritten-after-drift");
+    const { auth: rotated } = await rotateSystemCreds(project, authSpace);
+    assert.equal(rotated.account.pub, auth.account.pub);
+    const refused = cli("backup", "restore", artifact, "--store-dir", target, "--json");
+    assert.equal(refused.status, 2);
+    assert.equal(JSON.parse(refused.stdout).error.code, "CONFLICT");
+    assert.match(refused.stdout + refused.stderr, /authority fingerprint does not match current trust state/);
+    assert.deepEqual(readMaintenanceJournal(project), before);
+    const after = lstatSync(before.source.path, { bigint: true });
+    assert.deepEqual([after.dev, after.ino], [source.dev, source.ino]);
+    assert.equal(existsSync(target), false);
+    assert.equal(await isReachable(address), false);
+    pass("full label-bearing restore refuses valid drift of the source trust commitment");
+    const { result } = JSON.parse(succeeds("backup", "restore", artifact, "--only", "registry", "--json"));
+    assert.deepEqual(result.displayLabels, { restored: true, readOnly: true, history: "empty", cut: null, notes: [
+      "Display label history starts empty.", "The display label store is read-only.",
+    ] });
+    assert.deepEqual(result.restored, [`KV_cotal_channels_${authSpace}`]);
+    assert.ok(result.recreatedEmpty.includes(config.name));
+    const reader = await fixture(address);
+    try {
+      const { state, config: restored } = await (await jetstreamManager(reader)).streams.info(config.name);
+      assert.equal(restored.sealed, true);
+      assert.deepEqual([state.messages, state.bytes, state.last_seq], [0, 0, 0]);
+    } finally { await reader.close(); }
+    const channel = succeeds("channel", "show", "team.ops", "--space", authSpace, "--plain");
+    assert.match(channel, /survives trust drift/);
+    pass("registry narrowing after trust drift keeps channel settings and starts sealed with no label bytes");
+  } finally { cli("down", "--yes"); }
 }
 
 function refuseCreate(label: string, expected: RegExp): void {
@@ -187,7 +278,33 @@ async function seed(variant: "empty" | "full" | "unknown" | "wrong"): Promise<vo
   });
 }
 
+async function missingSourceJson(path: string): Promise<void> {
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  renameSync(ready.source.path, join(root, "missing-source-saved"));
+  const cut = restore(path, true, "--accept-missing-source");
+  await assertSealed([], cut, "empty");
+  pass("missing-source registry restore reports no retained store and seals empty label history");
+}
+
 try {
+  if (process.argv.includes("--trust-receipt-only")) {
+    await trustDrift();
+    must("up", "--detach", "--open", "--server", server, "--space", space);
+    stop();
+    await missingSourceJson(backup("missing-source-registry", true));
+  } else {
+    await openSpaceScenarios();
+    await trustDrift();
+  }
+  console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
+} finally {
+  run("down", "--yes");
+  rmSync(root, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+}
+
+async function openSpaceScenarios(): Promise<void> {
   must("up", "--detach", "--open", "--server", server, "--space", space);
   must("channel", "set", "team.ops", "--desc", "settings survive", "--space", space);
   stop();
@@ -235,7 +352,7 @@ try {
   stop();
   const legacyWithoutLabels = legacyArtifact(absent, 3);
   const legacyCut = restore(legacyWithoutLabels, true);
-  await assertSealed([], legacyCut);
+  await assertSealed([], legacyCut, "empty");
   const old = readMaintenanceJournal(root);
   assert.ok(old?.state === "active");
   const discard = run("backup", "cleanup-fallback", old.restore.attemptId, "--yes", "--plain");
@@ -264,7 +381,7 @@ try {
   for (const [path, flags] of [[registry, []], [full, ["--only", "registry"]], [empty, []], [absent, []], ...legacy] as const) {
     stop();
     cut = restore(path, path !== empty, ...flags);
-    await assertSealed([], cut);
+    await assertSealed([], cut, path === empty ? "snapshot" : "empty");
     assert.match(must("channel", "--space", space), /#team\.ops/);
     pass(`${path.split("/").at(-1)} ${flags.length ? "registry narrowing" : "restore"} is empty, sealed and preserves registry settings`);
     retireRestore();
@@ -274,9 +391,5 @@ try {
   await seed("wrong");
   stop();
   refuseCreate("wrong label shape", /KV_cotal_display_labels_.*max_msg_size/);
-  console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
-} finally {
-  run("down", "--yes");
-  rmSync(root, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
+  await missingSourceJson(registry);
 }
