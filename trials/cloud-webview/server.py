@@ -58,6 +58,10 @@ class Fixture(BaseHTTPRequestHandler):
             if path in ('/private-native', '/private-marker') or self.path == '/private-pair?write=1':
                 value = self.server.fixture_marker if path == '/private-marker' else '1'
                 headers['Set_Cookie'] = f'__Host-fixture-view={value}; Secure; Path=/; SameSite=Lax; Max-Age=86400'
+                if path == '/private-native':
+                    headers['Set_Cookie'] += '; HttpOnly'
+                    if '__Host-fixture-view=1' in self.headers.get('Cookie', '').split('; '):
+                        self.server.cookie_echoes.append({'epochMs': time_ns() / 1e6, 'present': True})
             self.reply(Path(file).read_bytes(), mime, **headers)
         elif path == '/redirect-a':
             self.reply(b'', status=302, Location='/redirect-b')
@@ -119,11 +123,12 @@ def fixture_pdf():
 
 
 @contextmanager
-def serving(requests=None, tls=None, page_reports=None, fixture_marker=None):
+def serving(requests=None, tls=None, page_reports=None, fixture_marker=None, cookie_echoes=None):
     with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
         server.requests = [] if requests is None else requests
         server.page_reports = [] if page_reports is None else page_reports
         server.fixture_marker = fixture_marker
+        server.cookie_echoes = [] if cookie_echoes is None else cookie_echoes
         if tls:
             server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = Thread(target=server.serve_forever, daemon=True)

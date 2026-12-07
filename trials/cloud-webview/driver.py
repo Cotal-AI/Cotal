@@ -358,7 +358,7 @@ def shape(app, origin, mode, items, root):
 def cycles(app, origin, items):
     for mode in ('direct', 'nested'):
         red = False
-        for cycle in range(3):
+        for cycle in range(10):
             evidence = {}
             def measure():
                 app.start(mode, origin + '/')
@@ -410,7 +410,7 @@ def run(root, result):
             with serving() as (origin, _), App(root, root / mode) as app:
                 shape(app, origin, mode, items, root)
                 if OS == 'windows':
-                    items['4'] = {'done': 'Three direct make/discard cycles; nested only on an observed mismatch', 'observed': {}}
+                    items['4'] = {'done': 'Ten direct make/discard cycles without Tauri unstable; nested only on an observed mismatch', 'observed': {}}
                     cycles(app, origin, items['4']['observed'])
                 else:
                     items['4'] = unavailable('Windows-only probe')

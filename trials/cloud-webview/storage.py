@@ -139,7 +139,8 @@ def certificate(root):
     cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(private.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(today - datetime.timedelta(minutes=5))
             .not_valid_after(today + datetime.timedelta(hours=2))
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), False)
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1')),
+                                                       x509.DNSName('localhost')]), False)
             .sign(private, hashes.SHA256()))
     pem, der, key = (root / name for name in ('fixture.pem', 'fixture.der', 'fixture.key'))
     pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM))

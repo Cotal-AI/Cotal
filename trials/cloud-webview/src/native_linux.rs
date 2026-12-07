@@ -81,7 +81,9 @@ pub fn preview(_: &WebView) -> TrialResult { Err("macOS-only link preview probe"
 pub fn trust_fixture(view: &WebView) -> TrialResult {
     let cert = webkit2gtk::gio::TlsCertificate::from_file(std::env::var("TRIAL_TLS_PEM")?)?;
     let context = view.webview().context().ok_or("WebKitGTK web context missing")?;
-    context.allow_tls_certificate_for_host(&cert, "127.0.0.1");
+    let origin = tauri::Url::parse(&std::env::var("TRIAL_TLS_ORIGIN")?)?;
+    let host = origin.host_str().ok_or("fixture TLS host missing")?;
+    context.allow_tls_certificate_for_host(&cert, host);
     Ok(())
 }
 

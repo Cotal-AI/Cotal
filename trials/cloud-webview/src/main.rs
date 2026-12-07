@@ -9,7 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::WebviewWindowBuilder;
-use tauri::{LogicalSize, Manager, WebviewUrl, WebviewWindow, Window};
+use tauri::{LogicalSize, Manager, WebviewUrl, WebviewWindow};
 
 type TrialResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const WIDTH: f64 = 900.0;
@@ -40,7 +40,7 @@ fn source(data: Value) {
     emit("source", data);
 }
 
-fn geometry(window: &Window) -> TrialResult {
+fn geometry(window: &WebviewWindow) -> TrialResult {
     let position = window.inner_position()?;
     let size = window.inner_size()?;
     let scale = window.scale_factor()?;
@@ -50,16 +50,16 @@ fn geometry(window: &Window) -> TrialResult {
     Ok(())
 }
 
-fn inventory(window: &Window) -> TrialResult {
+fn inventory(window: &WebviewWindow) -> TrialResult {
     let mut windows: Vec<_> = window.webview_windows().into_keys().collect();
-    let mut views: Vec<_> = window.webviews().into_iter().map(|view| view.label().to_owned()).collect();
+    let mut views: Vec<_> = window.webviews().into_keys().collect();
     windows.sort();
     views.sort();
     emit("inventory", json!({"webviewWindows":windows,"webviews":views,"mainVisible":window.is_visible()?}));
     Ok(())
 }
 
-fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
+fn command(window: &WebviewWindow, line: &str) -> TrialResult {
     let (name, arg) = line.split_once(' ').unwrap_or((line, ""));
     match name {
         "make" => {
@@ -76,7 +76,7 @@ fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
         }
         "show" => { window.show()?; window.set_focus()?; inventory(window)?; }
         "close" => window.close()?,
-        "local" => local.eval(arg)?,
+        "local" => window.eval(arg)?,
         "eval" => child::with_view(|view| Ok(view.evaluate_script(arg)?))?,
         "load" => child::with_view(|view| Ok(view.load_url(arg)?))?,
         "url" => child::with_view(|view| { emit("url", json!(view.url()?)); Ok(()) })?,
@@ -93,16 +93,15 @@ fn command(local: &WebviewWindow, window: &Window, line: &str) -> TrialResult {
     Ok(())
 }
 
-fn commands(local: WebviewWindow, window: Window) {
+fn commands(window: WebviewWindow) {
     let dispatcher = window.clone();
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
             let window = window.clone();
-            let local = local.clone();
             let _ = dispatcher.run_on_main_thread(move || {
                 let name = line.split(' ').next().unwrap_or_default();
                 emit("command-start", json!({"name":name}));
-                let error = command(&local, &window, &line).err().map(|e| e.to_string());
+                let error = command(&window, &line).err().map(|e| e.to_string());
                 emit("command", json!({"name":name,"error":error}));
             });
         }
@@ -120,7 +119,7 @@ fn tray(app: &tauri::App) -> TrialResult {
         .menu(&menu)
         .on_menu_event(|app, event| {
             if event.id().as_ref() == "reopen" {
-                if let Some(window) = app.get_window("main") {
+                if let Some(window) = app.get_webview_window("main") {
                     let result = window.show().and_then(|_| window.set_focus());
                     emit("tray-reopen", json!(result.err().map(|error| error.to_string())));
                 }
@@ -138,7 +137,7 @@ fn setup(app: &mut tauri::App) -> TrialResult {
         .incognito(cfg!(target_os = "macos"))
         .on_document_title_changed(|_, value| title("local", value))
         .build()?;
-    let window = app.get_window("main").ok_or("main window missing")?;
+    let window = local.clone();
     #[cfg(windows)]
     if std::env::var_os("TRIAL_FOCUS_BRIDGE").is_some() {
         local.with_webview(|view| native::attach_local_focus(view.controller()))?;
@@ -160,7 +159,7 @@ fn setup(app: &mut tauri::App) -> TrialResult {
     let tray_error = tray(app).err().map(|e| e.to_string());
     emit("setup", json!({"trayError":tray_error}));
     geometry(&window)?;
-    commands(local, window);
+    commands(window);
     Ok(())
 }
 

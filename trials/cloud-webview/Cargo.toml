@@ -9,7 +9,7 @@ tauri-build = "=2.7.4"
 cc = "1"
 
 [dependencies]
-tauri = { version = "=2.12.5", features = ["unstable", "custom-protocol", "tray-icon"] }
+tauri = { version = "=2.12.5", features = ["custom-protocol", "tray-icon"] }
 tauri-runtime = "=2.12.2"
 tauri-runtime-wry = "=2.12.3"
 tao = "=0.37.2"

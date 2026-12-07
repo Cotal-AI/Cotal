@@ -43,6 +43,15 @@ fn text(get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> windows::c
 
 pub fn attach(view: &WebView) -> TrialResult {
     let native = view.webview();
+    let private_mode = unsafe {
+        native.cast::<ICoreWebView2_13>().and_then(|native| native.Profile())
+            .and_then(|profile| {
+                let mut enabled = Default::default();
+                profile.IsInPrivateModeEnabled(&mut enabled)?;
+                Ok(enabled.as_bool())
+            })
+    };
+    emit("profile-private-mode", json!({"enabled":private_mode.as_ref().ok(),"error":private_mode.err().map(|e| e.to_string())}));
     if std::env::var_os("TRIAL_REFUSALS").is_some() {
         refusals(&native);
     }

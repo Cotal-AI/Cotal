@@ -1,7 +1,7 @@
 use crate::{emit, title, TrialResult};
 use serde_json::json;
 use std::{cell::RefCell, path::PathBuf, time::Instant};
-use tauri::Window;
+use tauri::WebviewWindow as Window;
 use wry::{dpi::{LogicalPosition, LogicalSize}, Rect, WebContext, WebView, WebViewBuilder};
 
 const SPLIT: f64 = 360.0;

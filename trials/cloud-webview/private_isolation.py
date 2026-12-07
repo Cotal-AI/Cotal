@@ -105,19 +105,31 @@ def native_read(root, mode, folder, origin, env, App, observed, record):
                     app.send('read-cookie ' + url)
                 def targeted(data):
                     return data['scope'] == scope
-                app.wait('cookie-read-start', targeted, mark, seconds=10)
                 try:
-                    return app.wait('cookie-read-return', targeted, mark, seconds=10)
-                except RuntimeError as error:
-                    if app.child.poll() is not None:
-                        raise
-                    app.child.kill()
-                    app.child.wait(timeout=5)
-                    return {'scope': scope, 'status': 'did not return in 10 s', 'reason': str(error)}
+                    app.wait('cookie-read-start', targeted, mark, seconds=10)
+                    try:
+                        return app.wait('cookie-read-return', targeted, mark, seconds=10)
+                    except RuntimeError as error:
+                        if app.child.poll() is not None:
+                            raise
+                        app.child.kill()
+                        app.child.wait(timeout=5)
+                        return {'scope': scope, 'status': 'did not return in 10 s', 'reason': str(error)}
                 finally:
                     app.drain()
                     observed[scope]['events'] = app.events
         record(observed, scope, f'Read the response cookie through Wry {scope} the page-load callback', measure)
+
+
+def secure_control(root, mode, folder, origin, env, App, echoes):
+    with App(root, folder, **env) as app:
+        app.wait('setup', seconds=20)
+        url = origin + '/private-native'
+        open_page(app, mode, 'secure-control', url)
+        before = len(echoes)
+        mark = app.cmd('load ' + url)
+        app.page('site', 'private-ready', mark)
+        return {'secureCookieReceivedOnNextRequest': len(echoes) > before, 'events': app.events}
 
 
 def scan(folders, marker):
@@ -184,7 +196,8 @@ def run(root, mode, items, App, record, os_name):
                        ('26', 'Search private view disk locations for unique fixture data')]:
         items[item] = {'done': done, 'observed': {}}
     tls, environment = certificate(root)
-    with serving(tls=tls, fixture_marker=marker) as (origin, _):
+    echoes = []
+    with serving(tls=tls, fixture_marker=marker, cookie_echoes=echoes) as (origin, _):
         env = dict(environment, TRIAL_PRIVATE='1', TRIAL_TLS_ORIGIN=origin)
         if os_name == 'linux':
             env.update(XDG_DATA_HOME=str(root / 'data'), XDG_CACHE_HOME=str(root / 'cache'))
@@ -193,8 +206,20 @@ def run(root, mode, items, App, record, os_name):
             with App(root, folder, **env) as app:
                 pairs(app, folder, mode, origin, items['24']['observed'], record, os_name)
         record(items['24'], 'run', 'Run ten writer/reader pairs', run_pairs)
-        record(items['25'], 'run', 'Run each native cookie call in its own app process',
-               lambda: native_read(root, mode, root / ('native-' + mode), origin, env, App, items['25']['observed'], record))
+        localhost = origin.replace('127.0.0.1', 'localhost')
+        local_env = dict(env, TRIAL_TLS_ORIGIN=localhost)
+        record(items['25']['observed'], 'secureControl', 'Check the Secure HttpOnly cookie on a second localhost request',
+               lambda: secure_control(root, mode, root / ('secure-control-' + mode), localhost, local_env, App, echoes))
+        record(items['25'], 'run', 'Run each native HttpOnly cookie call in its own app process',
+               lambda: native_read(root, mode, root / ('native-' + mode), localhost, local_env, App, items['25']['observed'], record))
         record(items['26'], 'run', 'Run marker writes and disk searches',
                lambda: marker_check(root, mode, root / ('marker-' + mode), origin, marker, env, App,
                                     items['26']['observed'], record, os_name))
+    control = items['26']['observed']['ordinaryControl'] = {}
+    control_marker = 'fixture-marker-' + uuid4().hex
+    with serving(tls=tls, fixture_marker=control_marker) as (origin, _):
+        control_env = dict(env, TRIAL_TLS_ORIGIN=origin, TRIAL_STORE=uuid4().hex[:16])
+        control_env.pop('TRIAL_PRIVATE')
+        record(control, 'run', 'Run the same literal disk search with an ordinary child',
+               lambda: marker_check(root, mode, root / ('ordinary-' + mode), origin, control_marker,
+                                    control_env, App, control, record, os_name))
