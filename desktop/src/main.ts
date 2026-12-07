@@ -1288,7 +1288,10 @@ async function openRepair(space?: string, retryRegistration = false): Promise<vo
   repairFailureDetail = undefined;
   repairPending(progressCopy.planRepair);
   let plan: RepairPlanView;
-  try { plan = readPlan(await request(repairPlanRequest(space, handoverFact(appliedUpdate, appVersion, Date.now())))); }
+  try {
+    const [result] = await Promise.all([request(repairPlanRequest(space, handoverFact(appliedUpdate, appVersion, Date.now()))), refreshOwnership()]);
+    plan = readPlan(result);
+  }
   catch (error) { if (visit === homeVisit) closeRepair(); throw error; }
   if (visit !== homeVisit) return;
   if (retryRegistration && plan.steps.some(step => step.step === "service-registration" && step.space === space)) repairFailedDigest = undefined;

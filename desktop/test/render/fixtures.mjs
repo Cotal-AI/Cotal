@@ -870,6 +870,18 @@ const appsScenarios = [
     assert.equal(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
     assert.equal(await page.locator("#recover").textContent(), "Repair");
   } })),
+  { name: "repair-rereads-service-ownership", state: { ...connectedApps, appManagement: "other-copy", serviceOwner: { kind: "cli" } }, act: async page => {
+    await page.locator('#connection-view #connection-title').filter({ hasText: /^Another copy of Cotal runs the background service$/ }).waitFor();
+    await page.evaluate(() => { window.__renderState.appManagement = "local"; });
+    await page.locator("#recovery-panel #recover").click();
+    const panel = page.locator("#repair-panel");
+    await panel.locator("#repair-apply").filter({ hasText: /^Done$/ }).waitFor();
+    assert.match(await panel.locator("#repair-steps").textContent(), /This copy of Cotal runs the background service\./);
+    await panel.locator("#repair-apply").click();
+  }, expect: async page => {
+    assert.equal(await page.locator("#recovery-panel").isVisible(), false);
+    assert.notEqual(await page.locator("#connection-title").textContent(), "Another copy of Cotal runs the background service");
+  } },
   { name: "agent-apps-install-other-owner-clears", state: { ...connectedApps, agentApps: noApps, ownerChangesOnInstall: true, trackOwnerTimer: true }, act: async page => {
     await openApps(page);
     await appButton(page, "Install: Claude Code").click();

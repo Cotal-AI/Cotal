@@ -152,7 +152,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
       if (r.op === "command-line") return ok({ launchers: [] });
       if (r.op === "about") {
         if (r.ownership) {
-          if (options.recovery) await new Promise<void>(resolve => { releaseOwnership = resolve; });
+          if (options.recovery && !releaseOwnership) await new Promise<void>(resolve => { releaseOwnership = resolve; });
           return ok({ ownership: options.recovery ? { state: "another-installation", owner: { kind: "cli" } } : { state: "same-installation" } });
         }
         if (options.interruptedAbout) return { v: 1, event: "result", ok: false, error: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." } };
@@ -1074,8 +1074,9 @@ test("Start service offers Repair when the recorded native unit is gone", async 
     assert.equal(a.node("refusal-detail").textContent, "TARGET_NOT_FOUND\nCotal couldn't find the installed background service to start it.");
     assert.equal(a.node("recovery-panel").hidden, false);
     assert.equal(a.node("recover").textContent, "Repair");
+    const beforeRepair = a.calls.length;
     await a.click("recover");
-    assert.equal(a.calls.at(-1)?.op, "repair-plan");
+    assert.equal(a.calls.slice(beforeRepair).filter(call => call.op === "repair-plan").length, 1);
     assert.equal(a.node("repair-panel").hidden, false);
   } finally { a.dom.window.close(); }
 });
@@ -1090,8 +1091,9 @@ test("Linux sign-in offers Repair when the surviving service has no receipt", as
     assert.equal(a.node("refusal-detail").textContent, "TARGET_NOT_FOUND\nThe background service refused this request. Repair shows what it found.");
     assert.equal(a.node("recovery-panel").hidden, false);
     assert.equal(a.node("recover").textContent, "Repair");
+    const beforeRepair = a.calls.length;
     await a.click("recover");
-    assert.equal(a.calls.at(-1)?.op, "repair-plan");
+    assert.equal(a.calls.slice(beforeRepair).filter(call => call.op === "repair-plan").length, 1);
     assert.equal(a.node("repair-panel").hidden, false);
   } finally { a.dom.window.close(); }
 });
@@ -1130,7 +1132,7 @@ test("the tray's Repair item opens the Repair panel with a fresh plan and change
     await a.click("login"); await a.login();
     const before = a.calls.length;
     await a.emit("desktop-open-repair");
-    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"]);
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan", "about"]);
     assert.equal(a.node("repair-panel").hidden, false);
     assert.equal(a.node("repair-apply").textContent, "Done", "nothing to fix, so the only button closes the panel");
   } finally { a.dom.window.close(); }
@@ -1143,7 +1145,7 @@ test("Settings › Advanced has Repair this computer, which opens the same Repai
     await a.click("view-settings");
     const before = a.calls.length;
     await a.click("settings-repair");
-    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "it reads a plan and changes nothing");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan", "about"], "it reads a plan and ownership and changes nothing");
     assert.equal(a.node("view-connection").getAttribute("aria-selected"), "true");
     assert.equal(a.node("repair-panel").hidden, false);
   } finally { a.dom.window.close(); }
@@ -1163,6 +1165,33 @@ test("a watch update without an ownership observation leaves the Repair offer in
     await a.push();
     assert.equal(a.calls.slice(calls).some(call => call.op === "about" || call.op === "status"), false);
     assert.equal(a.node("recovery-panel").hidden, false, "a status update does not replace the ownership observation");
+  } finally { a.dom.window.close(); }
+});
+
+test("Repair reads ownership again and clears a stale other-copy offer", async () => {
+  const a = await app({ installed: true, connected: true, recovery: true });
+  try {
+    await a.click("login"); await a.login();
+    await a.finishOwnership();
+    assert.equal(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
+    const ownershipReads = () => a.calls.filter(call => call.op === "about" && (call as { ownership?: boolean }).ownership).length;
+    const before = ownershipReads();
+    a.options.recovery = false;
+    await a.push();
+    assert.equal(ownershipReads(), before, "a watch frame does not read ownership");
+    await a.stop(); a.arm();
+    const statusReads = a.calls.filter(call => call.op === "status").length;
+    await a.tick();
+    assert.ok(a.calls.filter(call => call.op === "status").length > statusReads, "a status read took place");
+    assert.equal(ownershipReads(), before, "a status read does not read ownership");
+    assert.equal(a.node("recover").textContent, "Repair");
+    await a.click("recover");
+    assert.equal(ownershipReads(), before + 1, "pressing Repair reads ownership again");
+    assert.match(a.node("repair-steps").textContent ?? "", /This copy of Cotal runs the background service\./);
+    assert.equal(a.node("repair-apply").textContent, "Done");
+    await a.click("repair-apply");
+    assert.equal(a.node("recovery-panel").hidden, true);
+    assert.notEqual(a.node("connection-title").textContent, "Another copy of Cotal runs the background service");
   } finally { a.dom.window.close(); }
 });
 
@@ -1237,7 +1266,7 @@ test("a space stopped on its connector setup offers one Repair, which sets the c
     assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", COMMAND_LINE, "Details names no command, no npm and no path");
     const before = a.calls.length;
     await a.click("recover");
-    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "opening Repair changes nothing");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan", "about"], "opening Repair changes nothing");
     const rows = [...a.node("repair-steps").children].map(li => li.textContent);
     assert.ok(rows.includes("Cotal couldn't set up the agent app connectors on this computer.Set up the agent app connectors again."), "the panel names the connector fix");
     assert.equal(a.node("repair-consent").hidden, true, "it stops nothing, so it asks nothing");
@@ -1473,7 +1502,7 @@ test("another installation's service offers Repair, which names the agent that s
     assert.doesNotMatch(a.node("refusal-detail").textContent ?? "", /`|cotal\s|\/usr\//, "Details names no command and no path");
     const before = a.calls.length;
     await a.click("recover");
-    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan"], "opening Repair changes nothing");
+    assert.deepEqual(a.calls.slice(before).map(call => call.op), ["repair-plan", "about"], "opening Repair changes nothing");
     assert.equal(a.node("repair-consent").textContent, "The background service is now run by a command-line install of Cotal. Repair moves it to this app, so that copy stops running it. Your spaces and sign-in stay as they are. This agent stops and doesn't start again by itself:");
     assert.equal(a.node("repair-agents").textContent, "reviewer (Claude Code) in team");
     assert.equal(a.node("repair-apply").textContent, "Use this app");
@@ -1516,7 +1545,7 @@ test("a service start that does not answer within 15 seconds offers Repair, whic
     // Repair reads its plan first and changes nothing until the person approves it.
     const beforeRepair = a.calls.length;
     await a.click("recover");
-    assert.deepEqual(a.calls.slice(beforeRepair).map(call => call.op), ["repair-plan"]);
+    assert.deepEqual(a.calls.slice(beforeRepair).map(call => call.op), ["repair-plan", "about"]);
     assert.equal(a.node("repair-panel").hidden, false);
     assert.equal(a.node("recovery-panel").hidden, true);
     assert.equal(a.node("repair-apply").textContent, "Repair");
