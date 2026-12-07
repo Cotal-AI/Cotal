@@ -810,6 +810,11 @@ proof: try {
     if (existsSync(path)) writeFileSync(join(out, `setup-${file}`), readFileSync(path));
   }
   const appConfigDir = process.env.APPDATA ? join(process.env.APPDATA, 'ai.cotal.desktop') : '';
+  try {
+    const path = appConfigDir ? join(appConfigDir, 'desktop-receipt-observation.log') : '';
+    const lines = path && existsSync(path) ? readFileSync(path, 'utf8').split(/\r?\n/).filter(line => /^(startup mutexFound=(true|false)|pageLoad count=\d+) recordPresent=(true|false)$/.test(line)) : [];
+    writeFileSync(join(out, 'desktop-receipt-observation.log'), lines.length ? `${lines.join('\n')}\n` : '');
+  } catch { /* Diagnostic collection must not replace the proof result. */ }
   for (const file of ['desktop-update.json', 'desktop-apply.json', 'presence.json']) {
     const path = appConfigDir ? join(appConfigDir, file) : '';
     if (path && existsSync(path)) writeFileSync(join(out, `config-${file}`), readFileSync(path));

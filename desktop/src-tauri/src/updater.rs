@@ -90,12 +90,19 @@ mod configured {
             .configure_client(|client| client.connect_timeout(DOWNLOAD_STALL_LIMIT).read_timeout(DOWNLOAD_STALL_LIMIT)))
     }
     struct Pending { view: UpdateView, update: Option<Update>, bytes: Option<Vec<u8>> }
-    pub struct Updates { gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>> }
+    pub struct Updates {
+        gate: AsyncMutex<()>, pending: Mutex<Pending>, receipt: Mutex<Option<Result<Receipt, String>>>,
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        receipt_reads: std::sync::atomic::AtomicU64,
+    }
     impl Default for Updates {
         fn default() -> Self {
             Self { gate: AsyncMutex::new(()), pending: Mutex::new(Pending {
                 view: UpdateView { phase: "idle", reason: None, ..UpdateView::disabled() }, update: None, bytes: None,
-            }), receipt: Mutex::new(None) }
+            }), receipt: Mutex::new(None),
+                #[cfg(all(windows, feature = "updater-e2e"))]
+                receipt_reads: std::sync::atomic::AtomicU64::new(0),
+            }
         }
     }
     #[derive(Deserialize, Serialize)]
@@ -152,7 +159,8 @@ mod configured {
         }
         // A window opened while setup still runs must not read the update result: setup has not written it
         // yet, so it would be recorded as failed. The receipt stays for the app setup opens when it ends.
-        let saved = if crate::setup_state::running() { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
+        let setup_running = crate::setup_state::running();
+        let saved = if setup_running { Ok(None) } else { receipt_path(app).and_then(|path| crate::update_receipt::take_session(&path)) };
         let saved = match saved {
             Ok(Some(receipt)) => {
                 #[cfg(target_os = "windows")]
@@ -190,6 +198,8 @@ mod configured {
             Ok(None) => None,
             Err(reason) => Some(Err(reason)),
         };
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        receipt_observation(app, &format!("startup mutexFound={setup_running} recordPresent={}", matches!(&saved, Some(Ok(_)))));
         *state.receipt.lock().expect("new update receipt mutex") = saved;
         state
     }
@@ -307,8 +317,25 @@ mod configured {
     fn write_receipt(app: &AppHandle, receipt: &Receipt) -> Result<(), String> {
         crate::update_receipt::write(&receipt_path(app)?, receipt)
     }
-    pub fn receipt(state: &Updates) -> Result<Option<Receipt>, String> {
-        state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose()
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    fn receipt_observation(app: &AppHandle, line: &str) {
+        // The installer can reopen the window without inheriting the proof's stdout.
+        // Keep only these bounded diagnostic fields in an updater-proof-only file.
+        if let Ok(dir) = app.path().app_config_dir() {
+            let _ = fs::create_dir_all(&dir);
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("desktop-receipt-observation.log")) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    pub fn receipt(_app: &AppHandle, state: &Updates) -> Result<Option<Receipt>, String> {
+        let result = state.receipt.lock().map_err(|_| "Desktop update result is unavailable.")?.take().transpose();
+        #[cfg(all(windows, feature = "updater-e2e"))]
+        {
+            let count = state.receipt_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            receipt_observation(_app, &format!("pageLoad count={count} recordPresent={}", matches!(&result, Ok(Some(_)))));
+        }
+        result
     }
     #[cfg(target_os = "windows")]
     fn read_setup_result() -> Result<Option<serde_json::Value>, String> {
@@ -547,6 +574,6 @@ pub async fn app_update_apply(app: tauri::AppHandle, state: tauri::State<'_, con
 
 #[cfg(all(cotal_updater, not(target_os = "linux")))]
 #[tauri::command]
-pub fn app_update_receipt(state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::Receipt>, String> {
-    configured::receipt(&state)
+pub fn app_update_receipt(app: tauri::AppHandle, state: tauri::State<'_, configured::Updates>) -> Result<Option<configured::Receipt>, String> {
+    configured::receipt(&app, &state)
 }
