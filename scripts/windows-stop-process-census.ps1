@@ -41,6 +41,12 @@ public static class StopProcessCensus {
         public uint Attributes;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SinglePrivilege {
+        public uint Count;
+        public LuidAndAttributes Entry;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
     [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
@@ -53,6 +59,12 @@ public static class StopProcessCensus {
     private static extern bool ProcessIdToSessionId(uint pid, out uint session);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref SinglePrivilege state, uint length, IntPtr previous, IntPtr returned);
     [DllImport("advapi32.dll", SetLastError = true, ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern bool LookupPrivilegeValueW(string system, string name, out Luid id);
     [DllImport("advapi32.dll", SetLastError = true)]
@@ -94,6 +106,21 @@ public static class StopProcessCensus {
             }
             return "absent";
         } finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    public static void DisableDebugPrivilege() {
+        const uint TokenAdjustPrivileges = 0x20, TokenQuery = 0x08;
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out token)) throw LastError("OpenProcessToken");
+        try {
+            if (DebugPrivilege(token) != "enabled") return;
+            Luid debug;
+            if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out debug)) throw LastError("LookupPrivilegeValueW");
+            var state = new SinglePrivilege { Count = 1, Entry = new LuidAndAttributes { Id = debug, Attributes = 0 } };
+            if (!AdjustTokenPrivileges(token, false, ref state, 0, IntPtr.Zero, IntPtr.Zero) || Marshal.GetLastWin32Error() != 0)
+                throw LastError("Disable SeDebugPrivilege");
+            if (DebugPrivilege(token) != "disabled") throw new InvalidOperationException("SeDebugPrivilege did not stay disabled");
+        } finally { CloseHandle(token); }
     }
 
     public static Row[] Toolhelp() {
@@ -184,6 +211,7 @@ public static class StopProcessCensus {
             if (row.ParentPid != 0) byPid.TryGetValue(row.ParentPid, out parent);
             failures.Add(new {
                 row.Pid, row.Name, row.ParentPid, Session = observedSession, CreateTime = Token(row.Birth),
+                ParentPidMultipleOfFour = row.ParentPid % 4 == 0,
                 OpenError = error, ParentPidPresentAtSnapshot = parent != null,
                 ParentName = parent?.Name, ParentCreateTime = Token(parent?.Birth),
                 OlderThanParent = row.Birth.HasValue && parent?.Birth != null ? (bool?)(row.Birth.Value < parent.Birth.Value) : null,
@@ -194,15 +222,29 @@ public static class StopProcessCensus {
 }
 '@
 
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    [ordered]@{
-        Source = 'caller-token'
-        AdministratorsGroupEnabled = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-        SeDebugPrivilege = [StopProcessCensus]::DebugPrivilege($identity.Token)
-    } | ConvertTo-Json -Compress
-} finally { $identity.Dispose() }
+function Write-CensusPass($pass, [bool]$requireDebugOff) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        $debug = [StopProcessCensus]::DebugPrivilege($identity.Token)
+        if ($requireDebugOff -and $debug -eq 'enabled') { throw 'SeDebugPrivilege was enabled before the second census' }
+        [ordered]@{
+            Source = 'caller-token'
+            Pass = $pass
+            AdministratorsGroupEnabled = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            SeDebugPrivilege = $debug
+        } | ConvertTo-Json -Compress
 
-[StopProcessCensus]::Report('Toolhelp', [StopProcessCensus]::Toolhelp()) | ConvertTo-Json -Depth 5 -Compress
-[StopProcessCensus]::Report('SystemProcessInformation', [StopProcessCensus]::SystemProcesses()) | ConvertTo-Json -Depth 5 -Compress
+        $toolhelp = [StopProcessCensus]::Report('Toolhelp', [StopProcessCensus]::Toolhelp())
+        $system = [StopProcessCensus]::Report('SystemProcessInformation', [StopProcessCensus]::SystemProcesses())
+        if ([StopProcessCensus]::DebugPrivilege($identity.Token) -ne $debug) { throw 'SeDebugPrivilege changed during the census' }
+        foreach ($report in @($toolhelp, $system)) {
+            $report | Add-Member -NotePropertyName Pass -NotePropertyValue $pass -PassThru | ConvertTo-Json -Depth 5 -Compress
+        }
+    } finally { $identity.Dispose() }
+}
+
+Write-CensusPass 'ambient' $false
+# The command runs in a dedicated PowerShell process. Only this process loses the privilege.
+[StopProcessCensus]::DisableDebugPrivilege()
+Write-CensusPass 'debug-off' $true
