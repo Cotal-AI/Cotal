@@ -32,6 +32,13 @@ export interface OpenCode2Message {
   time: { created: number; streamed?: number; completed?: number };
   /** An assistant message's elements, in the order they started. */
   content?: OpenCode2Element[];
+  /** An assistant message is one model step. OpenCode creates it with zero counts and writes the
+   *  step's own when the step ends. */
+  model?: { id?: string; providerID?: string };
+  tokens?: unknown;
+  cost?: unknown;
+  /** How the step ended: `tool-calls` when the model went on to call a tool. */
+  finish?: string;
   /** How the turn an `idle` message closes ended. */
   outcome?: "succeeded" | "failed" | "interrupted";
   error?: { type?: string; message?: string };
@@ -134,17 +141,22 @@ interface OpenCode2SessionSourceOptions {
   /** Called once per cursor whose record is no longer in the session, which is what a revert does.
    *  The read stays correct without it, because the cursor is compared as an order. */
   onVanished?: (cursor: string) => void;
+  /** Called with every message a read fetched, before its records are handed on. A step's counts
+   *  are written after its last record, so only a later read shows them. */
+  onMessages?: (messages: readonly OpenCode2Message[]) => void;
 }
 
 export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
   readonly kind = "opencode2-session";
   private readonly page: FetchMessagePage;
   private readonly onVanished?: (cursor: string) => void;
+  private readonly onMessages?: (messages: readonly OpenCode2Message[]) => void;
   private reportedVanished?: string;
 
   constructor(opts: OpenCode2SessionSourceOptions) {
     this.page = opts.page;
     this.onVanished = opts.onVanished;
+    this.onMessages = opts.onMessages;
   }
 
   /** Every message at or after `from`, or the whole session when `from` is absent. Pages run newest
@@ -164,6 +176,7 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
   /** The records in session order, each with whether a later `idle` has ended its turn. */
   private async ordered(from: string | undefined): Promise<Array<{ record: OpenCode2Record; turnEnded: boolean }>> {
     const messages = (await this.messages(from)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    this.onMessages?.(messages);
     const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
     const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
     for (const message of messages) {

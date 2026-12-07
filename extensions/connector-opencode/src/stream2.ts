@@ -16,6 +16,9 @@ import { stepAnchor2 } from "./agui-source2.js";
  *  It differs from the `<message>#<index>` id an element mapped whole is published under. */
 export const streamKey2 = (messageId: string, kind: StreamDelta["kind"], ordinal: number): string => `stream:${messageId}:${kind}:${ordinal}`;
 
+/** The message a stream key names, or undefined for a key this connector did not make. */
+export const messageOfKey2 = (key: string): string | undefined => /^stream:([^:]+):(?:text|reasoning):\d+$/.exec(key)?.[1];
+
 /** The fields of a 2.x event this stream reads. */
 export interface StreamEvent2 {
   type: string;

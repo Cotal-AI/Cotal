@@ -36,7 +36,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
-import { OpenCode2SessionSource, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
+import { OpenCode2SessionSource, type OpenCode2Message, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -258,8 +258,9 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
 
   /** A session's message list, newest first, 200 messages a page (measured: the server refuses
    *  more). A later page is named by its cursor alone, which carries the order. */
-  const sessionSource = (id: string): OpenCode2SessionSource =>
+  const sessionSource = (id: string, onMessages?: (messages: readonly OpenCode2Message[]) => void): OpenCode2SessionSource =>
     new OpenCode2SessionSource({
+      onMessages,
       page: (next) =>
         opencodeApi<OpenCode2MessagePage>(
           `/api/session/${encodeURIComponent(id)}/message?limit=200&${next === undefined ? "order=desc" : `cursor=${encodeURIComponent(next)}`}`,
@@ -287,7 +288,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     const stream = new OpenCode2DeltaStream(config.reasoningEvents === true);
     const holder = new AguiEmitterHolder<Merged<OpenCode2Record>>(
       async (id: string) => {
-        const session = (harness ??= sessionSource(id));
+        const session = (harness ??= sessionSource(id, (messages) => mapper?.refresh(messages)));
         await agent.whenConnected(20_000);
         const principal = principalKey(agent.ep.principal.owner, agent.ep.principal.actor).key;
         const { walPath, subjectPath, deltaJournalPath, lock } = await ensureEventWalDir({

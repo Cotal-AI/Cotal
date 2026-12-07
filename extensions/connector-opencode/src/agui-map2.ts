@@ -32,7 +32,10 @@ import {
   type CotalMeta,
   type Merged,
   type RecordMapper,
+  RunUsageLedger,
   StreamedParts,
+  markAppEnded,
+  type StepReading,
   type StreamSeed,
   runStarted,
   runFinished,
@@ -49,8 +52,9 @@ import {
   reasoningMessageContent,
   reasoningMessageEnd,
 } from "@cotal-ai/connector-core";
-import type { OpenCode2Element, OpenCode2Record } from "./agui-source2.js";
-import { streamKey2 } from "./stream2.js";
+import type { OpenCode2Element, OpenCode2Message, OpenCode2Record } from "./agui-source2.js";
+import { DELEGATES, modelOf, openCodeStep } from "./run-usage.js";
+import { messageOfKey2, streamKey2 } from "./stream2.js";
 import { openCodeViewMeta } from "./tool-views.js";
 
 export interface OpenCode2MapperOptions {
@@ -87,6 +91,14 @@ export interface OpenCode2Mapper {
   /** Forget a run the emitter closed out of band. Keyed on the id, as 1.x's `forgetOpenRun` is, so a
    *  newer run opened before the report arrives stays open. */
   forgetOpenRun: (runId: string) => void;
+  /** Every message a read of the session fetched: the counts a step wrote after its last record. */
+  refresh: (messages: readonly OpenCode2Message[]) => void;
+}
+
+/** A step's reading: final once OpenCode marks the message completed, which is after the step has
+ *  written its counts. */
+function stepReading(message: OpenCode2Message): StepReading {
+  return { final: message.time.completed !== undefined, continues: message.finish === "tool-calls", usage: openCodeStep(message.tokens, message.cost, modelOf(message.model?.providerID, message.model?.id)) };
 }
 
 /** A saved text or reasoning element as a message of its own, under its position id. */
@@ -107,6 +119,7 @@ function wholeElement(kind: "text" | "reasoning", messageId: string, text: strin
 export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Mapper {
   const streams = new StreamedParts(opts.seed);
   let open: string | null = opts.resumeRunId ?? null;
+  const ledger = new RunUsageLedger(opts.resumeRunId);
   /** The timestamp of a prompt steered into a running turn. */
   let begunAt: number | undefined;
 
@@ -128,14 +141,22 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       }
       const runId = open;
       open = null;
+      // Only an `idle` that says the turn succeeded is the app ending the run itself: a failed or an
+      // interrupted turn, and a user message that closes the previous run, report nothing.
+      const succeeded = message.type === "idle" && message.outcome === "succeeded";
+      const cotal = succeeded ? ledger.meta(runId) : undefined;
+      ledger.forget(runId);
       const failed = message.type === "idle" && message.outcome === "failed";
       events.push(...streams.endAll(timestamp));
+      const finished = runFinished({ threadId: opts.threadId, runId, timestamp, ...(cotal ? { cotal } : {}) });
       events.push(failed
         ? runError({ message: message.error?.message || "opencode turn failed", timestamp, ...(message.error?.type ? { code: message.error.type } : {}) })
-        : runFinished({ threadId: opts.threadId, runId, timestamp }));
+        : cotal ? markAppEnded(finished) : finished);
       return { runId, events };
     }
-    if (message.type !== "assistant" || element === undefined) return null;
+    if (message.type !== "assistant") return null;
+    if (open !== null) ledger.attach(open, message.id, stepReading(message));
+    if (element === undefined) return null;
 
     const ts = stampOf(record, element);
     const events: AguiEvent[] = [];
@@ -145,6 +166,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       events.push(runStarted({ threadId: opts.threadId, runId: open, timestamp: ts, cotal: { runIdSource: "connector" } }));
     }
     const runId = open;
+    ledger.attach(runId, message.id, stepReading(message));
     // The element's position is its identity; the message id is kept for correlation only.
     const messageId = `${message.id}#${index}`;
     const cotal = { providerMessageId: message.id };
@@ -156,6 +178,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       events.push(...closed.events);
       if (closed.mapAsNew && element.text) events.push(...wholeElement(element.type, messageId, element.text, ts, cotal));
     } else if (element.type === "tool" && record.call) {
+      if (DELEGATES.has(element.name)) ledger.begin(runId, `${runId}:delegated`);
       events.push(
         toolCallStart({ toolCallId: element.id, toolCallName: element.name, timestamp: ts, parentMessageId: messageId, cotal }),
         toolCallArgs({ toolCallId: element.id, delta: JSON.stringify(element.state.input ?? null), timestamp: ts, ...openCodeViewMeta(element.name, element.state.input) }),
@@ -189,6 +212,11 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
       begunAt = undefined;
       events.unshift(runStarted({ threadId: opts.threadId, runId: open, timestamp: line.timestamp, cotal: { runIdSource: "connector" } }));
     }
+    // A streamed delta is the first sign of a step the message list does not show yet.
+    for (const d of line.deltas) {
+      const step = messageOfKey2(d.key);
+      if (step !== undefined) ledger.begin(open, step);
+    }
     return { runId: open, events };
   };
 
@@ -197,6 +225,10 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
     mapMerged: (r) => ("deltas" in r ? mapDeltas(r) : map(r.harness)),
     forgetOpenRun: (runId) => {
       if (open === runId) open = null;
+      ledger.forget(runId);
+    },
+    refresh: (messages) => {
+      for (const message of messages) if (message.type === "assistant") ledger.refresh(message.id, stepReading(message));
     },
   };
 }
