@@ -128,6 +128,16 @@ check("step: a response with no usage record is not a report", claudeStep(undefi
     [published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed, { harness: second }])), published(driveMerged([{ harness: prompt("p1") }, { harness: first }, streamed]))]);
 }
 
+// classic: a compaction inside a run is a model call the transcript records no tokens for, so the run reports none
+{
+  const summary = { type: "user", uuid: "c1", timestamp: TS, isCompactSummary: true, message: { content: "the conversation so far" } } as ClaudeEntry;
+  const r1 = block("a1", "msg_1", "claude-sonnet-5-5", usage(10, 100, 0, 40), [text("one")]);
+  const r2 = block("a2", "msg_2", "claude-sonnet-5-5", usage(3, 100, 0, 9), [text("two")]);
+  const compacted = drive([prompt("p1"), r1, summary, r2]).mapper.runMeta("run-1");
+  check("classic: a run that contained a compaction reports no block, since the app records no tokens for that call (not determinable)", compacted === undefined, compacted);
+  check("classic: a compaction summary opens no run and a run without one still reports", drive([summary]).closes.length === 0 && drive([prompt("p1"), r1, r2]).mapper.runMeta("run-1") !== undefined);
+}
+
 // classic: the Stop hook is the app ending the run, and nothing else asks for usage
 {
   const cfg: AgentConfig = { space: "smoke", name: "seat", servers: "nats://127.0.0.1:1", kind: "agent", tls: false, subscribe: [], allowSubscribe: [], allowPublish: [] };
@@ -213,6 +223,6 @@ function runTurn(frames: Record<string, unknown>[], outcome: "success" | "failed
   check("seat: a turn whose child frames carry a parent tool use reports no block", cotalOf(delegated) === undefined, delegated);
 }
 
-const EXPECTED = 38;
+const EXPECTED = 40;
 check(`meta: every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
