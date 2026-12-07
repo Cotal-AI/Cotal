@@ -478,10 +478,27 @@ Four things are specific to OpenCode and worth knowing before you read a stream:
   human-authored content with no boundary in it to filter on. Rather than guess where one ends,
   the connector publishes no user text at all. Assistant text, reasoning and tool activity are
   unaffected.
-- **No step events and no usage.** OpenCode's step records carry no step name and no key shared
-  between the start and the finish, and what the finish actually carries is cost and token counts.
-  So the connector emits no step vocabulary rather than inventing a name, and the usage numbers are
-  not carried in this version.
+- **No step events.** OpenCode's step records carry no step name and no key shared between the start
+  and the finish, and what the finish carries is cost and token counts. So the connector emits no
+  step vocabulary rather than inventing a name. The counts go on the event that closes the run, as
+  described next.
+- **A run that ended itself carries what it spent.** On 2.x, the `RUN_FINISHED` for a turn OpenCode's
+  own `idle` record marks `succeeded` has `cotal.usage` with the sum over the run's model steps:
+  `inputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `reasoningTokens`, `costUsd`, and
+  the `model` of the last step. OpenCode's own input leaves out the cache and its output leaves out
+  reasoning, so the connector adds them back: the cache counts are parts of `inputTokens` and reasoning
+  is a part of `outputTokens`. The numbers are for that run's own model calls, never the session's
+  total, and never a subagent's: a `task` or `subagent` call runs in a child session with its own
+  messages, which this connector does not read, so a run that called one has no `usage`. A failed turn,
+  an interrupted one, and a run the connector closed itself report nothing. `costUsd` is left out when
+  OpenCode priced no step, because OpenCode writes zero for a model it has no price for, so a model that
+  really costs nothing reports no cost either. A run reports when it is complete and is left out when it
+  is not, and the numbers are never a lower bound. A run has no `usage` when OpenCode recorded no counts
+  for it, when a step that had begun had not reported (a step begins at its first streamed text or its
+  first record, and its counts are read from the message list once the step is marked completed), when
+  its last step ended in a tool call, and for a run that was already open when the seat restarted. The
+  `model` is `<provider>/<model>` cut at its last `/`, so it names the model only. OpenCode 1.x reports
+  no usage.
 - **`/new` starts a new thread on the same channel.** OpenCode can hold several sessions in one
   process, and `/new` is a context reset that keeps the mesh identity. Each session publishes under
   its own thread id on the one `events.<owner>.<actor>` channel. Before the switch, the session you

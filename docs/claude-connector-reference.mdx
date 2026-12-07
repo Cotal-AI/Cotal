@@ -1192,6 +1192,29 @@ ends with a run-finished event carrying no outcome, which says the turn ended an
 succeeded. A turn you interrupt ends with a run-finished event whose outcome is `interrupt`, read
 from the interrupt record Claude Code writes to the transcript.
 
+**A run that ended itself carries what it spent.** The `RUN_FINISHED` of a turn Claude Code reports
+complete has `cotal.usage` with the tokens of the run's own model responses: `inputTokens`,
+`cacheReadTokens`, `cacheWriteTokens`, `outputTokens`, `reasoningTokens` and the `model` of the last
+response. Claude Code's own input count leaves out the cache, so the connector adds the cache reads and
+writes back: the cache counts are parts of `inputTokens`, and reasoning is a part of `outputTokens`. The
+numbers are for that run, never the session's total. A seat run by `claude` reports at its `Stop` hook,
+reading the usage from the transcript and counting a response once however many entries it was written
+as. A structured seat reports for a turn whose `result` frame is a success, from that frame's `usage`. A
+failed run (`StopFailure`, or an error `result`), an interrupted one, and a run the connector closed on
+its own, such as at the next prompt or at shutdown, report nothing. There is no `costUsd`: Claude Code
+reports a cost only as a running total for the session, which cannot be cut into runs. The counts are the
+main loop's own calls. A run in which the main loop called the `Task` or `Agent` tool, or a structured
+turn in which a frame carried a parent tool use, has no `usage`, because the subagent's responses are in a
+file or frames of their own. Nor does a run for which Claude Code recorded no counts, or whose last
+response was recorded with none. A run reports when it is complete and is left out when it is not, and the
+numbers are never a lower bound. A transcript entry is the only sign of a response, so a `Stop` hook
+reports only when the last recorded response ended the turn: one that still ends in a tool call, because
+the final response has not reached the transcript within the hook's wait, has no `usage`. A figure is left
+out when only some of a run's responses report it, so a run in which only some responses used extended
+thinking has no `reasoningTokens`. The usage of a response written as several entries is the same on
+every entry (measured on 32,072 of 32,072 such responses), and the last entry is the one read. The `model`
+names the model only: anything before its last `/` is dropped.
+
 **A tool call shows while it runs.** Claude Code writes its transcript on a 100 ms timer, so its
 `PreToolUse` hook runs before the call it announces is on disk, and no hook follows until the tool
 ends. While a turn is open the connector watches the transcript, and each time it grows the connector
