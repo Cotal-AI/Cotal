@@ -733,7 +733,6 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           throw new Error(`restore attempt ${journal.restore.attemptId} active listener ownership is ambiguous; refusing ordinary startup`);
         // The restore committed and its broker runs, so there is nothing to hand off or adopt.
         if (status === "alive") throw restoredBrokerRuns(root, journal.restore.attemptId, journal.listenerProof.processOwner.pid);
-        await assertActiveRestoreLabels(root, journal, lock);
       } else if (journal?.state === "ready") {
         const source = preservedSourceState(root, journal.source);
         if (source.state === "moved") throw movedFolderRefusal(root, journal.space, journal.source.path, source, "run `cotal up`");
@@ -1812,6 +1811,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     else refuseMissingNamedStore(resolve(values["store-dir"]));
     checkStartStore(values["store-dir"], values.space ?? folderSpace());
   }
+  // Cold start of a store a restore left active: every check above showed that nothing else holds it.
+  const activeRestore = resumeAttempt || values.file ? undefined : readMaintenanceJournal(cotalRoot());
+  if (activeRestore?.state === "active") await assertActiveRestoreLabels(cotalRoot(), activeRestore, startupLock!);
   const restored = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
   const quietRestore = restored !== undefined && restoreSinks.has(restored.attemptId);
   const boundListener: DetachOpts["boundListener"] = restored ? {

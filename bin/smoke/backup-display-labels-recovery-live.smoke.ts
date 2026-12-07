@@ -2,10 +2,11 @@
  *  startup's own liveness checks, and cover degraded, active and adopted attempts. REAL broker, REAL CLI. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { displayLabelStreamConfig, isReachable } from "@cotal-ai/core";
+import { join, relative, resolve } from "node:path";
+import { displayLabelStreamConfig, isReachable, isStreamNotFound } from "@cotal-ai/core";
 import { acquireMaintenanceLock, markRestoreDegraded, readMaintenanceJournal, releaseMaintenanceLock } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { jetstreamManager, type StreamConfig } from "@nats-io/jetstream";
@@ -439,6 +440,121 @@ async function adoptionReceipt(): Promise<void> {
   pass("adopting a live listener of an interrupted restore prints the label receipt");
 }
 
+const spawnLog = join(root, "private-broker-spawns.log");
+
+/** Records each start of a private maintenance broker: a spawn whose arguments name a broker config under
+ *  the maintenance attempts directory. Only the fact is written, never the arguments. */
+function privateBrokerWatcher(): string {
+  const preload = join(root, "watch-private-broker.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const cp = require('node:child_process');
+    const spawn = cp.spawn;
+    cp.spawn = function (command, args, ...rest) {
+      if (Array.isArray(args) && args.some((arg) => /maintenance[\\\\/]attempts[\\\\/].*[.]conf$/.test(String(arg)))) fs.appendFileSync(${JSON.stringify(spawnLog)}, 'private broker started\\n');
+      return spawn.call(this, command, args, ...rest);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  return preload;
+}
+
+function filesDigest(dir: string): string[] {
+  const out: string[] = [];
+  const walk = (path: string): void => {
+    for (const entry of readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = join(path, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else out.push(`${relative(dir, full)} ${createHash("sha1").update(readFileSync(full)).digest("hex").slice(0, 12)}`);
+    }
+  };
+  if (existsSync(dir)) walk(dir); else out.push("absent");
+  return out;
+}
+
+const streamNow = () => broker(async (manager) => {
+  try {
+    const { config, state } = await manager.streams.info(name);
+    return { sealed: config.sealed === true, description: config.description, messages: state.messages };
+  } catch (error) {
+    if (!isStreamNotFound(error)) throw error;
+    return "absent";
+  }
+});
+
+async function assertServes(): Promise<void> {
+  const nc = await connect({ servers: server, reconnect: false });
+  try {
+    const sub = nc.subscribe("recovery.probe", { max: 1 });
+    nc.publish("recovery.probe", "ping");
+    await nc.flush();
+    const read = (async () => { for await (const message of sub) return message.string(); return undefined; })();
+    const got = await Promise.race([read, new Promise<string>((_, reject) => setTimeout(() => reject(new Error("the running mesh did not deliver a message")), 10_000))]);
+    assert.equal(got, "ping");
+  } finally { await nc.close(); }
+}
+
+const problems: string[] = [];
+
+/** Plain `up` once more while the ordinary broker runs on the restored store: what it starts, prints and writes. */
+async function secondUpWhileRunning(labelDir: string, what: string): Promise<void> {
+  const before = { stream: await streamNow(), files: filesDigest(labelDir), launch: launchOf(readMaintenanceJournal(root)) };
+  rmSync(spawnLog, { force: true });
+  const result = invoke(["up"], {}, privateBrokerWatcher());
+  const starts = existsSync(spawnLog) ? readFileSync(spawnLog, "utf8").trim().split("\n").length : 0;
+  const after = { stream: await streamNow(), files: filesDigest(labelDir), launch: launchOf(readMaintenanceJournal(root)) };
+  console.log(`  · ${what}: second up exit ${result.status}, private brokers started ${starts}`);
+  console.log(`  · ${what}: output: ${output(result).trim().split("\n").slice(-6).join(" | ")}`);
+  console.log(`  · ${what}: stream before ${JSON.stringify(before.stream)} after ${JSON.stringify(after.stream)}`);
+  console.log(`  · ${what}: label files before ${JSON.stringify(before.files)} after ${JSON.stringify(after.files)}`);
+  console.log(`  · ${what}: journal launch before ${JSON.stringify(before.launch)} after ${JSON.stringify(after.launch)}`);
+  if (starts !== 0) problems.push(`${what}: ${starts} private broker(s) opened on the store the running broker holds`);
+  if (JSON.stringify(after.files) !== JSON.stringify(before.files)) problems.push(`${what}: the running store's label files were written`);
+  if (JSON.stringify(after.stream) !== JSON.stringify(before.stream)) problems.push(`${what}: the label stream changed while the mesh ran`);
+  if (JSON.stringify(after.launch) !== JSON.stringify(before.launch)) problems.push(`${what}: the journal was written`);
+  if (result.status !== 0) problems.push(`${what}: up exited ${result.status}`);
+  if (!/already running at /.test(output(result))) problems.push(`${what}: up did not answer as it does for a running mesh`);
+  await assertServes();
+}
+
+async function activeRunning(): Promise<void> {
+  const absent = absentArtifact();
+  must("backup", "restore", absent);
+  must("down", "--yes");
+  const restored = readMaintenanceJournal(root);
+  assert.ok(restored?.state === "active");
+  const labelDir = labelDirOf(restored);
+  must("up", "--detach");
+  assert.equal(await isReachable(server), true, "the ordinary broker runs on the restored store");
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  await secondUpWhileRunning(labelDir, "restore of this release");
+  must("down", "--yes");
+  must("up", "--detach");
+  await assertSealedEmptyAndRecorded();
+  finish();
+
+  must("backup", "restore", absent);
+  must("down", "--yes");
+  const older = asEarlierRelease();
+  assert.ok(older.state === "active");
+  const oldLabelDir = labelDirOf(older);
+  rmSync(oldLabelDir, { recursive: true, force: true });
+  must("up", "--detach");
+  assert.equal(await isReachable(server), true, "the ordinary broker runs on the store of an earlier release's restore");
+  const running = readMaintenanceJournal(root);
+  assert.ok(running?.state === "active");
+  writeFileSync(journalPath, JSON.stringify({ ...running, launch: { ...running.launch, displayLabelSealOwed: true } }));
+  assert.equal(launchOf(readMaintenanceJournal(root))!.displayLabelSealOwed, true);
+  await secondUpWhileRunning(oldLabelDir, "earlier release that owes its seal (the owed mark was written by hand)");
+  must("down", "--yes");
+  must("up", "--detach");
+  await assertSealedEmptyAndRecorded();
+  assert.equal(launchOf(readMaintenanceJournal(root))!.displayLabelSealOwed, undefined);
+  assert.deepEqual(problems, []);
+  pass("a second up while the restored mesh runs opens no second broker and writes nothing, and the next cold start checks the recorded seal");
+  pass("an earlier release's owed seal is made at the next cold start, not by a second up while its mesh runs");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -451,6 +567,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--owed-cleanup-only": [owedCleanup, 1],
   "--degraded-replaced-only": [degradedReplaced, 1],
   "--owed-replaced-only": [owedReplaced, 1],
+  "--active-running-only": [activeRunning, 2],
 };
 
 try {
