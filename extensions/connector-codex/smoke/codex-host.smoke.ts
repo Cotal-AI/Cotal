@@ -827,13 +827,13 @@ try {
   await waitFor("app-server death recorded", () => logEntries().find((e) => e.ev === "died"));
   await waitFor("app-server respawned (second boot)", () => (boots() > bootsBefore ? true : undefined));
   check("host SURVIVES the app-server crash (lifecycle preserved)", hostExited === "alive", hostExited);
-  // The un-acked batch re-drives into the NEW thread — this is the redelivery the docs promise.
+  // The un-acked batch re-drives after the app-server resumes the thread.
   await waitFor(
     "crashed batch re-driven on the restarted thread",
     () => (turnStarts().filter((t) => t.includes("DIE now")).length > startsBefore ? true : undefined),
   );
   check("un-acked crashed batch redelivers to the SAME incarnation", true);
-  // ...and the loop is healthy afterwards: a fresh DM still drives a turn on the new thread.
+  // A fresh DM still drives a turn after recovery.
   await dm("post-crash");
   const t8 = await waitFor("post-crash turn", () => turnStarts().find((t) => t.includes("post-crash")));
   check("turn loop healthy after the restart", t8 !== undefined);
@@ -860,11 +860,14 @@ try {
   // UI must be retired as EXPECTED synchronously, before the replacement is awaited.
   const tcLog = join(dir, "tuicrash.log.jsonl");
   const tcEntries = (): LogEntry[] => readJsonLines<LogEntry>(tcLog);
-  const tuiCrash = spawn(TSX, [HOST_ENTRY], {
+  const tuiCrash = (tuiHostRef = spawn(TSX, [HOST_ENTRY], {
     env: {
       ...cleanEnv,
       COTAL_SPACE: space,
       COTAL_NAME: "tuicrashpeer",
+      COTAL_ID: "tuicrashpeer",
+      COTAL_LIFECYCLE_UID: "v".repeat(30),
+      COTAL_MANAGER_INSTANCE: "k".repeat(30),
       COTAL_SERVERS: servers,
       COTAL_SUBSCRIBE: "team",
       COTAL_CODEX_BIN: BIN,
@@ -874,10 +877,23 @@ try {
       FAKE_CODEX_TUI_ATTACH: "1",
     },
     stdio: ["ignore", "ignore", "pipe"],
-  });
+  }));
   let tcExited: number | null | "alive" = "alive";
+  let tcStderr = "";
+  tuiCrash.stderr!.setEncoding("utf8").on("data", (chunk: string) => { tcStderr += chunk; });
   tuiCrash.on("exit", (code) => (tcExited = code));
   await waitFor("tuicrash: TUI attached to the listener", () => tcEntries().find((e) => e.ev === "tuiAttached"));
+  const hostLog = await waitFor("Codex host log announcement", () => /host log continues in ([^\n]+)\n/.exec(tcStderr)?.[1]);
+  const handoff = tcStderr.indexOf("handing the terminal to Codex");
+  check("Codex startup still reports readiness on stderr before the TUI handoff", handoff >= 0 && tcStderr.slice(0, handoff).includes("[cotal-codex] ready"));
+  // The fixture has no Manager on the pinned turn rail. The real relay emits a diagnostic when
+  // the unanswered pull ends, after the terminal was handed to the attached TUI.
+  const diagnostic = "[cotal-connector] the run-turn pull is not answering";
+  const inHostLog = () => existsSync(hostLog) && readFileSync(hostLog, "utf8").includes(diagnostic);
+  const onTerminal = () => tcStderr.slice(handoff).includes(diagnostic);
+  await waitFor("the unanswered turn-pull diagnostic", () => inHostLog() || onTerminal() ? true : undefined);
+  check("shared connector diagnostics stay in the private host log while the Codex TUI owns stderr",
+    tcExited === "alive" && inHostLog() && !onTerminal());
   const tcOnline = await waitFor("tuicrash peer online", () =>
     operator.getRoster().find((p) => p.card.name === "tuicrashpeer")?.card.id,
   );
@@ -1133,40 +1149,50 @@ try {
     shutLaunchErr.slice(-300),
   );
 
-  // (10b-4) MESH READINESS. A live app-server and MCP tool surface do not make a Cotal peer ready:
-  // its endpoint must have completed every NATS bind and published initial presence too. The old
-  // fire-and-forget `agent.start()` printed ready and opened the interactive TUI immediately, so
-  // the person landed in a healthy-looking Codex whose first cotal_orientation said it was offline.
-  const meshFailLog = join(dir, "meshfail.log.jsonl");
-  const meshFail = spawn(TSX, [HOST_ENTRY], {
-    env: {
-      ...cleanEnv,
-      COTAL_SPACE: space,
-      COTAL_NAME: "meshfailpeer",
-      COTAL_SERVERS: deadServers,
-      COTAL_SUBSCRIBE: "team",
-      COTAL_CODEX_BIN: BIN,
-      COTAL_CODEX_HOME: dir,
-      COTAL_CODEX_TUI: "1",
-      FAKE_CODEX_LOG: meshFailLog,
-    },
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-  let meshFailErr = "";
-  meshFail.stderr!.setEncoding("utf8");
-  meshFail.stderr!.on("data", (d: string) => (meshFailErr += d));
-  const meshFailExit = await Promise.race([
-    new Promise<number | null>((r) => meshFail.on("exit", (code) => r(code))),
-    sleep(30_000).then(() => "timeout" as const),
-  ]);
-  const meshFailEntries = readJsonLines<LogEntry>(meshFailLog);
-  check("the startup failure names mesh readiness and the unreachable broker", /mesh did not become ready/.test(meshFailErr) && meshFailErr.includes(deadServers), meshFailErr.slice(-500));
-  check("a Codex host with no mesh fails within the bounded readiness window", typeof meshFailExit === "number" && meshFailExit !== 0, {
-    meshFailExit,
-    err: meshFailErr.slice(-300),
-  });
-  check("an offline Codex host never announces ready", !/^\[cotal-codex\] ready —/m.test(meshFailErr), meshFailErr.slice(-500));
-  check("an offline Codex host never hands the terminal to a TUI", !meshFailEntries.some((entry) => entry.ev === "tui"));
+  // (10b-4) MESH READINESS. The initial app-server or its replacement can own startup. Neither
+  // may announce ready, open a TUI, or leave a listening child when the broker is unreachable.
+  for (const restart of [false, true]) {
+    const label = restart ? "Codex replacement" : "initial Codex host";
+    const meshFailLog = join(dir, restart ? "meshfail-restart.log.jsonl" : "meshfail.log.jsonl");
+    const meshFail = spawn(TSX, [HOST_ENTRY], {
+      env: {
+        ...cleanEnv,
+        COTAL_SPACE: space,
+        COTAL_NAME: restart ? "meshfailrestart" : "meshfailpeer",
+        COTAL_SERVERS: deadServers,
+        COTAL_SUBSCRIBE: "team",
+        COTAL_CODEX_BIN: BIN,
+        COTAL_CODEX_HOME: dir,
+        COTAL_CODEX_TUI: "1",
+        FAKE_CODEX_LOG: meshFailLog,
+        ...(restart ? { FAKE_CODEX_DIE_BEFORE_MCP: "1" } : {}),
+      },
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let meshFailErr = "";
+    meshFail.stderr!.setEncoding("utf8").on("data", (d: string) => (meshFailErr += d));
+    let reaped = false;
+    try {
+      const [code] = await once(meshFail, "close", { signal: AbortSignal.timeout(30_000) });
+      const entries = readJsonLines<LogEntry>(meshFailLog);
+      const launches = entries.filter((entry) => entry.ev === "argv" && entry.argv?.[0] === "app-server").length;
+      check(`${label} exercised the expected startup path`, launches === (restart ? 2 : 1) && (!restart || meshFailErr.includes("restarting it")), launches);
+      check(`${label} fails with a handled mesh readiness diagnostic`, code === 1 && /^\[cotal-codex\] fatal: .*mesh did not become ready/m.test(meshFailErr) && meshFailErr.includes(deadServers), { code });
+      check(`${label} never announces ready or opens a TUI`, !/^\[cotal-codex\] ready —/m.test(meshFailErr) && !entries.some((entry) => entry.ev === "tui"));
+      reaped = await waitFor(`${label} process group to be reaped`, () => {
+        try { process.kill(-meshFail.pid!, 0); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") return true; throw e; }
+        return undefined;
+      }, 3_000);
+      check(`${label} leaves no app-server listening`, reaped);
+    } finally {
+      if (!reaped && meshFail.pid !== undefined) {
+        try { process.kill(-meshFail.pid, "SIGKILL"); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
+      }
+    }
+  }
 
   // (10c) the app-server capability token is written FAIL-CLOSED. The agent's home sits under
   // agent-writable workspace, so a sibling (or this agent's own command) can pre-plant

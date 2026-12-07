@@ -32,7 +32,9 @@ import { basename, join, win32 } from "node:path";
 import { writeSecretFileCreateOnly } from "@cotal-ai/core/secret-fs";
 import { CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace/local-observation";
 import { xmlText } from "./install-xml.js";
+import type { DaemonPaths } from "./endpoint.js";
 import type { NativePlan, NativeRun, NativeService, UnitReceipt } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
 
 /** A System32 tool, resolved from the Windows directory and never from `PATH`. */
 export function system32(...segments: string[]): string {
@@ -129,9 +131,7 @@ interface RegisteredTask {
  *  every task and filters, because a filtered `Get-ScheduledTask` that matches nothing is an error
  *  rather than an empty answer. */
 const READ_TASK = [
-  "$ErrorActionPreference = 'Stop'",
-  "Import-Module ScheduledTasks",
-  "Import-Module Microsoft.PowerShell.Utility",
+  windowsPowerShellModules("Utility", "Management", "ScheduledTasks"),
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$task = @(Get-ScheduledTask | Where-Object { $_.TaskPath -ceq '\\' -and $_.TaskName -ceq $env:COTAL_DAEMON_TASK })",
   "if ($task.Count -eq 0) { '{\"present\":false}'; exit 0 }",
@@ -151,6 +151,7 @@ const READ_TASK = [
 
 /** Windows refresh pauses the owned task without deleting its installation. */
 interface WindowsTaskService extends NativeService {
+  recoverReceipt(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[]): UnitReceipt | undefined;
   pause(receipt: UnitReceipt): Promise<void>;
   resume(receipt: UnitReceipt): void;
   inspect(receipt: UnitReceipt): { present: boolean; enabled?: boolean; instances?: number };
@@ -158,6 +159,7 @@ interface WindowsTaskService extends NativeService {
   readonly pendingEnd: boolean;
   /** Start only an enabled idle task, never overriding an operator disable. */
   startEnabled(receipt: UnitReceipt): void;
+  start(receipt: UnitReceipt, resume?: boolean, beforeMutation?: () => void): void;
   prepareStop(receipt: UnitReceipt): void;
   finishStop(receipt: UnitReceipt): Promise<void>;
 }
@@ -168,27 +170,37 @@ function disableOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requir
   if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; nothing was stopped");
   if (task.enabled) {
     try { step(["/Change", "/TN", receipt.unit, "/DISABLE"]); }
-    catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start could not be turned off, so the service was not stopped", { remedy: "run `cotal daemon stop` again", cause: error }); }
+    catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start could not be turned off, so the service was not stopped", { remedy: "run `cotal daemon stop` again", native: { code: "STOP_DISABLE_FAILED", detail: { autostart: "unknown" } }, cause: error }); }
   }
   const disabled = owned(receipt, true);
-  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm disabled state; it was not ended");
+  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task did not confirm disabled state; it was not ended", {
+    native: { code: "STOP_DISABLE_UNCONFIRMED", detail: { autostart: disabled.enabled === true ? "on" : "unknown" } },
+  });
 }
 
 /** End a task that is already disabled, and wait until no instance remains. */
 async function endOwned(receipt: UnitReceipt, owned: (receipt: UnitReceipt, requireInstances?: boolean) => RegisteredTask, step: (args: readonly string[]) => void, markPending: (pending: boolean) => void): Promise<void> {
   const disabled = owned(receipt, true);
-  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task is not disabled, so it was not ended");
+  if (!disabled.present || disabled.enabled !== false) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the owned task is not disabled, so it was not ended", {
+    native: { code: "STOP_TASK_NOT_DISABLED", detail: { autostart: disabled.enabled === true ? "on" : "unknown" } },
+  });
   if (disabled.instances! > 0) {
     markPending(true);
     step(["/End", "/TN", receipt.unit]);
   }
+  let autostart: "on" | "off" | "unknown" = "off";
   for (let attempt = 0; attempt < 3; attempt++) {
     const ended = owned(receipt, true);
-    if (!ended.present || ended.enabled !== false) break;
+    if (!ended.present || ended.enabled !== false) {
+      autostart = ended.enabled === true ? "on" : "unknown";
+      break;
+    }
     if (ended.instances === 0) { markPending(false); return; }
     if (attempt < 2) await delay(250);
   }
-  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.");
+  throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "automatic start is already off, and the task still has a running instance. Run `cotal daemon stop` again.", {
+    native: { code: "STOP_TASK_END_UNCONFIRMED", detail: { autostart } },
+  });
 }
 
 /** The person's start, stop, and restart of the owned scheduled task. */
@@ -199,14 +211,16 @@ function personTaskControls(
   pending: { current: boolean },
 ): Pick<WindowsTaskService, "start" | "stop" | "prepareStop" | "finishStop" | "restart"> {
   return {
-    start(receipt, resume = false) {
+    start(receipt, resume = false, beforeMutation) {
       const task = owned(receipt, true);
       if (!task.present) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "the recorded scheduled task is absent; no replacement task was created");
       // Only the person's start asks to resume. A plain start never enables a task they stopped.
       // A disabled task that still has an instance is refused either way: ending one is not what a start does.
       if (!task.enabled && !(resume && task.instances === 0)) throw new CommandFailure("refused", "CONFLICT", resume ? "the disabled owned task still has native instances; startup was refused" : "the owned task is disabled; startup did not enable it");
+      if (task.instances !== 0) return;
+      beforeMutation?.();
       if (resume && !task.enabled) enable(receipt);
-      if (task.instances === 0) step(["/Run", "/TN", receipt.unit]);
+      step(["/Run", "/TN", receipt.unit]);
     },
     async stop(receipt) {
       disableOwned(receipt, owned, step);
@@ -276,6 +290,18 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
   };
   return {
     mechanism: "scheduled-task",
+    recoverReceipt(paths, daemonHome, argv) {
+      const user = sid();
+      const unitPath = join(paths.state, "service-task.xml");
+      const file = lstatSync(unitPath, { throwIfNoEntry: false });
+      if (!file?.isFile()) return undefined;
+      const { sha256 } = renderScheduledTask({ sid: user, argv, workingDirectory: homedir() });
+      const receipt: UnitReceipt = { v: 1, mechanism: "scheduled-task", unit: scheduledTaskName(daemonHome, user), unitPath, unitSha256: sha256, installedAt: file.birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
+      if (!owned(receipt).present) return undefined;
+      const source = readLocalRecordSource(unitPath, SOURCE_LIMIT, true);
+      if (!source || createHash("sha256").update(source).digest("hex") !== sha256) throw new CommandFailure("refused", "CONFLICT", "The background service definition changed during inspection. Nothing was changed.");
+      return receipt;
+    },
     stopped(receipt) {
       const task = owned(receipt, true);
       return !task.present || (task.instances === 0 && (task.state === "Ready" || task.state === "Disabled"));
@@ -336,6 +362,11 @@ export function scheduledTaskService(run: NativeRun): WindowsTaskService {
     register(plan) {
       step(["/Create", "/TN", plan.unit, "/XML", plan.unitPath]);
       step(["/Run", "/TN", plan.unit]);
+    },
+    finishInstall(receipt) {
+      const task = owned(receipt, true);
+      if (!task.present) this.register(receipt);
+      else if (task.enabled && task.instances === 0) this.start(receipt);
     },
     check(receipt) {
       owned(receipt);

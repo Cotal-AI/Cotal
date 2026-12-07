@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { isCredentialTransportUrl, mkSecretDir, parseSecretStoreIdentity, sameSecretStoreIdentity, writeSecretFileCreateOnly, type SecretStore, type SecretStoreIdentity } from "@cotal-ai/core";
+import { isCredentialTransportUrl, mkSecretDir, parseSecretStoreIdentity, sameSecretStoreIdentity, writeSecretFileAtomic, writeSecretFileCreateOnly, type SecretStore, type SecretStoreIdentity } from "@cotal-ai/core";
 import { spaceSegment } from "@cotal-ai/workspace";
 
 export interface ManagerAuthorityRoute {
@@ -80,4 +80,32 @@ export function pinManagerAuthorityRoute(store: SecretStore, dir: string, space:
   const saved = loadManagerAuthorityRoute(store, dir, space);
   if (!saved || saved.endpoint !== pin.endpoint || saved.idpUrl !== pin.idpUrl) throw new Error("manager authority route pin changed; refusing another authority");
   return saved;
+}
+
+/** The one route change a retained pin accepts: the Cotal Cloud address fold, from the old
+ *  origin to the current one, with the path, space, directory and store identity unchanged. These two
+ *  origins are fixed here as in the workspace Cloud alias list. No config, environment or server answer
+ *  adds another, and the move never runs the other way. */
+const OLD_CLOUD_ORIGIN = "https://cloud.cotal.ai", CURRENT_CLOUD_ORIGIN = "https://cotal.cloud";
+function cloudFolded(from: string, to: string): boolean {
+  const a = new URL(from), b = new URL(to);
+  return a.origin === OLD_CLOUD_ORIGIN && b.origin === CURRENT_CLOUD_ORIGIN && a.pathname === b.pathname;
+}
+
+/** Move a retained pin across the Cloud address fold. The caller has already proven the space's
+ *  registration folded (same person, issuer and stable id). This checks the routes themselves: both
+ *  URLs move from the old Cloud origin to the current one with the same path, and nothing else in the
+ *  pin changes. Returns whether it moved. No pin, a pin already on `route`, or any other difference
+ *  moves nothing, and the authority endpoint then refuses a changed route exactly as before. */
+export function foldCloudManagerAuthorityRoute(store: SecretStore, dir: string, space: string, route: ManagerAuthorityRoute): boolean {
+  spaceSegment(space);
+  const existing = loadManagerAuthorityRoute(store, dir, space);
+  if (!existing || (existing.endpoint === route.endpoint && existing.idpUrl === route.idpUrl)) return false;
+  const endpoint = managerAuthorityRouteUrl(route.endpoint), idpUrl = managerAuthorityRouteUrl(route.idpUrl);
+  if (!cloudFolded(existing.endpoint, endpoint) || !cloudFolded(existing.idpUrl, idpUrl)) return false;
+  const pin = parse({ ver: 1, provider: "cotal", space, dir: resolve(dir), storeIdentity: identity(store), endpoint, idpUrl }, store, dir, space);
+  writeSecretFileAtomic(join(resolve(dir), "manager-authority-route.json"), `${JSON.stringify(pin)}\n`);
+  const saved = loadManagerAuthorityRoute(store, dir, space);
+  if (!saved || saved.endpoint !== endpoint || saved.idpUrl !== idpUrl) throw new Error("manager authority route pin changed; refusing another authority");
+  return true;
 }

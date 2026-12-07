@@ -23,8 +23,9 @@ import { CotalEndpoint, isReachable, parsePrincipalKey, seedChannelRegistry, set
 import { recordMesh } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, skipSuite, teardownOnSignal } from "../../../packages/smoke-kit/src/index.js";
 import { cotalAgent, type HiddenSessions, type ThreadLinks } from "../src/agent.js";
-import { openLiveMesh } from "../src/live-mesh.js";
-import { AgentCallFailed, LaunchListsRefused, type Mesh, type SeatRow } from "../src/mesh.js";
+import { openLiveMesh } from "@cotal-ai/workspace/owner-session";
+import { recordedManager, startManager } from "../src/manager-start.js";
+import { AgentCallFailed, LaunchListsRefused, type Mesh, type SeatRow } from "@cotal-ai/workspace/owner-session";
 
 if (process.platform === "win32") skipSuite("managed Codex agents are POSIX-only");
 
@@ -93,7 +94,7 @@ try {
   await tick(1500);
   const row: SeatRow = { name, owner: principal.owner, actor: principal.actor, lifecycleUid: presence.lifecycleUid, agent: "codex", status: "idle" };
 
-  const live = await openLiveMesh({ space, log: () => {}, stop: () => {} });
+  const live = await openLiveMesh({ space, log: () => {}, stop: () => {}, startManager, recordedManager });
   const noManager = async (): Promise<never> => { throw new LaunchListsRefused("this suite runs no manager"); };
   mesh = {
     ...live,

@@ -2,10 +2,12 @@ import { writeSync } from "node:fs";
 import { chatWildcard, type CompletionResult, type FlagSpec, type FlagValues, type ParsedArgs } from "@cotal-ai/core";
 import { colorEnabled, CommandFailure, exitCode, inputDisabledByFlag, isCommandFailure, isConnectRefusal, jsonFlag, plainFlag, presentationOf, recordOperationSpace, writeStreamRecord, userViewAuth, targetFlags } from "@cotal-ai/workspace";
 import { MeshView, openObserver } from "@cotal-ai/workspace/view";
+import { spaceChoiceRemedy } from "../lib/choose-target.js";
 import { completingFlagValue } from "../lib/completion.js";
 import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
 import { watchSetupFailureRecords } from "../lib/stream-setup-failure.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
 import { watchViews, type WatchFilter } from "../watch-data.js";
 export type { WatchFilter } from "../watch-data.js";
 
@@ -18,8 +20,12 @@ export const watchFlags = [
 
 /** The `--view` values as help names them, `feed` for the activity view. */
 export function watchComplete(argv: string[]): CompletionResult {
+  if (argv.slice(0, -1).includes("--")) return { items: [], directive: "nofiles" };
   const flag = completingFlagValue(argv, watchFlags);
-  if (flag?.name === "view") return { items: watchViews.map((view) => ({ value: view === "activity" ? "feed" : view })), directive: "nofiles" };
+  const attached = !flag && argv.at(-1)?.startsWith("--view=");
+  if (flag?.name === "view" || attached) return {
+    items: watchViews.map(view => ({ value: `${attached ? "--view=" : ""}${view === "activity" ? "feed" : view}` })), directive: "nofiles",
+  };
   if (flag) return { items: [], directive: flag.completion === "files" ? "default" : "nofiles" };
   return { items: watchFlags.map((flag) => ({ value: `--${flag.name}`, description: flag.description })), directive: "nofiles" };
 }
@@ -34,8 +40,12 @@ export function validateWatchArguments(args: ParsedArgs): void {
 export async function watch(args: ParsedArgs): Promise<void> {
   validateWatchArguments(args);
   const resolved: { space?: string } = {};
-  try { await watchSession(args, resolved); }
-  catch (error) {
+  try {
+    await watchSession(args, resolved);
+    // Only label a handled signal after observation and cleanup return with its shell status.
+    if (process.exitCode === 130) recordTelemetryError("watch ended after SIGINT");
+    if (process.exitCode === 143) recordTelemetryError("watch ended after SIGTERM");
+  } catch (error) {
     if (!args.values.json) throw error;
     // A refusal says why in its own words, as the plain form does. A target that is not running or
     // will not admit this caller is refused as a ConnectRefusal, which carries the same classified
@@ -43,7 +53,9 @@ export async function watch(args: ParsedArgs): Promise<void> {
     // generic sentence below under OPERATION_FAILED. Any other failure keeps that sentence, because
     // its message is not written for an operator.
     const refusal = isConnectRefusal(error) ? error : undefined;
-    const failure = isCommandFailure(error) ? error : refusal?.failure();
+    const remedy = refusal && spaceChoiceRemedy(refusal.cause, "watch", args, args.raw);
+    const failure = isCommandFailure(error) ? error : refusal?.failure(remedy !== undefined ? () => remedy
+      : refusal.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(refusal.cause) ? displayRemedy : undefined);
     if (failure) recordTelemetryFailure(failure.outcome, failure.code);
     const refusedSpace = refusal?.target?.space;
     const space = resolved.space ?? (typeof refusedSpace === "string" ? refusedSpace : undefined);
@@ -65,11 +77,15 @@ async function watchSession(args: ParsedArgs, resolved: { space?: string }): Pro
   recordOperationSpace(connection.space);
   if (filter === "dms" && (connection.bearer || connection.creds)) throw new CommandFailure("refused", "UNSUPPORTED", "this observer is narrowed to channel traffic in authenticated spaces; no broader credential or private conversation was substituted");
   const user = connection.bearer ? values.json ? await userViewAuth(connection, "admin") : await userViewAuthOrExit(connection, "admin") : undefined;
-  const ep = openObserver({ space: connection.space, server: connection.server, name: "watch", auth: user ? { user } : { creds: connection.creds } });
+  let opened = false;
+  const ep = openObserver({
+    space: connection.space, server: connection.server, tls: connection.tls, name: "watch", auth: user ? { user } : { creds: connection.creds },
+    onConnection: () => { opened = true; },
+  });
   const tapSubject = connection.creds || user ? chatWildcard(connection.space) : undefined;
   if (values.json || !interactive) {
     const { runWatchStream } = await import("../watch-json.js");
-    return runWatchStream(ep, connection.space, tapSubject, filter, values.json ? "json" : "plain");
+    return runWatchStream(ep, connection.space, tapSubject, filter, values.json ? "json" : "plain", () => opened);
   }
   const forced = process.env.FORCE_COLOR;
   if (!colorEnabled()) process.env.FORCE_COLOR = "0";

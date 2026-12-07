@@ -74,6 +74,7 @@ import { controlsRecordedAdapter } from "../lib/service-adapters.js";
 import { definitionRootMatch, serviceDefinitionStore, validateServiceDefinition, type ServiceDefinitionSnapshot } from "../lib/service-definitions.js";
 import { instanceProjection, observeServiceProcess, serviceInstances, serviceInstanceStore, serviceRecordsWriteProblem, type ServiceInstance, type ServiceInstanceSnapshot } from "../lib/service-instances.js";
 import { prepareKernelServiceStop, prepareProcessService, readOwnedLogTail, readServiceLog, removeServiceLogs, removeStoppedInstanceRecords, settleExitedInstances, startProcessService, stopProcessService } from "../lib/service-process.js";
+import { owningSystemdUnit } from "../lib/systemd-supervision.js";
 import { listLedgerFiles } from "../lib/manifest/ledger.js";
 import { listAdditiveTeamAttempts, retainedAdditiveTeamAttempts, type AdditiveTeamAttempt } from "../lib/team-additive-attempt.js";
 import { freshTeamAttemptSettled, listFreshTeamAttempts, listFreshTeamSummaries } from "../lib/team-fresh.js";
@@ -112,6 +113,8 @@ export interface StackUpNative {
    *  as after `cotal space delete`, and say whether it did. */
   recreateDeletedStreams(opts: { root: string; space: string; server: string; mode: StackMode; readSeed: () => ChannelRegistryFile | undefined }): Promise<boolean>;
   recordMesh(entry: { space: string; server: string; root: string; mode: StackMode; tlsRequired: boolean; storeDir: string; userAuth?: UserAuthInfo; maxSessions?: number; attachHost?: string; maxFileStore?: number }): void;
+  /** Register each asked-for endpoint from the root's signer and have the running delivery member bind it. */
+  bootstrapServedEndpoints(target: { root: string; space: string; server: string; serve: readonly string[]; tls: boolean }): Promise<void>;
   /** Record the transport, and the auth callout timeout, payload limit and account resolver the
    *  prepared configuration rendered. */
   commitTransport(root: string, transport: BrokerTransport, limits?: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full" }): void;
@@ -177,8 +180,11 @@ export interface StackUpRequest {
   /** How the broker resolves space accounts (`--account-resolver`). Absent: the recorded one. */
   accountResolver?: "memory" | "full";
   maxSessions?: number;
+  /** `cotal up --serve`: endpoints the delivery member also serves. Absent: its saved definition's. */
+  serve?: string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
   channels?: string;
   foreground: boolean;
   presentation: ReturnType<typeof presentationOf>;
@@ -294,10 +300,11 @@ const MODE_NAME: Record<StackMode, string> = { auth: "static auth", open: "open"
 function stackLoginRetry(request: StackUpRequest): string {
   const bare = "run bare `cotal up` again";
   if (request.manifest) return bare;
-  const { root, space, runtime, managerName, managerSeatCap, maxSessions, foreground, presentation } = request;
+  const { root, space, runtime, managerName, managerSeatCap, managerMaxAgents, maxSessions, foreground, presentation } = request;
   const options = [
     ...(runtime !== "pty" ? ["--runtime", shellWord(runtime)] : []), ...(managerName ? ["--manager-name", shellWord(managerName)] : []),
     ...(managerSeatCap !== undefined ? ["--seat-cap", String(managerSeatCap)] : []), ...(maxSessions !== undefined ? ["--max-sessions", String(maxSessions)] : []),
+    ...(managerMaxAgents !== undefined ? ["--max-agents", String(managerMaxAgents)] : []),
     ...(foreground ? ["--foreground"] : []), ...(presentation === "rich" ? [] : [`--${presentation}`]),
   ];
   if (!options.length && (!request.invokedRoot || request.invokedRoot === root)) return bare;
@@ -366,6 +373,22 @@ export function controllerStackApplies(root: string, space: string, values: Pars
     throw controllerUnsupported(canonical, unsupported, true);
   }
   return true;
+}
+
+/** The endpoints the delivery member serves. Its saved definition keeps them, as the manager's keeps
+ *  its session ceiling: a bare up, and every controller restart of the member, starts it with the set
+ *  an earlier `up --serve` chose. A running daemon cannot add or drop one, so a different explicit set
+ *  refuses while it runs. */
+function controllerServe(root: string, space: string, requested: string[] | undefined): string[] | undefined {
+  const saved = serviceDefinitionStore(space).read(STACK_DEFINITION.delivery)?.record.value.launch;
+  const savedServe = saved?.type === "adapter" && saved.options.root === root && Array.isArray(saved.options.serve) ? saved.options.serve as string[] : undefined;
+  if (requested !== undefined && JSON.stringify(requested) !== JSON.stringify(savedServe ?? [])
+    && serviceInstances(space, STACK_DEFINITION.delivery).some((row) => observeServiceProcess(row.record.value) === "running"))
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the running delivery daemon serves ${savedServe?.join(", ") || "no endpoint"} and cannot change that at runtime; nothing was started or written`, {
+      target: { root, space, serve: savedServe ?? [], requestedServe: requested },
+      remedy: `stop the stack with \`cotal down --yes\`, then run \`cotal up --serve ${requested.join(",")}\``,
+    });
+  return requested ?? savedServe;
 }
 
 export function refuseForegroundStackHolder(root: string, space: string, holderPid: number, noManager: boolean, maxPayload?: number, maxFileStore?: number, maxSessions?: number): never {
@@ -811,6 +834,21 @@ function advertisedWebsocketPort(port: number | undefined, mode: string, space: 
   return running ? port : undefined;
 }
 
+/** Wait out a dead predecessor's delivery lease before a replacement daemon starts. A daemon that was
+ *  killed, or that exited when its broker went away, cannot release shard 0, and a replacement started
+ *  inside the row's TTL loses the create and refuses to bind. No daemon runs here, so a row held by the
+ *  credential this folder gave the previous one is that dead daemon's: wait for the bucket TTL to
+ *  remove it. A row written again meanwhile has a live holder, and that is refused. */
+async function awaitPreviousDeliveryLease(a: { root: string; space: string; server: string; creds: string; previous: string; presentation: StackUpRequest["presentation"] }): Promise<void> {
+  const { root, space, server } = a;
+  const waited = await awaitDeadDeliveryLease({
+    servers: server, space, creds: a.creds, tls: resolveNativeServiceTarget(root, space, server).tlsRequired,
+    deadHolder: deliveryLeaseHolderFor(a.previous), ttlMs: LEASE_TTL_MS,
+    onWait: (ms) => { if (a.presentation !== "json") process.stderr.write(`${STACK_DEFINITION.delivery}: shard 0 is still leased to this folder's previous delivery daemon, which is not running; waiting ${Math.ceil(ms / 1000)}s for the lease to expire\n`); },
+  });
+  if (waited === "rewritten") throw new CommandFailure("refused", "CONFLICT", "shard 0 of the delivery lease names this folder's previous delivery daemon and was written again while up waited for it to expire, so a live daemon holds it; no second daemon was started", { target: { root, space }, remedy: `find the process running delivery for space ${space} and stop it or keep it; \`cotal down\` does not reach a daemon this folder has no record of` });
+}
+
 /** Start the recorded stack and return its domain result without writing any receipt. */
 export async function startControllerStack(request: StackUpRequest, native: StackUpNative): Promise<StackUpResult> {
   const root = canonicalRoot(request.root), space = request.space;
@@ -926,6 +964,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
         });
     }
   }
+  const serve = controllerServe(root, space, request.serve);
   // The mode is pinned by the first whole-stack up. A conflicting explicit request refuses here,
   // before any preflight write, preparation or launch.
   if (previous && request.mode !== undefined && request.mode !== previous.journal.mode)
@@ -1083,6 +1122,7 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     const row = journal.members.find((member) => member.role === role)!;
     mark(role, { replacement: definitionRevision === undefined ? { operation: journal.operation.id, instanceId: randomUUID(), launchRequestId: randomUUID() } : { ...row.replacement!, definitionRevision } });
   };
+  const keepScope = process.platform === "linux" && request.foreground && owningSystemdUnit() !== undefined;
   const start = async (role: StackRole, definition: ServiceDefinitionSnapshot) => {
     prepareProcessService(definition);
     const current = serviceInstances(space, definition.name);
@@ -1094,8 +1134,10 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       process.stderr.write(`Starting ${definition.name}; waiting up to ${Math.round(definition.record.value.readiness.timeoutMs / 1000)}s for its readiness check\n`);
     // A redefined member starts its replacement under the IDs the journal already names.
     const started = await startProcessService(definition, {
+      keepScope,
       ...(replacement ? { replacement: { instanceId: replacement.instanceId, launchRequestId: replacement.launchRequestId } } : current[0] ? { instance: current[0].name } : {}),
       ...(role === "manager" && request.managerSeatCap !== undefined ? { managerSeatCap: request.managerSeatCap } : {}),
+      ...(role === "manager" && request.managerMaxAgents !== undefined ? { managerMaxAgents: request.managerMaxAgents } : {}),
     });
     mark(role, { instanceId: started.instance.name, state: started.noOp ? "reused" : "started", replacement: undefined, process: started.instance.record.value.process });
     if (!started.noOp) changed.push(instanceProjection(started.instance));
@@ -1248,24 +1290,16 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
       const stoppedDelivery = prepared && runningDelivery && await stopDeliveryForBrokerRepair(root, recordedMembers, runningDelivery);
       if (!runningDelivery || stoppedDelivery) {
         const creds = await mintCreds(auth, newIdentity(), "delivery");
-        // A daemon that was killed, or that exited when its broker went away, cannot release shard 0,
-        // and a replacement started inside the row's TTL loses the create and refuses to bind. No
-        // daemon runs here, so a row held by the credential this folder gave the previous one is that
-        // dead daemon's: wait for the bucket TTL to remove it. A row written again meanwhile has a
-        // live holder, and that is refused.
+        // A previous daemon's shard-0 lease is waited out first (awaitPreviousDeliveryLease).
         const previous = await store.get(credsKey);
-        if (previous !== undefined) {
-          const waited = await awaitDeadDeliveryLease({
-            servers: server, space, creds, tls: resolveNativeServiceTarget(root, space, server).tlsRequired,
-            deadHolder: deliveryLeaseHolderFor(previous), ttlMs: LEASE_TTL_MS,
-            onWait: (ms) => { if (request.presentation !== "json") process.stderr.write(`${STACK_DEFINITION.delivery}: shard 0 is still leased to this folder's previous delivery daemon, which is not running; waiting ${Math.ceil(ms / 1000)}s for the lease to expire\n`); },
-          });
-          if (waited === "rewritten") throw new CommandFailure("refused", "CONFLICT", "shard 0 of the delivery lease names this folder's previous delivery daemon and was written again while up waited for it to expire, so a live daemon holds it; no second daemon was started", { target: { root, space }, remedy: `find the process running delivery for space ${space} and stop it or keep it; \`cotal down\` does not reach a daemon this folder has no record of` });
-        }
+        if (previous !== undefined) await awaitPreviousDeliveryLease({ root, space, server, creds, previous, presentation: request.presentation });
         await store.put(credsKey, creds);
       }
-      const delivery = ensureDefinition(space, "delivery", adapterDefinition(space, STACK_ADAPTER.delivery, { root, creds: credsPath, server }, 40000), root, replace("delivery"));
+      const delivery = ensureDefinition(space, "delivery", adapterDefinition(space, STACK_ADAPTER.delivery, { root, creds: credsPath, server, ...(serve?.length ? { serve } : {}) }, 40000), root, replace("delivery"));
       await start("delivery", delivery);
+      // The asked-for endpoints, registered from this root's signer and bound before up goes on; a
+      // failure fails the delivery member, never a served-looking stack.
+      if (serve?.length) { failedRole = "delivery"; await native.bootstrapServedEndpoints({ root, space, server, serve, tls: resolveNativeServiceTarget(root, space, server).tlsRequired }); failedRole = undefined; }
     }
     if (mode === "user") {
       // The callout's deadline is the timeout this broker configuration rendered, never a second setting.
@@ -1385,9 +1419,8 @@ export async function startControllerStack(request: StackUpRequest, native: Stac
     settle(live.length ? "partial" : "refused");
     const detail = { root, space, operation: journal.operation.id, members: journal.members, registration: userRegistrationIncomplete(space) ? "incomplete" : "confirmed" };
     if (!live.length) throw new CommandFailure("refused", "AUTH_REQUIRED", loginBlock.message, { target: detail, ...(loginBlock.remedy ? { remedy: loginBlock.remedy } : {}) });
-    throw new CommandFailure("partial", "OPERATION_PARTIAL", changed.length
-      ? "the user stack started its other members; the manager was not attempted because no signed-in, granted login exists. This is not whole-stack readiness"
-      : "the user stack's other members were already running and were reused; the manager was not attempted because no signed-in, granted login exists. This is not whole-stack readiness", { target: detail, changed, native: { code: "AUTH_REQUIRED", outcome: "refused", detail: loginBlock.message }, ...(loginBlock.remedy ? { remedy: loginBlock.remedy } : {}) });
+    const members = changed.length ? "the user stack started its other members" : "the user stack's other members were already running and were reused";
+    throw new CommandFailure("partial", "OPERATION_PARTIAL", `${members}; ${loginBlock.message}. This is not whole-stack readiness`, { target: detail, changed, native: { code: "AUTH_REQUIRED", outcome: "refused", detail: loginBlock.message }, ...(loginBlock.remedy ? { remedy: loginBlock.remedy } : {}) });
   }
   const allReused = journal.members.every((row) => row.state === "reused" || row.state === "not-attempted");
   return { journal, changed, allReused, ...(storeTenants.length ? { storeShared: { path: storePath, tenants: storeTenants } } : {}), ...(storeWarnings.length ? { storeWarnings } : {}), ...(clearedRecords.length ? { clearedRecords } : {}), ...(launch ? { launch } : {}), ...(admittedRestore ? { admittedRestore } : {}), ...(settled ? { settled } : {}), ...(brokerExecutable ? { brokerExecutable } : {}), ...(streamsRecreated ? { streamsRecreated: true as const } : {}), ...(rotation ? { rotation } : {}) };

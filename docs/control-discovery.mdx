@@ -48,7 +48,7 @@ epoch of the process currently animating it, advanced on every restart or takeov
 one live epoch owns an identity, and a superseded epoch must stop serving. Durables and
 credentials key on the lifecycle uid, not the reusable name, which is what lets a
 supervised restart recover the same lifecycle instead of minting a new one. See
-[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-and-auth.mdx).
+[SPEC §13.1](../SPEC.md#131-lifecycle-identity) and [identity & auth](identity-authority.mdx).
 
 ## Service discovery [#service-discovery]
 
@@ -159,6 +159,96 @@ on the new agent reads how far it got. What each harness lists is in the
 [connector reference](connector-runtime-reference.mdx#commands-before-launch), and the contract is in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
+## Saved sessions before launch [#harness-sessions]
+
+The Manager's `harness-sessions` command lists the saved sessions a harness keeps for a directory
+on its host and the seat modes its launch offers. On Linux, Claude Code 2.1.332 lists saved sessions for the exact directory in its local
+interactive launch profile. It uses a generic title instead of prompt or transcript text. A
+supported profile with no matching sessions returns an empty list. A connector that does not list
+sessions returns `supported: false` and can still list its seat modes.
+If the Claude connector's required session reader or SDK is missing, the read returns `unavailable`.
+This means the installed reader could not run, not that the profile has no saved sessions.
+
+```sh
+cotal invoke manager harness-sessions --on <instance> --args '{"agent":"claude","cwd":"/abs/project"}'
+```
+
+Only a person's own view of a Manager registered for them holds it, and only when their grant holds
+`spawn`. The Manager answers it only for the owner it runs for. A Manager that runs for no single
+owner, a delegated runtime and an execution-free Manager answer `unimplemented`. The input takes
+`agent` and `cwd`, both required, and the optional `cursor` and `limit` (1 to 32, default 20).
+
+It answers `{ modes?, sessions, nextCursor? }`. `modes` lists the values of
+`launchOptions["seat-mode"]` the connector takes on this host, default first, as `{ id, label }`
+rows. It is absent for a connector without a seat-mode selector. On a runtime other than the local
+`pty` child it lists only the default. `sessions` is `{ supported: true, items }` or
+`{ supported: false, reason }`. The reason is the Manager's own text: a connector's error and its
+own reason stay in the Manager's log. Each item is `{ handle, title, updatedAt?, state }`, newest first,
+with `state` one of `saved`, `active`, `archived` or `unknown`. A title is plain text, at most 120
+characters. A title that shows the session's id, the directory, the store or the home directory is
+replaced with `Untitled session`. No row carries the harness's session id or a path. A longer list
+carries `nextCursor`. Pass it back with the same `agent` and `cwd` for the next page. A cursor serves
+one page, and it expires after 120 seconds. A cursor used by another caller or with another `agent`
+or `cwd`, including one that does not resolve, is `not-found` and keeps its page. The Manager keeps
+at most 4096 live handles and 4096 live cursors. A listing that would need more is refused
+`resource-exhausted` and issues nothing; a live handle or cursor is never dropped early.
+
+A `handle` is an opaque `ncs1_` token. Pass it as `spawn`'s `resume` on the same Manager within 120
+seconds, from the same view and with the same `agent` and `cwd`. The Manager checks the saved session
+again before anything is provisioned, then forks it as any `resume` does. A handle that expired, came
+from another caller, connector or directory, names a session written since or now read from another
+store, or was taken by another spawn request is refused `failed-precondition` and `not-executed`. Two
+requests that name one handle at once launch one seat. A Manager restart forgets every handle. A
+plain `resume` value is unchanged on connectors that accept native IDs.
+
+Manager revision 62 accepts an optional `source: { actor, uid, runtimeId }` instead of a cursor.
+On Linux, this can select the current idle source of an OpenCode 2.4.3 seat owned by the
+same Manager and caller. The source must still be in its launch directory. A successful read
+returns one opaque handle. Pass it as `spawn`'s `resume` to start a separate seat in the same
+directory. If the source process, location or export changes before capture, list again. This path
+never lists a closed OpenCode store or sends the source transcript over the mesh.
+
+A Claude saved-session handle starts an interactive fork. It cannot start a structured seat or be
+combined with raw native launch options. Claude gives the fork a new session and leaves the source
+unchanged. The listing omits the native ID. After a fork, the existing `cotal ps --json` diagnostic
+can report the source session ID in `resume.source`.
+
+A running structured Claude Code 2.1.332 seat on Linux can offer read-only `sessions` and `history`
+in `native-controls` when its local profile already has a session store at launch. These owner reads
+use the seat's exact working directory and profile. Session rows have generic titles and opaque IDs.
+Read `sessions` first, then pass a row's ID as the `resourceId` for `history`. History shows bounded
+user and assistant text, not tool payloads or reasoning. These reads do not resume or change a session.
+
+After Claude Code reports its session initialization on the first ordinary turn, the structured seat
+can list `extensions` in `native-controls`. This read shows the plugin and skill names Claude reported
+for that session at initialization. Before that observation, the catalog omits `extensions` and the
+read returns `unimplemented`, not an empty list. The snapshot does not report installed inventory,
+paths, versions, or later changes. Reading it does not start a turn, launch Claude Code, or reload a plugin.
+
+The structured seat also serves read-only `rules` and `hooks`. Rule rows show the effect and a tool
+label. Hook rows show the configured event. User settings have profile scope, project and local
+settings have project scope, and launch flags have session scope. These reads omit rule details, hook
+matchers and handlers. They do not infer whether a hook is enabled. An unrecognized source makes the
+view unavailable. Reading does not change permissions or run hooks.
+
+The `settings` view can also show auto memory, turn duration, spinner tips and the update channel.
+It shows only values the running seat reports. They describe the session's effective settings;
+no source files, other configuration or edit controls are returned. This read does not start a turn.
+
+The `tasks` view lists the running background tasks Claude Code reports for this process. A task
+leaves the list when it ends. Rows use generic labels and opaque IDs. They carry no descriptions,
+commands, outputs or stop controls. Reading the view does not start a task or turn.
+
+When the running structured seat lists the `compact` command, the owner can run it without
+arguments. It can use the model to summarize the conversation. Cotal reports a compaction only
+when Claude Code confirms a manual boundary and completes the command. The private command answer
+contains no summary text. Slash input sent as an ordinary turn is still refused.
+
+`spawn` refuses a `launchOptions["seat-mode"]` the connector does not list before anything is
+provisioned. It also refuses any value but the default on a runtime that does not run the seat as
+the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
+Manager's resume checks each seat's mode at preflight and again just before that seat launches.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the
@@ -215,7 +305,9 @@ list the caller's own agents. An `admin` actor's view carries the operator reads
 included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
 with owner-mode `despawn`, `attach`, `input` and `interrupt`
-([your own agents](identity-user-auth.mdx#delegation)). A user
+([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
+own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
+operator view holds it. A user
 mesh's co-located manager answers every owner's view, so its `status` counts and its `ps` lists only
 the caller's own seats, unless the caller holds `admin`. An absent,
 ambiguous or unauthorized selection refuses before the command is sent. An ambiguous one lists the
@@ -306,7 +398,7 @@ cancellation does not revoke or resubmit the accepted operation.
 
 "Only one manager per space" is not the current invariant. A split topology that keeps the
 broker host manager-free is still a topology choice: `cotal up --no-manager` on that host starts no
-manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](run-a-mesh.mdx)).
+manager, and `cotal supervise --server` runs the manager elsewhere ([Run a mesh](self-hosted-mesh.mdx)).
 A broker host that already runs a manager stops it only after `✓ manager up` in
 `.cotal/manager.<spaceKey>.log` (detach stdout listing `manager` is pidfile liveness, not a
 teardown boundary). A controller stack stops it with
@@ -457,7 +549,7 @@ and exits without deregistering, leaving the successor's registration alone.
 A restart that died *mid-registration* is a different residue: the issuance gate stays frozen under
 that op. The successor completes the dead registration on boot when the freeze-holder is
 affirmatively gone under a complete CONNZ sweep (the same composition as
-[`cotal reconcile-gate`](cli.mdx#reconcile-gate)). A committed spec write is finished under that
+[`cotal reconcile-gate`](cli-reference.mdx#reconcile-gate)). A committed spec write is finished under that
 same freeze; only a definite no-commit abort-reopens and then runs the normal takeover.
 Once that reopen commits, the registration has completed: a governance slot it then fails to release
 is left behind the live generation, as on a normal registration, and does not fail the restart.
@@ -481,7 +573,7 @@ an ordinary start and needs no operator step.
 A slot whose holder's gate is still at the stamped generation is a registration that is genuinely in
 flight, and it keeps refusing. The two states read differently only in the holder's gate coordinate,
 so reopening that gate is what separates them: the holder's own restart heals it on boot, and
-[`cotal reconcile-gate`](cli.mdx#reconcile-gate) is the operator's route when the boot path cannot
+[`cotal reconcile-gate`](cli-reference.mdx#reconcile-gate) is the operator's route when the boot path cannot
 run. The registration path is the slot's only writer, and neither repair command writes it.
 A registration that cannot read the holder's gate at all refuses, because an unreadable gate does
 not distinguish the two states either. Each of these refusals carries
@@ -495,7 +587,7 @@ definite governance-slot CAS loss still reports a conflict.
 
 For the instance that cannot cooperate, an operator names it:
 `cotal endpoint deregister <endpoint> <full-instance-id>`
-([cli.md](cli.mdx#endpoint-deregister)). It removes the
+([CLI reference](cli-reference.mdx#endpoint-deregister)). It removes the
 record only on the same evidence `cotal ps` acts on: the broker reporting nothing subscribed on
 that instance's own rail. It refuses if the instance answers a describe, refuses if the probe could
 not run at all, and refuses if the instance is merely quiet, because a hung process still holds its

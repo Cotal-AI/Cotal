@@ -450,8 +450,8 @@ try {
   const pin = String(jsonRow?.instanceId);
   const portFlags = ["--space", SPACE, "--server", SERVER];
   const outsideEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
-  const fromOutside = (args: string[]) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
-    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 60_000,
+  const fromOutside = (args: string[], extraEnv?: NodeJS.ProcessEnv) => new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => execFile(process.execPath, [join(import.meta.dirname, "..", "dist", "cotal.js"), ...args], {
+    cwd: outside, env: { ...outsideEnv, HOME: outside, COTAL_HOME: join(outside, "home"), XDG_CONFIG_HOME: join(outside, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1", ...extraEnv }, encoding: "utf8", timeout: 60_000,
   }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr })));
   const remotePs = async () => {
     const row = await fromOutside(["ps", ...portFlags, "--on", pin, "--json"]);
@@ -683,6 +683,19 @@ try {
       isCommandFailure(failure) && failure.outcome === "failed" && failure.code === "OPERATION_FAILED" && exitCode(failure.outcome, failure.code) === 5, seen);
     ok("...with the manager's reason and the agent's last output",
       isCommandFailure(failure) && failure.message.includes("quitter exited on launch") && failure.message.includes("e2e-exit quits"), seen);
+    const intake = await openTelemetryIntake();
+    try {
+      const result = await fromOutside(["spawn", "poet", "--detach", "--no-events", "--harness", "e2e-exit", "--name", "telemetry-quitter", ...portFlags, "--on", pin, "--json"],
+        { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+      const report = JSON.parse(result.stdout || "null");
+      await intake.waitForCommand();
+      const event = intake.received.find(row => row.event === "command" && row.command === "spawn");
+      ok("the built CLI keeps a failed launch and its terminal output in the local report", result.status === 5 && report?.error?.code === "OPERATION_FAILED" &&
+        report.error.cause?.code === "failed" && typeof report.error.cause.detail?.request?.goalId === "string" && report.error.message.includes("e2e-exit quits"));
+      ok("a confirmed launch failure reports fixed telemetry without terminal output or identifiers", event?.errorCode === "OPERATION_FAILED" &&
+        event.outcome === "error" && event.exitCode === 5 && event.errorMessage === "the manager confirmed the launch failed" && event.errorStack === null &&
+        !JSON.stringify(event).includes("e2e-exit quits") && !JSON.stringify(event).includes(pin));
+    } finally { intake.server.close(); }
     const psExited = await capture(() => run("ps", ["--space", SPACE]));
     ok("...and nothing is left running", NO_AGENTS.test(psExited), psExited);
   }
@@ -1057,6 +1070,7 @@ try {
       for (const selector of [shortId, title]) {
         const before = intake.received.length;
         const result = await childRun(["spawn", "--detach", "--harness", "claude", "--space", SPACE, "--resume", selector, "--json"], true);
+        await intake.waitForCommand(before);
         const events = intake.received.slice(before).filter(event => event.event === "command");
         ok("local transcript selection keeps its details in the refusal and out of the command event",
           result.status === 1 && result.stdout.includes(shortId) && events.length === 1 && events[0]?.command === "spawn" &&

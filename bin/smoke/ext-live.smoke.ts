@@ -29,6 +29,7 @@ import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { hostPackageDir, recordMesh } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 // macOS commonly exposes tmpdir() through /var -> /private/var (and this harness may add another
 // alias). The CLI canonicalizes cwd, so register the same physical root or extension removal sees
@@ -148,6 +149,18 @@ const goodFixture = fixture("local extension", GOOD, { name: "cotal-ext-fixture"
 
 // -- empty state ---------------------------------------------------------------------------------
 ok("ext list starts empty", /No extensions installed\./.test(cotal(["ext", "list"]).stdout));
+
+{
+  const inventory = () => existsSync(manifestPath) ? readFileSync(manifestPath, "utf8") : undefined;
+  const before = inventory();
+  for (const setting of ["package_lock_only", "dry_run"]) {
+    const r = cotal(["ext", "add", goodFixture], { extraEnv: { [`npm_config_${setting}`]: "true", npm_config_offline: "true" } });
+    ok(`${setting}: npm success without package files gives recovery advice and keeps the inventory unchanged`,
+      r.status === 5 && r.stderr.includes("OPERATION_FAILED") && r.stderr.includes("npm completed without installing cotal-ext-fixture") &&
+      r.stderr.includes("package-lock-only") && r.stderr.includes("dry-run") &&
+      !r.stderr.includes("unexpected version") && !existsSync(installedPkg) && inventory() === before, r.stderr.slice(-400));
+  }
+}
 
 {
   const core = "@cotal-ai/core";
@@ -270,6 +283,35 @@ registry.register({ kind: "command", name: ${JSON.stringify(name)}, summary: "Pr
   ok("manifest pins name@version + caches flags and provider keys", m.extensions[0].version === "1.0.0" && m.extensions[0].commands[0].flags[0].name === "shout" && m.extensions[0].provides[0].kind === "command", m.extensions[0]);
   const run = cotal(["hello-ext"]);
   ok("a later command resolves the same npm main", run.status === 0 && run.stdout.trim() === "hello world", run);
+}
+
+{
+  const damaged = fixture("damaged extension", GOOD, {
+    name: "cotal-ext-fixture", version: "2.0.0", scripts: { postinstall: "node damage.js" },
+  });
+  writeFileSync(join(damaged, "damage.js"), `import { realpathSync, writeFileSync } from "node:fs";
+if (realpathSync(".") === ${JSON.stringify(damaged)}) throw new Error("the fixture must install a staged copy");
+writeFileSync("package.json", "{ bad metadata");\n`);
+  const files = [manifestPath, installedPkg, installedIndex, join(damaged, "package.json")];
+  const before = files.map((file) => readFileSync(file));
+  const intake = await openTelemetryIntake();
+  try {
+    const r = await promisify(execFile)(realNode, [tsxCli, binCotal, "ext", "add", damaged], {
+      cwd: sandbox, timeout: 180_000, env: {
+        ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+        npm_config_offline: "true", npm_config_legacy_peer_deps: "true", npm_config_ignore_scripts: "false",
+      },
+    }).then(({ stderr }) => ({ code: 0, stderr }), (error: { code: number; stderr: string }) => error);
+    await intake.waitForCommand();
+    const event = intake.received.find((row) => row.event === "command" && row.command === "ext" && row.subcommand === "add");
+    ok("an invalid staged package manifest is refused with local recovery and no inventory change",
+      r.code === 1 && r.stderr.includes("SCHEMA_INVALID") && r.stderr.includes("npm installed an invalid package.json for cotal-ext-fixture") &&
+      r.stderr.includes("No change to installed extensions was applied") && r.stderr.includes("corrected package or an intact release") &&
+      files.every((file, index) => readFileSync(file).equals(before[index]!)), r.stderr.slice(-600));
+    ok("an invalid staged package manifest omits its details from telemetry",
+      event?.exitCode === 1 && event.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" && event.errorMessage === null &&
+      event.errorStack === null && !JSON.stringify(event).includes("cotal-ext-fixture"));
+  } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
 }
 
 {

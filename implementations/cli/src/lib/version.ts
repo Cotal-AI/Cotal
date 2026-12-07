@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { c, cachedUpdateSummary, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
-import { cliPackageRoot, cliVersion, installedCliVersion } from "../seed/paths.js";
+import { c, cachedUpdateSummary, connectorInventoryOrigin, CorruptExtensionsManifestError, exitCode, globalConfigDirProblem, isCommandFailure, logicalExecutionEntry, extensionProvides, loadExtensionsManifest, recordOperationContext, stderrLine, UnreadableConnectorSelection } from "@cotal-ai/workspace";
+import { cliPackageRoot, cliVersion, extensionsInventoryMissing, installedCliVersion } from "../seed/paths.js";
 import { isNpx } from "./self-exec.js";
-import { readUpdatePending } from "./update-pending.js";
+import { manifestRepair, readUpdatePending } from "./update-pending.js";
 
 /** This binary's own published version. Re-exported here so the version surfaces (`cotal version` and
  *  `cotal status`) have a single import for all version reporting. */
@@ -37,6 +37,11 @@ export function npmRecordedVersion(): string | undefined {
   return meta.version;
 }
 
+export function extensionInventoryNote(origin: ReturnType<typeof connectorInventoryOrigin>, version: string): string | undefined {
+  if (!origin) return;
+  return `from ${origin.version ?? `${version} (legacy shared inventory)`}; reconciliation to ${origin.target} pending`;
+}
+
 export interface ExtensionVersion {
   /** Short label — the extension's provided names (`claude`, `web`), deduped; the package name if
    *  it provides nothing named. */
@@ -45,6 +50,7 @@ export interface ExtensionVersion {
   version: string;
   /** The npm package name (what `cotal ext list` keys on). */
   pkg: string;
+  note?: string;
 }
 
 /** Installed extensions (seeded built-in connectors + operator `ext add`s) with their pinned
@@ -59,9 +65,12 @@ export function extensionVersions(): ExtensionVersion[] {
  *  report can say its list is incomplete rather than empty. */
 export function readExtensionVersions(): { versions: ExtensionVersion[]; unreadable?: string; unreadableSelection?: true; remedy?: string } {
   try {
+    if (extensionsInventoryMissing()) return { versions: [], unreadable: "the extensions inventory is missing", remedy: manifestRepair };
+    const origin = connectorInventoryOrigin();
     const versions = loadExtensionsManifest().extensions.map((entry) => {
       const refs = extensionProvides(entry);
-      return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg };
+      const note = extensionInventoryNote(origin, entry.version);
+      return { label: [...new Set(refs.map((ref) => ref.name))].join(", ") || entry.pkg, version: entry.version, pkg: entry.pkg, ...(note ? { note } : {}) };
     });
     return { versions };
   } catch (e) {
@@ -77,12 +86,19 @@ export function readVersionState(exts?: ExtensionVersion[]) {
   const pending = readUpdatePending(current);
   const reconciliation = config && pending.kind === "unreadable" && pending.source === "manifest"
     ? { ...pending, error: config.message, instruction: config.remedy } : pending;
-  return { ...inventory, current, reconciliation, unreadable: config?.message ?? inventory.unreadable, remedy: config?.remedy ?? inventory.remedy };
+  const repair = inventory.unreadable === undefined ? undefined : config?.remedy ?? inventory.remedy ?? manifestRepair;
+  const receipt = pending.kind === "receipt" || (pending.kind === "unreadable" && pending.source === "receipt") ? pending : undefined;
+  const followUp = receipt && repair ? `If the inventory is still unreadable after update recovery: ${repair}` : undefined;
+  return { ...inventory, current, reconciliation, unreadable: config?.message ?? inventory.unreadable, followUp, remedy: receipt && followUp ? `${receipt.instruction} ${followUp}` : repair };
 }
+
+export const partialVersionInventory = {
+  outcome: "partial", code: "OPERATION_PARTIAL", diagnostic: "the installed extensions could not be listed",
+} as const;
 
 /** Print the same metadata for the version command and the standalone flags. */
 export function printVersion(exts?: ExtensionVersion[]): void {
-  const { current, versions, unreadable, unreadableSelection, remedy, reconciliation: pending } = readVersionState(exts);
+  const { current, versions, unreadable, unreadableSelection, followUp, reconciliation: pending } = readVersionState(exts);
   const update = cachedUpdateSummary(current);
   const lines = [`cotal-ai ${current}`, ...(pending.kind === "none" ? [] : [`  ${pending.instruction}`]), ...(update === "update status unknown" || update === "up to date" || (pending.kind !== "none" && update === pending.instruction) ? [] : [`  ${update}`])];
   if (versions.length) {
@@ -92,8 +108,8 @@ export function printVersion(exts?: ExtensionVersion[]): void {
   console.log(lines.join("\n"));
   if (unreadable !== undefined && !unreadableSelection) {
     stderrLine("✗ ", unreadable, c.red);
-    if (remedy && (pending.kind === "receipt" || (pending.kind === "unreadable" && pending.source === "receipt")))
-      stderrLine("  ", `If the inventory is still unreadable after update recovery: ${remedy}`, c.dim);
-    process.exitCode = exitCode("partial", "OPERATION_PARTIAL");
+    if (followUp) stderrLine("  ", followUp, c.dim);
+    recordOperationContext({ reportedFailure: partialVersionInventory });
+    process.exitCode = exitCode(partialVersionInventory.outcome, partialVersionInventory.code);
   }
 }

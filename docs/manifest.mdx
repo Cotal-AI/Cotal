@@ -1,110 +1,108 @@
 ---
-title: "Mesh manifest (cotal.yaml)"
-description: "Manifest fields, persona overrides, channel grants, and access resolution for one team."
-kind: "Reference: every field of the mesh manifest."
-audience: "operators"
+title: Mesh manifest
+description: Schema reference for cotal.yaml declarative space, channel, and team manifests.
+kind: Reference
+audience: developers and operators
 ---
 
-A `cotal.yaml` manifest with `kind: Mesh` describes one team's channels, agents, and access rules.
-Each channel names the agents that may read and post.
-Cotal converts those lists into credentials for each agent.
-The manifest adds no wire concepts and supports one `space` per file.
+A `cotal.yaml` manifest declares a space, its channels, its access rules, and its agents in one file. Validate a manifest offline with `cotal team check cotal.yaml` before booting with `cotal team boot cotal.yaml` or adding to a running space with `cotal team deploy cotal.yaml`.
 
-[Define a team](define-a-team.mdx) covers checking, booting, deploying, and removing teams.
-Current lifecycle commands are `cotal team check`, `team boot`, `team deploy`, and `team remove`.
-`cotal topology view -f` renders the declaration's graph, and `cotal up -f` remains the native fresh-boot route.
-`cotal spawn --file` selects a persona file on the execution host; it does not deploy a manifest.
-Older `spawn -f` deployment ledgers retain a separate `down -f` cleanup route described in the guide.
-Authorization follows [SPEC §9](../SPEC.md#9-nats--jetstream-security-and-authorization).
+The parser uses strict objects and rejects unknown keys.
 
-If the manifest is missing or its path passes through a non-directory, `team check`, `team boot` and `team deploy` refuse with `TARGET_NOT_FOUND`. If the account cannot read the manifest, they refuse with `PERMISSION_DENIED`. Neither case contacts the broker.
-
-An unknown manifest key points to the key's line and column, even when its value starts on the next line. An undeclared agent in a channel list points to the name's line and column. An omitted `allowSubscribe` does not add a second error for the same subscriber. A missing persona file points to the path in the agent declaration, including the `persona` field in the mapping form.
-
-The manifest must be UTF-8. A UTF-16 file is refused with `SCHEMA_INVALID` and the instruction to save it as UTF-8.
-
-## Top level
-
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `apiVersion` | yes | Must be `cotal/v1`. |
-| `kind` | yes | Must be `Mesh`. |
-| `space` | yes | One space name of 1 to 200 letters, digits, underscores, or hyphens. `spaces` is not supported in v1. `space create` and `up --space` accept at most 64 characters, so keep the name within that limit to prepare it. Fresh team boot requires a prepared local root and refuses a root that retains another space's account or local registration. See [Define a team](define-a-team.mdx#quickstart). |
-| `broker` | no | Broker address, bind interface, and auth settings. See [Broker settings](#broker-settings). |
-| `runtime` | no | Registered manager runtime name. `pty` is built in. Optional providers such as `tmux`, `cmux`, `orca`, and `herdr` are installed with `cotal ext add`. |
-| `agent` | no | Default connector for agents without their own manifest `agent` setting. Each declared agent needs a per-agent or top-level choice; there is no implicit connector default. |
-| `personaPermissions` | no | `reject`, the default, uses manifest permissions only. `include` also inherits persona permissions under the rules in [How access is resolved](#how-access-is-resolved). |
-| `defaults` | no | Channel defaults for `replay`, `replayWindow`, and `deliveryClass`. A channel's value overrides its default. `deliveryClass` accepts `live` or `durable`. See [SPEC §7](../SPEC.md#7-channels). |
-| `agents` | no | Map of agent name to persona declaration. A manifest can declare channels before it adds agents. |
-| `channels` | yes | Map of concrete channel name to its card and grants. |
-
-Unknown keys are refused.
-The resolver reports schema and semantic errors with the manifest's file and line.
-
-### Broker settings
-
-| Key | Meaning |
-| --- | --- |
-| `servers` | Comma-separated broker URLs. Defaults to `nats://127.0.0.1:4222`. Sets the address and port; embedded credentials are refused. |
-| `host` | Bind interface without a URL scheme. Does not select the port. The port comes from `servers` or the CLI's `--server`, never `host` or `--host`. |
-| `auth` | Omitted, `true`, or `static` selects per-agent JWT credentials. `false` selects an open development mesh. `user` selects per-user auth through `cotal login` and the actor ledger. |
-| `idp` | IdP auth base URL, valid only with `auth: user`. Uses HTTPS, or HTTP on a loopback IP literal such as `127.0.0.1`. Embedded credentials, a query, and a fragment are refused. Pins the IdP when user auth is first enabled. |
-| `logFile` | Native broker log path. A relative path resolves beside the manifest. `up -f --log-file` overrides it with a path relative to the invoking folder. |
-| `logfileSizeLimit` | Positive integer byte count at which the broker rotates its log. Requires `logFile` or, for `up -f`, `--log-file`. |
-| `logfileMaxNum` | Positive integer limit on the number of broker log files, including the active file. Requires `logFile` or, for `up -f`, `--log-file`. |
-
-The schema and `topology view` accept a broker list, but `up -f` and `team boot` bind one broker URL. A list refuses `USAGE_INVALID` before writing.
-For `up -f`, a `tls://` URL requires `--tls-cert` and `--tls-key`; with those flags, a `nats://` URL is refused.
-Additive `team deploy` also requires one registered broker address.
-Fresh boot and additive deployment have different supported operations.
-[Define a team](define-a-team.mdx#deploying-onto-a-shared-mesh-spawn--f) lists the current deployment limits.
-
-## Agent forms
+## Example
 
 ```yaml
+apiVersion: cotal/v1
+kind: Mesh
+space: acme
+agent: claude
+
+defaults:
+  replay: true
+  replayWindow: 24h
+  deliveryClass: durable
+
 agents:
-  planner: ./agents/planner.md          # 1) reuse a persona file
-  builder:                              # 2) persona file with overrides
-    persona: ./agents/builder.md
-    model: sonnet
-    cwd: repos/backend                  # relative to the manager workspace
-    role: implementer
-    instructions: Prefer the smallest change that works.
-  lead:                                 # 3) inline persona
+  builder: .cotal/agents/builder.md
+  reviewer:
+    persona: .cotal/agents/reviewer.md
     model: opus
-    role: lead
-    capabilities: [spawn]               # may spawn helpers
-    instructions: Coordinate the team.
-    prompt: Introduce yourself in #general and assign the first task.
+    cwd: .
+    continuity: exact
+
+channels:
+  general:
+    description: Team coordination channel.
+    subscribe: [builder, reviewer]
+    allowPublish: [builder, reviewer]
+  releases:
+    description: Release announcements.
+    subscribe: [builder, reviewer]
+    allowPublish: [builder]
 ```
 
-A relative `persona` path resolves against the manifest's directory. It names a file, not a catalog entry.
-For catalog persona `p20` at the project root, use `./.cotal/agents/p20.md`. A bare name without a matching file is refused with that rule. The refusal suggests a catalog path only when it points to a readable regular file.
-A manifest's agent map key names the deployed agent. It cannot start with a hyphen.
-Behavior fields come from the persona unless the manifest overrides them.
-Permissions follow `personaPermissions`; a bare persona path does not bypass that policy.
-The [agent file reference](agent-files.mdx) defines the persona format.
+## Top-level fields
 
-| Per-agent key | Meaning |
-| --- | --- |
-| `persona` | Persona file path. Without it, an inline agent needs at least `model`, `variant`, or `instructions`. |
-| `agent` | Connector override for the top-level `agent`. Persona-file connector pins do not replace this required manifest choice. |
-| `cwd` | Working directory on the manager host. See [Working directory](#working-directory). |
-| `continuity` | `none`, the default, starts a new session. `exact` reopens the session last bound to this agent name. See [Session continuity](#session-continuity). |
-| `model` | Model string passed to the application. Claude accepts `opus`, `sonnet`, or a full ID. OpenCode uses `provider/model`. Whitespace-only values are refused. |
-| `variant` | Connector-defined model variant. `cotal models --harness opencode` lists OpenCode models and variants. Whitespace-only values are refused. |
-| `launchOptions` | Connector-specific options. Manifest keys override matching keys in the persona's mapping. |
-| `role` | Override for the persona's role. |
-| `description` | Override for the persona's description. |
-| `instructions` | Session persona text. Replaces the persona file's body when supplied. |
-| `prompt` | Nonempty kickoff message submitted after the session starts. See [Session prompts](#session-prompts). |
-| `events` | `false` opts out of event planes, as with `--no-events`. Supporting connectors enable them by default. |
-| `capabilities` | Control capabilities such as `spawn` and `run`. `role:<r>` lets the agent hand role `r` to a helper it spawns. `admin` is never accepted from a manifest. See [Identity and auth](identity-and-auth.mdx). |
-| `personaPermissions` | Override for the top-level `reject` or `include` policy. |
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `apiVersion` | `"cotal/v1"` | yes | Must be `"cotal/v1"`. |
+| `kind` | `"Mesh"` | yes | Must be `"Mesh"`. |
+| `space` | `string` | yes | Space name targeted by this manifest. |
+| `broker` | `object` | no | Broker address, authentication mode, and log settings. |
+| `runtime` | `string` | no | Agent runtime name. `pty` is built in. Other runtimes resolve through installed extensions. |
+| `agent` | `string` | no | Default connector for agents that do not set their own `agent` field. |
+| `personaPermissions` | `"reject" \| "include"` | no | Controls whether permissions declared inside referenced persona files are rejected or merged. |
+| `defaults` | `object` | no | Space-wide defaults for channel replay and delivery. |
+| `agents` | `map<string, string \| object>` | no | Named agents, each given as a persona file path or an agent entry object. |
+| `channels` | `map<string, object>` | yes | Channel definitions and per-channel agent access lists. |
 
-[Project trust](config.mdx#trusted-project-folders) does not cover a manifest's own `launchOptions`, `prompt` or `cwd`, or a persona file kept outside `.cotal/agents`, so a manifest or persona file you run from a folder you did not write can start commands.
+## `broker` fields
 
-### Working directory
+| Field | Type | Description |
+|---|---|---|
+| `servers` | `string` | Broker URL or comma-separated URLs. |
+| `host` | `string` | Bind host for a local broker. |
+| `auth` | `boolean \| "static" \| "user"` | Auth mode. Unset, `true`, or `"static"` uses per-agent JWT credentials. `false` runs an open dev mesh. `"user"` enables per-user sign-in and requires `idp`. |
+| `idp` | `string` | Identity provider auth base URL (`<origin>/api/auth`). Valid only with `auth: "user"`. |
+| `logFile` | `string` | Path for native `nats-server` file logging. Relative paths resolve next to `cotal.yaml`. |
+| `logfileSizeLimit` | `integer` | Positive byte limit before log rotation. |
+| `logfileMaxNum` | `integer` | Positive maximum number of rotated log files to keep. |
+
+## `agents.<name>` fields
+
+An agent entry can be a string (a path to a `.md` persona file) or an object. An inline agent without `persona` must set at least one of `model`, `variant`, or `instructions`.
+
+| Field | Type | Description |
+|---|---|---|
+| `persona` | `string` | Path to a `.cotal/agents/<name>.md` persona file. |
+| `agent` | `string` | Connector name (`claude`, `opencode`, `codex`, `hermes`, `jcode`, `pi`, or extension). Overrides top-level `agent`. |
+| `cwd` | `string` | Working directory on the Manager host, resolved relative to the Manager workspace. |
+| `continuity` | `"none" \| "exact"` | `"none"` (default) starts a fresh session. `"exact"` reopens the last host session bound to this agent name. |
+| `model` | `string` | Non-empty model identifier. |
+| `variant` | `string` | Non-empty connector model variant. |
+| `launchOptions` | `object` | Connector-specific options merged per key over the persona file's `launchOptions`. |
+| `role` | `string` | Presence label and anycast address. |
+| `description` | `string` | Short summary for the agent card. |
+| `instructions` | `string` | Inline persona instructions. |
+| `prompt` | `string` | Initial kickoff prompt sent automatically once the agent joins. |
+| `events` | `boolean` | Event planes are enabled by default where supported. Set `false` to disable. |
+| `capabilities` | `string[]` | Control-plane capabilities granted to this agent. |
+| `personaPermissions` | `"reject" \| "include"` | Per-agent override of the top-level `personaPermissions` setting. |
+
+## Channel fields
+
+| Field | Type | Applies to | Description |
+|---|---|---|---|
+| `description` | `string` | channel | Human-readable channel purpose. |
+| `instructions` | `string` | channel | Channel-specific guidance shown to subscribed agents. |
+| `subscribe` | `string[]` | channel | Agent names that subscribe to this channel on startup. |
+| `allowSubscribe` | `string[]` | channel | Agent names permitted to read this channel. |
+| `allowPublish` | `string[]` | channel | Agent names permitted to post to this channel. |
+| `replay` | `boolean` | channel, `defaults` | Whether newly joined agents receive retained history. |
+| `replayWindow` | `string` | channel, `defaults` | Duration window for history replay (for example `24h`). |
+| `deliveryClass` | `"live" \| "durable"` | channel, `defaults` | Whether delivery uses live subjects or durable JetStream delivery. |
+
+## Working directory
 
 An absolute `cwd` is used as supplied.
 A relative `cwd` resolves against the manager's workspace, matching `cotal spawn --cwd`.
@@ -117,7 +115,7 @@ The field selects a directory; `continuity` selects whether to reopen a session.
 Current `team deploy` reapplication does not restart stale agents.
 The [deployment guide](define-a-team.mdx#deploying-onto-a-shared-mesh-spawn--f) describes its stale-policy waiver.
 
-### Session continuity
+## Session continuity
 
 With `continuity: exact`, the manager records the session that the connector proves over its authenticated control endpoint.
 The record lives at `<manager workspace>/.cotal/continuity/<name>.json`.
@@ -142,7 +140,7 @@ A connector that cannot reopen sessions refuses the manifest at preflight; curre
 Changing `continuity` marks a deployed launch stale.
 A reopened session does not receive the kickoff `prompt` again.
 
-### Session prompts
+## Session prompts
 
 `instructions` supplies the persona text applied to the session's system prompt.
 `prompt` supplies the first user message, equivalent to `cotal spawn --prompt`.
@@ -153,45 +151,6 @@ A manager reclaiming a still-live session does not resubmit it.
 
 A connector that cannot deliver a kickoff prompt refuses the manifest at preflight.
 Unsupported variants are also refused at preflight.
-
-## Channel grants
-
-A channel has a registry card and three lists of agent names.
-These are the same verbs described in [Channels and permissions](channels-and-permissions.mdx).
-
-| Card key | Meaning |
-| --- | --- |
-| `description` | Channel summary. |
-| `instructions` | Shared instructions for the channel. |
-| `replay` | Whether joins replay retained history. |
-| `replayWindow` | Retained-history window for replay. |
-| `deliveryClass` | `live` or `durable`. |
-
-The `defaults` block supplies omitted `replay`, `replayWindow`, and `deliveryClass` values.
-[SPEC §7](../SPEC.md#7-channels) defines their semantics.
-`team deploy` adds only cards with `deliveryClass: live`. Fresh `up -f` and `team boot` can seed either class.
-An open mesh has no delivery daemon and refuses durable channels.
-
-| Grant | Meaning |
-| --- | --- |
-| `subscribe` | Auto-listen at boot. Also supplies the read list if `allowSubscribe` is omitted. |
-| `allowSubscribe` | May read the channel. Defaults to `subscribe` when omitted and must contain every subscriber when present. |
-| `allowPublish` | May post to the channel. Empty or omitted means no agent can post. |
-
-This channel gives `lead` read access without granting any agent permission to post:
-
-```yaml
-channels:
-  decisions:
-    description: The durable record of what we decided.
-    subscribe:    [lead]
-    allowPublish: []                    # read-only for agents
-```
-
-An operator can post with `cotal send` under the operator's own authority.
-The operator's CLI action does not use these agent grants.
-Every name in a grant list must appear in `agents`.
-Channel names must be concrete; wildcards are not supported in v1 manifests.
 
 ## How access is resolved
 

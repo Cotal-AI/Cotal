@@ -3,6 +3,8 @@
  *  independent endpoint. No model or OpenCode process is used. Run: pnpm smoke:opencode-setup-guard. */
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,7 +28,7 @@ function check(name: string, condition: boolean): void {
   if (condition) { passed++; console.log(`  ✓ ${name}`); }
   else { failed++; console.log(`  ✗ ${name}`); }
 }
-const EXPECTED = 17;
+const EXPECTED = 19;
 const root = mkdtempSync(join(tmpdir(), `${SMOKE_BROKER_TOKEN}oc-setup-guard-`));
 const port = await pickFreePort();
 const servers = `nats://127.0.0.1:${port}`;
@@ -34,6 +36,11 @@ const space = "setupguard";
 const broker = spawn("nats-server", ["-js", "-n", SMOKE_BROKER_TOKEN, "-a", "127.0.0.1", "-p", String(port), "-sd", join(root, SMOKE_BROKER_TOKEN)], { stdio: "ignore" });
 const releaseBroker = teardownOnSignal(broker, root);
 const contexts: FakeOpenCode2Context[] = [];
+const native = createServer((req, res) => {
+  if (req.method === "POST" && req.url === "/api/session") {
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ data: { id: "ses_guard" } }));
+  } else res.writeHead(404).end();
+});
 const cleanups: Array<() => Promise<void>> = [];
 const present = new Map<string, string>();
 let observer: CotalEndpoint | undefined;
@@ -42,14 +49,52 @@ function launch(name: string): void {
   for (const k of Object.keys(process.env)) if (k.startsWith("COTAL_")) delete process.env[k];
   Object.assign(process.env, {
     COTAL_HOME: join(root, "home"), COTAL_NAME: name, COTAL_ID: name.toLowerCase(), COTAL_SPACE: space,
-    COTAL_SERVERS: servers, COTAL_EVENTS: "0", COTAL_OPENCODE_SERVER_URL: "http://127.0.0.1:9",
+    COTAL_SERVERS: servers, COTAL_EVENTS: "0", COTAL_OPENCODE_SERVER_URL: `http://127.0.0.1:${(native.address() as { port: number }).port}`,
     OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: "test-secret",
   });
 }
 // Isolate independent fixture arms only. No reset between the retry calls within an arm.
 const fresh = () => { delete (globalThis as { __cotalOpencodeSetup?: unknown }).__cotalOpencodeSetup; };
 
+async function checkReplacementGrace(): Promise<void> {
+  launch("Grace"); fresh();
+  process.env.COTAL_OPENCODE_LINE = "2";
+  const exits: (number | string | null | undefined)[] = [];
+  const exit = process.exit;
+  process.exit = ((code?: number | string | null) => { exits.push(code); }) as typeof process.exit;
+  try {
+    const initial = context();
+    const close = await plugin.setup(initial);
+    if (!close) throw new Error("managed fixture did not return cleanup");
+    initial.end();
+    await close();
+
+    const slow = context();
+    let waited = false;
+    slow.session.hook = async (name, fn) => {
+      if (!waited) { waited = true; await sleep(5_500); }
+      slow.sessionHooks.set(name, fn);
+    };
+    const closeSlow = await plugin.setup(slow);
+    check("a replacement that starts in time can finish after the unload grace", waited && typeof closeSlow === "function" && exits.length === 0);
+    if (!closeSlow) throw new Error("slow replacement did not return cleanup");
+    slow.end();
+    await closeSlow();
+
+    const failed = context();
+    const reason = new Error("replacement registration refused");
+    failed.session.hook = async () => { throw reason; };
+    const refused = await plugin.setup(failed).then(() => false, (error: unknown) => error === reason);
+    await sleep(5_500);
+    check("a rejected replacement without fallback exits nonzero", refused && exits.length === 1 && exits[0] === 1);
+  } finally {
+    process.exit = exit;
+  }
+}
+
 try {
+  native.listen(0, "127.0.0.1");
+  await once(native, "listening");
   for (let i = 0; i < 100 && !(await isReachable(servers)); i++) await sleep(50);
   observer = new CotalEndpoint({ space, servers, card: { name: "observer", kind: "agent", id: "observer" }, channels: [] });
   observer.on("error", () => {});
@@ -129,9 +174,13 @@ try {
   replacementContext.end(); await replacement?.();
   check("replacement teardown takes only its session offline", typeof replacement === "function" && await until(() => present.get("Replacement") === "offline"));
 
+  await checkReplacementGrace();
+
   if (passed + failed !== EXPECTED) throw new Error(`ran ${passed + failed} cells, expected ${EXPECTED}`);
 } catch (error) { failed++; console.error(error); }
 finally {
+  native.closeAllConnections();
+  native.close();
   for (const ctx of contexts) ctx.end();
   for (const cleanup of cleanups.reverse()) {
     try { await cleanup(); } catch (error) { failed++; console.error(error); }

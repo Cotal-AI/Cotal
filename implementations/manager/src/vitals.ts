@@ -26,7 +26,7 @@ export interface ManagerVitalsDeps {
   freeMemory(): number;
   linuxMeminfo(): Promise<string>;
   mounts(platform: NodeJS.Platform): Promise<string[]>;
-  filesystem(mount: string): Promise<{ bsize: number | bigint; blocks: number | bigint; bfree: number | bigint }>;
+  filesystem(mount: string): Promise<{ bsize: number | bigint; blocks: number | bigint; bavail: number | bigint }>;
   now(): Date;
 }
 
@@ -127,7 +127,7 @@ async function measureResources(deps: ManagerVitalsDeps, os: NodeJS.Platform): P
   for (const mount of mounts) {
     const fs = await deps.filesystem(mount);
     const total = bytes(fs.blocks, fs.bsize, `${mount} total bytes`);
-    const free = bytes(fs.bfree, fs.bsize, `${mount} free bytes`);
+    const free = bytes(fs.bavail, fs.bsize, `${mount} free bytes`);
     if (free > total) refusal(`manager vitals free bytes exceed total bytes at ${mount}`);
     filesystems.push({ mount, totalBytes: total, freeBytes: free });
   }
@@ -224,7 +224,7 @@ export async function measureComputerVitals(deps: ComputerVitalsDeps = computerD
   if (!Number.isSafeInteger(total) || total <= 0) refusal("computer vitals CPU counters did not advance");
   const filesystem: ManagerVitalsDeps["filesystem"] = async mount => {
     const fs = await deps.resources.filesystem(mount);
-    integer(fs.blocks, "filesystem blocks"); integer(fs.bsize, "filesystem block size"); integer(fs.bfree, "filesystem free blocks");
+    integer(fs.blocks, "filesystem blocks"); integer(fs.bsize, "filesystem block size"); integer(fs.bavail, "filesystem available blocks");
     return fs;
   };
   const resources = await measureResources({ ...deps.resources, filesystem, logicalCount: () => after.length, ...(os === "win32" ? { load: (): [number, number, number] => [0, 0, 0] } : {}) }, os);

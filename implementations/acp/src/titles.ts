@@ -6,7 +6,7 @@
  */
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import type { CotalAgentOptions, Session } from "./agent.js";
-import type { Mesh } from "./mesh.js";
+import type { Mesh } from "@cotal-ai/workspace/owner-session";
 import { ClientTitle, ThreadServers } from "./thread-title.js";
 
 type Send = (session: Session, update: SessionUpdate) => Promise<void>;

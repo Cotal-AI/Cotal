@@ -9,7 +9,7 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { seatCheckpointDir } from "@cotal-ai/workspace";
+import { CommandFailure, heldSeatRecordRemedies, seatCheckpointDir } from "@cotal-ai/workspace";
 import { admitSeatCheckpoints } from "./seat-admission.js";
 import { restoreSeatCheckpoints } from "./seat-restore.js";
 import { c } from "../ui.js";
@@ -19,6 +19,7 @@ import { c } from "../ui.js";
  *  shape it actually reads. */
 interface RetainedSeat {
   name?: string;
+  agentUid?: unknown;
   identity?: { lifecycleUid?: string };
   launch?: { cwd?: string; sessionId?: string; source?: { configPath: string } };
 }
@@ -68,7 +69,16 @@ export function admitAndRestoreSeatCheckpoints(
   // The seats this resume is about to hand the manager. Admission is reconciled against this set,
   // because "no checkpoint" and "no seat" look identical to a reader of the checkpoint directory
   // alone, and only one of them is safe.
-  const retainedAgents = ((inventory as { agents?: RetainedSeat[] }).agents ?? []);
+  const { version, agents: retainedAgents = [] } = inventory as { version?: unknown; agents?: RetainedSeat[] };
+  // The reader has no authority validator for a permanent link. Leave the entire cut alone
+  // rather than claim checkpoint custody or consume its only copy of the link at finalize.
+  const linked = version === "cotal-manager-resume/v3" && retainedAgents.find((entry) => entry?.agentUid !== undefined);
+  if (linked) {
+    const name = typeof linked.name === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(linked.name) ? linked.name : undefined;
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
+      `${name === undefined ? "A retained agent" : `Retained agent "${name}"`} is held: its agent ID cannot be verified. No retained agent was started.`,
+      { target: { root, space, ...(name === undefined ? {} : { name }) }, remedy: heldSeatRecordRemedies });
+  }
   const retained = new Map(retainedAgents.map((agent) => [agent.name ?? "", agent]));
   const admitted = admitSeatCheckpoints({
     root,

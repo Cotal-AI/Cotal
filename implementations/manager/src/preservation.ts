@@ -1,5 +1,6 @@
 import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
+import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -14,6 +15,11 @@ import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+
+function wideCutRefusal(count: number, acceptsWideResume: boolean): string | undefined {
+  if (!acceptsWideResume && count > LEGACY_MANAGER_RESUME_MAX_AGENTS)
+    return `this preserving command did not declare support for inventories over ${LEGACY_MANAGER_RESUME_MAX_AGENTS} seats. No seats were stopped. Run \`cotal down --preserve-state\` with a release that supports wide inventories.`;
+}
 
 /** What {@link Preservation} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -172,11 +178,13 @@ export class Preservation {
 
   /** Fence and build the inventory without stopping a child. The coordinator must durably persist
    * this exact plan before calling commitPreservation with the same attempt id. */
-  preparePreservation(attemptId: string): Promise<ManagerPreservationPlan> {
+  preparePreservation(attemptId: string, acceptsWideResume = false): Promise<ManagerPreservationPlan> {
     if (this.config.execution === "none") return Promise.reject(new EpEnvelopeError("unimplemented", this.executionRefusal()));
     if (!attemptId.trim()) return Promise.reject(new Error("preservation attemptId is required"));
     if (this.preservationAttemptId && this.preservationAttemptId !== attemptId)
       return Promise.reject(new Error(`manager is fenced for preservation attempt ${this.preservationAttemptId}; refusing different attempt ${attemptId}`));
+    const refusal = wideCutRefusal(this.preservationInventory?.agents.length ?? this.agents.size, acceptsWideResume);
+    if (refusal) return Promise.reject(new EpEnvelopeError("failed-precondition", refusal));
     if (this.maintenanceState === "preserved" && this.preservationInventory)
       return Promise.resolve({ ok: true, attemptId, state: "preserved", inventory: this.preservationInventory, failures: [] });
     if (this.preparationTask) return this.preparationTask;
@@ -191,7 +199,7 @@ export class Preservation {
       }
     }
     const generation = this.preservationGeneration;
-    const task = this.runPreparation(attemptId, generation);
+    const task = this.runPreparation(attemptId, generation, acceptsWideResume);
     let wrapped!: Promise<ManagerPreservationPlan>;
     wrapped = task.finally(() => {
       if (this.preservationGeneration === generation && this.preparationTask === wrapped)
@@ -206,7 +214,7 @@ export class Preservation {
       throw new Error(`preservation attempt ${attemptId} was abandoned before preparation completed`);
   }
 
-  async runPreparation(attemptId: string, generation: number): Promise<ManagerPreservationPlan> {
+  async runPreparation(attemptId: string, generation: number, acceptsWideResume: boolean): Promise<ManagerPreservationPlan> {
     await this.awaitLifecycleDrain();
     this.assertPreservationGeneration(attemptId, generation);
     // Read the chat frontier BEFORE any child stops (issue #545): a message posted between this
@@ -216,12 +224,14 @@ export class Preservation {
     // actually saw.
     const backfillFloor = await this.chatFrontierForPreservation();
     const inventory = this.preservationInventory ?? {
-      version: "cotal-manager-resume/v2",
+      version: this.agents.size > LEGACY_MANAGER_RESUME_MAX_AGENTS ? "cotal-manager-resume/v3" : "cotal-manager-resume/v2",
       space: this.config.space,
       createdAt: new Date().toISOString(),
       agents: [...this.agents.values()].map((a) => this.resumeEntry(a, backfillFloor)),
     } satisfies ManagerResumeInventory;
     const failures: ManagerPreserveFailure[] = [];
+    const refusal = wideCutRefusal(inventory.agents.length, acceptsWideResume);
+    if (refusal) failures.push({ name: "<inventory>", id: attemptId, error: refusal });
     for (const entry of inventory.agents) {
       const error = this.inventoryReferenceError(entry);
       if (error) failures.push({
@@ -328,7 +338,7 @@ export class Preservation {
   /** In-process convenience that preserves the crash barrier by awaiting durable persistence between
    * prepare and commit. Wire callers use the explicit two-phase admin operations. */
   async preserveState(opts: ManagerPreserveOptions): Promise<ManagerPreserveResult> {
-    const plan = await this.preparePreservation(opts.attemptId);
+    const plan = await this.preparePreservation(opts.attemptId, true);
     if (!plan.ok)
       return { ok: false, attemptId: opts.attemptId, state: "preserving", inventory: plan.inventory, failures: plan.failures };
     await opts.persistInventory(plan.inventory);
@@ -605,7 +615,7 @@ export class Preservation {
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return;
     let handle: AgentHandle;
     try {
-      handle = runtime.adopt(reference);
+      handle = await runtime.adopt(reference);
     } catch (e) {
       try {
         await requireRuntimeReap(runtime, reference);

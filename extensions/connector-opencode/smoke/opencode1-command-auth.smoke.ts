@@ -289,8 +289,16 @@ try {
   const served = await until(() => row()?.prompts !== undefined, 20_000);
   check("the plugin came online and serves its agent endpoint", served);
   await sleep(300);
-  check("presence says it serves interrupt, the owner's turns with images, usage and the model switch",
-    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true }), row()?.agentEndpoint);
+  check("presence says it serves interrupt, the owner's turns with images, usage, the model switch and the read-back",
+    same(row()?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), row()?.agentEndpoint);
+  const nativeArgs = { runtimeId: addressOf(W.cody).runtimeId!, key: "legacy-opencode-fixture" };
+  const native = await Promise.all([
+    call(webEp, "native-controls", { runtimeId: nativeArgs.runtimeId, kind: "catalog" }),
+    call(webEp, "native-action", { ...nativeArgs, revision: nativeArgs.key, resourceId: nativeArgs.key, action: "session-rename", args: { title: "Not applied" } }),
+    call(webEp, "native-action-state", nativeArgs),
+  ]);
+  check("OpenCode 1.x refuses all three native control calls before touching OpenCode",
+    native.every((reply) => verdict(reply) === "unimplemented/not-executed") && calls.length === 0, native.map(verdict));
 
   const listed = await call(webEp, "commands");
   const catalog = listed.ok && listed.value.ok ? listed.value.data : verdict(listed);
@@ -379,18 +387,25 @@ try {
   };
   check("usage before any model step reports nothing yet", same(await usageOf(), { supported: true }), await usageOf());
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  // An owner's turn goes out under a message id the connector makes from the turn's own id (sent-runs.ts).
+  const ownerMessage = (body: unknown, id: string | undefined) => {
+    const m = (body as { messageID?: unknown } | undefined)?.messageID;
+    return typeof m === "string" && id !== undefined && new RegExp(`^msg_[0-9a-f]{12}${id.replace(/[^0-9A-Za-z]/g, "")}$`).test(m);
+  };
+  const withoutId = (body: unknown) => { const { messageID: _, ...rest } = (body ?? {}) as Record<string, unknown>; return rest; };
   const beforeTurn = calls.length;
   const turned = await call(webEp, "turn", { text: "What color is this?", images: [{ mimeType: "image/png", data: png }] });
   const turnId = turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined;
   const turnState = await settle(turnId);
-  check("a turn reads started and goes out as one prompt: the text, then the image as a file part with a data URL",
+  check("a turn reads started and goes out as one prompt under a message id made from the turn's: the text, then the image as a file part with a data URL",
     turnState.label === "started" && same(calls.slice(beforeTurn), ["prompt"])
-    && same(bodies.at(-1), { parts: [{ type: "text", text: "What color is this?" }, { type: "file", mime: "image/png", url: `data:image/png;base64,${png}` }] }),
+    && ownerMessage(bodies.at(-1), turnId)
+    && same(withoutId(bodies.at(-1)), { parts: [{ type: "text", text: "What color is this?" }, { type: "file", mime: "image/png", url: `data:image/png;base64,${png}` }] }),
     [verdict(turned), turnState.label, calls.slice(beforeTurn), bodies.at(-1)]);
   await runAndEndTurn();
   const imageOnly = await call(webEp, "turn", { text: "", images: [{ mimeType: "image/png", data: png }] });
   const imageOnlyState = await settle(imageOnly.ok && imageOnly.value.ok ? (imageOnly.value.data as { id?: string }).id : undefined);
-  check("an image-only turn carries no text part", imageOnlyState.label === "started" && same(bodies.at(-1), { parts: [{ type: "file", mime: "image/png", url: `data:image/png;base64,${png}` }] }), [imageOnlyState.label, bodies.at(-1)]);
+  check("an image-only turn carries no text part", imageOnlyState.label === "started" && same(withoutId(bodies.at(-1)), { parts: [{ type: "file", mime: "image/png", url: `data:image/png;base64,${png}` }] }), [imageOnlyState.label, bodies.at(-1)]);
   await runAndEndTurn();
   refuseTurn = true;
   const refusedTurn = await call(webEp, "turn", { text: "refused" });
@@ -449,7 +464,7 @@ try {
     const turned = await call(webEp, "turn", { text: "and this one" });
     const turnState = await settle(turned.ok && turned.value.ok ? (turned.value.data as { id?: string }).id : undefined);
     check("an owner's turn names them too",
-      turnState.label === "started" && same(bodies.at(-1), { parts: [{ type: "text", text: "and this one" }], model: m3, variant: "high" }), [turnState.label, bodies.at(-1)]);
+      turnState.label === "started" && same(withoutId(bodies.at(-1)), { parts: [{ type: "text", text: "and this one" }], model: m3, variant: "high" }), [turnState.label, bodies.at(-1)]);
     await runAndEndTurn();
     const command = await run({ target: "command", name: "init", args: "here" });
     check("a command names the model as provider/model, with the variant",

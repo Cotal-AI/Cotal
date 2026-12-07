@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/lang",
   "description": "cotal-lang: the restricted-JS workflow language. Parser and validator, the effect interface, the step journal, the interpreter, and the simulation handler. Depends on nothing else in the repo.",
-  "version": "0.186.0",
+  "version": "0.198.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -22,10 +22,10 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.check.json",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-retained-worker.mjs",
     "test": "pnpm run build:emit && tsx smoke/_run.ts",
     "prepublishOnly": "pnpm run build",
-    "build:emit": "tsc -p tsconfig.json --noCheck"
+    "build:emit": "tsc -p tsconfig.json --noCheck && node scripts/build-retained-worker.mjs"
   },
   "dependencies": {
     "acorn": "^8.15.0",
@@ -37,7 +37,8 @@
     "dist"
   ],
   "devDependencies": {
-    "@cotal-ai/smoke-kit": "workspace:*"
+    "@cotal-ai/smoke-kit": "workspace:*",
+    "esbuild": "^0.28.1"
   },
   "publishConfig": {
     "access": "public"

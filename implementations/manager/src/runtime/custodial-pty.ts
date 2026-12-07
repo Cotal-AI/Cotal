@@ -21,6 +21,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
   readonly kind = "pty" as const;
   readonly streamsTerminal = true;
   readonly supportsRelease = true;
+  readonly sleepPolicy = "stop" as const;
   /**
    * Private cache of active SeatRecords keyed by custody reference id, populated on spawn and adopt
    * and pruned on reap or release. Custody records are retained on disk across seat exit so that
@@ -44,6 +45,7 @@ export class CustodialPtyRuntime implements CustodialRuntime {
 
   spawn(name: string, spec: LaunchSpec, cwd: string, reference?: RuntimeReference): AgentHandle {
     try {
+      if (spec.headless) throw new Error("The custodial terminal runtime cannot supervise a headless connector.");
       if (process.platform !== "linux") throw unsupportedTransport();
       if (reference !== undefined && reference.kind !== "pty")
         throw new Error(`cannot spawn under runtime kind "${reference.kind}" with pty`);

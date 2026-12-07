@@ -223,7 +223,7 @@ Each row names a thing, every place that must stay in sync on it, and why.
 | Thing | Must stay in sync across | Why |
 |---|---|---|
 | Marketplace name `cotal-mesh` | `MARKETPLACE` in the claude connector's [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts) (the materialized `marketplace.json`), and the repo's [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json) | Setup installs and verifies the plugin as `cotal@cotal-mesh`. The wake channel does not use this name. Its `CHANNEL_REF` in [`extension.ts`](../extensions/connector-claude-code/src/extension.ts) is `server:cotal`. |
-| Plugin assets | The copy list `COTAL_ASSETS` in the claude connector's own [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts) (`dist/seat.cjs`, `dist/mcp.cjs`, `dist/hook.cjs`, `dist/monitor.cjs`, `dist/command-reader.cjs`, `.claude-plugin/plugin.json`, `.mcp.json`, `hooks/hooks.json`, `hooks/index.js`, `hooks/native-wake.js`, `hooks/commands.js`, `hooks/stream.js`, `monitors/monitors.json`, plus the `dist/cli.json` that setup writes beside them), its `package.json` `files` field, and the release tree's list in [`scripts/materialize-claude-plugin.mjs`](../scripts/materialize-claude-plugin.mjs) | The connector materializes its own plugin, and the base CLI has no copy of the list. A missing or renamed asset breaks the install. The release script refuses a plugin whose `.mcp.json` or hooks reference a file it did not copy, or whose hooks modules import one. |
+| Plugin assets | The copy list `COTAL_ASSETS` in the claude connector's own [`src/setup.ts`](../extensions/connector-claude-code/src/setup.ts), its `package.json` `files` field, and the release tree's list in [`scripts/materialize-claude-plugin.mjs`](../scripts/materialize-claude-plugin.mjs) | The connector materializes its own plugin and writes `dist/cli.json`. On Windows it copies the process identity binding for the running Node architecture. The Git marketplace includes both Windows bindings and refuses assembly if either is missing or fails verification. The release script also checks files referenced by `.mcp.json` and the hooks. |
 | `cotal` plugin copy | `materializeCotal` and `refresh` in the claude connector's `src/setup.ts`. `pluginVersion` stamps the release, then `+`, then a digest of every file setup copies, `cli.json` included. | A repeat `cotal setup` and `cotal update` replace the materialized payload. They update existing registrations with Claude's own plugin command. Refresh keeps disabled settings and verifies the recorded version and the resolved files. Status checks the same payload rather than trusting the marketplace alone. Running sessions need a plugin reload or a restart. |
 | Claude Desktop entry | `desktopConfigPath`, `desktopRunning`, and the `cotal` server name in the claude connector's `src/desktop-config.ts`, and `desktopEntry` in its `src/setup.ts` | Desktop reads its config only when it starts, and writes that copy back during ordinary use. So on macOS, `writeDesktopEntry` writes nothing while a process runs whose `ps -A -o comm=` path ends in `/Claude.app/Contents/MacOS/Claude`. On Windows, setup writes the entry even while Desktop runs. The entry runs the materialized `dist/seat.cjs` with `--desktop`, so the materialize path and the entry must agree. |
 | `Connector.pluginRoot` | The contract in [`packages/core/src/connector.ts`](../packages/core/src/connector.ts), and the value the claude connector's `extension.ts` sets | It declares that a connector ships installable plugin assets. The application picker phrases its hint from it. |
@@ -292,7 +292,7 @@ daemon, the durable backstop, in auth mode only. Open mode has none. They re-exe
 detached with a pre-minted scoped `delivery.creds`.
 
 The starter writes `.cotal/delivery.<key>.pid` and `.cotal/delivery.<key>.log`, where `<key>` is
-the space key ([Config](config.mdx#project-files)). Because the names carry the key, one root can run
+the space key ([Config](config-reference.mdx#project-files)). Because the names carry the key, one root can run
 one daemon per space.
 
 ### The manager writes its own pidfile
@@ -306,7 +306,7 @@ The starter writes `.cotal/manager.<key>.log`, and `managerUp(space)` checks tha
 record. The manager itself writes `.cotal/manager.<key>.pid`. That way, a supervisor started by a
 container entrypoint, by cron, or by hand is recorded the same way as a detached `cotal up`. Readers
 verify that the recorded pid is alive and is a supervisor before they trust it
-([Config](config.mdx#project-files)).
+([Config](config-reference.mdx#project-files)).
 
 ### The web dashboard is not started by `cotal up`
 
@@ -387,7 +387,12 @@ self-registers only when imported, and the CLI imports it only once it is instal
 
 The CLI seeds the connectors before the first command of each boot that is not a read. It uses the
 same `cotal ext add` path a third party uses, so the connectors are ordinary extensions you can
-`cotal ext remove`. A command or subcommand that declares `reads` installs and refreshes nothing.
+`cotal ext remove`. The first `cotal ext remove` on a machine that has not seeded still seeds,
+because that command is what installs the built-ins. Once a seed has failed and no installer is
+still writing, `cotal ext remove` leaves that seed alone, so taking the recorded extension out is
+not refused before it runs. Ordinary startup still refuses an interrupted seed or a recovery journal.
+A child that may still be installing also refuses removal under the extension writer lock, even if
+startup seeding was skipped. A command or subcommand that declares `reads` installs and refreshes nothing.
 The CLI never imports a built-in whose installed version differs from the binary's. Its error names
 the package and the `cotal ext seed` remedy instead.
 
@@ -520,13 +525,18 @@ Before an upgraded generation commits, the reconcile also refreshes the harness 
 installed, through each connector's setup provider. The first ordinary command after an npm upgrade
 therefore takes the same harness-refresh path as `cotal update`.
 
-The provider runs even when its native executable is unavailable. An installed integration that
-cannot be updated then fails, and it stays in the upgrade checks. A refresh failure leaves the older
-stamp and the recovery cursor intact.
+The provider runs even when its native executable is unavailable. If neither `claude` on `PATH`
+nor Desktop's bundled Code executable is available, the Claude provider reports the deferral and
+leaves the installed plugins unchanged. The next `cotal update` checks them again. An executable
+that fails to run still produces an error. A refresh failure leaves the older stamp and the
+recovery cursor intact.
 
 When Claude's update does not reach a plugin installation at local or project scope, the refresh
-warns and lets the generation commit. That way, one project's record cannot block every command. A
-user-scope installation that does not update still fails.
+warns and lets the generation commit. That way, one project's record cannot block every command.
+The Claude Code and Codex refresh providers also defer when a file occupies the marketplace path.
+They leave the file untouched and tell the user to move it aside. Explicit setup still fails at that path.
+Other failures to refresh a Claude user-scope installation prevent the generation from committing
+unless the provider defers the refresh.
 
 The reconcile lock stays held while the reconcile releases the extension writer lock for provider
 loading and native refresh. The reconcile then reacquires the writer lock. A manifest change during
@@ -563,10 +573,25 @@ inspection does not invoke `ps`. Each inspection reads the owner record once and
 with the observed inode. Reclaim checks both again under its sentinel before it removes the lock
 file it judged.
 
-The reconcile journals a crash cursor before each connector mutation. On a setup retry, reconcile
-checks the staged add and the seed records under both locks. When those records identify an
-interrupted first install and no installer is active or ambiguous, setup uses the same verified
-reinstall as `cotal ext seed --repair`. A missing generation stamp alone is not enough.
+The reconcile journals a crash cursor before each connector mutation. A verify pass installs the
+built-ins and the optional extensions together, into one stage, and promotes that stage once.
+A missing first-party operator package does not void the proof of a built-in that is already
+identical. The check still includes hoisted dependencies. If only the operator reinstall fails,
+`cotal update` names the package, exits non-zero and leaves no seed cursor. If the same update
+also needed to reinstall a built-in, the failed cursor stays. For automatic operator reconciliation,
+npm uses its configured request timeout (five minutes per request by default) and fetch retries. If
+the stopped installer reports no route, a DNS failure, a refused connection or an offline cache miss,
+the CLI warns and runs the command without advancing the seed stamp. It defers another automatic
+attempt for 60 seconds using the `seed/operator-fetch.retry` file. Each command that defers an attempt
+prints a one-line reminder on stderr. If npm times out or exhausts its retries on a transient registry
+error, the CLI warns and continues without creating a retry hint. `cotal update` retries immediately.
+Explicit `cotal ext seed` still reports the failure and exits non-zero. When npm is offline with an
+empty cache, Cotal refuses to remove a missing optional extension from a packed install if a required
+registry dependency of a retained built-in is missing from disk. The refusal runs no npm command and
+prints the command to retry online. On a setup retry, reconcile checks the staged add and the seed
+records under both locks. When those records identify an interrupted first install and no
+installer is active or ambiguous, setup uses the same verified reinstall as `cotal ext seed
+--repair`. A missing generation stamp alone is not enough.
 When reconcile cannot establish safe recovery, it keeps the cursor and reports the repair command.
 A SIGTERM to the seed command lets the current transaction finish, then stops
 before another starts. If an ordinary install verified, cancellation clears the cursor without

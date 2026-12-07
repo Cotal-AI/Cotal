@@ -194,6 +194,8 @@ function sourceOffsetsForCookedText(
 
     const escapeStart = rawIndex;
     const escape = rawText[rawIndex + 1];
+    // An unterminated literal can end in a lone backslash, which TypeScript cooks to nothing.
+    if (escape === undefined) break;
     let rawEnd = rawIndex + 2;
     let cookedWidth = 1;
     if (escape === "\r" || escape === "\n" || escape === "\u2028" || escape === "\u2029") {

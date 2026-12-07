@@ -66,6 +66,10 @@ try {
   }));
 
   const listed = await client.listTools();
+  const overview = listed.tools.find((t) => t.name === "cotal_overview");
+  check("Codex offers the read-only overview with its display-name filter", !!overview?.inputSchema.properties?.agent &&
+    overview.annotations?.readOnlyHint === true && overview.annotations.destructiveHint === false && overview.annotations.openWorldHint === false,
+    overview);
   const withArgs = listed.tools.filter((t) => Object.keys(t.inputSchema?.properties ?? {}).length > 0);
   const zeroArg = listed.tools.filter((t) => Object.keys(t.inputSchema?.properties ?? {}).length === 0);
   // Both subsets, both required non-empty. Grading only `withArgs` is what let the zero-argument

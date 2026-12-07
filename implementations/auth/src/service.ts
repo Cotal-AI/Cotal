@@ -1,7 +1,10 @@
 import { handleExchange, LOOPBACK_POLICY, ManagerSelectionRefusal } from "./service-exchange-routes.js";
 import type { ExchangePolicy } from "./service-exchange-routes.js";
 export type { ExchangePolicy } from "./service-exchange-routes.js";
-import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority } from "./service-manager-routes.js";
+import { handleInteractiveLifecycleRetirement, handleManagedLifecycleRetirement, handleManagedLifecycleActivation, handleVerifyManagedAgentEnrollment, handleManagerInstances, handleManagerServiceAuthority, handleLocalRetainedExpiry } from "./service-manager-routes.js";
+import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
+import { recordIssuedParentAdmission } from "./managed-parent-admission.js";
+import { isIssuedCaller, parseEpSubject } from "@cotal-ai/core";
 export { dispatchManagerAuthorityRequest, handleManagerServiceAuthority, type ManagerServiceAuthorityCtx } from "./service-manager-routes.js";
 import { send, sendRequestError } from "./service-http.js";
 import { registryStores } from "./lifecycle-registry.js";
@@ -89,6 +92,7 @@ import { openChatSessionAuthority } from "./chat-session-authority.js";
 import { startSessionConnectionSweep } from "./session-connections.js";
 import { CorruptNativeIssuanceEvidence, pruneNativeIssuance } from "./native-issuance.js";
 import { ensureRootCredential } from "./root-credential.js";
+import { readRetainedRootExpiresAt } from "./continuity.js";
 import { activateLifecycleAtUid, observeGate, openLifecycleRegistry, readLifecycleHeadForOperation, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { type ServiceEndpointHost } from "./service-host-contract.js";
 import { openServiceHostEffect, openServiceHostOperations, type ServiceHostEffect, type ServiceHostEffectScope, type ServiceHostOperations, type ServiceHostOperationsOptions } from "./service-host-ops.js";
@@ -388,6 +392,25 @@ function rootRepairCoordinates(dir: string, space: string, args: { owner: string
   return () => {
     const row = findActorUnified(dir, args.owner, args.actor);
     return [row?.lifecycleUid === args.lifecycleUid ? row : undefined, space] as const;
+  };
+}
+
+/** Root-credential mint and expiry read for the authority plane. The expiry read mints nothing. */
+function rootCredentialPlane(
+  registry: LifecycleRegistry,
+  refuseIfFenced: () => void,
+  dir: string,
+  space: string,
+): Pick<AuthAuthorityPlane, "mintConnectCredential" | "readRetainedRootExpiresAt"> {
+  return {
+    mintConnectCredential: (args) => {
+      refuseIfFenced();
+      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(dir, space, args));
+    },
+    readRetainedRootExpiresAt: (args) => {
+      refuseIfFenced();
+      return readRetainedRootExpiresAt(registry, args);
+    },
   };
 }
 
@@ -840,7 +863,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
     if (remoteLive.length > 1)
       throw new ManagerSelectionRefusal(`manager-caller selection found ${remoteLive.length} live remote manager candidates for owner ${owner} (${remoteLive.join(", ")}); exactly one is required, so ${MANAGER_PIN_REMEDY[caller ?? "wire"]}`);
     if (remoteInstances.length > 0)
-      throw new ManagerSelectionRefusal(`the remote manager for owner ${owner} is unavailable (${remoteInstances.length} gate${remoteInstances.length === 1 ? "" : "s"}, none live); start one with \`cotal manager start\` and retry, as this call is never routed to the local manager`);
+      throw new ManagerSelectionRefusal(`the remote manager for owner ${owner} is unavailable (${remoteInstances.length} gate${remoteInstances.length === 1 ? "" : "s"}, none live). On the computer that hosts it, start the Cotal background service or run \`cotal manager start\` if you manage it manually. Then retry.`);
     if (localCandidate !== undefined) return localCandidate;
     throw new ManagerSelectionRefusal(`manager-caller selection found no manager candidate for owner ${owner}`);
   };
@@ -888,26 +911,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
   // carries its caller and a per-call nonce, so it enrolls one helper: the first enrollment that
   // names it takes it for its helper and token digest, and only a retry of that enrollment, naming
   // the same helper under the same digest inside the window, is answered again.
-  const observedSpawnRequests = new Map<string, { expires: number; takenBy?: { actor: string; tokenHash: string } }>();
-  for (const subject of servedSpawnRequestSubjects(space))
-    remoteIssuer.nc.subscribe(subject, {
-      callback: (_err, msg) => {
-        const now = Date.now();
-        for (const [seen, { expires }] of observedSpawnRequests) {
-          if (expires > now) break;
-          observedSpawnRequests.delete(seen);
-        }
-        // A subject seen again keeps its first window and its taker.
-        if (!observedSpawnRequests.has(msg.subject)) observedSpawnRequests.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
-      },
-    });
-  const takeObservedSpawnRequest = async (subject: string, enrollment: { actor: string; tokenHash: string }): Promise<boolean> => {
-    await remoteIssuer.nc.flush();
-    const observed = observedSpawnRequests.get(subject);
-    if (observed === undefined || observed.expires <= Date.now()) return false;
-    observed.takenBy ??= { actor: enrollment.actor, tokenHash: enrollment.tokenHash };
-    return observed.takenBy.actor === enrollment.actor && observed.takenBy.tokenHash === enrollment.tokenHash;
-  };
+  const takeObservedSpawnRequest = observeHostedSpawnRequests(remoteIssuer.nc, opts.dir, space);
   // A run's starter, read from its admission; a revoked run enrolls no helper.
   const readRunStarterAdmission = async (runId: string) => {
     const view = await readRunAdmission(recordsJsm, space, "manager", runId);
@@ -1050,10 +1054,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       return chat.retire(args);
     },
     recordToolResultConsent,
-    mintConnectCredential: (args) => {
-      refuseIfFenced();
-      return ensureRootCredential(registry, { ...args, managerInstance: `auth-service:${space}` }, rootRepairCoordinates(opts.dir, space, args));
-    },
+    ...rootCredentialPlane(registry, refuseIfFenced, opts.dir, space),
     selectManagerInstance,
     listManagerInstances,
     retireInteractiveLifecycle: async (args) => {
@@ -1101,7 +1102,7 @@ async function buildAuthAuthorityPlane(opts: OpenAuthAuthorityPlaneOptions, unwi
       });
     },
     ...managerIssuanceAuthority({ server, space, dataAccount, log, standingTtl, remoteIssuer, scanner, authKv, managerIssuanceGate, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, onConnection, composedSourceIsLive }),
-    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
+    ...managedAgentAuthority({ server, space, dataAccount, observeLegacyManagerGate, refuseIfFenced, issuerAuth, composedSourceIsLive, parentHandoffKv: authKv, takeObservedSpawnRequest, readRunStarterAdmission, deprovisionManagedFootprint, managedRetirement, serializedForAlias, opts, onConnection, resolvePluginChannelState: callout.resolvePluginChannelState }),
     ...managerRunAuthority({ server, space, dataAccount, cancelObservations, standingTtl, remoteIssuer, recordsScanner, barrierReg, recordsJsm, observeManagerGate, observeLegacyManagerGate, registeredManagerCluster, refuseIfFenced, issuerAuth, composedSourceIsLive, ledgerDelegation, takeObservedRunRequest, opts, onConnection }),
     observeManagerInstance: async (instanceId) => {
       refuseIfFenced();
@@ -1259,6 +1260,7 @@ export interface HandlerCtx {
   managerServiceAuthority: (args: HumanHolder & { request: RemoteManagerAuthorityRequest }) => ReturnType<AuthAuthorityPlane["issueManagerServiceAuthority"]>;
   maintainRemoteManager: (args: HumanHolder & { request: RemoteManagerMaintenanceRequest }) => ReturnType<AuthAuthorityPlane["maintainRemoteManager"]>;
   validateRetainedAgent: (args: HumanHolder & { request: RemoteRetainedAgentValidationRequest }) => ReturnType<AuthAuthorityPlane["validateRetainedAgent"]>;
+  readRetainedRootExpiresAt?: AuthAuthorityPlane["readRetainedRootExpiresAt"];
   verifyManagedAgentEnrollment: AuthAuthorityPlane["verifyManagedAgentEnrollment"];
   verifyManagedAgentPrepareRetirement: AuthAuthorityPlane["verifyManagedAgentPrepareRetirement"];
   verifyManagedAgentRuntime: AuthAuthorityPlane["verifyManagedAgentRuntime"];
@@ -1329,6 +1331,7 @@ const ROUTES = new Map<string, RouteHandler>([
   [INTERACTIVE_RETIRE_PATH, handleInteractiveLifecycleRetirement],
   [MANAGED_ACTIVATE_PATH, handleManagedLifecycleActivation],
   [MANAGED_RETIRE_PATH, handleManagedLifecycleRetirement],
+  [LOCAL_RETAINED_EXPIRY_PATH, handleLocalRetainedExpiry],
   [VERIFY_ENROLLMENT_PATH, handleVerifyManagedAgentEnrollment],
   [TOOL_RESULT_HUMAN_PROOF_PATH, handleToolResultHumanProof],
   [TOOL_RESULT_CONSENT_PATH, handleToolResultConsent],
@@ -1346,6 +1349,32 @@ export async function handle(req: IncomingMessage, res: ServerResponse, ctx: Han
   } catch (e) {
     sendRequestError(res, e);
   }
+}
+
+function observeHostedSpawnRequests(nc: AuthorityClient["nc"], dir: string, space: string) {
+  const observed = new Map<string, { expires: number; takenBy?: { actor: string; tokenHash: string } }>();
+  for (const subject of servedSpawnRequestSubjects(space)) {
+    nc.subscribe(subject, { callback: (_error, msg) => {
+      const now = Date.now();
+      for (const [seen, { expires }] of observed) {
+        if (expires > now) break;
+        observed.delete(seen);
+      }
+      // Re-observing a subject keeps its original window and taker.
+      if (observed.has(msg.subject)) return;
+      const parsed = parseEpSubject(msg.subject);
+      if (parsed?.plane === "request" && isIssuedCaller(parsed.caller))
+        recordIssuedParentAdmission(dir, space, "spawn", msg.subject, parsed.caller);
+      observed.set(msg.subject, { expires: now + OBSERVED_RUN_REQUEST_WINDOW_MS });
+    } });
+  }
+  return async (subject: string, enrollment: { actor: string; tokenHash: string }): Promise<boolean> => {
+    await nc.flush();
+    const request = observed.get(subject);
+    if (request === undefined || request.expires <= Date.now()) return false;
+    request.takenBy ??= { actor: enrollment.actor, tokenHash: enrollment.tokenHash };
+    return request.takenBy.actor === enrollment.actor && request.takenBy.tokenHash === enrollment.tokenHash;
+  };
 }
 
 /** Compose the user bundle the public face serves at /.well-known/cotal-mesh. ONE producer,

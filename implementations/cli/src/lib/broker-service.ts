@@ -220,6 +220,8 @@ export async function addressHolder(what: string, host: string, port: number): P
   }
   const address = `${what} ${host}:${port}`;
   // 0A is LISTEN and 06 is TIME_WAIT in the kernel's table.
+  // A socket bound before listen() can reserve the port without a row in either Linux table.
+  if (!states.length && process.platform === "linux") return { says: `${address} was in use but its holder could not be identified`, frees: `inspect what holds ${host}:${port} and make sure the address is free` };
   if (!states.length || states.includes("0A")) return { says: `another process holds ${address}`, frees: `stop the process listening on ${host}:${port}` };
   return states.every((state) => state === "06")
     ? { says: `nothing listens at ${address}, but a closed connection in TIME-WAIT still holds its port`, frees: "wait up to a minute for the TIME-WAIT to clear", timeWait: true }

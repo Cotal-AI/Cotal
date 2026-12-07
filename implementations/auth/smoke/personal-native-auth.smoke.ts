@@ -29,7 +29,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete process.env[key];
   process.env.COTAL_HOME = home;
   const {
-    CotalEndpoint, createSpaceAuth, eventChannel, isReachable, mintCreds, mintLifecycleUid,
+    CotalEndpoint, conversationSelection, createSpaceAuth, eventChannel, isReachable, mintCreds, mintLifecycleUid,
     newIdentity, provisionAgent, serverConfig, setupSpaceStreams,
   } = await import("@cotal-ai/core");
   const { authDir, assertUserAuthInfo, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } = await import("@cotal-ai/workspace");
@@ -62,6 +62,7 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
   const authority = await startApprovalAuthority({ home, human });
   const childEnv = { ...process.env, COTAL_HOME: home, NODE_EXTRA_CA_CERTS: authority.caFile };
   let host: ReturnType<typeof createAppHost> | undefined;
+  const notices = new Map<string, import("../../../extensions/connector-claude-code/src/app-host.js").ApprovalNotice>();
   let complete = false;
   const nativeAcceptance = process.argv.includes("--native-acceptance");
   let checks = 0;
@@ -89,7 +90,8 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
       "--exchange-public-port", String(publicPort)], { cwd: root, env: childEnv, stdio: "ignore" });
     await until(async () => { try { return (await fetch(`http://127.0.0.1:${publicPort}/health`)).ok; } catch { return false; } }, "isolated real auth service did not become ready");
     check("actual user-auth service and broker are live", authService.exitCode === null && broker.exitCode === null);
-    host = createAppHost({ cotal: () => [process.execPath, ...process.execArgv, import.meta.filename], cwd: root, env: childEnv });
+    host = createAppHost({ cotal: () => [process.execPath, ...process.execArgv, import.meta.filename], cwd: root, env: childEnv,
+      watch: { pollMs: 100, graceMs: 10_000 }, notify: (session, notice) => { notices.set(session, notice); return true; } });
     await assert.rejects(host.open("local", "unbound", "native-unbound"), /not bound/);
     check("unbound native connect refuses before identity creation", !existsSync(join(home, "app-identities")));
     const paths = new Map<string, string>();
@@ -109,12 +111,13 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     endpoints.push(provisioner);
     provisioner.on("error", () => {});
     await provisioner.start();
-    authority.addMesh({ space, server: servers, root, owner, userAuth: assertUserAuthInfo(prepared.publicAuth),
+    authority.addMesh({ space, server: servers, root, owner, selection: true, userAuth: assertUserAuthInfo(prepared.publicAuth),
       sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds, exchange: `http://127.0.0.1:${publicPort}/exchange`,
       local: { stateDir, provisioner, auth, servers } });
     // The connector's ApprovalRequired, by name: this package does not depend on the connector.
+    const proposal = conversationSelection({ channels: [{ channel: "team", access: "read" }] });
     const asking = async (name: string, session: string) => {
-      const error = await host!.open("local", name, session).then(() => undefined, (e: unknown) => e) as { name?: string; pending?: import("@cotal-ai/core").ConversationPending } | undefined;
+      const error = await host!.open("local", name, session, session === "native-b" ? proposal : undefined, undefined, space).then(() => undefined, (e: unknown) => e) as { name?: string; pending?: import("@cotal-ai/core").ConversationPending } | undefined;
       assert(error?.name === "ApprovalRequired" && error.pending, `expected the person's approval, got ${String(error)}`);
       return error.pending;
     };
@@ -126,10 +129,21 @@ if (["agent-bearer", "auth-service", "app-identity"].includes(process.argv[2] ??
     appendFileSync(paths.get("native-a")!, JSON.stringify({ type: "user", uuid: "during-approval", message: { role: "user", content: "PRIVATE_DURING_APPROVAL" }, timestamp: new Date().toISOString() }) + "\n");
     check("connecting again before the decision replays the same request", (await asking("personal_a", "native-a")).requestId === pendingA.requestId && authority.counts.issues === 0);
     authority.decide(pendingA.requestId, { approve: EMPTY });
-    const a = await host.open("local", "personal_a", "native-a");
+    const finishNotice = async (session: string) => {
+      await until(() => notices.get(session)?.status === "approved", "the bound conversation received its decision");
+      const notice = notices.get(session)!;
+      const before = authority.counts.posts;
+      await assert.rejects(host!.open("local", notice.name, session, undefined, notice.id, "other_fixture"), /unchanged request/);
+      await assert.rejects(host!.open("local", notice.name, session, conversationSelection({ capabilities: ["run"] }), notice.id), /unchanged request/);
+      assert.equal(authority.counts.posts, before, "explicit changes never replay the saved request");
+      return host!.open("local", notice.name, session, undefined, notice.id);
+    };
+    const a = await finishNotice("native-a");
     const pendingB = await asking("personal_b", "native-b");
     authority.decide(pendingB.requestId, { approve: EMPTY });
-    const b = await host.open("local", "personal_b", "native-b");
+    const b = await finishNotice("native-b");
+    check("the approval notification finishes each original named-mesh request with the person's edited grant",
+      a.config.space === space && b.config.space === space && !b.config.allowSubscribe.length && authority.requests.size === 2 && authority.counts.issues === 2);
     check("two approved personal conversations join the real user-auth mesh", a.agent.connected && b.agent.connected && authority.counts.issues === 2);
     check("conversations have distinct actors and lifecycle UIDs", a.config.userAuth!.actor !== b.config.userAuth!.actor && a.config.lifecycleUid !== b.config.lifecycleUid);
     check("personal grants have no role, scope or ordinary channels", !a.config.role && !a.config.capabilities?.length && !a.config.subscribe.length && !a.config.allowSubscribe.length);

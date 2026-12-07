@@ -175,6 +175,17 @@ syncBuiltinESMExports();\n`);
   check.equal(readFileSync(manifest, "utf8"), inventory);
 }
 try {
+  const help = run({}, ["update", "--help"]);
+  check.equal(help.status, 0, help.stderr);
+  check.match(help.stdout, /update \[--self \[--stop-agents\]\] \[--plain\]/);
+  check.match(help.stdout, /structured output for --check, --auto or --notify only/);
+  const json = run(offlineRegistry, ["update", "--self", "--json"]);
+  check.equal(json.status, 2, json.stderr);
+  check.equal(json.stderr, "");
+  const { outcome, error } = JSON.parse(json.stdout);
+  check.equal(outcome, "refused");
+  check.equal(error.code, "UNSUPPORTED");
+  check.match(error.message, /Use `--plain` for update progress/);
   const directories = [installed, join(installed, "dist"), join(prefix, "lib/node_modules"), join(prefix, "lib")];
   for (const paths of [directories, [join(prefix, "lib/node_modules")], [extensions], []]) {
     for (const path of paths) chmodSync(path, 0o500);
@@ -192,6 +203,10 @@ try {
     check.equal(readFileSync(join(installed, "package.json"), "utf8"), packageBefore);
     check.equal(existsSync(join(prefix, "lib/.cotal-generations")), false);
   }
+  const plain = run({ ...offlineRegistry, FORCE_COLOR: "1" }, ["update", "--self", "--plain"]);
+  check.equal(plain.status, 0, plain.stderr);
+  check.equal(plain.stdout.trim(), noChange);
+  check.equal(plain.stderr, "");
   checkManifestAccess();
   // The verified prefix is already live. Only a directory in the old rollback tree needs repair.
   const journal = join(connectorRoot, ".extensions-promotion.json");
@@ -348,7 +363,7 @@ syncBuiltinESMExports();\n`);
     Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, COTAL_HOME: cotal, DO_NOT_TRACK: "1", NO_COLOR: "1", NODE_OPTIONS: env.NODE_OPTIONS });
     const { automaticUpdates } = await import(pathToFileURL(join(installed, "dist/daemon/auto-update.js")).href) as typeof import("../daemon/auto-update.js");
     const reports: string[] = [];
-    const daemon = automaticUpdates({ version: "0.0.1", eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
+    const daemon = automaticUpdates({ version: "0.0.1", testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: line => reports.push(line) });
     try {
       const deadline = Date.now() + 60_000;
       while (!reports.length && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 500));

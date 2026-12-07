@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { CommandFailure } from "@cotal-ai/workspace";
+import { CommandFailure, exitCode } from "@cotal-ai/workspace";
 import { ptySpawn } from "../../implementations/cli/smoke/_console-pty.js";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
@@ -106,7 +106,9 @@ if (process.platform === "linux") {
   check("status says the service was stopped and names cotal daemon start, not systemctl",
     status.status === 2 && message.includes("You stopped the background service") && remedy.includes("cotal daemon start") && !remedy.includes("systemctl") && !message.includes("systemctl"),
     status.doc?.error);
-  const resumed = run("start");
+  const resumed = spawnSync(process.execPath, [daemon, "daemon", "start", "--daemon-home", home, "--plain"], { cwd: root, env, encoding: "utf8", timeout: 30_000 });
+  const { daemonCommandCopy } = await import("../daemon/guidance.js");
+  check("start directs the readiness check to the service it started", resumed.status === 0 && resumed.stdout.includes(`\`${daemonCommandCopy("status", resolvedHome)}\``));
   const resumedOps = operations().slice(stoppedOps.length + before);
   const resumedMarker = join(resolvedHome, "service-stopped-by-you");
   check("start turns automatic start back on and then starts", resumed.status === 0
@@ -120,7 +122,7 @@ if (process.platform === "linux") {
   };
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "enabled" })}\n`);
   const asked = operations().length;
-  const plainStop = desktop({ op: "stop" });
+  const plainStop = desktop({ op: "stop", confirm: true, agents: [] });
   const plainOps = operations().slice(asked);
   check("the app stop request disables and then stops when no agent is running", plainStop.status === 0 && plainStop.frame?.ok === true && plainStop.frame.result?.state === "stopped"
     && plainOps.indexOf("disable") >= 0 && plainOps.indexOf("disable") < plainOps.lastIndexOf("stop") && existsSync(unitPath), plainStop.frame);
@@ -142,7 +144,7 @@ if (process.platform === "linux") {
   check("an unexpected stop leaves no person-stop marker", !existsSync(marker));
   const askedAgain = operations().length;
   const confirmAlone = desktop({ op: "stop", confirm: true });
-  check("confirm without the agent list does not stop", confirmAlone.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
+  check("confirm without the agent list does not stop", confirmAlone.frame?.error?.code === "BAD_REQUEST" && !operations().slice(askedAgain).some((op) => op === "disable" || op === "stop"), confirmAlone.frame);
   const changed = desktop({ op: "stop", confirm: true, agents: ["someone-else"] });
   check("a different agent list does not stop", changed.frame?.result?.state === "needs-confirm" && !operations().slice(askedAgain).includes("stop"), changed.frame);
   const noTerminal = run("stop");
@@ -180,9 +182,28 @@ if (process.platform === "linux") {
   check("install on an already-installed service leaves the stop marker", alreadyInstalled.status === 0 && existsSync(marker) && (alreadyInstalled.doc?.error?.message ?? "") === "", { status: alreadyInstalled.status, error: alreadyInstalled.doc?.error, marker: existsSync(marker) });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeSetup = operations().length;
-  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", "import { readFileSync } from 'node:fs'; import { runSetup } from './bin/dist/daemon/setup.js'; import { daemonPathsFor } from './bin/dist/daemon/endpoint.js'; const home = process.argv[1]; const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls; const watch = setInterval(() => { const rows = readFileSync(calls, 'utf8'); if (rows.includes('\"start\"')) { clearInterval(watch); process.exit(0); } }, 100); await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });", resolvedHome], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
+  const setupStart = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { existsSync } from 'node:fs';
+    import { runSetup } from './bin/dist/daemon/setup.js';
+    import { daemonPathsFor } from './bin/dist/daemon/endpoint.js';
+    const [home, marker] = process.argv.slice(1);
+    // The recording supervisor logs start before its reply reaches setup. Wait for setup to clear
+    // the marker after that reply, then exit without waiting for later requests to the fake daemon.
+    const deadline = performance.now() + 20_000;
+    const watch = setInterval(() => {
+      if (!existsSync(marker)) process.exit(0);
+      if (performance.now() >= deadline) {
+        console.error('setup did not clear the stop marker within 20 seconds');
+        process.exit(1);
+      }
+    }, 25);
+    try {
+      await runSetup({ space: 'smoke', version: 'test', waitSeconds: 0, paths: daemonPathsFor(home, process.env), daemonHome: home, report() {} });
+    } finally { clearInterval(watch); }
+  `, resolvedHome, marker], { cwd: join(here, "../.."), env, encoding: "utf8", timeout: 30_000 });
   const setupOps = operations().slice(beforeSetup);
-  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !existsSync(marker), { status: setupStart.status, stderr: setupStart.stderr, setupOps });
+  const markerRemains = existsSync(marker);
+  check("setup after a stop enables before it starts and clears the marker", setupStart.status === 0 && setupOps.indexOf("enable") >= 0 && setupOps.indexOf("enable") < setupOps.lastIndexOf("start") && !markerRemains, { status: setupStart.status, stderr: setupStart.stderr, setupOps, markerRemains });
   writeFileSync(contextFile, `${JSON.stringify({ ...JSON.parse(readFileSync(contextFile, "utf8")), unitFileState: "disabled" })}\n`);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const beforeDirectInstall = operations().length;
@@ -194,7 +215,11 @@ if (process.platform === "linux") {
     "  const loaded = next(url, context);",
     "  const source = Buffer.isBuffer(loaded.source) ? loaded.source.toString('utf8') : loaded.source;",
     "  if (String(url).endsWith('/daemon/desktop-path.js') && typeof source === 'string') {",
-    "    return { format: loaded.format, shortCircuit: true, source: source.replace('[\"-l\", \"-i\", \"-c\", print]', '[\"-c\", print]') };",
+    // A login shell would rebuild PATH and drop the fixture tools, so the probe runs the shell without -l and -i.
+    // The patch must match: an unpatched probe would reach the machine's own systemctl.
+    "    const loginArgs = '[\"-l\", ...(interactive ? [\"-i\"] : []), \"-c\", print]';",
+    "    if (!source.includes(loginArgs)) { process.stderr.write('the PATH probe arguments changed; update this fixture\\n'); process.exit(3); }",
+    "    return { format: loaded.format, shortCircuit: true, source: source.replace(loginArgs, '[\"-c\", print]') };",
     "  }",
     "  return loaded;",
     "}});",
@@ -202,8 +227,10 @@ if (process.platform === "linux") {
     "const { daemonPathsFor } = await import('./bin/dist/daemon/endpoint.js');",
     "const home = process.argv[1];",
     "const calls = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, 'utf8')).calls;",
+    // Earlier cells already recorded a start, so only a start recorded by this install ends the wait.
+    "const recorded = readFileSync(calls, 'utf8').length;",
     "const watch = setInterval(() => {",
-    "  if (readFileSync(calls, 'utf8').includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
+    "  if (readFileSync(calls, 'utf8').slice(recorded).includes('\"start\"')) { clearInterval(watch); process.exit(0); }",
     "}, 100);",
     "const input = Readable.from(['{\"op\":\"install\"}\\n']);",
     "const output = new Writable({ write(chunk, _e, done) { process.stderr.write(chunk); done(); } });",
@@ -270,7 +297,7 @@ if (process.platform === "linux") {
     const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["ada", "bev"] })}\n`);
+    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["agent:s:ada", "agent:s:bev"] })}\n`);
     child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string } }); resolve({ frame: frames.at(-1) }); });
   });
   check("the app stop with the matching list stops", confirmed.frame?.result?.state === "stopped" && disables() === beforeDisables + 2, confirmed.frame);
@@ -280,10 +307,10 @@ if (process.platform === "linux") {
     const child = spawn(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], { cwd: root, env: liveEnv });
     let stdout = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString("utf8"); });
-    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["Manager for acme"] })}\n`);
+    child.stdin.end(`${JSON.stringify({ op: "stop", confirm: true, agents: ["host:acme"] })}\n`);
     child.on("close", () => { const frames = stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { result?: { state?: string; agents?: string[] }; error?: { native?: { code?: string } } }); resolve({ frame: frames.at(-1) }); });
   });
-  check("a list that changes under the lock is not stopped", changedUnderLock.frame?.result?.state === "needs-confirm" && changedUnderLock.frame.result.agents?.includes("ada") === true && changedUnderLock.frame.result.agents?.includes("bev") === true && disables() === beforeDisables + 2, changedUnderLock.frame);
+  check("a list that changes under the lock is not stopped", changedUnderLock.frame?.result?.state === "needs-confirm" && changedUnderLock.frame.result.agents?.includes("ada in s") === true && changedUnderLock.frame.result.agents?.includes("bev in s") === true && disables() === beforeDisables + 2, changedUnderLock.frame);
   thirdChanges = false;
   answers = 0;
   const confirmedYes = await new Promise<{ code: number; text: string }>((resolve) => {
@@ -378,91 +405,85 @@ if (process.platform === "linux") {
   const commitFailed = await probeStop("commit", 100_000);
   check("a failed commit leaves automatic start off and names another stop", commitFailed.doc?.enabled === false && !commitFailed.doc?.calls.includes("finish") && commitFailed.doc?.marker === false && commitFailed.doc?.failed?.code === "OPERATION_UNKNOWN" && commitFailed.doc.failed.message.includes("automatic start is already off") && commitFailed.doc.failed.message.includes("cotal daemon stop"), commitFailed);
   handshake = undefined;
+  const preStart = new Error("timed out connecting to the fixture pipe");
+  writeFileSync(marker, "stopped\n", { mode: 0o600 });
+  const { startInstalled, disableFailedPersonStart, windowsPersonStartFailure } = await import("../daemon/install.js");
+  const taskReceipt = { v: 1 as const, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" };
+  let preStartRollbacks = 0;
+  let failed: unknown;
+  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: windowsPersonStartFailure(preStart, false, () => { preStartRollbacks++; return true; }) }); }
+  catch (error) { failed = error; }
+  check("a Windows pipe-open failure is returned unchanged without disabling the task and keeps the stop marker", failed === preStart && preStartRollbacks === 0 && existsSync(marker));
   const missingAction = new Error("the replacement does not have one enabled native task instance");
-  writeFileSync(marker, "stopped\n", { mode: 0o600 });
-  const { startInstalled } = await import("../daemon/install.js");
-  let enabledState = false;
-  let disabledRead = "";
-  let disabledCode = "";
-  const failingStart = () => { enabledState = true; throw missingAction; };
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: failingStart, enabled: () => enabledState, setEnabled: (next) => { enabledState = next; } }); }
-  catch (error) { disabledRead = error instanceof Error ? error.message : String(error); disabledCode = error instanceof CommandFailure ? error.code : ""; }
-  check("a failed start of a disabled task ends disabled, keeps the marker, exits 3, and names another start", disabledCode === "OPERATION_UNKNOWN" && disabledRead.includes("Nothing was started") && disabledRead.includes("Automatic start is off") && disabledRead.includes("cotal daemon start") && !disabledRead.includes("the task was not enabled") && !disabledRead.includes("Automatic start is on again") && existsSync(marker) && enabledState === false, { disabledCode, disabledRead, enabledState });
-  const enabledTask: { on: boolean } = { on: true };
-  let enabledRead = "";
-  let enabledCode = "";
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: missingAction, enabled: () => enabledTask.on, setEnabled: (next) => { enabledTask.on = next; } }); }
-  catch (error) { enabledRead = error instanceof Error ? error.message : String(error); enabledCode = error instanceof CommandFailure ? error.code : ""; }
-  check("a failed start of a task that was already enabled ends disabled, keeps the marker, and exits 3", enabledCode === "OPERATION_UNKNOWN" && enabledRead.includes("Nothing was started") && enabledRead.includes("Automatic start is off") && enabledRead.includes("cotal daemon start") && !enabledRead.includes("the task was not enabled") && !enabledRead.includes("Automatic start is on again") && existsSync(marker) && enabledTask.on === false, { enabledCode, enabledRead, enabledState: enabledTask.on });
-  writeFileSync(marker, "stopped\n", { mode: 0o600 });
-  enabledState = false;
-  let unreadableReads = 0;
-  let unreadableRead = "";
-  let unreadableCode = "";
-  const unreadableStart = () => { enabledState = true; throw missingAction; };
-  try {
-    await startInstalled(livePaths, resolvedHome, undefined, undefined, true, {
-      windowsFailure: unreadableStart,
-      enabled: () => { unreadableReads += 1; if (unreadableReads > 1) throw new Error("unreadable"); return enabledState; },
-      setEnabled: (next) => { enabledState = next; },
-    });
-  } catch (error) { unreadableRead = error instanceof Error ? error.message : String(error); unreadableCode = error instanceof CommandFailure ? error.code : ""; }
-  check("an unreadable Windows start of a stopped task ends disabled, keeps the marker, and exits 3", unreadableCode === "OPERATION_UNKNOWN" && unreadableRead.includes("Nothing was started") && unreadableRead.includes("Automatic start is off") && existsSync(marker) && enabledState === false, { unreadableCode, unreadableRead, enabledState });
-  const { disableFailedPersonStart } = await import("../daemon/install.js");
+  const attemptedStart = async (initiallyEnabled: boolean, problem: Error, refuseRollback = false) => {
+    const state = { on: initiallyEnabled, rollbacks: 0 };
+    // The real adapter calls the attempt marker after ownership checks, then may enable and Run.
+    state.on = true;
+    const failure = windowsPersonStartFailure(problem, true, () => disableFailedPersonStart({ prepareStop() {
+      state.rollbacks++;
+      if (state.rollbacks !== 1) throw new Error("the outer disable must not repeat rollback");
+      if (refuseRollback) throw new Error("disable refused");
+      state.on = false;
+    } }, taskReceipt));
+    try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: failure }); }
+    catch (error) {
+      return { ...state, code: error instanceof CommandFailure ? error.code : "", exit: error instanceof CommandFailure ? exitCode(error.outcome, error.code) : undefined, message: error instanceof Error ? error.message : String(error), remedy: error instanceof CommandFailure ? error.remedy ?? "" : "" };
+    }
+    throw new Error("failed-Start fixture unexpectedly returned success");
+  };
+  const stoppedAfterFailure = (result: Awaited<ReturnType<typeof attemptedStart>>) => result.code === "OPERATION_UNKNOWN" && result.exit === 3
+    && result.message.includes("Nothing was started") && result.message.includes("Automatic start is off") && result.message.includes("cotal daemon start")
+    && !result.message.includes("the task was not enabled") && !result.message.includes("Automatic start is on again") && existsSync(marker) && !result.on && result.rollbacks === 1;
+  const disabledTask = await attemptedStart(false, missingAction);
+  check("windowsPersonStartFailure maps a disabled-task attempt to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(disabledTask), disabledTask);
+  const enabledTask = await attemptedStart(true, missingAction);
+  check("windowsPersonStartFailure maps an already-enabled task attempt to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(enabledTask), enabledTask);
+  const unreadableStart = await attemptedStart(false, new Error("the started task's readiness could not be read"));
+  check("windowsPersonStartFailure maps an injected unreadable-readiness error to exit 3, preserves the marker, and rolls back once", stoppedAfterFailure(unreadableStart), unreadableStart);
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   let prepared = false;
-  const disabled = disableFailedPersonStart(livePaths, { prepareStop() { prepared = true; } }, { v: 1, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" }, true);
+  const disabled = disableFailedPersonStart({ prepareStop() { prepared = true; } }, taskReceipt);
   check("the real failed-start disable turns the task off and keeps the marker", disabled === true && prepared && existsSync(marker), { disabled, prepared });
   const blocked: { on: boolean } = { on: true };
-  const kept = disableFailedPersonStart(livePaths, { prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, { v: 1, unit: "task", unitPath: "task.xml", unitSha256: "0", installedAt: "t" }, true);
+  const kept = disableFailedPersonStart({ prepareStop() { blocked.on = false; throw new Error("disable refused"); } }, taskReceipt);
   check("a failed start whose disable fails keeps the marker", kept === false && blocked.on === false && existsSync(marker), { kept, blocked: blocked.on });
   writeFileSync(marker, "stopped\n", { mode: 0o600 });
   const once = (text: string, sentence: string) => text.split(sentence).length - 1 === 1;
-  const innerFailure = (cause: "disabled" | "enabled") => new CommandFailure("unknown", "OPERATION_UNKNOWN", "Windows daemon restart failed during prepare: the replacement does not have one enabled native task instance; the start was not proven (a start does not pause the task); the generation fence, source and receipt were retained", { cause });
-  let commonRead = "";
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("disabled"), setEnabled() { throw new Error("the outer disable must not decide a start the inner catch already settled"); } }); }
-  catch (error) { commonRead = error instanceof Error ? error.message : String(error); }
-  check("a failed Windows start whose disable worked says automatic start is off exactly once", once(commonRead, "Automatic start is off") && once(commonRead, "cotal daemon start") && !commonRead.includes("cotal daemon stop") && existsSync(marker), { commonRead });
-  let refusedRead = "";
-  let refusedRemedy = "";
-  try { await startInstalled(livePaths, resolvedHome, undefined, undefined, true, { windowsFailure: innerFailure("enabled"), setEnabled() { throw new Error("the outer disable must not decide a start the inner catch already settled"); } }); }
-  catch (error) { refusedRead = error instanceof Error ? error.message : String(error); refusedRemedy = error instanceof CommandFailure ? error.remedy ?? "" : ""; }
-  check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(refusedRead, "Automatic start is on") && once(refusedRead, "cotal daemon stop") && once(refusedRead, "cotal daemon start") && refusedRemedy.includes("cotal daemon stop") && refusedRemedy.includes("cotal daemon start") && existsSync(marker), { refusedRead, refusedRemedy });
+  const commonRead = disabledTask.message;
+  check("a failed Windows start whose disable worked says automatic start is off exactly once", once(commonRead, "Automatic start is off") && once(commonRead, "cotal daemon start") && !commonRead.includes("cotal daemon stop") && existsSync(marker) && disabledTask.rollbacks === 1, disabledTask);
+  const rollbackRefused = await attemptedStart(true, missingAction, true);
+  check("a failed Windows start whose disable failed says automatic start is on exactly once and names stop and start", once(rollbackRefused.message, "Automatic start is on") && once(rollbackRefused.message, "cotal daemon stop") && once(rollbackRefused.message, "cotal daemon start") && rollbackRefused.remedy.includes("cotal daemon stop") && rollbackRefused.remedy.includes("cotal daemon start") && existsSync(marker) && rollbackRefused.on && rollbackRefused.rollbacks === 1, rollbackRefused);
   const bare = mkdtempSync(join(tmpdir(), "daemon-stop-absent-"));
   chmodSync(bare, 0o700);
   const barePaths = daemonPathsFor(bare, process.env);
   mkdirSync(barePaths.dir!, { recursive: true, mode: 0o700 });
-  let bareCalled = false;
   let bareCode = "";
   let bareRead = "";
   let bareRemedy = "";
+  let bareCalled = false;
   try {
-    await startInstalled(barePaths, bare, undefined, undefined, true, {
-      enabled: () => false,
-      setEnabled() { bareCalled = true; throw new Error("a start that was not attempted must not be disabled"); },
-    });
+    await startInstalled(barePaths, bare, undefined, undefined, true, { windows: true });
   } catch (error) {
-    bareRead = error instanceof Error ? error.message : String(error);
-    bareCode = error instanceof CommandFailure ? error.code : "";
-    bareRemedy = error instanceof CommandFailure ? error.remedy ?? "" : "";
+    const failure = windowsPersonStartFailure(error, false, () => { bareCalled = true; throw new Error("a start that was not attempted must not be disabled"); });
+    bareRead = failure instanceof Error ? failure.message : String(failure);
+    bareCode = failure instanceof CommandFailure ? failure.code : "";
+    bareRemedy = failure instanceof CommandFailure ? failure.remedy ?? "" : "";
   }
-  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop") && bareCalled === false, { bareCode, bareRead, bareRemedy, bareCalled });
+  check("a start with nothing installed keeps the not-installed refusal", bareCode === "TARGET_NOT_FOUND" && bareRead === "no scheduled task installation is recorded for this daemon" && !bareRead.includes("Automatic start") && bareRemedy.includes("cotal daemon install") && bareRemedy.includes("cotal daemon serve") && !bareRemedy.includes("cotal daemon stop") && !bareCalled, { bareCode, bareRead, bareRemedy, bareCalled });
   const missingUnit = join(bare, process.platform === "win32" ? "service-task.xml" : "missing-unit.service");
   const mechanism = process.platform === "win32" ? "scheduled-task" : process.platform === "darwin" ? "launchd-agent" : "systemd-user";
   writeFileSync(join(bare, "service-unit.json"), `${JSON.stringify({ v: 1, mechanism, daemonHome: bare, unit: "fixture", unitPath: missingUnit, unitSha256: "0".repeat(64), installedAt: "2026-11-25T00:00:00Z" })}\n`);
-  let goneCalled = false;
   let goneCode = "";
   let goneRead = "";
+  let goneCalled = false;
   try {
-    await startInstalled(barePaths, bare, undefined, undefined, true, {
-      enabled: () => false,
-      setEnabled() { goneCalled = true; throw new Error("a damaged record must not be disabled"); },
-    });
+    await startInstalled(barePaths, bare, undefined, undefined, true, { windows: true });
   } catch (error) {
-    goneRead = error instanceof Error ? error.message : String(error);
-    goneCode = error instanceof CommandFailure ? error.code : "";
+    const failure = windowsPersonStartFailure(error, false, () => { goneCalled = true; throw new Error("a damaged record must not be disabled"); });
+    goneRead = failure instanceof Error ? failure.message : String(failure);
+    goneCode = failure instanceof CommandFailure ? failure.code : "";
   }
-  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start") && goneCalled === false, { goneCode, goneRead, goneCalled });
+  check("a start whose recorded unit file is gone keeps that refusal", goneCode === "TARGET_NOT_FOUND" && goneRead.includes(`the recorded unit file ${missingUnit} is gone`) && goneRead.includes("nothing was removed") && !goneRead.includes("Automatic start") && !goneCalled, { goneCode, goneRead, goneCalled });
   rmSync(bare, { recursive: true, force: true });
   if (process.platform !== "win32") {
     const posix = mkdtempSync(join(tmpdir(), "daemon-stop-posix-"));

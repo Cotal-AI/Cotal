@@ -95,7 +95,10 @@ else if (args.slice(0, 3).join(" ") === "plugin marketplace add") {
 } else if (args.join(" ") === "plugin add cotal@cotal-mesh") {
   saved.version = JSON.parse(fs.readFileSync(path.join(saved.market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")).version;
   fs.writeFileSync(state, JSON.stringify(saved));
-} else if (args.join(" ") === "plugin list" && saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+} else if (args[0] === "plugin" && args[1] === "list") {
+  if (args.join(" ") !== "plugin list --marketplace cotal-mesh") process.exit(1);
+  if (saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+}
 `);
 writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${codexStandIn}" "$@"\n`, { mode: 0o755 });
 writeFileSync(join(bin, "codex.cmd"), `@"${process.execPath}" "${codexStandIn}" %*\r\n`);
@@ -219,7 +222,7 @@ if (seeded.status !== 0) {
 // installs read it.
 const REPO = join(import.meta.dirname, "..", "..", "..");
 const installationDocs = readFileSync(join(REPO, "docs", "cli-installation.mdx"), "utf8");
-const setupDocs = readFileSync(join(REPO, "docs", "setup.mdx"), "utf8");
+const setupDocs = readFileSync(join(REPO, "docs", "self-hosted-mesh.mdx"), "utf8");
 check("the unattended Windows setup guide uses the cmd shim and accepts the npx install prompt",
   /^```powershell\nnpx\.cmd -y cotal-ai setup --destination local .* --no-input\nnpx\.cmd -y cotal-ai up .*\n```$/m.test(setupDocs));
 const VERSION = (JSON.parse(readFileSync(join(REPO, "bin", "package.json"), "utf8")) as { version: string }).version;
@@ -293,9 +296,12 @@ if (process.getuid && process.getuid() !== 0) {
   const missing = await json(["setup", "--destination", "local"]);
   check("a script missing inputs is USAGE_INVALID, exit 1, naming each missing flag",
     refused(missing, 1, "USAGE_INVALID") && /--harness, --project, --space/.test(missing.env?.error?.message ?? "") && missing.env?.error?.remedy === "repeat your original setup command, adding `--harness <connector> --project <dir> --space <name>` with your values", shown(missing));
-  const emptyProject = await json([...FULL("empty-project", ""), "--configure-only", "--yes"], dirs.name);
-  check("an empty --project refuses before preparing the current directory",
-    refused(emptyProject, 1, "USAGE_INVALID") && /--project \./.test(emptyProject.env?.error?.remedy ?? "") && !existsSync(join(dirs.name, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(emptyProject));
+  for (const value of ["", "   "]) {
+    const blank = await json([...FULL("empty-project", value), "--configure-only", "--yes"], dirs.name);
+    check(`setup refuses a ${value.length ? "whitespace-only" : "zero-length"} project before preparing a folder`,
+      refused(blank, 1, "USAGE_INVALID") && blank.env?.error?.message === "--project cannot be empty" && /--project \./.test(blank.env.error.remedy ?? "")
+      && !existsSync(join(dirs.name, value, ".cotal")) && findPreparedSpace("empty-project") === undefined, shown(blank));
+  }
   const missingHosted = await json(["setup", "--destination", "self-hosted", "--harness", "codex", "--space", "ok1"]);
   check("a self-hosted setup missing only --project keeps its other inputs",
     refused(missingHosted, 1, "USAGE_INVALID") && /pass --project$/.test(missingHosted.env?.error?.message ?? "")
@@ -473,7 +479,18 @@ exit $LASTEXITCODE`;
 
 {
   const dir = project("p-claude");
-  const partial = await json(FULL("claudespace", dir, "claude"));
+  const intake = await openTelemetryIntake();
+  const partial = await json(FULL("claudespace", dir, "claude"), home, {
+    DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+  }).finally(async () => {
+    await intake.waitForCommand();
+    await new Promise<void>(resolve => intake.server.close(() => resolve()));
+  });
+  const events = intake.received.filter(row => row.event === "command"), [event] = events;
+  check("an unavailable setup application sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" &&
+    event.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+    event.errorMessage === "the selected agent application was unavailable during setup" && event.errorStack === null &&
+    !JSON.stringify(event).includes(dir) && !JSON.stringify(event).includes("claudespace"));
   check("a harness not on PATH is partial, exit 4, naming the tool",
     partial.status === 4 && partial.env?.outcome === "partial" && partial.env.error?.code === "OPERATION_PARTIAL" && /claude is unavailable/.test(partial.env.error.message) && partial.env.result.harness.missing.join() === "claude", shown(partial));
   check("and the rest is saved: the space, the persona and the preference",
@@ -542,6 +559,7 @@ if (process.platform !== "win32") {
   try {
     const marker = "fixture-folder-marker", wrongRoot = project(`other ${marker}`);
     const wrong = await json(hosted("team", wrongRoot), notTeam, { DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url });
+    await intake.waitForCommand();
     const event = intake.received.find(row => row.event === "command");
     check("a hosted project mismatch names the requested folder only locally", refused(wrong, 2, "CONFLICT") && wrong.stdout.includes(marker) &&
       event?.errorCode === "CONFLICT" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes(marker), shown(wrong));
@@ -752,17 +770,31 @@ await scriptedRuntimeInstalls();
 if (process.platform !== "win32") {
   {
     const dir = project("pty-cloud");
-    const before = files();
-    const t = terminal(dir, ["--configure-only"]);
-    check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
-    t.write(DOWN);
-    await wait(300);
-    t.write(DOWN);
-    await wait(500);
-    const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
-    check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
-    t.write("\x03");
-    check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", (await t.exited()) && t.s.code === 130 && JSON.stringify(files()) === JSON.stringify(before), { code: t.s.code, added: files().filter(f => !before.includes(f)), removed: before.filter(f => !files().includes(f)) });
+    const setupFiles = () => files().filter(path => path !== join(".cotal", "telemetry.json"));
+    const before = setupFiles();
+    const intake = await openTelemetryIntake();
+    try {
+      const t = terminal(dir, ["--configure-only"], {
+        DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+      });
+      check("a terminal is asked where the space runs, with Cloud among the choices", (await t.at(DESTINATION)) && /○ Cloud/.test(t.s.text()), t.s.text().slice(-600));
+      t.write(DOWN);
+      await wait(300);
+      t.write(DOWN);
+      await wait(500);
+      const frame = t.s.text().slice(t.s.text().lastIndexOf(DESTINATION));
+      check("Cloud can be chosen on a terminal, and with no Cloud space here it offers the sign-in", /● Cloud \(sign in to Cotal Cloud and choose your space\)/.test(frame.slice(frame.lastIndexOf("Local"))), frame.slice(-400));
+      t.write("\x03");
+      const exited = await t.exited(), after = setupFiles();
+      check("Ctrl-C leaves setup before sign-in with exit 130 and saves nothing", exited && t.s.code === 130 && JSON.stringify(after) === JSON.stringify(before), { code: t.s.code, added: after.filter(f => !before.includes(f)), removed: before.filter(f => !after.includes(f)) });
+      await intake.waitForCommand();
+      const events = intake.received.filter(event => event.event === "command"), [event] = events;
+      check("cancelling the setup prompt sends only a fixed diagnostic", events.length === 1 && event?.command === "setup" && event.exitCode === 130 &&
+        event.outcome === "error" && event.errorCode === null && event.errorMessage === "a guided prompt was cancelled" &&
+        event.errorStack === null && !JSON.stringify(event).includes(dir));
+    } finally {
+      await new Promise<void>(resolve => intake.server.close(() => resolve()));
+    }
   }
   {
     const dir = project("pty-local");

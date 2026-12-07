@@ -4,6 +4,7 @@ import {
   toolCallStart, toolCallArgs, toolCallEnd, toolCallResult, toolResultMarker, StreamedParts,
   type RecordMapper, type AguiEvent, type Merged, type StreamSeed,
 } from "@cotal-ai/connector-core";
+import { piViewMeta } from "./tool-views.js";
 
 export interface PiSessionEntry {
   type: string;
@@ -96,7 +97,7 @@ function partEvents(s: PiMapState, entry: PiSessionEntry, index: number, part: P
   s.tools.add(part.id);
   return [
     toolCallStart({ toolCallId: part.id, toolCallName: part.name, timestamp: ts }),
-    toolCallArgs({ toolCallId: part.id, delta: JSON.stringify(part.arguments ?? null), timestamp: ts }),
+    toolCallArgs({ toolCallId: part.id, delta: JSON.stringify(part.arguments ?? null), timestamp: ts, ...piViewMeta(part.name, part.arguments) }),
   ];
 }
 

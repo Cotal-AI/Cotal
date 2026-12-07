@@ -15,6 +15,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { JetStreamApiError } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { CotalEndpoint, isReachable, createSpaceAuth, mintCreds, provisionAgent, mintLifecycleUid, serverConfig, newIdentity, setupSpaceStreams, principalKey, DEV_OWNER, membershipBucket, MEMBERSHIP_FEED_KEY, standaloneConnectOpts, dlvDurable, type MembershipChange } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -33,7 +34,46 @@ const reconnected = (ep: CotalEndpoint): Promise<void> => new Promise((resolve) 
 let pass = 0, fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fail++; console.log(`  ✗ FAIL: ${name}`, extra ?? ""); } };
 
-async function checkStopWhileRedialing(dir: string, space: string): Promise<void> {
+async function checkStopWithFailedMembershipDelete(servers: string, space: string): Promise<void> {
+  let nc: NatsConnection | undefined;
+  const ep = new CotalEndpoint({
+    space, servers, consume: false, watchPresence: false, registerPresence: false,
+    card: { name: "shutdown-observer", kind: "endpoint" }, onConnection: (connection) => { nc = connection; },
+  });
+  try {
+    await ep.start();
+    if (!nc) throw new Error("fixture did not open a transport");
+    const failed = await ep.watchMembership(() => {});
+    const healthy = await ep.watchMembership(() => {});
+    const deleteRefused = new JetStreamApiError({ code: 503, err_code: 10008, description: "membership consumer delete unavailable" });
+    const request = nc.request.bind(nc);
+    const deletePrefix = `$JS.API.CONSUMER.DELETE.KV_${membershipBucket(space)}.`;
+    let deletes = 0;
+    let otherDeleteAnswered = false;
+    nc.request = async (subject, payload, opts) => {
+      if (!subject.startsWith(deletePrefix)) return request(subject, payload, opts);
+      if (++deletes === 1) throw deleteRefused;
+      const reply = await request(subject, payload, opts);
+      otherDeleteAnswered = true;
+      return reply;
+    };
+
+    const stop = ep.stop();
+    const failedStop = failed.stop().catch((err: unknown) => err);
+    const healthyStop = healthy.stop().catch((err: unknown) => err);
+    const outcome = await stop.catch((err: unknown) => err);
+    check("endpoint shutdown reports the original membership delete failure after closing", outcome === deleteRefused && nc.isClosed(), outcome);
+    check("endpoint shutdown waits for the other membership consumer delete", otherDeleteAnswered && deletes === 2, { otherDeleteAnswered, deletes });
+    check("repeated endpoint stop shares the result", ep.stop() === stop);
+    check("watch stops concurrent with endpoint shutdown retain their own cleanup results",
+      await failedStop === deleteRefused && await healthyStop === undefined);
+  } finally {
+    await nc?.close();
+    await ep.stop().catch(() => {});
+  }
+}
+
+async function checkOpenBrokerShutdown(dir: string, space: string): Promise<void> {
   const port = await pickFreePort();
   const servers = `nats://127.0.0.1:${port}`;
   const broker = spawn("nats-server", ["-js", "-a", "127.0.0.1", "-p", String(port), "-sd", join(dir, "redial")], { stdio: "ignore" });
@@ -48,6 +88,7 @@ async function checkStopWhileRedialing(dir: string, space: string): Promise<void
     // An open broker lets the watch attempt its consumer delete without a credential fence.
     await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
     await setupSpaceStreams({ servers, space });
+    await checkStopWithFailedMembershipDelete(servers, space);
     await ep.start();
     await ep.watchMembership(() => {});
     let disconnected = false;
@@ -378,7 +419,7 @@ try {
   check("the warned not-ready bind delivers no message", notReadyLease.messages === 0, notReadyLease);
   await daemon.releaseDeliveryLease(0, notReadyRev);
 
-  await checkStopWhileRedialing(dir, space);
+  await checkOpenBrokerShutdown(dir, space);
 
   console.log(`\nDELIVERY-RECONNECT SMOKE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
   if (fail) process.exitCode = 1;

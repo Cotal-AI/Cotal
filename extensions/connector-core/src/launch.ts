@@ -29,6 +29,7 @@ import {
   type LaunchMaterial,
   type McpServerSpec,
   type UserAuthLaunch,
+  type FixedOptions,
 } from "@cotal-ai/core";
 import { dirname } from "node:path";
 
@@ -296,6 +297,7 @@ export function materialEnv(
     eventPayloads?: boolean;
     askPermissions?: boolean;
     reasoningEvents?: boolean;
+    fixedOptions?: FixedOptions;
     userAuth?: UserAuthLaunch;
   },
   artifacts: string[],
@@ -323,6 +325,7 @@ function writeMaterial(opts: Parameters<typeof materialEnv>[0], artifacts: strin
   if (opts.eventPayloads === false) material.eventPayloadsWithheld = true;
   if (opts.askPermissions) material.askPermissions = true;
   if (opts.reasoningEvents) material.reasoningEvents = true;
+  if (opts.fixedOptions && Object.keys(opts.fixedOptions).length) material.fixedOptions = opts.fixedOptions;
   if (opts.userAuth) material.userAuth = opts.userAuth;
   // Nothing to hand over (an open mesh launched with no control endpoint) → no file and no env
   // entry, rather than a file that says nothing. writeLaunchMaterial refuses the empty case too;

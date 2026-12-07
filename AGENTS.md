@@ -74,8 +74,11 @@ built `dist/`, so run `pnpm build` after `pnpm install` and after editing a pack
 
 ### The packages (one-way dependency tiers)
 
-Dependencies flow one way: `examples → implementations → workspace → core ← (peer) extensions`
-(`packages/*` is core + workspace; extensions peer-depend core only). `@cotal-ai/smoke-kit` sits
+Dependencies flow one way: `examples → implementations → workspace → owner-session → core ← (peer) extensions`
+(`packages/*` is core, owner-session and workspace; extensions peer-depend core only).
+`@cotal-ai/owner-session` depends on `@cotal-ai/core/agent-contract` and nothing else, so it bundles
+for a browser. No published package may import a private one, type-only included
+(enforced by `pnpm smoke:core-boundary`). `@cotal-ai/smoke-kit` sits
 outside that flow entirely: it is a test-only devDependency of the packages whose smokes use it, and
 no shipped file may import it.
 Extensions, connectors, runtimes, and commands **self-register into the core `Registry` on
@@ -83,7 +86,7 @@ import**; a composition root just imports the surfaces it wants. An unknown agen
 with no silent fallback.
 
 - `**@cotal-ai/core**` (`packages/core`): endpoint, subjects, message types; the NATS client
-layer plus the extension contracts (`Connector`, `Command`, `Runtime`) and the `Registry`
+layer plus the extension contracts (`Connector`, `Command`, `Runtime`, `ArtifactStore`) and the `Registry`
 they self-register into. The wire standard — depends on nothing else in the repo.
 - `**@cotal-ai/workspace**` (`packages/workspace`): the machine-local operator and client-surface
 layer over `~/.cotal` — the mesh registry, target resolution, preflight, the `.cotal/` auth-path
@@ -92,6 +95,15 @@ helpers, the command-copy renderer, and what terminal surfaces share: the live s
 managed-launch request (`requestManagedLaunch`), the chat session (`@cotal-ai/workspace/chat`), and
 the terminal attach (`@cotal-ai/workspace/attach`).
 Depends on core; not part of the wire standard.
+- `**@cotal-ai/owner-session**` (`packages/owner-session`): one reader of an agent's session, pure
+and browser-safe: it decodes and pairs the frames of a seat's event channel and payload rail,
+applies the prompt reader rules of SPEC 13.22, follows what the owner sent, and composes them into
+one session over a transport the host implements. Depends on `@cotal-ai/core/agent-contract` only.
+The ACP bridge, the CLI console and `@cotal-ai/workspace/owner-session` use only some of its helpers:
+the frame decoder `decodeFrame` (workspace history and live frames, the console's tool-call view),
+the history pairing rule `companionOf` (workspace history) and
+the prompt checks `promptRefusal`, `plainOptions` and `neutralise` (the ACP bridge). None of them runs
+`openSession`: each keeps its own follower and state, so the session's state rules do not apply there.
 - `**@cotal-ai/smoke-kit**` (`packages/smoke-kit`): private test-only helpers shared by the smoke
 suites — the broker ownership that kills a spawned `nats-server` when a suite is
 *signalled* rather than only when it returns, and the spawn-site census behind
@@ -260,6 +272,19 @@ supersede a plan, update its row there in the same change; add a `planned` row f
 **Commit the plan file and its STATUS row together as their own `.internal` commit** (a
 `plans: …` message) as you make the change — never leave plan/STATUS edits uncommitted in the
 shared submodule working tree, where another agent's commit could sweep in your half-done work.
+- **Keep Linear current, always.** Linear is the task tracker for every agent that works on this
+project. GitHub holds the code, the pull requests and the evidence, and it is not a second task
+list. Update the Linear issue in the same step as the event, never as a sweep later:
+  - when you start work, set the issue to In progress. Create the issue first if there is none;
+  - when a pull request opens or its head changes, link it on the issue;
+  - at a review verdict, a landing, a blocker or an owner decision, add a short dated checkpoint.
+  Read the clock before you write the time;
+  - a question for the owner is its own issue in the state Needs you, assigned to them;
+  - a fix that landed and is not released yet stays In progress and says so. Done means the
+  result is verified.
+
+  An agent without Linear access reports each of these moments to its coordinator, who records
+  it. Live work never sits at New or Ready.
 
 ## Plugins run on service endpoints
 

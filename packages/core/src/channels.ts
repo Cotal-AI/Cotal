@@ -13,6 +13,7 @@ import { type NatsConnection } from "@nats-io/transport-node";
 import { dialerFor } from "./endpoint.js";
 import { channelBucket, CHANNEL_DEFAULTS_KEY } from "./subjects.js";
 import { standaloneConnectOpts } from "./streams.js";
+import { connectOperation } from "./standalone-connect.js";
 import type { ChannelConfig, ChannelDefaults, DeliveryClass } from "./types.js";
 import { lastKvEntries, liveKvEntries } from "./kv-scan.js";
 import { isCasLoss } from "./endpoint-records.js";
@@ -253,13 +254,14 @@ export function channelDeliveryDefaultPatch(deliveryClass: DeliveryClass): Chann
 export async function seedChannelRegistry(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `channel-writer`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   file: ChannelRegistryFile;
 }): Promise<boolean> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // The seed path is privileged (`provisioner` or `channel-writer` creds, or open) so it may CREATE the bucket — this
     // makes `cotal channels` work on a space whose bucket wasn't pre-created (e.g. one set up
@@ -311,13 +313,14 @@ export async function ensureDefaultDeliveryClass(opts: {
 export async function deleteChannels(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: a `channel-writer`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
   channels: string[];
 }): Promise<string[]> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   const removed: string[] = [];
   try {
     const kv = await openChannelRegistry(nc, opts.space, { create: false });
@@ -342,6 +345,7 @@ export async function deleteChannels(opts: {
 export async function readChannelRegistry(opts: {
   servers: string;
   space: string;
+  tls?: boolean;
   creds?: string;
   /** User mode: the caller's OWN agent-view bearer + the space's sentinel creds — the registry is
    *  world-readable in-space, so no elevated view is needed for the read side. */
@@ -352,7 +356,7 @@ export async function readChannelRegistry(opts: {
    *  no CONSUMER.DELETE there: the default scan's consumer outlives the read by five minutes (#4091). */
   directGet?: boolean;
 }): Promise<ChannelRegistryRead> {
-  const nc = await dialerFor(opts.servers)({ servers: opts.servers, ...standaloneConnectOpts({ ...opts, /* not yet wired to a recorded transport - see broker-policy/MeshEntry work */ tls: false }) });
+  const nc = await connectOperation(opts.servers, opts);
   try {
     // Read-only: never CREATE the bucket — a scoped read cred (operator) has no STREAM.CREATE, and a
     // read must not have the side effect of provisioning. `Kvm.open` binds lazily, so a never-seeded

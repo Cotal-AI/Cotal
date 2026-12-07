@@ -496,6 +496,14 @@
           "description": "This incarnation's lifecycle UID (SPEC §6/§13.1: MUST in auth mode from v0.4) — the value the alias currently maps to, published so peers/observers can attribute the alias's live occupant. Advisory observability, never authority (authority is the ledger/broker grants).",
           "type": "string"
         },
+        "nativeControls": {
+          "$ref": "#/definitions/PresenceNativeControls",
+          "description": "The agent's native controls counter (SPEC §6, §13.22): it moves on every change `native-controls` or `native-action-state` would show that the agent can detect, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `native-controls`. Advisory: it carries no row, no state and no authority."
+        },
+        "options": {
+          "$ref": "#/definitions/PresenceOptions",
+          "description": "The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `options`. Advisory: it carries no setting and no authority."
+        },
         "prompts": {
           "$ref": "#/definitions/PresencePrompts",
           "description": "The prompts this process serves on its `agent` endpoint (SPEC §6, §13.22). Present, with zero, exactly while the endpoint is served and the broker accepted its subscription. Advisory: it carries no prompt content and no authority."
@@ -503,6 +511,10 @@
         "runtime": {
           "$ref": "#/definitions/PresenceRuntime",
           "description": "The process that publishes this record, with its observed start. Status, activity, heartbeats and reconnects inside the process leave it unchanged; a new process publishes a new one. An offline record keeps it to name the process that went away, so it dates a running duration only while the record is live. Missing means the publisher reports none: unknown, not zero."
+        },
+        "sent": {
+          "$ref": "#/definitions/PresenceSent",
+          "description": "What this process's read-back store holds (SPEC §6, §13.22): the items still waiting and a counter that moves on every change `sent` would show. Present under the same gate as `prompts`, and only while the process serves `sent`. Advisory: it carries no item and no authority."
         },
         "sleep": {
           "description": "Start of the current sleep, in epoch milliseconds. Present only on an asleep record.",
@@ -538,7 +550,7 @@
       "type": "object"
     },
     "PresenceAgentEndpoint": {
-      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, and `setModel` switches the model the harness runs. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than `set-model` omits `setModel`, which reads as false.",
+      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, `sent` reads back what the owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls and the state of an action, and `nativeActions` acts on one. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
       "properties": {
         "images": {
           "type": "boolean"
@@ -546,7 +558,25 @@
         "interrupt": {
           "type": "boolean"
         },
+        "nativeActions": {
+          "type": "boolean"
+        },
+        "nativeControls": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "boolean"
+        },
+        "sent": {
+          "type": "boolean"
+        },
         "setModel": {
+          "type": "boolean"
+        },
+        "setOption": {
+          "type": "boolean"
+        },
+        "steer": {
           "type": "boolean"
         },
         "turn": {
@@ -607,6 +637,33 @@
       ],
       "type": "string"
     },
+    "PresenceNativeControls": {
+      "description": "The native controls counter: it moves on every detectable change to the native views or to an action's state, and restarts with the runtime, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "PresenceOptions": {
+      "description": "The settings counter: it moves on every change `options` would show, and restarts with the runtime, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object"
+    },
     "PresencePrompts": {
       "description": "How many prompts a process holds `open` or `sent`, and a counter that goes up by one each time a prompt opens or changes state. The counter restarts with the process, so it means something only together with `runtime.id`.",
       "properties": {
@@ -652,6 +709,24 @@
       "description": "Where a  {@link  PresenceRuntime }  start was observed. Closed: a consumer that meets any other value treats the observation as unsupported rather than guessing what it dates.\n- `endpoint-process`: the OS process that holds this presence's mesh connection, observed by   that process itself.",
       "type": "string"
     },
+    "PresenceSent": {
+      "description": "How many items a process's read-back store holds `queued`, the launch's first command included, and the store's `seq`, which moves on every change `sent` would show. The counter restarts with the store, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waiting": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "waiting",
+        "seq"
+      ],
+      "type": "object"
+    },
     "PresenceStatus": {
       "description": "Lifecycle status of a participant.\n- `idle`: connected, no active task\n- `waiting`: blocked — awaiting input, approval, or a peer\n- `working`: actively executing a task / in a turn\n- `asleep`: addressable under the same lifecycle, but not running\n- `offline`: disconnected or heartbeat lapsed (derived by observers, not self-set while live)",
       "enum": [
@@ -662,6 +737,104 @@
         "offline"
       ],
       "type": "string"
+    },
+    "ToolView": {
+      "description": "How one tool call reads to a person (SPEC 13.19): `cotal.view` on that call's `TOOL_CALL_ARGS` event on the payload rail. A connector builds it from the call's own arguments only. Closed: no other key is allowed at any level. A title is at most 256 code points, a view names at most 64 locations and carries at most 64 diffs, and the whole view is at most 1 MiB as JSON.",
+      "properties": {
+        "diffs": {
+          "items": {
+            "$ref": "#/definitions/ToolViewDiff"
+          },
+          "type": "array",
+          "maxItems": 64
+        },
+        "kind": {
+          "$ref": "#/definitions/ToolViewKind"
+        },
+        "locations": {
+          "items": {
+            "$ref": "#/definitions/ToolViewLocation"
+          },
+          "type": "array",
+          "maxItems": 64
+        },
+        "title": {
+          "description": "One line for the call, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "required": [
+        "kind",
+        "title"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ToolViewDiff": {
+      "description": "One file edit a tool call makes, as the call's own arguments state it. `oldText` is null for a file the call writes whole, and `newText` is empty for one it deletes.",
+      "properties": {
+        "newText": {
+          "type": "string"
+        },
+        "oldText": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "At most 4096 code points, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path",
+        "oldText",
+        "newText"
+      ],
+      "type": "object",
+      "additionalProperties": false
+    },
+    "ToolViewKind": {
+      "description": "What a tool call does, as a client groups it: ACP's tool kinds (SPEC 13.19).",
+      "enum": [
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other"
+      ],
+      "type": "string"
+    },
+    "ToolViewLocation": {
+      "description": "A file a tool call reads or changes, with the line it starts at when the call names one.",
+      "properties": {
+        "line": {
+          "description": "1-based.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "path": {
+          "description": "At most 4096 code points, never empty.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object",
+      "additionalProperties": false
     }
   }
 }

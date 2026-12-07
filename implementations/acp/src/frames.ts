@@ -10,8 +10,8 @@
  * result does. A seat whose payloads are withheld shows its calls by name and status only.
  */
 import type { SessionUpdate, ToolCallContent } from "@agentclientprotocol/sdk";
-import type { AguiEventLike, SeatFrame } from "./mesh.js";
-import { describeTool, isPlanTool, Plan } from "./tools.js";
+import type { AguiEventLike, SeatFrame } from "@cotal-ai/workspace/owner-session";
+import { describeTool, isPlanTool, Plan, seatToolView } from "./tools.js";
 
 /** The content-free marker a connector publishes when a tool call ends. */
 const TOOL_RESULT = "cotal.toolResult";
@@ -56,6 +56,8 @@ interface Call {
   /** The call is the harness's todo tool: its arguments show as the session's plan, not as a call. */
   plan: boolean;
   args?: string;
+  /** The view the seat published with the arguments, when it published one. */
+  view?: unknown;
   result?: { content: string; isError: boolean };
   /** The call ended: the marker, or its result when the connector publishes no marker. */
   ended?: "completed" | "failed";
@@ -112,7 +114,7 @@ export class FrameMapper {
   /** What the client is told about a call it knows, from what has arrived. */
   private details(call: Call): { title: string; kind: ReturnType<typeof describeTool>["kind"]; rawInput?: unknown; locations?: ReturnType<typeof describeTool>["locations"]; content?: ToolCallContent[] } {
     const input = call.args === undefined ? undefined : parsed(call.args);
-    const view = describeTool(this.harness, call.name, input, this.cwd);
+    const view = seatToolView(call.view, this.cwd) ?? describeTool(this.harness, call.name, input, this.cwd);
     const content: ToolCallContent[] = [...(view.diffs ?? [])];
     if (call.result) content.push({ type: "content", content: { type: "text", text: cutNote(call.result.content) ?? call.result.content } });
     return {
@@ -149,6 +151,8 @@ export class FrameMapper {
     const call = this.call(id);
     if (event.type === "TOOL_CALL_ARGS") {
       call.args = (call.args ?? "") + (text(event.delta) ?? "");
+      const view = (event.cotal as { view?: unknown } | undefined)?.view;
+      if (view !== undefined) call.view = view;
       this.update(id, call, updates);
     } else if (event.type === "TOOL_CALL_RESULT") {
       const isError = (event.cotal as { isError?: unknown } | undefined)?.isError === true;

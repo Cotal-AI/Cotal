@@ -25,6 +25,7 @@ if (!existsSync(BIN)) {
 }
 const { check, finish } = createSuite();
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "ZDOTDIR" && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
+HOST_ENV.DO_NOT_TRACK = "1";
 // A fixture that tests a group-writable path sets that mode itself. Everything else is created at
 // 0755, including on a host whose umask would otherwise make a new directory 0775.
 process.umask(0o022);
@@ -201,6 +202,7 @@ if (platform() === "win32") {
   check("--plain writes the report with no ANSI", plain.status === 0 && !/\x1b\[/.test(plain.stdout) && plain.stdout.includes("modified owned integration"), shown(plain));
   const both = s.run(["completion", "--json", "--plain"]);
   check("--json with --plain is a USAGE_INVALID refusal", both.status === 1 && codeOf(both.stdout) === "USAGE_INVALID", shown(both));
+  check("completion reads and refusals do not create a telemetry identity for the fixture", !existsSync(join(s.home, ".cotal", "telemetry.json")));
 }
 
 // ── A machine with no completion installed: every cell says something ──────────────────────────────
@@ -846,7 +848,7 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const name of ["plain.yaml", "my team.yaml"]) writeFileSync(join(work, name), "");
   const env = { ...HOST_ENV, HOME: s.home, XDG_CONFIG_HOME: s.xdg, COTAL_HOME: join(s.home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", PATH: `${bin}:${process.env.PATH ?? ""}` };
   const drive = (shell: string, script: string) => spawnSync(shell, shell === "bash" ? ["--norc", "--noprofile", "-c", script] : ["-f", "-c", script], { cwd: work, env, encoding: "utf8", timeout: 60_000 });
-  const bash = (words: string, fnArgs = "") => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); _cotal_complete ${fnArgs}; printf '%s\\n' "\${COMPREPLY[@]}"`);
+  const bash = (words: string, fnArgs = "", line = "") => drive("bash", `source <(cotal completion script bash); COMP_WORDS=(${words}); COMP_CWORD=$(( \${#COMP_WORDS[@]} - 1 )); COMP_LINE=${JSON.stringify(line)}; COMP_POINT=\${#COMP_LINE}; _cotal_complete ${fnArgs}; printf '%s\\n' "\${COMPREPLY[@]}"`);
   const files = bash(`cotal team check ""`);
   check("bash completes file names where the value takes a path, one per file", files.status === 0 && files.stdout.split("\n").filter(Boolean).sort().join("|") === "my team.yaml|plain.yaml", { status: files.status, stdout: files.stdout, stderr: files.stderr.slice(0, 300) });
   const prefix = bash("cotal team check pl");
@@ -861,6 +863,17 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("bash does not offer paths for the daemon's provider URL", idp.status === 0 && idp.stdout.trim() === "", { status: idp.status, stdout: idp.stdout });
   const prepared = s.run(["space", "create", "completion-check", "--root", work]);
   check("fixture: prepare a space for bash persona completion", prepared.status === 0, shown(prepared));
+  const leadingSpace = bash("cotal --json watch --space completion-ch");
+  check("bash offers the target space after a leading JSON flag", leadingSpace.status === 0 && leadingSpace.stdout === "completion-check\n", shown(leadingSpace));
+  const leadingView = bash("cotal --no-color -j -- w --view ro");
+  check("bash finds the watch alias after leading flags and their separator", leadingView.status === 0 && leadingView.stdout === "roster\n", shown(leadingView));
+  const role = "cotal send --space completion-check --role";
+  for (const suffix of ["", "d"]) {
+    const attached = bash(`${role} = ${suffix}`, "", `${role}=${suffix}`);
+    check(`bash returns only the role suffix for an attached value '${suffix}'`, attached.status === 0 && attached.stdout === "default\n", shown(attached));
+  }
+  const spaced = bash(`${role} = d`, "", `${role} = d`);
+  check("bash does not join a separate equals sign to a role", spaced.status === 0 && !spaced.stdout.includes("default"), shown(spaced));
   writeFileSync(join(work, ".cotal", "agents", "two words.md"), "---\nname: release-check\n---\nReview the release.\n");
   const persona = bash("cotal persona show --space completion-check tw");
   check("bash completes a persona selector with spaces as one candidate", persona.status === 0 && persona.stdout === "two words\n", shown(persona));
@@ -892,8 +905,8 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     s.run(["persona", "create", "beta", "--prompt", "x", "--subscribe", "review", "--space", "rr"]),
   ];
   check("fixture: a prepared space, a registered one and its persona", setup.every((r) => r.status === 0), setup.map(shown));
-  const offered = (words: string[]) => {
-    const r = s.run(["__complete", ...words, ""]);
+  const offered = (words: string[], cursor = "") => {
+    const r = s.run(["__complete", ...words, cursor]);
     const lines = r.stdout.split("\n").filter(Boolean);
     return { ...r, values: lines.filter((line) => !line.startsWith(":")).map((line) => line.split("\t")[0]!), directive: lines.at(-1) };
   };
@@ -901,6 +914,14 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   for (const words of [["config"], ["config", "get"], ["config", "set"], ["status"], ["up"], ["down"], ["watch"], ["history"], ["send"], ["team", "boot"]]) {
     const r = offered([...words, "--space"]);
     check(`${words.join(" ")} --space offers the spaces registered or prepared here`, exactly(r, ["cc", "rr"]), shown(r));
+  }
+  for (const cmd of ["watch", "status"]) {
+    const attached = offered([cmd], "--space=c");
+    check(`${cmd} completes an attached space as one word`, exactly(attached, ["--space=cc", "--space=rr"]), shown(attached));
+  }
+  for (const words of [["watch", "--"], ["version"]]) {
+    const other = offered(words, "--space=c");
+    check("a positional or undeclared option does not offer attached space names", other.status === 0 && !other.values.includes("--space=cc"), shown(other));
   }
   const short = offered(["status", "-s"]);
   check("-s offers them too", exactly(short, ["cc", "rr"]), shown(short));
@@ -921,8 +942,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   check("docs offers the pages, the spec among them", pages.status === 0 && pages.directive === ":nofiles" && ["architecture", "cli", "spec", "lang", "schema"].every((page) => pages.values.includes(page)), shown(pages));
   const afterPage = offered(["docs", "architecture"]);
   check("docs offers nothing after a page", exactly(afterPage, []), shown(afterPage));
+  const publicViews = ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"];
   const views = offered(["watch", "--view"]);
-  check("watch --view offers its views", exactly(views, ["feed", "events", "messages", "roster", "channels", "waiting", "dms", "topology"]), shown(views));
+  check("watch --view offers its views", exactly(views, publicViews), shown(views));
+  const attachedView = offered(["watch"], "--view=ro");
+  check("attached watch views keep their option prefix", exactly(attachedView, publicViews.map(view => `--view=${view}`)), shown(attachedView));
+  const endedWatch = offered(["watch", "--"], "--view=ro");
+  check("watch takes no positional completions after the option separator", exactly(endedWatch, []), shown(endedWatch));
   const modes = offered(["space", "add", "x", "--mode"]);
   check("space add --mode offers its modes", exactly(modes, ["auth", "open", "user"]), shown(modes));
   const history = offered(["history", "--space", "rr"]);
@@ -933,6 +959,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     [["send", "--space", "cc", "--role"], ["default"]], [["spawn", "--space", "cc", "--role"], ["default"]], [["send", "--space", "nosuch", "--channel"], []]] as const) {
     const r = offered([...words]);
     check(`${words.join(" ")} offers ${values.length ? values.join(" ") : "nothing for a space that does not resolve"}`, exactly(r, [...values]), shown(r));
+  }
+  for (const [space, flag, value] of [["rr", "channel", "review"], ["cc", "role", "default"]] as const) {
+    const words = ["send", "--space", space], cursor = `--${flag}=${value[0]}`;
+    const attached = offered(words, cursor), positional = offered([...words, "--"], cursor);
+    check(`send completes an attached ${flag} as one word`, exactly(attached, [`--${flag}=${value}`]), shown(attached));
+    check(`send does not complete ${flag} in a positional body`, exactly(positional, []), shown(positional));
   }
   // A catalog file name holding a control character is not offered: the shell would write it to the
   // terminal, and a newline or tab would forge another candidate or the directive line.

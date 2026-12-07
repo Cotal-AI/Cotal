@@ -50,7 +50,8 @@
  *
  * Run: pnpm smoke:space-registration
  */
-import { spawn, spawnSync } from "node:child_process";
+import { exec, spawn, spawnSync } from "node:child_process";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -132,10 +133,10 @@ const run = (args: string[], extraEnv: Record<string, string> = {}, cwd = home) 
     child.stderr.on("data", (d) => (stderr += d));
     child.on("close", (status) => done({ status, stdout, stderr }));
   });
-const json = async (args: string[], cwd = home) => {
+const json = async (args: string[], cwd = home, extraEnv: Record<string, string> = {}) => {
   // After a `--` every argument is a name, so --json goes before it.
   const end = args.indexOf("--");
-  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], {}, cwd);
+  const r = await run(end < 0 ? [...args, "--json"] : [...args.slice(0, end), "--json", ...args.slice(end)], extraEnv, cwd);
   let env: Record<string, any> | undefined;
   try {
     env = JSON.parse(r.stdout);
@@ -167,6 +168,37 @@ const SERVED = ["open1", "open3", "open4", "open5"];
   await seedChannelRegistry({ servers: LIVE, space: "open1", file: { channels: { general: { description: "General" } } } });
 }
 
+{
+  const client = mkdtempSync(join(home, "registration-after-seed-failure-"));
+  const project = join(client, "project"), config = join(client, "xdg"), seed = join(config, "cotal", "seed");
+  mkdirSync(project, { recursive: true, mode: 0o700 });
+  mkdirSync(seed, { recursive: true, mode: 0o700 });
+  const cursor = join(seed, "reconcile.cursor.json");
+  const failed = JSON.stringify({ nonce: "fixture-seed-attempt", package: "claude", phase: "add", failed: "fixture unrelated connector installation failed" });
+  writeFileSync(cursor, failed, { mode: 0o600 });
+  const clientEnv = { HOME: client, USERPROFILE: client, LOCALAPPDATA: config, XDG_CONFIG_HOME: config, COTAL_HOME: join(client, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "0" };
+  const register = async (...args: string[]) => {
+    const child = await run([...args, "--json"], clientEnv, project);
+    const report = child.stdout ? JSON.parse(child.stdout) as { outcome?: string; error?: { code: string; message: string }; result?: { verified?: boolean; space?: { space: string } } } : {};
+    return { status: child.status, report };
+  };
+  const added = await register("space", "add", "open1", "--server", LIVE, "--root", project, "--mode", "open");
+  check("space add verifies the real broker and saves its registration without repairing connectors",
+    added.status === 0 && added.report.outcome === "ok" && added.report.result?.verified === true && added.report.result.space?.space === "open1",
+    { exit: added.status, code: added.report.error?.code });
+  const listed = await register("space", "show", "open1");
+  check("the standalone client reads the new saved registration", listed.status === 0 && listed.report.outcome === "ok", { exit: listed.status, code: listed.report.error?.code });
+  const trust = await register("space", "add", "fixture-no-trust", "--server", LIVE, "--root", project, "--mode", "auth");
+  check("space add still refuses an auth registration without its trust",
+    trust.status === 2 && trust.report.error?.code === "DEPENDENCY_UNAVAILABLE" && trust.report.error.message.includes("trust material"),
+    { exit: trust.status, code: trust.report.error?.code });
+  const create = await register("space", "create", "fixture-seed-needed");
+  check("space create still refuses the retained connector seed failure",
+    create.status === 2 && create.report.error?.code === "DEPENDENCY_UNAVAILABLE" && create.report.error.message.includes("previous connector seed failed"),
+    { exit: create.status, code: create.report.error?.code });
+  check("the failed connector journal is unchanged", readFileSync(cursor, "utf8") === failed);
+}
+
 const root = projectRoot("proj");
 const ISSUER = "https://idp.example.test/";
 const bundle = (over: Record<string, unknown> = {}) => ({
@@ -182,14 +214,35 @@ const file = join(home, "hosted.json");
 writeFileSync(file, JSON.stringify(bundle()));
 const userRoot = projectRoot("hosted-root");
 const emptyInventory = await run(["space", "--plain"]);
-const registrationTemplate = /^[ \t]*(cotal space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
+const registrationTemplate = /^[ \t]*(\S.*? space add <name> --server <url>[^\n]*?)[ \t]{2,}Register an existing broker/m;
 const emptyCommand = registrationTemplate.exec(emptyInventory.stdout)?.[1];
-const outsideCommand = "cotal space add <name> --server <url> --root <dir>";
+const outsideCommand = " space add <name> --server <url> --root <dir>";
 check("empty inventory outside a project names the required root and which folder to use",
-  emptyInventory.status === 0 && emptyCommand === outsideCommand &&
+  emptyInventory.status === 0 && emptyCommand?.endsWith(outsideCommand) === true &&
     emptyInventory.stdout.includes("any existing folder for an open space") && emptyInventory.stdout.includes(".cotal/auth"), shown(emptyInventory));
+// Its Next rows carry the launcher this CLI runs from, which works from any folder with no global cotal.
+const printedLauncher = emptyCommand?.endsWith(outsideCommand) ? emptyCommand.slice(0, -outsideCommand.length) : undefined;
+const launcherRead = printedLauncher === undefined ? undefined
+  : spawnSync("sh", ["-c", `${printedLauncher} space --plain`], { cwd: mkdtempSync(join(home, "elsewhere-")), env: runEnv, encoding: "utf8", timeout: 120_000 });
+check("empty inventory's Next commands use one launcher that runs from another folder",
+  launcherRead?.status === 0 && /No spaces registered\./.test(launcherRead.stdout) &&
+    emptyInventory.stdout.includes(`${printedLauncher} login`) && emptyInventory.stdout.includes(`${printedLauncher} setup`) &&
+    emptyInventory.stdout.includes(`\`${printedLauncher} login\``), { printedLauncher, launcherRead, inventory: shown(emptyInventory) });
 recordMesh({ space: "keep", server: DEAD, root, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
 setCurrent("keep");
+
+// An option-shaped legacy name goes after the separator even when the option would exit successfully.
+for (const origin of ["manual", "up"] as const) {
+  const space = "--help", folder = origin === "up" ? join(home, "no-longer-here") : root;
+  recordMesh({ space, server: DEAD, root: folder, mode: "open", origin, ts: new Date(0).toISOString() });
+  const offline = await json(["ps", `--space=${space}`]);
+  const command = /`(?:pnpm )?cotal (space forget [^`]+)`/.exec(offline.env?.error?.remedy ?? "")?.[1];
+  const kept = findMesh(space)?.root === folder;
+  const followed = command && kept && await run(command.split(" "));
+  check(`${origin} broker refusal keeps the registration until its forget command removes only that space`,
+    refused(offline, 2, "TARGET_UNAVAILABLE") && !!followed && followed.status === 0 && !findMesh(space) &&
+    findMesh("keep")?.server === DEAD && getCurrent() === "keep", shown(offline));
+}
 
 // ── Usage refusals, before anything is read or dialed ─────────────────────────────────────────────────
 {
@@ -254,11 +307,11 @@ setCurrent("keep");
   const outside = await run(["space", "--plain"]);
   const inside = await run(["space", "--plain"], {}, root);
   check("nonempty inventory names --root only when the project cannot be inferred",
-    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === outsideCommand &&
-    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === "cotal space add <name> --server <url>", { outside: shown(outside), inside: shown(inside) });
-  if (!emptyCommand) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
+    outside.status === 0 && registrationTemplate.exec(outside.stdout)?.[1] === `${printedLauncher}${outsideCommand}` &&
+    inside.status === 0 && registrationTemplate.exec(inside.stdout)?.[1] === `${printedLauncher} space add <name> --server <url>`, { outside: shown(outside), inside: shown(inside) });
+  if (!emptyCommand || printedLauncher === undefined) throw new Error(`inventory printed no registration command: ${emptyInventory.stdout}`);
   const args: Record<string, string> = { "<name>": "open1", "<url>": LIVE, "<dir>": root };
-  const added = await json(emptyCommand.split(" ").slice(1).map((arg) => args[arg] ?? arg));
+  const added = await json(emptyCommand.slice(printedLauncher.length + 1).split(" ").map((arg) => args[arg] ?? arg));
   const r = added.env?.result;
   check("an open broker is added: ok, verified, not a replacement", added.status === 0 && added.env?.outcome === "ok" && r?.kind === "space-added" && r.verified === true && r.replaced === false, shown(added));
   check("its record is the space show detail: open, manual, reachable", r?.space?.space === "open1" && r.space.mode === "open" && r.space.origin === "manual" && r.space.check === "reachable" && r.space.root === root, r?.space);
@@ -412,11 +465,12 @@ setCurrent("keep");
   const whoUnchecked = await json(["whoami", "--space", "dead1"]);
   check("whoami does not state an unchecked mode as fact: partial, exit 4, MODE_NOT_CHECKED",
     whoUnchecked.status === 4 && whoUnchecked.env?.outcome === "partial" && whoUnchecked.env.result.modeChecked === false && whoUnchecked.env.warnings.some((w: { code: string }) => w.code === "MODE_NOT_CHECKED"), shown(whoUnchecked));
-  const next = /^run `cotal (space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "");
-  const inspected = next && await run(next[1]!.split(" "));
+  const next = /^run `([^`]+ space show dead1 --json)` to check the broker without removing its registration$/.exec(whoUnchecked.env?.error?.remedy ?? "")?.[1];
+  setCurrent("keep");
+  const inspected = next && JSON.parse((await promisify(exec)(next, { cwd: home, env: runEnv, timeout: 30_000 })).stdout);
   check("following the JSON whoami remedy reads the offline registration as JSON and preserves the selection",
-    inspected?.status === 0 && JSON.parse(inspected.stdout).result.check === "unreachable" &&
-    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "dead1", { who: shown(whoUnchecked), inspected: inspected && shown(inspected) });
+    inspected?.result?.check === "unreachable" && inspected.result.server === DEAD &&
+    JSON.stringify(registryFiles()) === JSON.stringify(beforeVerify) && getCurrent() === "keep", shown(whoUnchecked));
   recordMesh({ ...findMesh("dead1")!, space: "-old" });
   try {
     const legacy = await run(["whoami", "--space=-old", "--plain"]);
@@ -1555,6 +1609,15 @@ if (process.platform === "linux") {
   const raw = await json(["history", "general", "--space", "not-prepared", "--server", DEAD]);
   check("without preparation, an unreachable explicit broker only gives an address check",
     refused(raw, 2, "TARGET_UNAVAILABLE") && raw.env?.error?.remedy === "check that address and that a broker runs there", shown(raw));
+  // The HTTP fixture accepts TCP but never sends the NATS greeting.
+  const silent = exchangeUrl.replace("http:", "nats:");
+  for (const space of ["demo", "not-prepared"]) {
+    const timed = await json(["history", "general", "--space", space, "--server", silent]);
+    const { message, remedy } = timed.env?.error ?? {};
+    check(`a handshake timeout for ${space} keeps retry advice and the requested target`,
+      refused(timed, 2, "TARGET_UNAVAILABLE") && message?.includes("accepted the connection but is not answering") && remedy?.startsWith("retry;")
+        && !remedy.includes("cotal up") && timed.env?.target?.space === space && timed.env.target.root === (space === "demo" ? fresh : undefined), shown(timed));
+  }
   const live = ["--space", "demo", "--server", LIVE];
   const sent = await json(["send", "-c", "general", "explicit broker control", ...live]);
   const history = await json(["history", "general", ...live]);
@@ -1850,18 +1913,23 @@ if (process.platform === "linux") {
       records[0]?.data.code === "TARGET_UNAVAILABLE" && records[0].data.message === stoppedHistory.env?.error?.message &&
       records[0].data.remedy === stoppedHistory.env?.error?.remedy && records[1]?.data.reason === "setup-failed", shown(watch));
   }
+  const noLauncher = { PATH: join(home, "no-global-cli") };
+  const outsideHistory = await json(["history", "news", "--space", "demo"], elsewhere, noLauncher);
+  const restart = outsideHistory.env?.error?.remedy;
+  const command = typeof restart === "string" ? /^start it again with `([^`]+ up --no-manager)` in /.exec(restart)?.[1] : undefined;
   for (const args of [
     ["history", "news", "--server", server],
     ["history", "news", "--server", `${server}/`],
     ["send", "-c", "news", "test", "--server", server],
   ]) {
-    const explicit = await json([...args, "--space", "demo"], elsewhere);
+    const explicit = await json([...args, "--space", "demo"], elsewhere, noLauncher);
     check(`${args.join(" ")} reports the clean stop and restart root just like name-only history`,
-      refused(stoppedHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
+      refused(outsideHistory, 2, "TARGET_UNAVAILABLE") && refused(explicit, 2, "TARGET_UNAVAILABLE") &&
       explicit.env?.target?.space === "demo" && explicit.env.target.root === fresh &&
-      explicit.env.error.message === stoppedHistory.env?.error.message && explicit.env.error.remedy === stoppedHistory.env?.error.remedy &&
+      explicit.env.error.message === outsideHistory.env?.error.message && explicit.env.error.remedy === restart &&
       explicit.env.error.message === '"demo" is stopped; its last operation, `cotal down`, completed' &&
-      explicit.env.error.remedy === `start it again with \`cotal up --no-manager\` in ${fresh}`, shown(explicit));
+      command !== undefined && !["cotal", "cotal.cmd", "pnpm cotal"].some(cli => command === `${cli} up --no-manager`) &&
+      restart === `start it again with \`${command}\` in ${fresh}`, { explicit: shown(explicit), history: shown(outsideHistory) });
   }
   const stoppedHistoryOverride = await json(["history", "news", "--space", "demo", "--server", DEAD], elsewhere);
   check("history at a different address still refers to that address, not the stopped stack",

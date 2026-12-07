@@ -3,11 +3,13 @@
 import { existsSync, readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
+  type credsClaims,
   eventChannel,
   isEventChannel,
   isPermissionDenied,
   type CotalMessage,
 } from "@cotal-ai/core";
+import { namedHistoryFilter } from "@cotal-ai/workspace";
 import { BadRequest, classifyTap } from "./web-request.js";
 
 /** The one condition name for "the membership read did not answer", shared by the HTTP body and the
@@ -82,9 +84,25 @@ export interface ActivitySource {
   listChannels(): Promise<{ channel: string; messages: number; config?: unknown }[]>;
   multiChannelHistory(
     channels: readonly string[],
-    opts: { limit: number; signal?: AbortSignal },
+    opts: { limit: number; signal?: AbortSignal; batch?: number },
   ): Promise<{ channel: string; msg: CotalMessage }[]>;
   dmHistory(opts: { limit: number; signal?: AbortSignal }): Promise<CotalMessage[]>;
+}
+
+/** Choose native query routes for one dashboard's fixed static credential. The decoded claims
+ * are hints, not authority. Each read stays on the same connection and the broker can refuse it.
+ * This does not project a shared backend's grants onto a browser or inspect a callout bearer. */
+export function fixedReaderActivity(ep: ActivitySource, space: string, claims: ReturnType<typeof credsClaims>): ActivitySource {
+  const filter = namedHistoryFilter(space, claims);
+  if (!filter) return ep;
+  return {
+    listChannels: () => ep.listChannels(), dmHistory: opts => ep.dmHistory(opts),
+    multiChannelHistory(channels, opts) {
+      const named = channels.filter(filter);
+      if (channels.length && !named.length) throw new Error("no listed CHAT channel has a usable history reader grant");
+      return ep.multiChannelHistory(named, { ...opts, batch: 1 });
+    },
+  };
 }
 
 /** The channels this dashboard LISTS and BACKFILLS: chat only.

@@ -5,18 +5,18 @@
 // into its cache, so the directory must hold every file its MCP config and hooks reference. It also
 // keeps an installed plugin until the manifest version changes. The source directories hold
 // neither: the connector's dist/ is gitignored and the skills are copied in by `cotal setup`. This
-// copies the same assets `cotal setup` copies (the claude connector's src/setup.ts), adds README
-// and LICENSE, and stamps both manifests with the release version (bin/package.json).
+// copies the same assets `cotal setup` copies (the claude connector's src/setup.ts), includes
+// both Windows architectures, and stamps both manifests with the release version (bin/package.json).
 //
-// `pnpm ci:version` runs it after `changeset version` and a rebuild of the connector, so the
-// bundles carry the version they are stamped with. Each plugin directory is rebuilt from scratch
-// and swapped in whole, and the run FAILS LOUD when a referenced file is missing or the bundle was
-// built at another version, so a release cannot commit a plugin that does not run.
+// `pnpm ci:version` runs it with the verified Windows builds after versioning and rebuilding the
+// connector, so the bundles carry the version they are stamped with. Each plugin directory is
+// rebuilt and swapped in whole. Missing assets or a stale bundle abort the assembly.
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkMcpDocsStamp } from "./check-mcp-docs-stamp.mjs";
+import { nativeDir, nativeFile, verifyNative } from "../packages/workspace/scripts/native-contract.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const connector = join(repoRoot, "extensions", "connector-claude-code");
@@ -24,6 +24,12 @@ const out = join(repoRoot, "claude-plugin");
 const version = JSON.parse(readFileSync(join(repoRoot, "bin", "package.json"), "utf8")).version;
 if (!version) throw new Error("materialize-claude-plugin: no version in bin/package.json");
 
+const windowsAssets = ["x64", "arm64"].map((arch) => {
+  const dir = nativeDir("win32", arch);
+  verifyNative("win32", arch, dir, process.env.NATIVE_SOURCE);
+  const file = nativeFile("win32");
+  return [join(dir, file), `native/win32-${arch}/${file}`];
+});
 const legal = [
   [join(repoRoot, "LICENSE"), "LICENSE"],
   [join(repoRoot, "NOTICE"), "NOTICE"],
@@ -32,6 +38,7 @@ const legal = [
 const plugins = {
   cotal: [
     ...[".claude-plugin/plugin.json", ".mcp.json", "hooks/hooks.json", "hooks/index.js", "hooks/native-wake.js", "hooks/commands.js", "hooks/stream.js", "monitors/monitors.json", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs"].map((asset) => [join(connector, asset), asset]),
+    ...windowsAssets,
     [join(connector, "PLUGIN.md"), "README.md"],
     ...legal,
   ],

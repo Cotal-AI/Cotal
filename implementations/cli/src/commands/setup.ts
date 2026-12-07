@@ -49,11 +49,12 @@ import {
   type Presentation,
   type Report,
 } from "@cotal-ai/workspace";
+import { preferredWindowsCodex, resolvedWindowsCodex } from "@cotal-ai/workspace";
 import { OFFICIAL_CLIENT_APPS, OFFICIAL_RUNTIMES, OFFICIAL_RUNTIME_TOOLS, extensionNames, materializeExtension, nonReleaseCoreSkew } from "../ext-loader.js";
 import { agentSkillsHome, agentSkillsSkew, canonicalSkillsDir, installAgentSkills, validateAgentSkillsManifest, type AgentSkillsResult } from "../lib/agent-skills.js";
 import { cliVersion } from "../lib/version.js";
 import { seedWriterKind } from "../seed/paths.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryError } from "../telemetry.js";
 import { brand, brandBold, dim, note, splash } from "../lib/theme.js";
 import { runSteps, type Step } from "../lib/steps.js";
 import { abortIfCancel } from "../lib/cancel.js";
@@ -64,9 +65,10 @@ import { resolveNatsServer } from "../lib/nats-bin.js";
 import { isOnboarded, markOnboarded } from "../lib/onboard.js";
 import { seedDefaultPersona } from "../lib/default-persona.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
+import { applyServiceHiddenApplication, connectorArgv, cotalOnPath, displayCmd, displayRemedy, isNpx, isPnpmDlx, selfArgv } from "../lib/self-exec.js";
 import { addExtension, ExtensionAddInterrupted, exitOnInterruptedAdd } from "./ext.js";
 import { canPrompt } from "./meshes-wizard.js";
+import { setupHarnessRemedy, setupProviderAvailable } from "./setup-harness-readiness.js";
 import type { ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { joinedAgentRows } from "./agents.js";
 import type { SetupStackStartResult } from "./setup-start.js";
@@ -237,7 +239,7 @@ export function validateSetupArguments(args: ParsedArgs): void {
     return;
   }
   if (values.destination !== undefined) destinationOf(values.destination);
-  if (values.project === "") throw usage("--project cannot be empty", "pass a project directory, or use --project . for the current directory");
+  if (values.project?.trim() === "") throw usage("--project cannot be empty", "pass a project directory, or use --project . for the current directory");
   if (values.start && values["configure-only"]) throw usage("choose --start or --configure-only, not both");
   if (values.detach && !values.start) throw usage("--detach requires an explicit --start");
   const interactive = presentationOf(values) === "rich" && !values.yes && canPrompt();
@@ -730,7 +732,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     const provider = await connectorSetupProvider(candidate.connector);
     const entry = findMesh(inputs.space);
     const signedIn = provider?.connector && entry?.mode === "user" ? await signedInSpace(entry) : undefined;
-    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: selfArgv(), wrote, ...(signedIn ? { signedIn } : {}) }, provider));
+    if (provider?.connector) await actions.run(candidate.value, actionStep(provider.connector, { cotal: connectorArgv(), wrote, ...(signedIn ? { signedIn } : {}), ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
     // Recheck inside each selected action so lost readiness is a recorded failure, never a skipped step.
     const share = await connectorSetupProvider(candidate.connector);
     if (share?.mcpServers) await actions.run(candidate.value, actionStep(share.mcpServers, connectorShareInput(candidate.connector), share));
@@ -754,11 +756,11 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     wrote("onboarded stamp", join(homeCotalDir(), "onboarded.json"));
   }
   if (narrate) await offerGlobalInstall(!opts.interactive);
-
   const failed = actions.failed ?? null;
+  if (candidate.missing.length > 0) recordTelemetryError("the selected agent application was unavailable during setup");
   const problems: Problem[] = [
     ...(candidate.missing.length > 0
-      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: `install or repair ${candidate.missing.join(", ")}, then run the same setup again` }]
+      ? [{ message: candidate.unavailable ? `${candidate.value} is unavailable, so its own setup did not run` : `${candidate.value} needs ${candidate.missing.join(", ")} on PATH, so its own setup did not run`, remedy: setupHarnessRemedy(candidate) }]
       : failed
         ? [{ message: `${failed.title} did not finish (${failed.message})`, remedy: "fix it, then run the same setup again" }]
         : []),
@@ -777,7 +779,7 @@ async function prepare(plan: SetupPlan, opts: { demo: boolean; interactive: bool
     space: inputs.space,
     project: inputs.project,
     spaceState,
-    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every((bin) => !!resolveOnPath(bin)), failed },
+    harness: { name: candidate.value, missing: candidate.missing, unavailable: candidate.unavailable && (candidate.connector.requires ?? []).every(setupHarnessFound), failed },
     actions: actions.ran,
     runtimes: runtimes.rows,
     written,
@@ -996,7 +998,7 @@ function setupView(r: SetupResult, connectionRefused = false): Report {
     ["destination", r.destination],
     ["project", r.project],
     ["space", `${r.space} · ${SPACE_STATE[r.spaceState]}`],
-    ["application", application],
+    ["application", applyServiceHiddenApplication(r.destination !== "local" && r.harness.missing.length === 0 && !r.harness.unavailable && !r.harness.failed, r.harness.name, application)],
     ...r.runtimes.filter((x) => x.selected || x.state !== "left-out").map((x): [string, Cell] => ["runtime", runtimeCell(x)]),
     ...(leftOut.length === 0 ? [] : [["not set up", leftOut.join(", ")] as [string, Cell]]),
     ...r.actions.map((a): [string, Cell] => ["ran", `${a.title}${a.detail ? ` · ${a.detail}` : ""}`]),
@@ -1144,11 +1146,13 @@ export interface SetupConnectorCandidate {
   launchRestriction?: string;
 }
 
+const setupHarnessFound = (bin: string): boolean => !!resolveOnPath(bin === "codex" ? preferredWindowsCodex() ?? bin : bin);
+
 /** Every connector becomes a choice. Its provider owns setup readiness; the connector's launch
  * requirements apply when no provider overrides them. Names never gate membership. */
 export async function setupConnectorCandidates(
   connectors: readonly Connector[],
-  pathProbe: (bin: string) => boolean = (bin) => !!resolveOnPath(bin),
+  pathProbe: (bin: string) => boolean = setupHarnessFound,
   providerFor: (connector: Connector) => Promise<ConnectorSetupProvider | null> = connectorSetupProvider,
 ): Promise<SetupConnectorCandidate[]> {
   return Promise.all([...connectors]
@@ -1294,9 +1298,9 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
     // distinguish an absent integration from one it cannot update; availability must not hide it.
     const refresh = (await connectorSetupProvider(connector))?.refresh;
     if (!refresh) continue;
-    const input = { cotal: selfArgv(), skills: connectorSkillsInput() };
+    const input = { cotal: connectorArgv(), skills: connectorSkillsInput(), ...(connector.name === "codex" ? resolvedWindowsCodex() : {}) };
     const started = Date.now();
-    console.error(`Refreshing ${refresh.title}`);
+    console.error(refresh.title);
     let detail: string;
     try {
       detail = await refresh.run(input);
@@ -1310,7 +1314,7 @@ export async function refreshConnectorInstalls(report?: (line: string) => void, 
       failures.push(`${connector.name}: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
-    console.error(`✓ integration ${connector.name} refreshed (${((Date.now() - started) / 1000).toFixed(1)} s)`);
+    console.error(`✓ integration ${connector.name} checked (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     const line = `${refresh.title}: ${detail}`;
     if (report) report(line);
     else lines.push(line);
@@ -1355,7 +1359,7 @@ async function setUpClients(space: string, narrate: boolean, interactive: boolea
     }
     if (!provider.connector || !setupProviderAvailable(provider)) continue;
     const runner = actionRunner(narrate, interactive, log);
-    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space }, provider));
+    await runner.run(provider.name, actionStep(provider.connector, { cotal: selfArgv(), wrote, space, ...(provider.name === "codex" ? resolvedWindowsCodex() : {}) }, provider));
     ran.push(...runner.ran);
     if (runner.failed) problems.push({ message: `${runner.failed.title} did not finish (${runner.failed.message})`, remedy: "fix it, then run the same setup again" });
   }
@@ -1389,12 +1393,6 @@ async function connectorAssists(): Promise<ConnectorAssist[]> {
     if (provider?.assist) assists.push(provider.assist);
   }
   return assists;
-}
-
-/** Provider-owned readiness or the declared executable check. An unavailable harness is skipped;
- * an installed integration's refresh obligation is checked separately, without this filter. */
-export function setupProviderAvailable(provider: Pick<ConnectorSetupProvider, "requires" | "available">): boolean {
-  return provider.available?.() ?? !(provider.requires?.some((command) => !resolveOnPath(command)) ?? false);
 }
 
 /** Reconcile Cotal's authored skills into the cross-vendor `~/.agents/skills` directory that Codex,

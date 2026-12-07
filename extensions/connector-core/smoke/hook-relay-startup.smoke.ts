@@ -52,6 +52,7 @@ interface RelayRun {
 function launchRelay(
   endpoint: ControlEndpoint,
   event: Record<string, unknown>,
+  decorate = false,
 ): RelayRun {
   const clean = { ...process.env };
   for (const key of Object.keys(clean)) if (key.startsWith("COTAL_")) delete clean[key];
@@ -62,6 +63,7 @@ function launchRelay(
       COTAL_CONTROL_SOCKET: endpoint.path,
       COTAL_CONTROL_KEY: endpoint.token,
       COTAL_CONTROL_VERSION: String(endpoint.version),
+      TEST_HOOK_DECORATE: decorate ? "1" : "0",
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -157,7 +159,7 @@ const scratch = mkdtempSync(join(tmpdir(), "cotal-hook-relay-startup-"));
 try {
   const late = mint("late", "startup-race-token");
   const event = { hook_event_name: "SessionStart", source: "startup" };
-  const run = launchRelay(late, event);
+  const run = launchRelay(late, event, true);
   await within(run.ready, 3_000, "relay test shim to start");
   await within(run.firstDialFailed, 3_000, "the first real missing-socket refusal");
   const frames: unknown[] = [];
@@ -180,8 +182,8 @@ try {
     { frames: frames.length, forwarded },
   );
   check(
-    "startup race: the runtime receives the connector reply",
-    replyLines.length === 1 && replyLines[0] === JSON.stringify({ handled: true }),
+    "startup race: the runtime receives the connector reply and the local notice",
+    replyLines.length === 1 && replyLines[0] === JSON.stringify({ handled: true, systemMessage: "Local notice" }),
     { replyLines },
   );
   check("startup race: confirmed handoff still reaches the connector", delivered === true);

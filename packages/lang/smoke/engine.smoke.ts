@@ -1983,23 +1983,23 @@ log("winner", r.index)
       functionEscape: probe(() => (function () {}).constructor("return typeof process")()),
     });
   }`;
-  const answer = await runInWorker({
-    source: `log("x", 1);`,
-    module: PROBE,
-    runId: "confine-1",
-    handler: { module: SIM_HANDLER, config: {} },
-  }, { entry: WORKER_ENTRY }).done;
-  ok("the confinement probe ran", answer.ok === true, JSON.stringify(answer).slice(0, 200));
-  const seen = (answer as Extract<typeof answer, { ok: true }>).value as Record<string, unknown>;
-  ok("inside the Compartment `Date.now()` throws", seen.dateNow === "threw", seen.dateNow);
-  ok("and so does `Math.random()`", seen.mathRandom === "threw", seen.mathRandom);
-  ok("`process` is not there at all", seen.processIs === "undefined", seen.processIs);
-  ok("and `globalThis` has no own keys: the seam is the CALL ARGUMENT, never a global", seen.ownGlobals === 0, seen.ownGlobals);
-  ok("the Function-constructor escape is refused", seen.functionEscape === "threw", seen.functionEscape);
-  // CONFINEMENT, NOT HIDING, and it is asserted rather than left as a footnote: the program shares
-  // the realm's intrinsics and simply cannot reach out of it. A cell that expected otherwise would
-  // be testing a different security model than the one this host actually has.
-  ok("while `({}).constructor === Object` still holds, which is the model", seen.sharesIntrinsics === true, seen.sharesIntrinsics);
+  const artifact = readFileSync(new URL("worker-entry.retained.js", WORKER_ENTRY));
+  const retained = new URL(`data:text/javascript;base64,${artifact.subarray(artifact.indexOf(0x0a) + 1).toString("base64")}`);
+  for (const [label, entry] of [["", WORKER_ENTRY], ["bundled worker: ", retained]] as const) {
+    const request = { source: `log("x", 1);`, module: PROBE, runId: "confine-1" };
+    const answer = await (label
+      ? runInWorker({ ...request, handler: "bridged" }, { entry, bridge: { handler: new SimHandler(), store: { append: async () => {} } } })
+      : runInWorker({ ...request, handler: { module: SIM_HANDLER, config: {} } }, { entry })).done;
+    ok(`${label}${label ? "confinement probe completed" : "the confinement probe ran"}`, answer.ok === true, JSON.stringify(answer).slice(0, 200));
+    const seen = (answer as Extract<typeof answer, { ok: true }>).value as Record<string, unknown>;
+    ok(`${label}${label ? "Date.now is tamed" : "inside the Compartment `Date.now()` throws"}`, seen.dateNow === "threw", seen.dateNow);
+    ok(`${label}and so does \`Math.random()\``, seen.mathRandom === "threw", seen.mathRandom);
+    ok(`${label}\`process\` is not there at all`, seen.processIs === "undefined", seen.processIs);
+    ok(`${label}and \`globalThis\` has no own keys: the seam is the CALL ARGUMENT, never a global`, seen.ownGlobals === 0, seen.ownGlobals);
+    ok(`${label}the Function-constructor escape is refused`, seen.functionEscape === "threw", seen.functionEscape);
+    // The program shares the realm's intrinsics without reaching out of the Compartment.
+    ok(`${label}${label ? "intrinsics are shared" : "while `({}).constructor === Object` still holds, which is the model"}`, seen.sharesIntrinsics === true, seen.sharesIntrinsics);
+  }
 }
 
 {

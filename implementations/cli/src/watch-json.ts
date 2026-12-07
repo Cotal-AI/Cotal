@@ -1,13 +1,19 @@
 import type { CotalEndpoint, Presence } from "@cotal-ai/core";
-import { oneLine, renderReport, streamRecord, writeStreamRecord } from "@cotal-ai/workspace";
+import { TimeoutError } from "@nats-io/transport-node";
+import { oneLine, renderReport, streamRecord, writeStreamRecord, type StreamRecord } from "@cotal-ai/workspace";
 import { feedLine, isFeedView, matchesWatchFilter, observedText, watchReport, type WatchFilter } from "./watch-data.js";
 import { MeshView, type FeedEntry, type MeshSnapshot } from "@cotal-ai/workspace/view";
 import { outputFailed, ownStdoutErrors } from "./lib/stdout-owner.js";
+import { exitAfterStreamSetupFailure } from "./lib/stream-setup-failure.js";
+import { recordTelemetryError, recordTelemetryFailure } from "./telemetry.js";
 
 const WINDOW = 300;
 
 /** Snapshot metadata and attributed coalesced rows, never an invented complete event history. */
-export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubject: string | undefined, filter: WatchFilter, presentation: "json" | "plain" = "json"): Promise<void> {
+export async function runWatchStream(
+  ep: CotalEndpoint, space: string, tapSubject: string | undefined, filter: WatchFilter,
+  presentation: "json" | "plain", readerOpened: () => boolean,
+): Promise<void> {
   const view = new MeshView(ep, { tapSubject, window: WINDOW });
   const target = { space };
   const seen = new Map<string, string>();
@@ -17,6 +23,9 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   let lastConnected: boolean | undefined;
   let stopped = false;
   let closed = false;
+  let wroteRecord = false;
+  let plainSetupFailed = false;
+  let terminalRecords: StreamRecord[] | undefined;
   let reason = "interrupted";
   let end: () => void = () => {};
   const ended = new Promise<void>((resolve) => { end = resolve; });
@@ -27,8 +36,11 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
   const emit = (type: "snapshot" | "event" | "connection" | "gap" | "error" | "end", data: unknown) => {
     if (closed) return;
     try {
-      if (presentation === "json") writeStreamRecord(streamRecord("watch", type, target, data));
-      else if (type === "snapshot" && currentSnapshot && !isFeedView(filter)) {
+      if (presentation === "json") {
+        const record = streamRecord("watch", type, target, data);
+        if (terminalRecords) terminalRecords.push(record);
+        else { writeStreamRecord(record); wroteRecord = true; }
+      } else if (type === "snapshot" && currentSnapshot && !isFeedView(filter)) {
         const report = renderReport({ ...watchReport(currentSnapshot, filter), space }, "plain", process.stdout);
         if (report !== lastReport) { lastReport = report; console.log(report); }
       } else if (type === "event" && data && typeof data === "object" && "row" in data) console.log(oneLine(`[${space}] ${feedLine(data.row as FeedEntry & { omittedCodeUnits?: number }, space)}`));
@@ -83,10 +95,17 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     emit("gap", { reason: "This view has bounded prefill and retention; it is not a complete event-history export." });
     changed(view.snapshot());
     await ended;
-  } catch {
+  } catch (error) {
     reason = "observer-failed";
-    process.exitCode = 4;
-    emit("error", { code: "OPERATION_PARTIAL", message: "Observer setup or observation failed. No complete snapshot or history is implied." });
+    const dialTimedOut = !readerOpened() && currentSnapshot === undefined && error instanceof TimeoutError;
+    const message = dialTimedOut ? "the observer's broker connection timed out"
+      : "Observer setup or observation failed. No complete snapshot or history is implied.";
+    process.exitCode = dialTimedOut ? 2 : 4;
+    if (presentation === "json" && !closed && !wroteRecord) terminalRecords = [];
+    plainSetupFailed = presentation === "plain" && !closed && currentSnapshot === undefined;
+    if (dialTimedOut) recordTelemetryFailure("refused", "TARGET_UNAVAILABLE", message);
+    else recordTelemetryError(message);
+    emit("error", { code: dialTimedOut ? "TARGET_UNAVAILABLE" : "OPERATION_PARTIAL", message });
   } finally {
     stopped = true;
     view.off("change", changed);
@@ -96,5 +115,13 @@ export async function runWatchStream(ep: CotalEndpoint, space: string, tapSubjec
     process.off("SIGTERM", terminate);
     emit("end", { reason });
     releaseOutput();
+    if (terminalRecords) exitAfterStreamSetupFailure(terminalRecords, Number(process.exitCode ?? 4));
+    if (plainSetupFailed) {
+      // Drain the plain heading and diagnostics, without waiting for a failed dial's socket.
+      await Promise.all([process.stdout, process.stderr].map(stream =>
+        !stream.destroyed && !stream.writableEnded && stream.writableLength > 0
+          ? new Promise<void>(resolve => { stream.write("", () => resolve()); }) : undefined));
+      process.exit(Number(process.exitCode ?? 4));
+    }
   }
 }

@@ -96,11 +96,13 @@ has `code`, an escaped JSON Pointer `instancePath`, and `message`. An undeclared
 Everything below is a real export of a published package, reachable from the package root (each
 package publishes `.` via `dist/index.{js,d.ts}` and ships `files: ["dist"]`).
 `@cotal-ai/connector-claude-code` also publishes `./mcp`, which hosts managed Claude Code sessions
-in one process ([Connect Claude](connect-claude.mdx#host-sessions-in-one-process)).
+in one process ([Claude connector reference](claude-connector-reference.mdx)).
 `@cotal-ai/core` also publishes `./browser-control`, `./browser-validators-build` and the node-free
 `./contract-validator` interpreter
-([Browser control](embedding.mdx#browser-control)), and the node-free `./agent-contract` for a
-reader of an agent's own endpoint ([Agent contract in a browser](embedding-remote-clients.mdx#agent-contract-in-a-browser)). Type-only names are marked; import them with `import type`.
+([Browser control](embedding-reference.mdx#browser-control)), and the node-free `./agent-contract` for a
+reader of an agent's own endpoint ([Agent contract in a browser](embedding-remote-clients.mdx#agent-contract-in-a-browser)).
+`@cotal-ai/owner-session` is the browser-safe reader of one agent's session
+([Owner session reader](embedding-remote-clients.mdx#owner-session-reader)). Type-only names are marked; import them with `import type`.
 
 ## Endpoint presence metadata
 
@@ -123,10 +125,10 @@ absent. The reported path is kept byte for byte, whitespace included; an empty s
 
 | symbol | package | purpose |
 |---|---|---|
-| `runAuthService(args, store?, options?)` | `@cotal-ai/auth` | boot the auth-service daemon; `store` injects the secret material, and `options` takes the daemon lifecycle hooks or [`interactiveManagerSelection`](embedding.mdx#interactive-manager-primary). |
+| `runAuthService(args, store?, options?)` | `@cotal-ai/auth` | boot the auth-service daemon; `store` injects the secret material, and `options` takes the daemon lifecycle hooks or [`interactiveManagerSelection`](embedding-reference.mdx#interactive-manager-primary). |
 | `runDelivery(args, store?, onStarted?)` | `@cotal-ai/delivery` | boot the delivery daemon; `store` injects the scoped `delivery` cred, and `onStarted` receives a `status()`/`close()` handle once it serves. |
 | `openAuthAuthorityPlane(options)` | `@cotal-ai/auth` | open the data-account authority composition without a callout or HTTP listener. Its `AuthAuthorityPlaneHandle` adds `nativeConnections()`, copies of tracked clients' last native server/connection IDs and labels, and `closed`, which resolves after successful close ordering and all tracked clients end. No credential or connection object is returned by the inventory. The host must compare it with a complete native account census; labels grant no authority, and this list alone proves neither liveness nor absence of other clients or issuers. A failed open closes tracked clients before rejecting. |
-| `startAuthService(inputs)` | `@cotal-ai/auth` | start one account-scoped auth-service context and return an `AuthServiceHandle` with the loopback `url`, the per-start `cap`, `readiness`, `drain`, and idempotent `close`. `close` rejects when the context did not release its plane claim: the claim row was no longer its own, or the release write failed. The row then stays held, and the next start reclaims it through the liveness oracle. With the optional `publicFace` input it also serves the public exchange face and carries `publicUrl`. The optional `calloutLimits` input sets the auth callout's deadline, concurrency and slow-line limits ([callout deadlines](identity-and-auth.mdx#callout-deadlines)). Every full hosted context serves the capability-gated `MANAGED_ACTIVATE_PATH` below, including a separate process with no `platformControl`. With the optional `platformControl` input the handle also has `platformControlAuthority`, the in-process platform control door, `platformControlReadiness`, its read-only readiness read, `observeManagerGate`, the manager gate read a host composing the delegated user intent decisions passes them, and `activateManagedLifecycle`, the same native activation used by the loopback door. With `platformControl.host` it also has `registerHostIncarnation`, which registers the host process's own endpoint instance and returns the incarnation a delegated execution pins, `observeHostGate`, the read of that endpoint's issuance gate, and `awaitHostFence`, which resolves once a later registration or barrier fences an incarnation. `runAuthService` remains the CLI entry. |
+| `startAuthService(inputs)` | `@cotal-ai/auth` | start one account-scoped auth-service context and return an `AuthServiceHandle` with the loopback `url`, the per-start `cap`, `readiness`, `drain`, and idempotent `close`. `close` rejects when the context did not release its plane claim: the claim row was no longer its own, or the release write failed. The row then stays held, and the next start reclaims it through the liveness oracle. With the optional `publicFace` input it also serves the public exchange face and carries `publicUrl`. The optional `calloutLimits` input sets the auth callout's deadline, concurrency and slow-line limits ([callout deadlines](identity-authority.mdx)). Every full hosted context serves the capability-gated `MANAGED_ACTIVATE_PATH` below, including a separate process with no `platformControl`. With the optional `platformControl` input the handle also has `platformControlAuthority`, the in-process platform control door, `platformControlReadiness`, its read-only readiness read, `observeManagerGate`, the manager gate read a host composing the delegated user intent decisions passes them, and `activateManagedLifecycle`, the same native activation used by the loopback door. With `platformControl.host` it also has `registerHostIncarnation`, which registers the host process's own endpoint instance and returns the incarnation a delegated execution pins, `observeHostGate`, the read of that endpoint's issuance gate, and `awaitHostFence`, which resolves once a later registration or barrier fences an incarnation. `runAuthService` remains the CLI entry. |
 | `MANAGED_ACTIVATE_PATH`, `ManagedLifecycleActivationRequest`, `ManagedLifecycleActivationResult` | `@cotal-ai/auth` | `POST /managed-lifecycle/activate` on the full auth service's loopback face. A separately hosted account authority accepts only `{ accountPublicKey, owner, actor, lifecycleUid }` with its per-start `Bearer <cap>`. The account key must equal that context's assigned data account. Success means the exact UID is active and returns the same coordinates plus `activated: true`. The public face and callout-only replicas do not serve it. |
 | `AuthServiceHandle.resolvePluginChannelState(space)` | `@cotal-ai/auth` | Read the plugin channel state from the owning auth service's leader. This method is required on `AuthServiceHandle`, and `startAuthService` provides it even without `platformControl`. Hosts calling `authorizeDelegatedUserIntentAdmission` directly can pass it as the required `resolvePluginChannelState` callback. See [delegated user intent decisions](embedding-manager.mdx#delegated-user-intent-decisions). |
 | `PlatformControlAuthorityRequest`, `PlatformControlInnerRequest`, `PlatformControlAuthorityResult`, `PlatformControlAssignment` *(types)* | `@cotal-ai/core` | the closed envelope, its inner request union, its result and the backend's assignment row for `platformControlAuthority`. `platformControlOwner` in `@cotal-ai/auth` derives the `p_` owner the door issues under. |
@@ -151,6 +153,12 @@ absent. The reported path is kept byte for byte, whitespace included; an empty s
 serve actor and serializes it through `principalKey`, validating both tokens. Use it when a
 host derives the serve principal from an instance id. APIs that already receive a serve actor
 serialize that supplied actor with `principalKey(owner, serveActor).key`.
+
+`remoteManagerKeeperActor(instanceId, targetActor)` and
+`remoteManagerKeeperPrincipal(owner, instanceId, targetActor)` from `@cotal-ai/core` derive the
+keeper actor and principal for one Manager instance and target alias. The principal is distinct
+from the Manager's serve principal. Use it with `evict-family-principal` to check that the
+keeper's live connections are gone. This check does not revoke a preloaded JWT before expiry.
 
 
 ### Pooled renewal authority
@@ -248,7 +256,7 @@ the subject-token sanitizer. Endpoint names still use the separate DNS-label gra
 |---|---|
 | `createCalloutAuth`, `startAuthCallout` | the NATS auth-callout responder. It requires an awaited `recordIssuance`, which must durably record each success's broker user key before the response; the authority plane's `recordIssuance` is the stock one. |
 | `createUserTokenIssuer`, `pinnedJwksResolver` | mint and verify the Cotal user bearer. |
-| `createIdpBridge` | exchange a verified IdP JWT for a Cotal bearer (see [the callout contract](identity-and-auth.mdx#the-idp-callout-contract)). |
+| `createIdpBridge` | exchange a verified IdP JWT for a Cotal bearer (see [the callout contract](identity-authority.mdx)). |
 | `deriveOwnerToken`, `validateUserToken` | owner derivation; strict bearer validation. |
 | `cotalAuthProvider` | the self-registering `auth-provider` extension. |
 | `ensureCalloutAuth`/`loadCalloutAuth`, `ensureIssuer`/`loadIssuer`, `ensureOwnerSecret`/`loadOwnerSecret` | read/write the auth secret kinds through a `SecretStore`. Each `ensure*` writes its first value with `create`, so concurrent first calls on one space return the one value the store holds. |
@@ -295,7 +303,7 @@ registry, and retains its fixture and private command logs.
 | `FsSecretStore`, `workspaceSecretStore(root)` | the filesystem default. **These live in `@cotal-ai/workspace`, not core.** |
 | `assertMaintenanceLock(lock, root?)` | check a retained maintenance lock's root and current token without releasing it. Throws if the lock was lost. This does not stop writers or prove a completed cut. **Lives in `@cotal-ai/workspace`.** |
 | `replaceSpaceAccountAuth(store, spaceAccount)` | replace one space's existing account record in a `SecretStore` with a single put of that record, to persist a signing-key rotation or roll one back. It never writes the broker record the spaces share and creates nothing: a missing or invalid broker or account record refuses, and so does a replacement that is another account or outside the broker's chain. It reads the record back after the put. Not atomic across keys, so the host keeps other writers of the space's trust records out for the call. **Lives in `@cotal-ai/workspace`.** |
-| `AuthProvider` *(type)*, `Connector` *(type)*, `Runtime` *(type)*, `Command` *(type)* | the extension contracts; implementations self-register on import. |
+| `AuthProvider` *(type)*, `Connector` *(type)*, `Runtime` *(type)*, `Command` *(type)*, `ArtifactStore` *(type)* | the extension contracts; implementations self-register on import. An `ArtifactStore` (kind `artifact-store`) holds a space's artifact bytes; a hosted issuer binds a space to one by writing its name to `readArtifactStoreBinding`'s key (`@cotal-ai/workspace`), beside the artifacts endpoint material. |
 | `registry` | the shared registry a composition root pulls surfaces into. |
 | `CotalEndpoint`, subjects, message types | the wire client and shapes. |
 | `ParsedArgs` *(type)* | the shape the daemon runners take (see below). |

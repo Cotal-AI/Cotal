@@ -34,6 +34,7 @@ import {
   type ListenerProof,
   MAINTENANCE_JOURNAL_VERSION,
   MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION,
   MAX_MAINTENANCE_RESUME_BYTES,
   type MaintenanceCutCompletionEvidence,
   type MaintenanceCutContext,
@@ -705,10 +706,10 @@ function resumeBytes(document: MaintenanceResumeDocument): {
   if ((prototype !== Object.prototype && prototype !== null) || Reflect.ownKeys(document).length !== 3 ||
       keys.join(",") !== "inventory,launch,version" ||
       keys.some((key) => !descriptors[key]!.enumerable || descriptors[key]!.get || descriptors[key]!.set) ||
-      descriptors.version!.value !== MAINTENANCE_RESUME_DOCUMENT_VERSION)
+      !validResumeVersion(descriptors.version!.value))
     maintenanceError("resume-invalid", "maintenance resume document must be exactly { version, inventory, launch }");
   const normalized: MaintenanceResumeDocument = {
-    version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+    version: descriptors.version!.value,
     inventory: cloneJsonValue(descriptors.inventory!.value, new Set()),
     launch: cloneJsonValue(descriptors.launch!.value, new Set()),
   };
@@ -720,7 +721,7 @@ function resumeBytes(document: MaintenanceResumeDocument): {
     document: normalized,
     data,
     descriptor: {
-      version: MAINTENANCE_RESUME_DOCUMENT_VERSION,
+      version: normalized.version,
       file: "resume.json",
       bytes,
       sha256: createHash("sha256").update(data).digest("hex"),
@@ -728,10 +729,19 @@ function resumeBytes(document: MaintenanceResumeDocument): {
   };
 }
 
+function validResumeVersion(value: unknown): value is MaintenanceResumeDescriptor["version"] {
+  return value === MAINTENANCE_RESUME_DOCUMENT_VERSION || value === WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION;
+}
+
+export function maintenanceResumeVersion(inventory: unknown): MaintenanceResumeDescriptor["version"] {
+  return (inventory as { version?: unknown } | null)?.version === "cotal-manager-resume/v3"
+    ? WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION : MAINTENANCE_RESUME_DOCUMENT_VERSION;
+}
+
 function validResumeDescriptor(value: unknown): value is MaintenanceResumeDescriptor {
   const descriptor = value as MaintenanceResumeDescriptor;
   return Boolean(descriptor && typeof descriptor === "object" &&
-    descriptor.version === MAINTENANCE_RESUME_DOCUMENT_VERSION && descriptor.file === "resume.json" &&
+    validResumeVersion(descriptor.version) && descriptor.file === "resume.json" &&
     Number.isInteger(descriptor.bytes) && descriptor.bytes > 0 && descriptor.bytes <= MAX_MAINTENANCE_RESUME_BYTES &&
     typeof descriptor.sha256 === "string" && /^[0-9a-f]{64}$/.test(descriptor.sha256));
 }
@@ -837,6 +847,8 @@ export function readMaintenanceResumeDocument<
     maintenanceError("resume-invalid", "maintenance resume document is not valid JSON", { paths: [paths.resume] });
   }
   const normalized = resumeBytes(parsed as MaintenanceResumeDocument).document;
+  if (normalized.version !== descriptor.version)
+    maintenanceError("resume-mismatch", "maintenance resume document version does not match its descriptor", { root: paths.root, paths: [paths.resume] });
   return normalized as MaintenanceResumeDocument<Inventory, Launch>;
 }
 

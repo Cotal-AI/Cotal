@@ -1,5 +1,71 @@
 # @cotal-ai/acp
 
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+No changes in this release.
+
+## 0.192.0
+
+### Patch Changes
+
+- 425276a: A web page or terminal client can now read an agent's session from the new public package `@cotal-ai/owner-session`: `openSession` over a transport the host provides gives one state with the agent's ordered transcript, its prompts under the agent endpoint's reader rules, and what the owner sent, followed to a final state, with no Node code. Three existing readers take some of its helpers and keep their own state: the ACP bridge checks prompts with its `promptRefusal`, `plainOptions` and `neutralise`, so a prompt whose options share an id is no longer offered; `@cotal-ai/workspace/owner-session` reads frames with its `decodeFrame` and pairs history with its `companionOf`; and the `cotal console` tool-call view uses the same decoder, so it drops a frame another sender put on an agent's event channel and shows tool arguments and results only from the payload rail. The ACP bridge also no longer offers a prompt whose full read names another prompt or is already sent or closed.
+- 1e4eac7: Agent prompts stay correct across a short presence gap: a prompt already known closed is not shown open again, an ACP client still gets every prompt whose reads straddled the gap, U+061C is shown visibly in prompt text, and an ACP form is offered only when accepting it can mean exactly one option.
+
+## 0.191.0
+
+No changes in this release.
+
+## 0.190.0
+
+No changes in this release.
+
+## 0.189.0
+
+### Patch Changes
+
+- 51b3d18: A loaded ACP thread, and one that `/open`s a running agent, now shows the owner's own words as well as the agent's answers. The bridge reads them from `sent`, the copy the agent keeps for its owner. A turn the agent tied to its run is replayed as a user message just before that run, whole from `sent-item`. A turn with no such tie is not guessed into place: it is listed after the replay with the time it was sent. Items the agent no longer keeps are counted, images are said as a count, and turns the agent already published on its event channel are not shown twice.
+- 0982c40: An ACP thread that drives a running agent shows the agent's own settings as config options after the launch options, under `seat.` ids, and a change there goes to the agent. A setting that applies from the next turn shows the value the next turn runs and says which value this turn runs. A locked setting shows only its value with the agent's reason. A write the agent has not confirmed is said in the description. On/off settings are offered only to clients that advertise boolean config options. A change made at the agent's own terminal shows in the thread. `AgentCallFailed` carries the reply's `outcome`, and the owner-session `Mesh` can read an agent's settings counter.
+- e71264b: An ACP thread that runs an agent's own command, such as Jcode's `/compact` or `/rewind`, now says what the command answered before the prompt ends. The bridge reads the answer from `sent-item`, the copy the agent keeps for its owner, waits up to 3 s for a command that answers a moment late, and says how much is shown when the agent cut it. A skill runs a turn of its own and is not asked. An agent that keeps no read-back copy is never asked.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- 5687346: An ACP client thread now draws a tool call from the view the agent publishes with its arguments: its kind, title, files and diffs, also for a tool the thread has no table for. A call with no view, from an agent on an older Cotal or replayed from before views, and the to-do and task tools are drawn as before.
+- 9f3b4a3: Opening an agent in an ACP client with `/open` or a session import now shows its earlier messages even when its tool inputs and results cannot be read; the thread shows those tool calls by name and status and says why. Before, the whole replay failed. The space reads `cotal acp` uses now live in `@cotal-ai/workspace/owner-session`, so other clients can open a space as the owner of its agents without importing the ACP package, and a launch through it can pass connector launch options.
+
 ## 0.186.0
 
 ### Patch Changes

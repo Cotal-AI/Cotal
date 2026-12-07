@@ -78,8 +78,8 @@ const noop = async (): Promise<void> => {};
     const missingSpace = /^--space needs a value$/;
     const blankSpace = /^--space\/-s is empty; name one space$/;
     const repeatedSpace = /^Option '-s, --space' cannot be repeated$/;
-    function checkStreamRefusal(words: string[], stream: string, target: object, message: RegExp, remedy?: string): void {
-      const result = run(words);
+    function checkStreamRefusal(words: string[], stream: string, target: object, message: RegExp, remedy?: string, extraEnv?: NodeJS.ProcessEnv): void {
+      const result = run(words, extraEnv);
       const label = JSON.stringify(words);
       assert.equal(result.status, 1, `${label}: ${result.stdout}${result.stderr}`);
       assert.equal(result.stderr, "", label);
@@ -91,6 +91,13 @@ const noop = async (): Promise<void> => {};
       if (remedy !== undefined) assert.equal(records[0].data.remedy, remedy, label);
       assert.equal(records[1].data.reason, "setup-failed", label);
     }
+    const invalidTelemetry = { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "invalid-fixture-level" };
+    for (const [stream, words, target] of [
+      ["watch", ["watch", "--space", "chosen", "-j"], { requestedSpace: "chosen" }],
+      ["watch", ["watch", "-j", "--space"], { requestedSpace: null }],
+      ["history", ["history", "#review", "--follow", "-j"], { space: null, channel: "review", dms: false }],
+      ["membership", ["channel", "members", "#review", "--follow", "-j"], { space: null, channel: "review" }],
+    ] as const) checkStreamRefusal([...words], stream, target, /^COTAL_TELEMETRY must be/, undefined, invalidTelemetry);
     for (const [flags, requestedSpace, message, remedy] of [
       [["--view", "bad", "--json"], null, /^watch --view takes feed/],
       [["--space", "watch-test", "--view", "bad", "--json"], "watch-test", /^watch --view takes feed/],
@@ -184,6 +191,23 @@ const noop = async (): Promise<void> => {};
         assert.match(report.error.message, /--timeout .* is out of range/);
         assert.ok(report.error.message.includes(timeout));
       }
+    }
+    if (process.platform !== "win32") {
+      const retryEnv = { ...env, PATH: join(root, "empty-path"), COTAL_SKIP_CONNECTOR_SEED: "1" };
+      const handler = "simulation results.json";
+      writeFileSync(join(root, handler), "{}");
+      const first = run(["run", "simulate", "workflow.cotal.js", "--handler", handler, "--json"], retryEnv);
+      assert.equal(first.status, 5);
+      const failure = JSON.parse(first.stdout).error;
+      assert.equal(failure.cause.code, "L6001");
+      const retry = /rerun with `([^`]+)`/.exec(failure.remedy)?.[1];
+      assert.ok(retry, "missing simulation retry");
+      writeFileSync(join(root, handler), '{"checkpoints":{"approve-plan":{"status":"resolved","value":true}}}');
+      const copied = spawnSync("/bin/sh", ["-c", retry], { cwd: root, env: retryEnv, encoding: "utf8", timeout: 30_000 });
+      assert.equal(copied.status, 0, copied.stderr);
+      const receipt = JSON.parse(copied.stdout);
+      assert.equal(receipt.target.file, "workflow.cotal.js");
+      assert.equal(receipt.result.outcome, "completed");
     }
     writeFileSync(join(root, "bad-results.json"), '{"checkpoints":{"approve-plan":{"status":"done"}}}');
     const refused = run(["r", "simulate", "./workflow.cotal.js", "--handler", "./bad-results.json"]);
@@ -1893,6 +1917,26 @@ for (const code of ["ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ECO
   }
 }
 
+// If the journal disappears before the restore child runs, do not claim automatic updates are paused.
+{
+  const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
+  let restoring = false;
+  fixture.rt.prepareExecution = async () => ({
+    entry: "/global/node_modules/cotal-ai/dist/cotal.js", journal: "/private/execution.json",
+    async preflight() {}, publish() {}, restore() { restoring = true; },
+    verify() { if (!restoring) throw new Error("target verification failed"); },
+  });
+  fixture.rt.prepareReplacement = async () => {
+    if (restoring) clearUpdateRecovery();
+    return async () => {};
+  };
+  assert.equal(await executeUpdate(true, fixture.rt), 1);
+  assert.equal(readUpdateRecovery(), undefined);
+  const error = fixture.events.filter(event => event.startsWith("err:")).join("\n");
+  assert.match(error, /update recovery journal is missing\. No recovery record was written/);
+  assert.doesNotMatch(error, /Automatic updates are paused/);
+}
+
 // --- archive metadata overlaps only independent reads and preserves deterministic failure order ---
 {
   const fixture = updateRuntime({ npm: args => ({ status: 0, stdout: args[0] === "view" ? '"0.13.2"' : "/global/node_modules" }) });
@@ -1971,7 +2015,19 @@ for (const installed of ["0.13.2", "0.13.3"]) {
       return { status: 0 };
     },
   });
+  let rollbackSnapshot: string | undefined;
+  successful.rt.waitForInstalledGeneration = async () => {
+    rollbackSnapshot = readUpdateRecovery()?.snapshot;
+    assert.ok(rollbackSnapshot && existsSync(rollbackSnapshot), "rollback is available while checking activation");
+  };
+  successful.rt.collectCompletedConnectorSets = async version => {
+    assert.equal(version, "0.13.2");
+    assert.equal(readUpdateRecovery(), undefined, "cleanup follows recovery journal retirement");
+    assert.ok(rollbackSnapshot && !existsSync(rollbackSnapshot), "cleanup follows snapshot deletion");
+    successful.events.push("collect-connector-sets");
+  };
   assert.equal(await executeUpdate(true, successful.rt), 0);
+  assert.ok(successful.events.includes("collect-connector-sets"));
   assert.ok(successful.events.some((event) => event.includes("global:install:/alternate/global/node_modules:") && event.includes("install -g cotal-ai@0.13.2")));
   assert.ok(successful.events.includes("claim-global:/alternate/global/node_modules"));
   const installEvent = successful.events.findIndex((event) => event.startsWith("global:install:"));

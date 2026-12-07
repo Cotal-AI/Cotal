@@ -1,0 +1,3 @@
+# The steer lane against a fake dispatcher: one steer in flight, a key keeps its first decision, a
+# second delivery of one request shares its reply, the hand-over bound, expiry and the cap. No broker.
+smoke:steer-lane

@@ -316,11 +316,15 @@ try {
   refusal = { code: "computer-removed" }; mode = 401; holdNext = true; const removed = gets;
   await until(() => heldReply !== undefined && gets > removed, "the next read waits for the removal", 20_000);
   holdNext = false; const answered = heldReply!; heldReply = undefined;
+  tokenBody = {}; const removedTokens = tokens;
   answered.writeHead(401); answered.end(JSON.stringify(refusal));
-  await until(() => daemon.status().account?.mode === "sign-in-required" && daemon.status().account?.reason === "computer-removed", "a removed computer asks for a sign-in", 20_000);
-  assert.equal(daemon.status().account!.message, "This computer was removed from your account. Sign in to add it back.");
+  await until(() => tokens > removedTokens && daemon.status().account?.mode === "sign-in-required", "a removed computer asks for a sign-in even when the token route rejects its session", 20_000);
+  const removedStatus = await queryDaemon({ paths });
+  assert.ok(removedStatus.ok);
+  assert.equal(removedStatus.result.account?.reason, "computer-removed");
+  assert.equal(removedStatus.result.account?.message, "This computer was removed from your account. Sign in to add it back.");
   const halted = gets; await sleep(5_500); assert.equal(gets, halted, "a removed computer stops");
-  mode = 404; refusal = undefined; await daemon.close();
+  mode = 404; refusal = undefined; tokenBody = { token: "fixture-jwt" }; await daemon.close();
   daemon = await serveDaemon({ paths, version: "0.157.2", sessionDir: machineHome });
   await until(() => daemon.status().account?.mode === "per-space", "404 explicitly reports unsupported per-space mode");
   assert.equal(daemon.status().account!.machineId, identity);

@@ -20,7 +20,7 @@ import {
   epProbeInstanceInterest, invokeCommand, isReachable, mintCreds, mintLifecycleUid, newIdentity, serverConfig,
   standaloneConnectOpts, unansweredRequest, CotalEndpoint, setupSpaceStreams,
   serviceContractTable, singleDocumentClosure, contractStoreContext, publishContractArtifact, contractArtifactCanonicalBytes,
-  parseEpSubject, deriveReplySubject, epServeFilter, epClassQueueGroup, epeSubject, goalProgressTopic,
+  parseEpSubject, deriveReplySubject, epServeFilter, epInstanceServeFilter, epClassQueueGroup, epeSubject, goalProgressTopic,
   type EpCaller, type ResolvedService,
 } from "../src/index.js";
 import { pickFreePort } from "./_free-port.js";
@@ -290,6 +290,74 @@ try {
     terminal("held-goal");
     await Promise.allSettled([heldResult]);
   }
+
+  console.log("7. a replaced instance's successor is reached after one rebuild when the live connection holds no row for it");
+  // Real broker-enforced JWT rows. The caller's credential source re-mints the same nkey with the
+  // successor's rows added. The endpoint takes it only when it replaces the connection, and the
+  // renewal point is passed first so that the rebuild fetches it.
+  const SWAP_EP = "replaced";
+  const IID_A = "k".repeat(26), IID_B = "m".repeat(26);
+  const executed: string[] = [];
+  const hostInstance = async (instanceId: string): Promise<NatsConnection> => {
+    const id = newIdentity();
+    const jwt = await encodeUser(`swap-${instanceId[0]}`, fromPublic(id.id), fromPublic(auth.account.pub), {
+      pub: { allow: [`cotal.${space}.ep.reply.${SWAP_EP}.${instanceId}.1.>`] },
+      sub: { allow: [`${epServeFilter(space, "one", SWAP_EP)} ${epClassQueueGroup(SWAP_EP)}`, epInstanceServeFilter(space, SWAP_EP, instanceId), `_INBOX_${id.id}.>`] },
+    }, { signer: fromSeed(new TextEncoder().encode(auth.account.signingSeed)) });
+    const instance = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: new TextDecoder().decode(fmtCreds(jwt, fromSeed(new TextEncoder().encode(id.seed)))), tls: false }) });
+    connections.push(instance);
+    const answer = (_err: unknown, msg: { subject: string; json<T>(): T }) => {
+      const parsed = parseEpSubject(msg.subject);
+      if (!parsed || parsed.plane !== "request") return;
+      const request = msg.json<{ id: string }>();
+      if (parsed.command !== "describe") executed.push(instanceId);
+      const data = parsed.command === "describe"
+        ? { public: true, descriptor: { endpoint: SWAP_EP, owner: DEV_OWNER, clusters: [{ digest: closure.closureDigest, commands: Object.keys(table.contracts) }] } }
+        : { which: instanceId };
+      instance.publish(deriveReplySubject(space, parsed, { instanceId, epoch: 1 }), new TextEncoder().encode(JSON.stringify({ v: 1, id: request.id, ok: true, data })));
+    };
+    instance.subscribe(epServeFilter(space, "one", SWAP_EP), { queue: epClassQueueGroup(SWAP_EP), callback: answer });
+    instance.subscribe(epInstanceServeFilter(space, SWAP_EP, instanceId), { callback: answer });
+    await instance.flush();
+    return instance;
+  };
+  const swapId = newIdentity(), swapUid = mintLifecycleUid();
+  const swapRows = (instances: string[]) => [{ endpoint: SWAP_EP, command: "describe" },
+    ...instances.flatMap(instanceId => ["describe", "define-persona"].map(command => ({ endpoint: SWAP_EP, command, instanceId, instanceOnly: true })))];
+  const mintSwap = (instances: string[]) => mintCreds(auth, swapId, "agent", { lifecycleUid: swapUid, endpointCapabilities: swapRows(instances), expiresInSeconds: 10 });
+  let swapCreds = await mintSwap([IID_A]);
+  let swapNc!: NatsConnection;
+  let swapRebuilds = 0;
+  const swapWarnings: string[] = [];
+  const swapper = new CotalEndpoint({ space, servers: SERVERS, creds: async () => swapCreds, lifecycleUid: swapUid,
+    card: { name: "swap_caller", id: swapId.id, kind: "endpoint" }, consume: false, registerPresence: false, watchPresence: false, watchChannels: false,
+    onConnection(next) { swapNc = next; } });
+  endpoints.push(swapper);
+  swapper.on("error", () => {});
+  swapper.on("warning", (warning: Error) => swapWarnings.push(warning.message));
+  await swapper.start();
+  swapper.on("connection", ({ connected }: { connected: boolean }) => { if (connected) swapRebuilds++; });
+  const instanceA = await hostInstance(IID_A);
+  const unaddressed = () => swapper.invokeService(SWAP_EP, "define-persona", { name: "swap" }, { deadlineMs: 4000 });
+  const firstSwap = await caught(unaddressed);
+  check("an unaddressed call runs on A with only A's instance rows", firstSwap.code === "ok" && executed.join() === IID_A, { firstSwap, executed });
+  await instanceA.close();
+  await hostInstance(IID_B);
+  const renewalPassed = async () => {
+    for (let i = 0; i < 120 && !swapWarnings.some(w => /previous generation/.test(w)); i++) await wait(100);
+    return swapWarnings.some(w => /previous generation/.test(w));
+  };
+  check("the credential passed its renewal point without a new generation", await renewalPassed(), swapWarnings);
+  swapCreds = await mintSwap([IID_A, IID_B]);
+  const swapViolations: string[] = [];
+  const swapWatch = swapNc.status() as StatusStream;
+  void (async () => { for await (const s of swapWatch) if (s.type === "error" && s.error instanceof PermissionViolationError) swapViolations.push(s.error.subject); })().catch(() => {});
+  const nextSwap = await caught(unaddressed);
+  swapWatch.stop();
+  check("the live connection was refused B's instance rail before the rebuild",
+    swapViolations.some(subject => subject.includes(`.ep.inst.${SWAP_EP}.${IID_B}.define-persona.`)), swapViolations);
+  check("the next unaddressed call reaches B after one rebuild, and A's retired route ran nothing",
+    nextSwap.code === "ok" && executed.join() === [IID_A, IID_B].join() && swapRebuilds === 1, { nextSwap, executed, swapRebuilds });
 
   await nc.drain().catch(() => nc.close());
 } catch (e) {

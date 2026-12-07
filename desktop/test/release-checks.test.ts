@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Release checks must refuse when what they claim to check did not happen.
+const desktop = fileURLToPath(new URL("..", import.meta.url));
+const script = (name: string) => join(desktop, "scripts", name);
+const has = (command: string, args: string[]) => spawnSync(command, args, { stdio: "ignore" }).status === 0;
+const hosted = process.env.RUNNER_ENVIRONMENT === "github-hosted";
+
+function file(path: string, size = 1) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, "");
+  truncateSync(path, size);
+}
+
+function sizeCheck(archiveBytes: number) {
+  const native = mkdtempSync(join(tmpdir(), "bundle-size-"));
+  try {
+    const bundle = join(native, "target", "release", "bundle");
+    for (const rel of ["usr/bin/cotal-desktop", "usr/bin/cotal-node", "usr/lib/Cotal/runtime/cotal.js"]) file(join(bundle, "deb", "cotal", "data", rel));
+    for (const rel of ["Contents/MacOS/cotal-desktop", "Contents/MacOS/cotal-node", "Contents/Resources/runtime/cotal.js"]) file(join(bundle, "macos", "Cotal.app", rel));
+    file(join(native, "binaries", `node-${process.arch === "arm64" ? "aarch64" : "x86_64"}-pc-windows-msvc.exe`));
+    file(join(native, "target", "release", "cotal-desktop.exe"));
+    file(join(native, "runtime", "cotal.js"));
+    file(join(bundle, "deb", "cotal_9.9.9_amd64.deb"));
+    file(join(bundle, "macos", "Cotal.app.tar.gz"), archiveBytes);
+    return spawnSync(process.execPath, [script("check-bundle-size.mjs")], { env: { ...process.env, COTAL_DESKTOP_NATIVE_DIR: native }, encoding: "utf8" });
+  } finally { rmSync(native, { recursive: true, force: true }); }
+}
+
+test("the size check measures the macOS update archive against the download ceiling", () => {
+  const over = sizeCheck(80_000_000);
+  assert.equal(over.status, 1, over.stdout);
+  assert.match(over.stderr, /installer macos\/Cotal\.app\.tar\.gz size 80\.00 MB exceeds ceiling 75 MB/);
+  const under = sizeCheck(1_000_000);
+  assert.equal(under.status, 0, under.stderr);
+  assert.match(under.stdout, /1\.00 MB {2}macos\/Cotal\.app\.tar\.gz \[ceiling: 75 MB\]/);
+});
+
+const debCell = (failAt: string) => spawnSync("docker", [
+  "run", "--rm", "--network", "none", "-e", `FAIL_AT=${failAt}`,
+  "-v", `${join(desktop, "scripts")}:/scripts:ro`,
+  "-v", `${join(desktop, "src-tauri", "installers", "command-line")}:/installers:ro`,
+  "-v", `${join(desktop, "test", "deb-reinstall-failure.sh")}:/cell.sh:ro`,
+  "ubuntu:24.04", "bash", "/cell.sh",
+], { encoding: "utf8" });
+
+test("the deb command-line check stops when the update reinstall fails", {
+  skip: process.platform !== "linux" || !has("docker", ["info"]) ? "needs Linux with docker" : false, timeout: 600_000,
+}, () => {
+  const failed = debCell("2");
+  assert.equal(failed.status, 100, failed.stdout + failed.stderr);
+  assert.match(failed.stdout, /== update to cotal_9\.9\.9_all\.deb\nE: Could not get lock [^\n]*\ncheck exit 100\n$/);
+  assert.doesNotMatch(failed.stdout, /after update/);
+  const clean = debCell("none");
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  assert.match(clean.stdout, /17\/17 checks passed\ncheck exit 0\n$/);
+});
+
+const NATIVE_TESTS: Record<string, string[]> = {
+  "updater::disabled_tests": ["no_key_commands_cannot_produce_a_candidate_or_download"],
+  "app_activity::tests": ["admission_blocks_new_work_and_drains_existing_requests", "remembered_quit_wins_but_download_has_no_admission"],
+  "update_receipt::tests": ["result_is_consumed_once_and_bad_result_moved_aside", "a_current_check_retires_failed_result_but_not_success", "windows_setup_result_reconciles_installed_and_refused_receipts", "active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable"],
+};
+const pwsh = process.platform === "win32" ? "powershell" : "pwsh";
+
+function shim(dir: string, name: string, body: string) {
+  writeFileSync(join(dir, `${name}.mjs`), body);
+  if (process.platform === "win32") writeFileSync(join(dir, `${name}.cmd`), `@"${process.execPath}" "${join(dir, `${name}.mjs`)}" %*\r\n`);
+  else writeFileSync(join(dir, name), `#!/bin/sh\nexec "${process.execPath}" "${join(dir, `${name}.mjs`)}" "$@"\n`, { mode: 0o755 });
+}
+
+// Cargo prints one "test <path> ... ok" line per passed test; `reported` is what the stand-in prints per filter.
+function nativeProof(reported: Record<string, string[]>) {
+  const root = mkdtempSync(join(tmpdir(), "updater-native-"));
+  try {
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    shim(bin, "pnpm", `import { writeFileSync } from "node:fs"; const a = process.argv; const i = a.indexOf("--write-keys"); if (i > 0) { writeFileSync(a[i + 1], "key"); writeFileSync(a[i + 1] + ".pub", "public"); }\n`);
+    shim(bin, "cargo", `const lines = ${JSON.stringify(reported)}[process.argv.at(-1)] ?? []; console.log("\\nrunning " + lines.length + " tests"); for (const l of lines) console.log("test " + l + " ... ok"); console.log("\\ntest result: ok. " + lines.length + " passed; 0 failed; 0 ignored; 0 measured; 40 filtered out; finished in 0.00s\\n");\n`);
+    const command = `try { & '${script("check-updater-native.ps1").replaceAll("'", "''")}' } catch { [Console]::Out.WriteLine('REFUSED: ' + $_.Exception.Message); exit 1 }`;
+    const env = { ...process.env, PATH: bin + delimiter + process.env.PATH, RUNNER_TEMP: root, GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "github-hosted", RUNNER_OS: process.platform === "win32" ? "Windows" : "Linux", GITHUB_SHA: "test" };
+    const run = spawnSync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", command], { cwd: root, env, encoding: "utf8" });
+    return { ...run, wrote: existsSync(join(root, "desktop-updater-native", "result.json")) };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+const named = (filter: string, names: string[]) => names.map((name) => `${filter}::${name}`);
+const all = () => Object.fromEntries(Object.entries(NATIVE_TESTS).map(([filter, names]) => [filter, named(filter, names)]));
+
+test("the native updater proof needs every expected test to pass by name", {
+  skip: has(pwsh, ["-NoProfile", "-Command", "exit 0"]) ? false : `needs ${pwsh}`, timeout: 120_000,
+}, () => {
+  const expectRefusal = (reported: Record<string, string[]>, missing: string) => {
+    const run = nativeProof(reported);
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.match(run.stdout, new RegExp(`REFUSED: Native test ${missing.replaceAll(":", "\\:")} did not pass\\. See `));
+    assert.equal(run.wrote, false);
+  };
+  const updater = "updater::disabled_tests::no_key_commands_cannot_produce_a_candidate_or_download";
+  expectRefusal({}, updater);
+  expectRefusal({ ...all(), "updater::disabled_tests": ["updater::disabled_tests_legacy::no_key_commands_cannot_produce_a_candidate_or_download"] }, updater);
+  expectRefusal({ ...all(), "update_receipt::tests": all()["update_receipt::tests"].slice(0, 3) }, "update_receipt::tests::active_agents_reason_blocks_automatic_handoff_when_agents_run_or_are_unreadable");
+  const passed = nativeProof(all());
+  assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+  assert.equal(passed.wrote, true);
+});
+
+// Places real shortcuts in the runner's profile, so it runs only on a disposable hosted Windows runner.
+test("the Windows shortcut proof needs one Start menu and one desktop shortcut", {
+  skip: process.platform === "win32" && hosted ? false : "needs a disposable hosted Windows runner", timeout: 120_000,
+}, () => {
+  for (const shortcutCase of ["A", "B", "C", "D", "E", "NsisControl", "MsiControl"]) {
+    const run = spawnSync("powershell", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(desktop, "test", "shortcut-places.ps1"), "-Script", script("check-presence-windows.ps1"), "-Case", shortcutCase], { encoding: "utf8" });
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.match(run.stdout, new RegExp(`CASE ${shortcutCase} PASS`));
+  }
+});

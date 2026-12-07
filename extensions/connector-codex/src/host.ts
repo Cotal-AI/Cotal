@@ -34,9 +34,7 @@
  * Identity comes from COTAL_* env (the launcher decides once); a missing identity is a
  * broken launch and fails loud — this binary is never run standalone by an operator.
  */
-import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
-import type { ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { createWriteStream, type WriteStream } from "node:fs";
 import { delimiter, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
@@ -51,7 +49,7 @@ function onPath(bin: string): boolean {
   }
   return false;
 }
-import { hardenPrivate, loadAgentFile, openPrivateAppend } from "@cotal-ai/core";
+import { hardenPrivate, loadAgentFile, openPrivateAppend, processRuntime } from "@cotal-ai/core";
 import {
   MeshAgent,
   configFromEnv,
@@ -73,12 +71,18 @@ import { codexCommands } from "./commands.js";
 import { createCodexPrompts, followDriver, type CodexPrompts } from "./prompts.js";
 import type { CodexRecord } from "./agui-map.js";
 import { codexEventBindings, type CodexEventBinding } from "./codex-events.js";
-import { waitForRollout } from "./agui-rollout.js";
+import { findRollout, waitForRollout } from "./agui-rollout.js";
 import { startCotalMcp, MCP_SERVER_NAME, MCP_TOKEN_ENV, type CotalMcpEndpoint } from "./mcp.js";
 import { ASKING_THREAD, configOverrides, mcpOverrides, reasoningTurn } from "./codex-config.js";
-import { launchTui } from "./tui.js";
+import { guardWidening, startRefusal } from "./fixed-options.js";
 import { codexNaming } from "./naming.js";
 import { hostPresence } from "./host-presence.js";
+import { CodexSentRuns } from "./sent-runs.js";
+import { codexSeatHome, codexSessionCheckpoint, codexSessionTarget, persistCodexSession } from "./session.js";
+import { codexHostControl } from "./host-control.js";
+import { forkApprovedCodexBundle, takeApprovedCodexFork } from "./approved-fork.js";
+import { codexForkSource } from "./fork-source.js";
+import { codexHostTui } from "./host-tui.js";
 
 const ERROR_RETRY_INITIAL_MS = 1_000;
 const ERROR_RETRY_MAX_MS = 30_000;
@@ -104,10 +108,13 @@ const ROLLOUT_ATTEMPTS = 40;
  *  launch that fails before the UI is up still says why, on the terminal. */
 let logSink: WriteStream | undefined;
 
-function log(msg: string): void {
-  const line = `[cotal-codex] ${msg}\n`;
+function writeLogLine(line: string): void {
   if (logSink) logSink.write(line);
   else process.stderr.write(line);
+}
+
+function log(msg: string): void {
+  writeLogLine(`[cotal-codex] ${msg}\n`);
 }
 
 /** Say something on the TERMINAL even after the log has moved into the agent's home — for the
@@ -118,6 +125,17 @@ function log(msg: string): void {
 function tellOperator(msg: string): void {
   log(msg);
   if (logSink) process.stderr.write(`[cotal-codex] ${msg}\n`);
+}
+
+/** Once the native TUI paints, host output goes to a private, non-symlinked log. */
+function handoffTerminal(logPath: string, url: string, threadId: string): void {
+  if (logSink) return;
+  process.stderr.write(`[cotal-codex] Managed conversation: ${threadId}. ` +
+    `/new does not replace it. Return to this thread to use Cotal tools.\n`);
+  process.stderr.write(`[cotal-codex] handing the terminal to Codex — host log continues in ${logPath}\n`);
+  logSink = createWriteStream(logPath, { fd: openPrivateAppend(logPath) });
+  feedEnabled = false;
+  log(`codex TUI attached to ${url} thread ${threadId}`);
 }
 
 /** The headless activity feed, for a host with no TUI (a piped stdout — a container or a smoke).
@@ -150,23 +168,7 @@ function developerInstructions(config: ReturnType<typeof configFromEnv>, persona
 function prepareCodexHome(space: string, name: string): string {
   const dataRoot = process.env.COTAL_CODEX_HOME?.trim();
   if (!dataRoot) throw new Error("COTAL_CODEX_HOME is not set — the connector must pin the agent's data root");
-  const slug = `${space}-${name}`.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-  const key = createHash("sha256").update(`${space}\0${name}`).digest("hex").slice(0, 12);
-  const root = join(dataRoot, ".cotal", "codex");
-  const agentHome = join(root, `${slug || "agent"}-${key}`);
-  if (!resolve(agentHome).startsWith(resolve(root) + sep))
-    throw new Error(`codex home ${agentHome} escapes ${root} — refusing`);
-  // The data root is agent-writable workspace: a prior (or sibling) agent could have PLANTED a
-  // symlink at any managed level, redirecting the mkdir/harden/rm/link below into the operator's
-  // real CODEX_HOME (worst case: deleting their real auth.json through the link). Refuse a
-  // symlink at every managed component, fail closed, before touching anything.
-  for (const p of [join(dataRoot, ".cotal"), root, agentHome]) {
-    try {
-      if (lstatSync(p).isSymbolicLink()) throw new Error(`refusing symlinked managed path: ${p}`);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    }
-  }
+  const agentHome = codexSeatHome(dataRoot, space, name);
   mkdirSync(agentHome, { recursive: true });
   hardenPrivate(agentHome, "dir");
   // The operator's real codex home: their CODEX_HOME if set (forwarded by the connector), else
@@ -249,6 +251,7 @@ function createDriver(
     codexBin: string | undefined;
     baseOverrides: [string, string][];
     mcp: CotalMcpEndpoint;
+    requirePrimer: boolean;
   },
 ): { driver: AppServerDriver; prompts: CodexPrompts } {
   const { config, persona, codexHome, codexBin, baseOverrides, mcp } = o;
@@ -260,11 +263,16 @@ function createDriver(
     configOverrides: [...baseOverrides, ...mcpOverrides(mcp)],
     developerInstructions: developerInstructions(config, persona),
     threadSettings: config.askPermissions ? ASKING_THREAD : undefined,
+    requirePrimer: o.requirePrimer,
     turnSettings: config.reasoningEvents ? reasoningTurn(baseOverrides) : undefined,
     extraEnv: { [MCP_TOKEN_ENV]: mcp.token },
     bin: codexBin,
     log,
   });
+  // Held to what the launch allows, against a client of the app-server this seat did not check.
+  const policy = { fixed: config.fixedOptions, policed: config.modelPolicy };
+  driver.startGuard = (settings) => startRefusal(policy, settings);
+  guardWidening(driver, policy, log);
   return { driver, prompts };
 }
 
@@ -281,18 +289,28 @@ export async function runCodexHost(): Promise<void> {
   // presence, and a peer must never advertise online before we know it can actually run a turn
   // (a later auth failure can't retract a presence interval already seen by the roster).
   const codexHome = prepareCodexHome(config.space, config.name);
+  const checkpoint = codexSessionCheckpoint(codexHome, config.lifecycleUid);
+  const exactTarget = codexSessionTarget(process.env);
+  // A Manager-approved fork of another live seat (approved-fork.ts): forked in this new home just
+  // before the first start, then started like any other thread.
+  const forkBundle = takeApprovedCodexFork();
+  if (forkBundle && exactTarget) throw new Error("codex connector: an approved fork starts a new session, not a continued one");
+  let forkedThread: string | undefined;
   const codexBin = process.env.COTAL_CODEX_BIN?.trim() || process.env.COTAL_CODEX_RESOLVED_BIN?.trim() || undefined;
   // Validate the operator's launch config BEFORE anything is listening, so a bad launch throws
   // with nothing left behind to reap.
   const baseOverrides = configOverrides(model, variant, config.askPermissions === true, process.env.COTAL_CODEX_SERVICE_TIER?.trim() || undefined);
+  // Ties each owner turn to the run its event plane shows it in, for the owner's read-back copy.
+  const sentRuns = new CodexSentRuns((id, run) => agent.reportSentRun(id, run));
   const agent = new MeshAgent(config, undefined, {
-    commands: codexCommands(() => driver),
+    writeDiagnostic: writeLogLine,
+    commands: codexCommands(() => driver, { armed: eventPlaneArmed(config), openRun: () => events?.openRun() }, (id, turnId) => sentRuns.turnStarted(id, turnId), { fixed: config.fixedOptions, policed: config.modelPolicy }),
     naming: codexNaming({ bin: codexBin ?? "codex", codexHome, overrides: baseOverrides, model: () => driver.model, launchPrompt: process.env.COTAL_CODEX_PROMPT }),
   });
   // The cotal_* tools must be LISTENING before the child spawns: the child's config names this
   // URL and codex dials it while starting the thread.
-  const mcp = await startCotalMcp(agent, config, log, () => ready && !driver.stopped ? driver.thread : undefined);
-  const { driver, prompts } = createDriver(agent, { config, persona, codexHome, codexBin, baseOverrides, mcp });
+  const mcp = await startCotalMcp(agent, config, log, () => ready && !shuttingDown && !agent.quiesced && !driver.stopped ? driver.thread : undefined);
+  const { driver, prompts } = createDriver(agent, { config, persona, codexHome, codexBin, baseOverrides, mcp, requirePrimer: checkpoint !== undefined });
 
   /** Publishes this thread's activity as AG-UI events on `events.<owner>.<actor>`.
    *
@@ -302,7 +320,7 @@ export async function runCodexHost(): Promise<void> {
    *  exists, and because `start()` reaches the broker, work that must not run for a thread that
    *  never publishes. */
   const eventsArmed = eventPlaneArmed(config);
-  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS });
+  const newEventBinding = codexEventBindings(agent, config, { log, meshReadyTimeoutMs: MESH_READY_TIMEOUT_MS, onRunOpened: (turnId, run) => sentRuns.runOpened(turnId, run) });
   let events: CodexEventBinding | undefined;
   /** The adopted rollout path. A holder binds to ONE path and dies on a second, so every flush
    *  names the file the emitter is already reading rather than re-deriving it, and a NEW thread
@@ -312,6 +330,8 @@ export async function runCodexHost(): Promise<void> {
   const { safeStatus, safeCondition } = hostPresence(agent);
 
   let ready = false; // thread up — never drive before then
+  let establishedThread: string | undefined;
+  let checkpointedThread: string | undefined;
   /** Shared across app-server incarnations: a crash during launch must make the replacement await
    * the SAME mesh-readiness gate, not see a boolean and race ahead to a false `ready`. */
   let agentStart: Promise<void> | undefined;
@@ -381,7 +401,7 @@ export async function runCodexHost(): Promise<void> {
     // re-drive the un-acked batch into a child we are in the middle of stopping — an endless
     // "app-server not running" retry that outlives the shutdown. The batch stays un-acked in the
     // stream instead (see the shutdown note below on what that does and does not promise).
-    if (shuttingDown || !ready || driving || driver.busy || awaitingTurnEnd) return;
+    if (shuttingDown || agent.quiesced || !ready || driving || driver.busy || awaitingTurnEnd) return;
     if (commands.due(override, paused)) return commands.start();
     driving = true;
     try {
@@ -443,7 +463,7 @@ export async function runCodexHost(): Promise<void> {
    *  steered set need not be front-contiguous. A declined steer (the turn just ended) leaves the
    *  items buffered — completeTurn's drive picks them up. */
   async function steerPending(): Promise<void> {
-    if (steering || !driver.busy || !awaitingTurnEnd) return;
+    if (shuttingDown || agent.quiesced || steering || !driver.busy || !awaitingTurnEnd) return;
     steering = true;
     try {
       for (;;) {
@@ -496,7 +516,7 @@ export async function runCodexHost(): Promise<void> {
     // Observe it for presence only.
     if (!owned) {
       void (async () => {
-        if (driver.busy) return; // another turn (ours or theirs) is still running
+        if (driver.busy || agent.quiesced) return;
         await safeStatus("idle");
         // ...but the boundary still has to PUMP. Traffic that arrived while the human's turn was
         // running was buffered (steerPending declines when we have no turn of our own), and if
@@ -551,8 +571,7 @@ export async function runCodexHost(): Promise<void> {
 
   // ---- events --------------------------------------------------------------
 
-  /** The thread the plane should be publishing. Set at every `comeOnline`, so a restart's new
-   *  thread is what a retry binds to rather than the dead one. */
+  /** The thread the plane should publish, set by the current incarnation in `comeOnline`. */
   let eventsThread: string | undefined;
   /** One bind at a time. `bindEvents` awaits a file that may not exist yet, and every turn
    *  boundary can call it, so without this a slow resolve would be re-entered per boundary. */
@@ -578,15 +597,9 @@ export async function runCodexHost(): Promise<void> {
 
   /** Bind the plane to a thread's rollout, DRAINING and REPLACING any previous binding.
    *
-   *  A holder binds one path and dies on a second, so a restarted app-server, which always brings
-   *  up a NEW thread and therefore a new rollout, cannot be handed to the old holder: that killed
-   *  the plane for the rest of the process, and a recovery mechanism that permanently disables what
-   *  it recovers is worse than none, because the first crash is survivable and looks survived.
-   *
-   *  DRAIN THEN SWAP, the same order the OpenCode connector uses when a `/new` session replaces the
-   *  one it was publishing: flush what the old thread settled, close the run it left open, wait for
-   *  both to land, and only then start a new holder with its own write-ahead log keyed to the new
-   *  thread. Closing first would terminate a run the flushed records still belong to.
+   *  A holder owns one path. An in-place restart of the same thread keeps that holder and its
+   *  cursor. Before binding a different path, flush and close the old holder in order so its
+   *  remaining records still belong to its own run and write-ahead log.
    *
    *  `attempts` is the resolve budget. The launch spends the full one because `thread/start` writes
    *  nothing to disk and the primer inject is what materializes the file; a turn boundary spends
@@ -744,20 +757,20 @@ export async function runCodexHost(): Promise<void> {
    *  the initial one, but a crash DURING the initial launch hands that job to the restart rail,
    *  whose tail would otherwise mark a never-connected agent "ready" and drive into a mesh it
    *  never joined. */
-  async function comeOnline(threadId: string): Promise<void> {
+  async function comeOnline(threadId: string, gen: number): Promise<void> {
+    if (superseded(gen)) return;
+    if (checkpointedThread !== threadId) persistCodexSession(checkpoint, threadId, "running");
+    checkpointedThread = threadId;
     agent.setContextId(threadId);
     // Bind the thread's rollout as the event plane's durable source. `thread/start` writes
-    // nothing to disk, so the file only exists once the driver's primer inject has landed; the
-    // wait is bounded, and giving up is not final, because an emitter with no source publishes
-    // nothing and would otherwise do so silently for the rest of the process. A RESTART ARRIVES
-    // HERE TOO, with a new thread, and `bindEvents` drains the old binding rather than adopting a
-    // second path into a holder that would die on it.
+    // nothing to disk, so wait for the primer or a later write. An in-place restart keeps the
+    // existing holder and cursor when it finds the same rollout.
     if (eventsArmed) {
       eventsThread = threadId;
       void bindEvents(threadId, ROLLOUT_ATTEMPTS);
     }
     if (!agentStart) {
-      agent.start();
+      void agent.start().catch(() => {}); // The readiness waiter reports the refusal.
       agentStart = agent.waitUntilConnected(MESH_READY_TIMEOUT_MS);
     }
     await agentStart;
@@ -773,7 +786,7 @@ export async function runCodexHost(): Promise<void> {
     // process's lifetime the way a stdio child was — nothing closes when our pipes do — so an
     // exit that skipped this would strand an orphaned codex holding a port and this agent's
     // isolated home, once per fatal launch.
-    stopTui();
+    tui.stop();
     try {
       await driver.stop();
     } catch {
@@ -798,8 +811,8 @@ export async function runCodexHost(): Promise<void> {
   // with its own delivery frontier. So exiting here would strand the un-acked in-flight batch.
   // The host owns the child, so it restarts the CHILD instead: the mesh endpoint stays connected
   // on the SAME lifecycle, credential, and durable, the batch's ids are still un-acked in this
-  // agent's inbox, and clearing `surfaced` (never acking it) is what makes them re-drive into the
-  // new thread. Bounded — a crash LOOP is fatal, never an endless silent respawn.
+  // agent's inbox. Clearing `surfaced` without acking it lets the same thread re-drive the batch.
+  // A crash loop is fatal after the restart budget.
   let restartAt: number[] = [];
   driver.on("closed", (code: number) => {
     // During a cooperative shutdown the child's death is EXPECTED — `shutdown()` killed it — and
@@ -812,17 +825,25 @@ export async function runCodexHost(): Promise<void> {
     // death is our own SIGTERM coming back. Recovering from either would spawn a REPLACEMENT
     // app-server while the caller is exiting, and that listening child would outlive us.
     if (shuttingDown || driver.stopped) return;
+    // The primer can save the rollout before its reply reaches driver.start().
+    const openingThread = driver.thread;
+    if (!establishedThread && openingThread && findRollout(codexHome, openingThread)) establishedThread = openingThread;
     // FIRST, synchronously: the UI was attached to a listener that no longer exists, so its own
     // exit is imminent and is NOT an operator quit. Retiring it here (rather than after the
     // replacement is up) is what stops that exit from racing recovery into a full shutdown and
     // destroying the very lifecycle this handler exists to preserve.
-    stopTui();
+    tui.stop();
     ready = false;
     driving = false;
     awaitingTurnEnd = false;
-    surfaced = []; // deliberately NOT acked — these ids re-drive on the new thread
+    surfaced = []; // deliberately NOT acked so these ids re-drive
     boundaryGen++; // the dead turn's async tail must not drive or re-present the new one
     clearErrorRetry(true);
+    // The restarted thread can append a new turn to this same rollout. Close the interrupted
+    // run at the crash position without resetting the event cursor or reopening its WAL.
+    events?.abandon();
+    if (rollout !== undefined) events?.holder.flush(rollout);
+    void events?.holder.closeRun(Date.now(), { message: "Codex app-server exited before the turn completed" });
     const now = Date.now();
     restartAt = restartAt.filter((t) => now - t < RESTART_WINDOW_MS);
     restartAt.push(now);
@@ -836,11 +857,13 @@ export async function runCodexHost(): Promise<void> {
       // This replacement's own incarnation id. Every await below is a point where IT can die and
       // a further restart can overtake this tail; from there on nothing here may touch host state
       // or tear anything down, or it would act on — and `die()` over — its own successor.
-      const launch = driver.start();
+      const launch = driver.start(exactTarget?.threadId ?? forkedThread ?? establishedThread);
       const gen = driver.gen;
       let tid: string;
       try {
         tid = await launch;
+        if (superseded(gen)) return;
+        establishedThread = tid;
       } catch (e) {
         if (superseded(gen)) return;
         // A respawn that never comes up is terminal (a crashed child re-emits `closed` and is
@@ -857,16 +880,20 @@ export async function runCodexHost(): Promise<void> {
         await die(`app-server restarted without the cotal tools: ${(e as Error).message}`);
         return;
       }
-      // A crash DURING the initial launch lands here with the mesh side never brought up at all
-      // (the launch tail died before `agent.start()`), so this is also the completion path for it.
-      await comeOnline(tid);
+      // A replacement may own the initial mesh join. If it fails, reap the replacement instead of
+      // letting a rejected readiness wait terminate the host without teardown.
+      try {
+        await comeOnline(tid, gen);
+      } catch (e) {
+        if (superseded(gen)) return;
+        await die(`app-server restarted but ${(e as Error).message}`);
+        return;
+      }
       if (superseded(gen)) return;
-      // A restarted thread is a NEW Codex context: it never saw the channel briefing.
-      briefed = false;
       ready = true;
       log(`app-server restarted — thread ${tid}`);
       // The old UI was retired synchronously above; bring one up on the new listener.
-      startTui();
+      tui.start();
       await safeStatus("idle");
       if (superseded(gen)) return;
       // Unconditional re-drive: the crashed turn's ids were never acked, so they are still in the
@@ -892,12 +919,14 @@ export async function runCodexHost(): Promise<void> {
     if (directed || agent.attention === "open") void drive();
   });
   agent.on("mention-wake", (item: InboxItem) => {
+    if (shuttingDown) return;
     // Focus: the @mention body was acked-and-dropped at ingest — wake a turn to PULL it. The
     // event is one-shot and contributes nothing to pendingWake(), so mid-turn it must be
     // LATCHED: steer it into the live turn if possible, and keep the latch until some turn
     // actually carried it (completeTurn consumes the latch at the boundary).
     const hint = `📨 You were mentioned by ${fmtFrom(item)} on #${fmtChannel(item.channel)} — read it with cotal_inbox.`;
     pendingPullHint = hint; // latched until a turn ACCEPTS it (steer accept / startTurn success)
+    if (agent.quiesced) return;
     if (driver.busy || awaitingTurnEnd) {
       // Ride the SAME settlement rail as batch steers, so a turn boundary racing this steer
       // waits for its outcome before deciding anything — an accept means the live turn saw the
@@ -916,78 +945,20 @@ export async function runCodexHost(): Promise<void> {
   });
   agent.on("command", () => void drive());
 
-  // ---- the Codex TUI -------------------------------------------------------
-  // `cotal spawn --agent codex` opens Codex's own TUI, attached to the very thread this host
-  // drives (see tui.ts), so mesh turns render as they happen and anything typed is a real user
-  // turn on the same thread. Detached, the manager's pty is that terminal, which is exactly what
-  // `cotal attach` streams.
-  //
-  // It needs a terminal to own. With a piped stdout (a container, `deploy/`, a smoke) there is
-  // none, so the host stays headless and keeps its line feed instead — the same peer either way,
-  // only the UI differs. COTAL_CODEX_TUI decides explicitly when set (1/0), for callers that know
-  // better than the tty check.
-  const wantTui = envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true;
-  let tuiChild: ChildProcess | undefined;
-  let tuiGen = 0; // bumped whenever an exit becomes EXPECTED (restart or shutdown)
-
-  function stopTui(): void {
-    const child = tuiChild;
-    tuiChild = undefined;
-    if (!child) return;
-    tuiGen++;
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      /* already gone */
-    }
-  }
-
-  /** Attach the TUI to the current app-server + thread. Re-callable: an app-server restart is a
-   *  new listener, a new token, and a new thread, so the old UI is replaced rather than left
-   *  pointing at a dead endpoint. */
-  function startTui(): void {
-    if (!wantTui || shuttingDown) return;
-    const remote = driver.remote;
-    const threadId = driver.thread;
-    if (!remote || !threadId) return;
-    // From here the terminal belongs to Codex: move our own output off it before it paints. Say
-    // WHERE it went while stderr is still the terminal — everything after this point (an
-    // app-server restart, a fatal, a UI that never launched) lands in that file, and a path nobody
-    // was told about is a path nobody finds. Codex paints on the alternate screen, so this line is
-    // on screen until it starts and back again the moment it exits.
-    const logPath = join(codexHome, "host.log");
-    if (!logSink) process.stderr.write(`[cotal-codex] Managed conversation: ${threadId}. ` +
-      `/new does not replace it. Return to this thread to use Cotal tools.\n`);
-    if (!logSink) {
-      process.stderr.write(`[cotal-codex] handing the terminal to Codex — host log continues in ${logPath}\n`);
-      // Owner-private and never appended through a symlink: the stream writes to this descriptor.
-      logSink = createWriteStream(logPath, { fd: openPrivateAppend(logPath) });
-      feedEnabled = false;
-      log(`codex TUI attached to ${remote.url} thread ${threadId}`);
-    }
-    const gen = ++tuiGen;
-    const child = launchTui({ url: remote.url, token: remote.token, threadId, codexHome, cwd: process.cwd(), bin: codexBin });
-    tuiChild = child;
-    child.on("error", (e: Error) => tellOperator(`codex TUI failed to launch: ${e.message} (host log: ${logPath})`));
-    child.on("exit", (code) => {
-      if (gen !== tuiGen) return; // superseded: a restart or shutdown already owns this exit
-      tuiChild = undefined;
-      // Quitting the UI ends the session, matching every other connector: the pty's process
-      // exiting is what retires the agent. Leave the mesh cleanly rather than lingering headless.
-      //
-      // But a UI that CRASHED is not someone quitting, and reporting it as a clean retirement is
-      // how an operator ends up back at a shell prompt concluding they must have hit the wrong
-      // key. Say so on the terminal (the TUI is gone, so it is ours again), and carry the failure
-      // out in the exit code rather than exiting 0 over a crash.
-      if (code === 0) {
-        log(`codex TUI exited (0) — leaving the mesh`);
-        void shutdown();
-        return;
-      }
-      tellOperator(`codex TUI exited unexpectedly (${code}) — leaving the mesh; details in ${logPath}`);
-      void shutdown(1);
-    });
-  }
+  const logPath = join(codexHome, "host.log");
+  const tui = codexHostTui({
+    enabled: envFlag(process.env, "COTAL_CODEX_TUI") ?? process.stdout.isTTY === true,
+    codexHome, bin: codexBin,
+    ready: () => ready && !shuttingDown && !agent.quiesced && driver.remote && driver.thread
+      ? { remote: driver.remote, threadId: driver.thread } : undefined,
+    handoff: (remote, threadId) => handoffTerminal(logPath, remote.url, threadId),
+    error: (e) => tellOperator(`codex TUI failed to launch: ${e.message} (host log: ${logPath})`),
+    quit: (code) => {
+      if (code === 0) log("codex TUI exited (0) — leaving the mesh");
+      else tellOperator(`codex TUI exited unexpectedly (${code}) — leaving the mesh; details in ${logPath}`);
+      void shutdown(code === 0 ? 0 : 1);
+    },
+  });
 
   // Cooperative shutdown: the manager's authed {op:"shutdown"} on a signal-less runtime, plus
   // SIGINT/SIGTERM. Interrupt the live turn, leave the mesh cleanly, then exit. The interrupted
@@ -1001,6 +972,10 @@ export async function runCodexHost(): Promise<void> {
   const shutdown = async (code = 0): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (code === 0 && checkpointedThread) {
+      try { persistCodexSession(checkpoint, checkpointedThread, "quit"); }
+      catch (error) { log(`could not record Codex session quit: ${(error as Error).message}`); }
+    }
     // A clean leave is best-effort, not unbounded. Once the child is stopped this process has no
     // reason to exist, and the departure can hang forever on an unreachable broker (the endpoint
     // retries) — a peer that never exits just waits for the manager to SIGKILL it, and the mesh
@@ -1012,8 +987,7 @@ export async function runCodexHost(): Promise<void> {
     forced.unref?.();
     clearErrorRetry();
     try {
-      controlServer?.close();
-      stopTui(); // the UI goes with the session it was attached to
+      tui.stop(); // the UI goes with the session it was attached to
     } catch {
       /* ignore */
     }
@@ -1052,6 +1026,7 @@ export async function runCodexHost(): Promise<void> {
       await safeStatus("offline");
       await agent.stop();
     } finally {
+      controlServer?.close();
       clearTimeout(forced);
       process.exit(code);
     }
@@ -1060,11 +1035,30 @@ export async function runCodexHost(): Promise<void> {
   // Socket path from the env, control key and version from the launch material (see controlFromEnv).
   const control = controlFromEnv();
   if (control) {
+    const session = () => ready && !driver.stopped ? driver.thread : undefined;
+    const busyReason = () => driving || steering || driver.busy || driver.turnRequestPending || awaitingTurnEnd || prompts.pending || agent.queuedCommands > 0 || errorRetryTimer || pendingPullHint
+      ? "Codex turn, approval, command or delivery is in flight" : undefined;
     controlServer = startControlServer(
       agent,
       control,
-      async () => ({ ok: false, error: "codex runs cotal in-process; only the shutdown control op is supported" }),
-      { fatalBind: true, onShutdown: () => void shutdown() },
+      async () => ({ ok: false, error: "codex runs cotal in-process; hook control is unsupported" }),
+      {
+        ...codexHostControl({
+          agent, codexHome, checkpoint, tui, shutdown: () => void shutdown(),
+          generation: () => driver.gen,
+          session,
+          stopping: () => shuttingDown,
+          busyReason,
+          confirmIdle: (threadId) => driver.confirmIdle(threadId),
+          resume: () => { void drive(pendingPullHint); },
+        }),
+        ...(process.platform === "linux" && { onForkSource: codexForkSource({
+          codexHome, directory: realpathSync(process.cwd()), session,
+          busy: () => shuttingDown || agent.quiesced || busyReason() !== undefined,
+          confirmIdle: (threadId) => driver.confirmIdle(threadId),
+          runtimeId: () => processRuntime(config.lifecycleUid).id,
+        }) }),
+      },
     );
   }
   // Config and control pair are both materialized now, so the pointer to the launch material has no
@@ -1093,9 +1087,13 @@ export async function runCodexHost(): Promise<void> {
   // the teardown in the catch would be tearing down the REPLACEMENT.
   let gen = -1;
   try {
-    const launch = driver.start();
+    if (forkBundle) forkedThread = await forkApprovedCodexBundle({ codexHome, bundle: forkBundle, bin, cwd: process.cwd(), configOverrides: baseOverrides });
+    const launch = driver.start(exactTarget?.threadId ?? forkedThread);
     gen = driver.gen;
     const threadId = await launch;
+    if (superseded(gen)) return;
+    // Recovery can start while readiness is still probing the account and MCP server.
+    establishedThread = threadId;
     // Auth honesty: `thread/start` succeeds even UNAUTHENTICATED (Codex builds the session
     // locally), so without this probe the peer would advertise online, soak deliveries, and only
     // fail on its first model turn. A definitive "no credentials" is fatal NOW, before presence.
@@ -1119,7 +1117,7 @@ export async function runCodexHost(): Promise<void> {
     // NOW connect the endpoint — thread is up, tools are live, and auth is validated, so the
     // FIRST presence this peer ever publishes is a truthful "ready". A fatal failure above exits
     // before this line, so the roster never sees a false-ready peer.
-    await comeOnline(threadId);
+    await comeOnline(threadId, gen);
     if (superseded(gen)) return;
     ready = true;
     await safeStatus("idle");
@@ -1128,7 +1126,7 @@ export async function runCodexHost(): Promise<void> {
     // Hand the terminal to Codex. Everything above this line still reports to stderr, so a launch
     // that fails (missing binary, no credentials, a broker refusal) says why on the terminal
     // instead of into a log file nobody knows to read.
-    startTui();
+    tui.start();
 
     // An auto-submitted first prompt (`cotal spawn --prompt`), then anything buffered during boot.
     const prompt = process.env.COTAL_CODEX_PROMPT?.trim();
@@ -1141,7 +1139,7 @@ export async function runCodexHost(): Promise<void> {
       log(`initial launch did not finish (${(e as Error).message}) - the restart is completing it`);
       return;
     }
-    stopTui();
+    tui.stop();
     await driver.stop().catch(() => {});
     await mcp.close().catch(() => {});
     await agent.stop().catch(() => {});

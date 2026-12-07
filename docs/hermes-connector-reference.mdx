@@ -6,7 +6,7 @@ audience: "integrators"
 ---
 
 The Hermes connector runs one gateway per Cotal seat.
-[Connect Hermes](connect-hermes.mdx) contains the launch procedures and profile settings.
+[Connect Hermes](connect-more-apps.mdx) contains the launch procedures and profile settings.
 
 ## Gateway ownership
 
@@ -81,7 +81,7 @@ other reason to run Hermes: joining the Hermes you already have, with its creden
 integrations. Those live in your real profile, so a seat on a temp `HERMES_HOME` cannot reach your
 notification path.
 
-To run the gateway in your profile, follow [Use your own Hermes profile](connect-hermes.mdx#use-your-own-hermes-profile).
+To run the gateway in your profile, follow [Use your own Hermes profile](connect-more-apps.mdx).
 Set `COTAL_HERMES_ADOPT_HOME` to the profile directory and select an agent file without a Markdown body.
 
 The value must be an absolute path. The launcher refuses a relative path, and a `~` your shell did
@@ -102,8 +102,22 @@ gateway:
       enabled: true
 ```
 
-Without those two settings the launch fails and tells you what to add. Two more consequences
-follow from not writing your config. Your approval settings stay as you left them, so a profile
+Without those two settings the launch fails and tells you what to add. In your Cotal project, create a separate file at `.cotal/agents/hermes-adopt.md` with only this YAML frontmatter and no text after the closing `---`:
+
+```markdown
+---
+name: hermes-adopt
+---
+```
+
+Select that file and set the absolute profile path in the environment of the process that builds the launch:
+
+```bash
+export COTAL_HERMES_ADOPT_HOME="$HOME/.hermes"
+cotal spawn --foreground --harness hermes --file .cotal/agents/hermes-adopt.md
+```
+
+Two more consequences follow from not writing your config. Your approval settings stay as you left them, so a profile
 that prompts for approvals will still prompt, with no human at the TUI to answer. An agent file
 persona is refused rather than applied, because applying it means overwriting your `SOUL.md`.
 
@@ -192,7 +206,8 @@ On a per-user mesh, the seat serves `commands`, `command`, `turn`, `interrupt` a
 gateway command Hermes offers on a messaging platform, with its argument hint, each plugin command,
 and each skill command as a skill named without its `/`. Once an operator turns on Hermes's slash
 access for the platform, a gateway command the operator chat may not run is left out, as the
-gateway would refuse it. `command` checks the name against that list at the moment it runs, ends
+gateway would refuse it. Skills disabled on Cotal are also left out. `command` checks the name
+against that list at the moment it runs, ends
 `refused` with `not-found` for a name the list lacks, and otherwise runs `/<name> <args>` in the
 operator chat as a turn. A command's reply shows on the event plane, and a skill runs the model.
 
@@ -216,10 +231,89 @@ field Hermes has not reported is left out. That is the case before the first tur
 releases the session's agent, and for the cost when Hermes reports it as unknown, as it does for a
 custom endpoint.
 
-The seat does not serve `set-model`, so it answers `unimplemented` and its presence shows `setModel`
-false. Hermes switches a running session's model only through the gateway's `/model` and
-`/reasoning` commands, and the connector does not run them for a switch. To run another model, stop
-the agent and start a new one on it.
+`set-model` switches the model and the reasoning effort the whole gateway runs, in every chat,
+from each chat's next turn. The variant is Hermes's reasoning effort, as at launch: `none` turns
+thinking off, and the others are the efforts the pinned Hermes takes. The adapter runs the switch on
+the gateway's own loop. It checks the effort against Hermes's list and the model against the
+[model catalog](#model-catalog), and refuses with nothing written: an effort Hermes does not take as
+`failed-precondition`, a model the provider does not list as `not-found`, and a model list Hermes
+cannot read as `failed-precondition`. It then writes `model` and `agent.reasoning_effort` to the
+managed profile's `config.yaml`, which the gateway reads again for every turn. A chat's own `/model`
+and `/reasoning`, run there by the owner or a peer, would keep winning in that chat, so the switch
+clears them, including the `/model` Hermes stores for a restart, and drops each of those chats'
+cached agents. The answer is the model and effort Hermes resolves from the file after the write,
+with no variant when none is set and the provider's default runs. A turn already running finishes on
+what it started with.
+
+The seat serves `set-model` only on a managed profile. An adopted profile and a standalone gateway
+run the operator's own profile, which the connector does not edit, so they answer `unimplemented`
+and show `setModel` false. Hermes has no `options` on the seat: its `/reasoning` is the same effort
+`set-model` switches.
+
+On Linux, the owner can search live models with `model-choices` on a managed Hermes 0.19.0 seat that uses a custom OpenAI-compatible Chat Completions endpoint. The running gateway reads the model IDs from its configured provider. The listed efforts are settings Hermes accepts for its gateway. The provider may ignore an effort or refuse it for a particular model. Searching does not start a turn or change a setting. Other provider types, adopted profiles, and unqualified versions do not serve this read.
+
+The seat never runs a command that widens the approvals its launch set. `commands` does not list
+`/yolo` or any alias Hermes resolves to it, so `command` refuses it with `not-found`. A `turn` or
+`command` that would run `/yolo`, `/approve session`, `/approve always`, `/memory approval` or
+`/skills approval` ends `refused` with `failed-precondition`, and Hermes never receives it. The
+owner answers a single approval on the prompt desk instead, whose choices say what each one
+remembers (see [Command approvals](#command-approvals)).
+
+## Native controls [#native-controls]
+
+On an authenticated mesh the seat serves `native-controls` for its owner. The adapter reads each
+view inside the gateway through Hermes's own registries and session database, on the profile the
+gateway runs, and the seat replaces every native name with an opaque id. No session id, server
+command, URL or path leaves the seat. The catalog lists these kinds:
+
+| Kind | What Hermes reads |
+| --- | --- |
+| `mcp` | Each MCP server the profile configures, with the state Hermes's registry reports: `connected` with its tool count, `connecting`, `failed`, `disabled`, or `unknown` for a server the gateway has not started. An empty list means the profile configures none. |
+| `extensions` | The plugins the gateway discovered, with their enabled state and version, and the skills in the gateway's command inventory. A discovered skill disabled on Cotal shows Off and is absent from the runnable command catalog. A bundled plugin reads `builtin`. |
+| `sessions` | The gateway's sessions for this platform, archived ones included, newest activity first. The one the operator chat runs now is `current`. |
+| `history` | Text from the user and assistant messages of one session the latest `sessions` view names, oldest first. Tool calls, tool results, images and reasoning are not returned. A text longer than 4096 characters is cut and marked. |
+| `checkpoints` | On a managed Hermes 0.19.0 seat, up to 256 recent conversation points from the current idle session. Each point marks a stored assistant reply that ended normally after a user message. The view is unavailable if the active transcript has more than 4096 entries. It includes no message text or file snapshots and offers no actions. |
+| `settings` | Command approval mode, as the launch set it. On managed Hermes 0.19.0, also shows whether the current operator session has automatic context compression enabled. Both values are read-only. |
+| `tasks` | On a managed Hermes 0.19.0 seat, the current session's running and recently finished background delegation batches. One batch can contain several workers. Reads return state and opaque ids, with no goals, output or actions. |
+
+On Hermes 0.19.0, Extensions shows **Failed to load** when the gateway records a plugin load error
+that it can distinguish from a skipped plugin. Disabled and unselected plugins still show **Off**.
+The error details stay on the gateway, and this view offers no plugin actions.
+
+Tasks has no Stop button. Hermes's native child interrupt accepts a live worker id and does not
+accept the batch id that the Tasks row represents. The native session interrupt can affect more
+than one delegation, so it is not used for a row.
+
+Automatic context compression is shown only while Hermes has an agent loaded for the current
+operator session. A profile edit appears after the next turn applies it. Reading the setting starts
+no turn and returns none of the profile's other compression settings.
+
+After a successful turn in the operator chat, a managed Hermes 0.19.0 seat signals a native view
+change once Checkpoints can be read. The signal carries only the native change counter, with no
+transcript data or session identifiers.
+
+On a managed profile, `native-action` offers `session-rename`, `session-archive` and
+`session-unarchive` on a session row. Hermes's own session database writes the change, and the action
+reads `applied` only once Hermes reads the new title or archived state back. The gateway must be
+idle, and the row must be unchanged since the owner read it. A title is plain text of at most 100
+characters that Hermes stores as given, and not a slash command or a URL. Hermes refuses a title
+another session of the profile has, and the action reads `refused` with `failed-precondition`. The
+session the operator chat runs now cannot be archived. An adopted profile is the operator's own, so
+there the seat offers no action and `native-action` answers `unimplemented`.
+
+The seat serves no other kind and no other write:
+
+- MCP add, remove, enable, reconnect and sign-in. The gateway's `/reload-mcp` reloads every server,
+  not one, and the profile's configuration is not edited.
+- Plugin and skill install, enable, disable, remove and reload, which change code the gateway loads.
+- Checkpoint preview and restore. The seat does not offer `/rollback` or `/undo` as actions. Adopted profiles and Hermes versions other than 0.19.0 do not serve Checkpoints.
+- `accounts`, `limits`, `rules` and `hooks`. Provider credentials stay on the host.
+- `tasks` on an adopted profile or any other Hermes version. The view does not list gateway-wide
+  `/agents` activity, `/background` chats, terminal processes, or scheduled jobs.
+- Any change to the approval mode. `/yolo` and its aliases are refused as described above.
+
+Hermes keeps no change signal for these views, so a client reads a view again when it opens a
+panel, after a write settles, and when the owner asks to refresh.
 
 ## Model catalog [#model-catalog]
 
@@ -253,7 +347,7 @@ environment.
 ## Command approvals [#command-approvals]
 
 A managed profile turns Hermes's command approvals off, unless the launch sets
-[`askPermissions`](connectors.mdx#opt-in-launch-fields). Then the profile keeps them `manual`, and
+[`askPermissions`](connector-runtime-reference.mdx). Then the profile keeps them `manual`, and
 each command or `execute_code` call that Hermes's approval rules stop opens a prompt on the
 seat's [agent endpoint](connector-runtime-reference.mdx#agent-commands), which an ACP thread
 shows as a permission request.
@@ -351,12 +445,25 @@ manager reads that record into the seat's resume document, so `cotal ps --wide` 
 `COTAL_HERMES_ADOPT_HOME`, because that profile already holds the session: continue it there with
 Hermes' own `/resume`.
 
+On Linux, a local owner Manager can offer saved sessions from an installed Hermes 0.19.0 CLI
+profile. The picker lists up to 16 recent closed, unarchived sessions recorded for the exact launch
+directory. It shows titles and dates without transcript previews. It does not start a model or
+install Hermes. Adopted profiles, delegated runtimes and other versions do not offer the picker.
+A selection starts a new fork. If the record or store changed, list it again before launching.
+
+On Linux, the picker can also fork a running managed Hermes 0.19.0 seat's operator session into a
+new agent. The plugin exports the session's transcript, 2 MiB at most, only while no operator turn
+runs, and refuses the export when a turn started during the read. The seat reads it twice and
+compares. The new agent copies that export into its own profile before its first turn, the same way
+as a saved session, and keeps it for a relaunch under the same name. The source session is not
+changed and keeps running.
+
 ## Launch contract
 
 - **Windows**: run a foreground seat with a disposable managed profile. The gateway and its children
   run in a Windows job so they cannot outlive the launcher. Detached launches, adopted profiles,
   and session forks require macOS or Linux.
-- **Not containerized**: the [deploy](deploy.mdx) image bundles only Claude Code and OpenCode (no
+- **Not containerized**: the [deploy](operate-and-upgrade.mdx) image bundles only Claude Code and OpenCode (no
   `uv`/`hermes-agent`), so there is no containerized Hermes today.
 - **Brings its own toolchain**: you supply `uv` and a `hermes-agent` inside the supported range.
 - **Initial prompt in its own chat**: `cotal spawn --prompt` hands the text to the gateway once,

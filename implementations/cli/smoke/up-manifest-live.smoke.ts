@@ -91,6 +91,13 @@ channels:
 
 let mgrPid = NaN;
 try {
+  for (const flags of [[], ["--dry-run"]]) {
+    const refused = cli("up", "-f", manifest, "--server", SERVER, "--tls-cert", "", "--tls-key", "", ...flags);
+    ok(`empty TLS paths refuse ${flags.length ? "preview" : "startup"} before any listener or records`,
+      refused.status === 1 && refused.stdout === "" && refused.stderr.includes("--tls-cert is empty")
+      && !await portOpen(PORT) && !await portOpen(DECOY_PORT) && readdirSync(join(root, ".cotal")).length === 0, refused);
+  }
+
   const agents = join(manifestDir, "agents.yaml");
   writeFileSync(agents, `${readFileSync(manifest, "utf8")}agents:\n  planner: { instructions: Plan. }\n  builder: { instructions: Build. }\n`);
   const refused = cli("up", "-f", agents, "--dry-run", "--no-manager", "--server", SERVER);

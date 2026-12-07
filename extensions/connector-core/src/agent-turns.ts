@@ -123,6 +123,7 @@ function renderEscalation(p: { run?: unknown; step?: unknown; checkpoint?: unkno
 export interface AgentTurnsDeps {
   _connected: () => MeshAgent["_connected"];
   _stopping: () => MeshAgent["_stopping"];
+  quiesced: () => boolean;
   activeTurns: () => MeshAgent["activeTurns"];
   claimTurns: (...args: Parameters<MeshAgent["claimTurns"]>) => ReturnType<MeshAgent["claimTurns"]>;
   config: () => MeshAgent["config"];
@@ -155,6 +156,7 @@ export class AgentTurns {
   // is the one that runs.
   private get _connected() { return this.deps._connected(); }
   private get _stopping() { return this.deps._stopping(); }
+  private get quiesced() { return this.deps.quiesced(); }
   private get activeTurns() { return this.deps.activeTurns(); }
   private claimTurns(...args: Parameters<MeshAgent["claimTurns"]>): ReturnType<MeshAgent["claimTurns"]> { return this.deps.claimTurns(...args); }
   private get config() { return this.deps.config(); }
@@ -182,7 +184,7 @@ export class AgentTurns {
   private yieldedSincePull = new Set<string>();
   /** The last pull failure this seat reported, so one that keeps failing is said once. */
   private pullTrouble?: string;
-  /** A notice or reconnect arrived while a pull was in flight, so one more pull follows it. */
+  /** A requested pull still needs to run after an in-flight pull or an offline binding. */
   private turnPullAgain = false;
 
   private turnRelayAuthorized(): boolean {
@@ -240,6 +242,15 @@ export class AgentTurns {
     return this.activeTurns.size;
   }
 
+  /** Why a quiesce must be refused right now: a workflow turn the manager has not settled, or a
+   * turn pull still in flight (its reply can add or settle turns, so the seat is not yet at rest).
+   * Undefined when neither holds. Both settle on their own, so a caller that waits re-asks. */
+  quiesceRefusalReason(): string | undefined {
+    if (this.activeTurns.size > 0) return "holding workflow turn";
+    if (this.turnPollBusy) return "turn pull in flight";
+    return undefined;
+  }
+
   /** A live relay can select the seat's manager for this pause. The manager still authorizes it. */
   hasPendingPause(runId: unknown, stepKey: unknown): boolean {
     if (typeof runId !== "string" || typeof stepKey !== "string") return false;
@@ -259,11 +270,9 @@ export class AgentTurns {
     return this.nativeTurnLease !== undefined && this.nativeTurnLease.expiresAt > Date.now();
   }
 
-  /** Subscribe to the launching manager's turn notices (SPEC 14.3) and pull once. The manager
-   *  publishes a notice whenever this seat's `turn-pending` answer changes, and repeats it until
-   *  the seat pulls a new turn, so an idle seat sends nothing, across reconnects too. The pull on a
-   *  notice, here at the first bind, and on a reconnect while the seat holds a turn is the only
-   *  intake; the subscription exists before the first pull, so a turn accepted in between is not missed. */
+  /** Subscribe to the launching manager's turn notices (SPEC 14.3) before the first pull.
+   *  The manager repeats a new turn's notice until the seat pulls it, so a turn accepted between
+   *  subscribing and pulling is not missed. */
   armTurnRelay(): void {
     if (!this.hasTurnRelay()) return;
     // A once task whose dispatch outlived its bound is sealed and reported by this seat's newest
@@ -281,10 +290,21 @@ export class AgentTurns {
     this.requestTurnPull();
   }
 
-  /** Pull now, or once more after the pull in flight, so notices that arrive together cost one pull. */
-  requestTurnPull(): void {
+  /** Catch up on a held turn or a deferred pull. A lost reply can leave no turn held locally
+   *  even though the manager has stopped repeating its notice. */
+  onReconnect(): void {
+    if (this.turnNoticeArmed && (this.activeTurns.size > 0 || this.turnPullAgain)) this.requestTurnPull();
+  }
+
+  /** Resume deferred turn pulls once the quiesce gate is lifted. */
+  onUnquiesce(): void {
+    if (this.turnNoticeArmed && (this.activeTurns.size > 0 || this.turnPullAgain)) this.requestTurnPull();
+  }
+
+  /** Pull now, or coalesce requests until the active pull ends or the connection returns. */
+  private requestTurnPull(): void {
     if (!this.turnRelayAuthorized() || this._stopping) return;
-    if (this.turnPollBusy) { this.turnPullAgain = true; return; }
+    if (this.turnPollBusy || !this._connected || this.quiesced) { this.turnPullAgain = true; return; }
     void this.pollTurns().catch((e: unknown) => this.turnPullFailed((e as Error).message, undefined));
   }
 
@@ -294,7 +314,7 @@ export class AgentTurns {
    *  dropped. Only a manager-launched seat (`hasTurnRelay`) pulls; any failure to reach the
    *  launching manager is passed to {@link turnPullFailed}. */
   async pollTurns(): Promise<void> {
-    if (!this.turnRelayAuthorized() || !this._connected || this._stopping || this.turnPollBusy) return;
+    if (!this.turnRelayAuthorized() || !this._connected || this._stopping || this.turnPollBusy || this.quiesced) return;
     this.turnPollBusy = true;
     this.turnPullAgain = false;
     this.yieldedSincePull.clear();
@@ -389,6 +409,7 @@ export class AgentTurns {
    *  JSON with a string `context`, that rendered context is what the model reads, else the raw
    *  payload is shown. */
   peekPendingTurns(): { text: string; goalIds: string[]; once?: true } | undefined {
+    if (this.quiesced) return undefined;
     if (this.config.turnRelay === false && !this.nativeTurnLeaseValid()) return undefined;
     // A turn past its deadline is already settled at the manager, which refuses its yield, though
     // this cache holds it until the next pull settles it here.

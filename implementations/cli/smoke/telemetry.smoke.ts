@@ -11,19 +11,21 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createServer as createSocketServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { acquireLock } from "@cotal-ai/core";
-import { assertSmokeSandboxDown, createSuite, freePort, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
-import { acquireMaintenanceLock, CommandFailure, releaseMaintenanceLock, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
+import { dirname, join } from "node:path";
+import { acquireLock, createSpaceAuth } from "@cotal-ai/core";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listenOn, onFreePort } from "@cotal-ai/smoke-kit";
+import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
+import { checkTelemetryExitLatency } from "./_telemetry-exit-latency.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -41,7 +43,7 @@ process.on("exit", () => {
 });
 
 type Body = Record<string, unknown>;
-const { server: intake, received, url } = await openTelemetryIntake();
+const { server: intake, received, url, waitForCommand } = await openTelemetryIntake();
 servers.push(intake);
 // A black hole: it accepts the connection and never answers, so the client's timeout is what ends the send.
 const blackHole = createServer(() => {});
@@ -57,20 +59,30 @@ function sandbox(projectName = "project") {
   const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", COTAL_TELEMETRY_URL: url, SHELL: "/bin/zsh", TERM_PROGRAM: "smoke-term" };
   const settingsPath = join(home, ".cotal", "telemetry.json");
   // Asynchronous, so the intake in this process keeps answering while the child runs.
-  const run = async (args: string[], extra: Record<string, string | undefined> = {}) => {
+  const run = async (args: string[], extra: Record<string, string | undefined> = {}, entry = [BIN], input?: string, node = process.execPath) => {
     const before = received.length;
     const started = Date.now();
-    const options = { cwd: project, env: { ...env, ...extra } };
+    const childEnv: NodeJS.ProcessEnv = { ...env, ...extra };
+    const options = { cwd: project, env: childEnv };
     // This suite owns no stack. It inspects shutdown diagnostics but must never run a shutdown.
     assertSmokeSandboxDown(undefined, args, options);
-    const child = spawn(process.execPath, [BIN, ...args], { ...options, stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+    // Stdin ends at once unless the check gives it input, so a child reads end-of-file as from /dev/null.
+    const child = spawn(node, [...entry, ...args], { ...options, stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 });
+    child.stdin.end(input);
     let stdout = "", stderr = "";
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     const status = await new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+    const elapsed = Date.now() - started;
+    if (options.env.COTAL_TELEMETRY_URL === url && !["1", "true"].includes(options.env.DO_NOT_TRACK?.toLowerCase() ?? "") &&
+      options.env.COTAL_TELEMETRY_DISABLED !== "1" && options.env.COTAL_TELEMETRY !== "off" && args[0] !== "telemetry" && existsSync(settingsPath)) {
+      try {
+        if (options.env.COTAL_TELEMETRY || settings().level !== "off") await waitForCommand(before);
+      } catch { /* The malformed settings cases assert their refusal below. */ }
+    }
     let envelope: Body | undefined;
     try { envelope = JSON.parse(stdout) as Body; } catch { envelope = undefined; }
-    return { status, stdout, stderr, envelope, elapsed: Date.now() - started, sent: received.slice(before) };
+    return { status, stdout, stderr, envelope, elapsed, sent: received.slice(before) };
   };
   const settings = () => JSON.parse(readFileSync(settingsPath, "utf8")) as Body;
   return { home, project, env, settingsPath, run, settings };
@@ -86,6 +98,196 @@ const COMMON = ["v", "installId", "level", "event", "version", "os", "arch", "no
 const MINIMAL = [...COMMON, "command", "outcome", "exitCode", "durationMs"];
 const REGULAR = [...MINIMAL, "account", "subcommand", "flags", "errorCode", "errorMessage", "errorStack", "interactive", "shell", "terminal"];
 const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMethod", "connectors", "extensions", "runtimes", "meshes", "hostedMesh", "uptimeDays"];
+
+{
+  const s = sandbox("private-node-only"), node = join(s.project, process.platform === "win32" ? "node.exe" : "node");
+  // An empty PATH alone still allows the npm bundled with the invoking Node.
+  copyFileSync(process.execPath, node);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["update", "--self"], { PATH: s.project, COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1" }, [BIN], undefined, node);
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`self-update reports missing npm at ${level} without sending the search path`,
+      r.status === 1 && r.stderr.includes("npm is not on PATH") && events.length === 1 && event?.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes("private-node-only") && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === "npm is not on PATH" && event.errorStack === null), shown(r));
+  }
+}
+
+{
+  const s = sandbox(), space = "fixture-policy-space", role = "fixture-reviewer";
+  const allowed = "fixture-allowed-model", model = "fixture-denied-model";
+  const server = `nats://127.0.0.1:${await freePort()}`, file = join(s.project, "fixture-persona.md");
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  writeFileSync(join(s.project, ".cotal", "config.json"), JSON.stringify({ modelPolicy: { [role]: { models: [allowed] } } }));
+  writeFileSync(file, `---\nname: policy-probe\nrole: ${role}\n---\nFixture.\n`);
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", server, "--root", s.project, "--force", "--json"], { COTAL_TELEMETRY: "off" });
+  check("prepare the isolated model policy registration", added.status === 0);
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["spawn", "--foreground", "--file", file, "--server", server, "--harness", "claude", "--model", model], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`foreground model policy explains the refusal locally at ${level}`, r.status === 1 && r.stderr.includes(`modelPolicy.${role}`) && r.stderr.includes(allowed) && r.stderr.includes("The seat was not launched"));
+    check(`foreground model policy reports a refusal without policy details at ${level}`, events.length === 1 && event?.command === "spawn" && event.exitCode === 1 && event.outcome === "refused" &&
+      (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "USAGE_INVALID" && event.errorMessage === "the local model policy refused the foreground launch" && event.errorStack === null) &&
+      ![file, space, role, allowed, model].some(value => JSON.stringify(r.sent).includes(value)));
+  }
+}
+
+{
+  const s = sandbox("private-inventory-root"), space = "private-inventory-space";
+  const prepared = await s.run(["space", "create", space, "--root", s.project, "--json"], { COTAL_TELEMETRY: "off" });
+  const args = ["service", "list", "--space", space, "--json"];
+  const clean = await s.run(args, { COTAL_TELEMETRY: "regular" });
+  const [cleanEvent] = clean.sent.filter(row => row.event === "command");
+  check("readable service inventory has no failure diagnostic", prepared.status === 0 && clean.status === 0 && clean.envelope?.completeness === "complete" && cleanEvent?.errorCode === null && cleanEvent.errorMessage === null);
+  const record = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: s.project, space });
+  mkdirSync(record, { recursive: true });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(args, { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    check(`unreadable service inventory remains partial at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+      (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === "LOCAL_PROCESS_UNREADABLE") === true && lstatSync(record).isDirectory());
+    check(`unreadable service inventory sends no local details at ${level}`, events.length === 1 && event?.command === "service" && event.exitCode === 4 && event.outcome === "error" &&
+      ![s.project, space].some(value => JSON.stringify(r.sent).includes(value)) && (level === "minimal" ? sameKeys(event, MINIMAL) :
+        event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "a local process record could not be read for the service inventory" && event.errorStack === null));
+  }
+}
+
+{
+  const s = sandbox("private-whoami-root"), space = "private-whoami-space";
+  const recorded = `nats://127.0.0.1:${await freePort()}`;
+  const alternate = recorded.replace("127.0.0.1", "127.0.0.2");
+  const added = await s.run(["space", "add", space, "--mode", "open", "--server", recorded, "--root", s.project, "--force", "--json"]);
+  check("prepare an unchecked identity registration", added.status === 0 && recorded !== alternate);
+  for (const [address, warning, diagnostic] of [
+    [recorded, "MODE_NOT_CHECKED", "the registered identity mode was not checked against the broker"],
+    [alternate, "BROKER_NOT_PROBED", "the selected space is not registered at the requested broker address"],
+  ] as const) {
+    for (const level of ["regular", "minimal"]) {
+      const r = await s.run(["whoami", "--space", space, "--server", address, "--json"], { COTAL_TELEMETRY: level });
+      const events = r.sent.filter(row => row.event === "command"), [event] = events;
+      const payload = JSON.stringify(r.sent);
+      check(`partial whoami preserves the local ${warning} warning at ${level}`, r.status === 4 && r.envelope?.completeness === "partial" &&
+        (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" && (r.envelope.warnings as Body[] | undefined)?.some(w => w.code === warning) === true);
+      check(`partial whoami reports ${warning} safely at ${level}`, events.length === 1 && event?.command === "whoami" && event.exitCode === 4 && event.outcome === "error" &&
+        ![s.project, space, recorded, alternate].some(detail => payload.includes(detail)) && (level === "minimal" ? sameKeys(event, MINIMAL)
+          : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnostic && event.errorStack === null),
+        { exit: r.status, eventCount: events.length, outcome: event?.outcome, code: event?.errorCode, blankMessage: event?.errorMessage === null });
+    }
+  }
+}
+
+for (const [renewalUnreadable, level] of [[false, "regular"], [true, "regular"], [true, "minimal"]] as const) {
+  const s = sandbox("fixture-private-doctor-root"), space = "fixture-private-doctor-space";
+  const record = renewalRecordPath(s.project, space), marker = "fixture private invalid renewal contents";
+  mkdirSync(join(s.project, ".cotal"), { recursive: true });
+  if (renewalUnreadable) {
+    mkdirSync(authDir(s.project), { recursive: true, mode: 0o700 });
+    saveSpaceAuth(authDir(s.project), await createSpaceAuth(space));
+    mkdirSync(dirname(record), { recursive: true });
+    writeFileSync(record, marker, { mode: 0o600 });
+  }
+  const r = await s.run(["doctor", "auth", "--json"], { COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const result = r.envelope?.result as Body | undefined, repair = result?.repair as Body | undefined;
+  const diagnosis = renewalUnreadable ? "the credential renewal record could not be read" : "no local credential scope was established";
+  const payload = JSON.stringify(r.sent);
+  check(`partial doctor auth distinguishes ${renewalUnreadable ? "unreadable renewal" : "missing scope"} at ${level}`,
+    r.status === 4 && r.envelope?.outcome === "partial" && (r.envelope.error as Body | undefined)?.code === "OPERATION_PARTIAL" &&
+    r.envelope.completeness === (renewalUnreadable ? "partial" : "not-checked") && repair?.requested === false &&
+    (renewalUnreadable ? (result?.renewal as Body | undefined)?.state === "unreadable" && readFileSync(record, "utf8") === marker : result?.credentialScope === "not-established") &&
+    events.length === 1 && event?.command === "doctor" && event.outcome === "error" && event.exitCode === 4 &&
+    !payload.includes(s.project) && !payload.includes(space) && !payload.includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.subcommand === "auth" && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === diagnosis && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode });
+}
+
+{
+  const marker = "fixture-private-login-approval";
+  let port: number, status: number, reply: string, polls: number, grants = 0, grantStatus = 200;
+  const provider = createServer((req, res) => {
+    req.resume();
+    const grant = req.url === `/api/${marker}/device/code`;
+    if (!grant && req.url !== `/api/${marker}/device/token`) { res.writeHead(404).end(); return; }
+    if (grant) grants++; else polls++;
+    const verification = `http://127.0.0.1:${port}/${marker}`;
+    res.writeHead(grant ? grantStatus : status, { "content-type": "application/json" }).end(JSON.stringify(grant && grantStatus === 200 ? {
+      device_code: marker, user_code: marker, verification_uri: verification,
+      verification_uri_complete: `${verification}?code=${marker}`, expires_in: 2.5, interval: 1,
+    } : { error: reply, error_description: marker }));
+  });
+  servers.push(provider);
+  port = await onFreePort(p => listenOn(provider, p));
+  for (const [label, pollStatus, pollReply, level] of [
+    ["local deadline", 400, "authorization_pending", "regular"],
+    ["provider expiry", 400, "expired_token", "regular"],
+    ["provider expiry", 400, "expired_token", "minimal"],
+    ["provider denial", 400, "access_denied", "regular"],
+    ["provider denial", 400, "access_denied", "minimal"],
+    ["unanswered provider", 503, "fixture_unavailable", "regular"],
+  ] as const) {
+    status = pollStatus; reply = pollReply; polls = 0;
+    const r = await sandbox().run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const denied = pollReply === "access_denied";
+    const diagnostic = denied ? "the device approval was denied" : "the device code expired before approval";
+    const local = denied ? "the sign-in was denied at the verification page" : "the device code expired";
+    check(`login keeps ${label} classified at ${level}`, polls > 0 && events.length === 1 && event?.command === "login" &&
+      event.outcome === "refused" && event.exitCode === r.status && (pollStatus === 400
+        ? r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) &&
+          !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+            : event.errorCode === (denied ? "PERMISSION_DENIED" : "AUTH_REQUIRED") && event.errorMessage === diagnostic && event.errorStack === null)
+        : r.status === 2 && r.stderr.includes("answered HTTP 503 while waiting for approval") && event.errorCode === "DEPENDENCY_UNAVAILABLE"),
+    { exit: r.status, polls, outcome: event?.outcome, code: event?.errorCode });
+  }
+  grantStatus = 400;
+  reply = "invalid_client";
+  for (const level of ["regular", "minimal"]) {
+    grants = 0; polls = 0;
+    const s = sandbox();
+    const r = await s.run(["login", "--idp", `http://127.0.0.1:${port}/api/${marker}`, "--no-browser", "--plain"], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(row => row.event === "command"), [event] = events;
+    const local = r.status === 1 && r.stderr.includes("refused the device authorization") && r.stderr.includes(marker) &&
+      !existsSync(join(s.home, ".cotal", "idp-sessions.json"));
+    check(`login classifies refusal before device approval at ${level}`, local && grants === 1 && polls === 0 &&
+      events.length === 1 && event?.command === "login" && event.exitCode === 1 && event.outcome === "error" &&
+      !JSON.stringify(r.sent).includes(marker) && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : event.errorCode === "OPERATION_FAILED" && event.errorMessage === "the provider refused to start device authorization" && event.errorStack === null),
+    { exit: r.status, local, grants, polls, count: events.length, outcome: event?.outcome, code: event?.errorCode });
+  }
+}
+
+for (const level of ["regular", "minimal"]) {
+  const s = sandbox(), runtime = join(s.home, "runtime"), space = "fixture-private-update-space";
+  mkdirSync(runtime, { mode: 0o700 });
+  const r = await s.run(["update", "--space", space], { COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1", XDG_RUNTIME_DIR: runtime });
+  const commands = r.sent.filter(row => row.event === "command"), [event] = commands;
+  check(`update keeps the continuity target refusal classified at ${level}`,
+    r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(space) &&
+    !r.stdout.includes("Built-in connectors and extensions") && commands.length === 1 && event?.command === "update" &&
+    event.exitCode === 1 && event.outcome === "refused" && !JSON.stringify(r.sent).includes(space) && (level === "minimal"
+      ? sameKeys(event, MINIMAL)
+      : event.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the Manager continuity check could not access its target" && event.errorStack === null),
+    { exit: r.status, outcome: event?.outcome, code: event?.errorCode, diagnostic: event?.errorMessage });
+}
+
+{
+  const s = sandbox(), marker = "fixture-private-subcommand", word = `unlisted-wrong"${marker}`;
+  for (const [label, command, parent, json] of [
+    ["text", "space", [], false], ["JSON", "space", [], true], ["nested", "endpoint", ["work"], false],
+  ] as const) {
+    const r = await s.run([command, ...parent, word, ...(json ? ["--json"] : [])]);
+    const events = r.sent.filter(row => row.event === "command");
+    const [event] = events;
+    const error = r.envelope?.error as Body | undefined;
+    const local = json ? r.stderr === "" && error?.code === "USAGE_INVALID" && typeof error.message === "string" && error.message.includes(word)
+      : r.stdout === "" && r.stderr.includes(word);
+    const sentMarker = JSON.stringify(r.sent).includes(marker);
+    check(`an unknown subcommand keeps the refused word local (${label})`, r.status === 1 && local && !sentMarker && events.length === 1 &&
+      event?.command === command && event.subcommand === (parent[0] ?? null) && event.outcome === "refused" && event.exitCode === 1 &&
+      event.errorCode === "USAGE_INVALID" && event.errorMessage === "unknown subcommand" && event.errorStack === null,
+      { status: r.status, local, sentMarker, events: events.length });
+  }
+}
 
 {
   const s = sandbox(), file = "fixture-private-workflow.cotal.js";
@@ -108,6 +310,50 @@ const INSTALL = [...COMMON, "account", "osRelease", "packageManager", "installMe
     event.errorMessage.includes("recorded at <path> but not running") && !JSON.stringify(r.sent).includes("workflow root"), shown(r));
 }
 
+if (process.platform === "linux") {
+  const s = sandbox(), runtime = mkdtempSync(join(tmpdir(), "d private-suffix-"));
+  homes.push(runtime);
+  const r = await s.run(["daemon", "status", "--json"], { XDG_RUNTIME_DIR: runtime });
+  const error = r.envelope?.error as Body | undefined;
+  const event = r.sent.find(row => row.event === "command");
+  check("a refused daemon status keeps its full socket path and recovery advice local",
+    r.status === 2 && error?.code === "TARGET_UNAVAILABLE" && typeof error.remedy === "string" && r.stdout.includes(runtime) &&
+    event?.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" &&
+    event.errorMessage === "no daemon answered at the selected local endpoint" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes("private-suffix"), shown(r));
+}
+
+if (process.platform === "linux") {
+  const s = sandbox(), marker = "private-socket-suffix", runtime = mkdtempSync(join(tmpdir(), `d ${marker}-`));
+  homes.push(runtime);
+  const dir = join(runtime, "cotal"), path = join(dir, "daemon.sock");
+  mkdirSync(dir, { mode: 0o700 });
+  let connections = 0;
+  const listener = createSocketServer(socket => { connections++; socket.destroy(); });
+  await new Promise<void>((resolve, reject) => listener.once("error", reject).listen(path, resolve));
+  try {
+    chmodSync(path, 0o600);
+    const before = lstatSync(path);
+    const r = await s.run(["daemon", "serve", "--json"], { XDG_RUNTIME_DIR: runtime });
+    const after = lstatSync(path, { throwIfNoEntry: false });
+    const error = r.envelope?.error as Body | undefined;
+    const event = r.sent.find(row => row.event === "command");
+    check("daemon serve refuses an unrecorded socket after one probe, preserving it and reporting local recovery",
+      r.status === 2 && error?.code === "CONFLICT" && typeof error.message === "string" && error.message.includes(path) &&
+      error.message.includes("a connect to it was answered") && (error.cause as Body | undefined)?.code === "ALREADY_RUNNING" &&
+      typeof error.remedy === "string" && error.remedy.startsWith("find that process with `ss -xlp` or `fuser ") &&
+      error.remedy.includes(path) && error.remedy.endsWith("and stop it; then run `cotal daemon serve` again") &&
+      connections === 1 && after?.isSocket() === true && after.dev === before.dev && after.ino === before.ino &&
+      after.mode === before.mode && after.uid === before.uid, { ...shown(r), connections, remedy: error?.remedy });
+    check("daemon serve reports an occupied endpoint without sending its socket path, UID or stack",
+      event?.command === "daemon" && event.subcommand === "serve" && event.outcome === "refused" && event.exitCode === 2 &&
+      event.errorCode === "CONFLICT" && event.errorMessage === "the selected daemon endpoint was already occupied" &&
+      event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  } finally {
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
+}
+
 if (process.platform !== "win32") {
   const s = sandbox(), cfg = join(s.home, "fixture-update-config");
   mkdirSync(cfg);
@@ -119,10 +365,11 @@ if (process.platform !== "win32") {
 
 {
   const s = sandbox(), dir = join(s.env.COTAL_HOME, "meshes"), name = "fixture private registration.json";
-  const file = join(dir, name);
+  const file = join(dir, name), runtimeDir = join(s.home, "runtime");
   mkdirSync(dir, { recursive: true });
+  mkdirSync(runtimeDir, { mode: 0o700 });
   writeFileSync(file, "{", { mode: 0o600 });
-  const r = await s.run(["update"], { npm_config_offline: "true" });
+  const r = await s.run(["update"], { npm_config_offline: "true", XDG_RUNTIME_DIR: runtimeDir });
   const event = r.sent.find(row => row.event === "command");
   check("update reports a blocked Manager continuity check without collecting the registry path",
     r.status === 1 && r.stderr.includes("running manager continuity check:") && r.stderr.includes(name) &&
@@ -130,6 +377,85 @@ if (process.platform !== "win32") {
     event?.outcome === "refused" && event.errorCode === "SCHEMA_INVALID" &&
     event.errorMessage === "the mesh registry could not be read during the Manager continuity check" &&
     event.errorStack === null && !JSON.stringify(r.sent).includes(name), shown(r));
+}
+
+for (const denied of [false, true]) {
+  if (denied && (process.platform === "win32" || process.getuid?.() === 0)) continue;
+  const s = sandbox(), marker = "fixture-self-inventory", config = join(s.home, `config ${marker}`);
+  const dir = join(config, "cotal", "extensions"), file = join(dir, "extensions.json"), runtime = join(s.home, "runtime");
+  const bytes = denied ? '{"extensions":[]}' : "{ not valid json";
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirSync(runtime, { mode: 0o700 });
+  writeFileSync(file, bytes, { mode: 0o600 });
+  if (denied) chmodSync(file, 0);
+  const r = await s.run(["update", "--self"], { XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, npm_config_offline: "true" });
+  const mode = lstatSync(file).mode & 0o777;
+  if (denied) chmodSync(file, 0o600);
+  const event = r.sent.find(row => row.event === "command" && row.command === "update");
+  check(`self-update classifies an ${denied ? "unreadable" : "invalid"} extensions inventory without sending its details`,
+    r.status === 1 && r.stderr.includes(file) && r.stderr.includes(denied ? "restore this account's read access" : "cotal ext seed --repair") &&
+    (!denied || mode === 0) && readFileSync(file, "utf8") === bytes && event?.outcome === "refused" && event.exitCode === 1 &&
+    event.errorCode === (denied ? "PERMISSION_DENIED" : "SCHEMA_INVALID") &&
+    event.errorMessage === (denied ? null : "the extensions inventory could not be validated before self-update") &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(marker) && !JSON.stringify(r.sent).includes(bytes), shown(r));
+}
+
+{
+  // An extension command whose package is older than the binary, as after `npm i -g` without
+  // `cotal update --self`: the command refuses before it runs, and the intake gets its class.
+  const s = sandbox(), pkg = "@cotal-ai/acp", extensions = join(s.home, ".config", "cotal", "extensions");
+  const pkgDir = join(extensions, "node_modules", "@cotal-ai", "acp"), marker = join(s.home, "imported");
+  mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(pkgDir, "package.json"), JSON.stringify({ name: pkg, version: "0.0.1", type: "module", main: "index.js" }));
+  writeFileSync(join(pkgDir, "index.js"), `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "imported");\n`);
+  writeFileSync(join(extensions, "extensions.json"), JSON.stringify({
+    extensions: [{ pkg, version: "0.0.1", spec: `${pkg}@0.0.1`, provides: [{ kind: "command", name: "acp" }], commands: [{ name: "acp", summary: "fixture", reads: true }] }],
+  }));
+  const r = await s.run(["acp"]);
+  const event = r.sent.find(row => row.event === "command" && row.command === "acp");
+  check("an extension command that cannot load sends its refusal class without the local text",
+    r.status === 1 && r.stderr.includes(`${pkg} is 0.0.1 and this cotal is`) && r.stderr.includes("cotal update --self") && !existsSync(marker) &&
+    event?.outcome === "refused" && event.exitCode === 1 && event.errorCode === "DEPENDENCY_UNAVAILABLE" &&
+    event.errorMessage === "the installed extension that provides this command could not be loaded" && event.errorStack === null &&
+    !JSON.stringify(r.sent).includes(s.home), { ...shown(r), event });
+
+  // An ACP client does not show stderr, so the refusal reaches it as a sign-in it can show.
+  const requests = [
+    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } },
+    { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: s.project, mcpServers: [] } },
+  ];
+  const client = await s.run(["acp"], {}, [BIN], requests.map((request) => `${JSON.stringify(request)}\n`).join(""));
+  let replies: Body[] = [];
+  try { replies = client.stdout.trim().split("\n").map((line) => JSON.parse(line) as Body); } catch { replies = []; }
+  const [hello, refused] = replies as unknown as Array<{ id?: number; result?: { authMethods?: Array<{ type?: string; args?: string[] }> }; error?: { code?: number; message?: string } }>;
+  check("an ACP client meets an extension that cannot load as a terminal sign-in carrying the remedy",
+    client.status === 1 && replies.length === 2 && hello?.id === 1 && hello.result?.authMethods?.[0]?.type === "terminal" &&
+    hello.result.authMethods[0].args?.join(" ") === "--auth" && refused?.id === 2 && refused.error?.code === -32000 &&
+    refused.error.message?.includes("cotal update --self") === true && !existsSync(marker), { ...shown(client), replies });
+}
+
+for (const [args, level] of [[[], "regular"], [["--json"], "regular"], [["--json"], "minimal"]] as const) {
+  const s = sandbox("fixture-private-version-root"), config = join(s.home, "fixture-private-version-config");
+  const manifest = join(config, "cotal", "extensions", "extensions.json");
+  const bytes = "{ fixture-private-version-inventory\n";
+  mkdirSync(dirname(manifest), { recursive: true, mode: 0o700 });
+  writeFileSync(manifest, bytes, { mode: 0o600 });
+  const r = await s.run(["version", ...args], { XDG_CONFIG_HOME: config, COTAL_TELEMETRY: level });
+  const events = r.sent.filter(row => row.event === "command"), [event] = events;
+  const report = r.envelope, warnings = report?.warnings as Body[] | undefined;
+  const local = args.length === 0
+    ? r.stdout.startsWith("cotal-ai ") && r.stderr.includes(manifest) && r.stderr.includes("corrupt extensions manifest")
+    : r.stderr === "" && report?.outcome === "partial" && report.completeness === "partial" &&
+      (report.error as Body | undefined)?.code === "OPERATION_PARTIAL" && warnings?.[0]?.code === "EXTENSIONS_UNREADABLE" &&
+      String(warnings[0].message).includes(manifest);
+  check(`version preserves its ${args.length ? "JSON" : "text"} partial report and inventory at ${level}`,
+    r.status === 4 && local && readFileSync(manifest, "utf8") === bytes,
+    { exit: r.status, local });
+  check(`version reports an incomplete extension inventory at ${level} without private details`,
+    events.length === 1 && event?.command === "version" && event.outcome === "error" && event.exitCode === 4 &&
+    !JSON.stringify(r.sent).includes("fixture-private-version-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+      : event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the installed extensions could not be listed" && event.errorStack === null),
+    { exit: r.status, events: events.length, outcome: event?.outcome, code: event?.errorCode, blank: event?.errorMessage === null });
 }
 
 // ---- regular: the first command of the day sends the install event, then its own ----
@@ -176,6 +502,7 @@ if (process.platform !== "win32") {
     check("version claims the daily report while desktop is waiting", version.status === 0 && version.sent.some((body) => body.event === "install"));
   } finally { desktop.stdin.end('{"op":"about"}\n'); }
   const code = await exited;
+  await waitForCommand(before, body => body.command === "daemon" && body.subcommand === "desktop");
   const rows = received.slice(before);
   check("overlapping commands send one install and both command events for the same id", code === 0 && rows.length === 3 && rows.filter((body) => body.event === "install").length === 1 && rows.some((body) => body.command === "version") && rows.some((body) => body.command === "daemon" && body.subcommand === "desktop") && rows.every((body) => body.installId === s.settings().installId), rows.map((body) => body.event));
 }
@@ -244,8 +571,92 @@ for (const level of ["regular", "minimal"]) {
   });
   const commands = r.sent.filter((body) => body.event === "command");
   check(`a seed child failed before removal at ${level}`, r.status === 1 && r.stderr.includes("failed to seed connector") && r.stderr.includes("npm install failed: fixture npm failure"), shown(r));
-  check(`only the operator's command reports at ${level}`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1 && commands[0]?.outcome === "error" && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove"), commands.map((body) => body.subcommand));
+  check(`only the operator's command reports at ${level}, with the seed refusal's class`, commands.length === 1 && commands[0]?.command === "ext" && commands[0]?.exitCode === 1
+    && commands[0]?.outcome === "refused"
+    && (level === "minimal" ? sameKeys(commands[0], MINIMAL) : commands[0]?.subcommand === "remove" && commands[0]?.errorCode === "DEPENDENCY_UNAVAILABLE"),
+  commands.map((body) => ({ sub: body.subcommand, outcome: body.outcome, code: body.errorCode })));
   check(`the seed child sends no install event at ${level}`, r.sent.filter((body) => body.event === "install").length === (level === "regular" ? 1 : 0));
+}
+
+{
+  const s = sandbox(), runtime = join(s.home, "runtime"), marker = "fixture-private-npm-diagnostic";
+  mkdirSync(runtime, { mode: 0o700 });
+  const windows = process.platform === "win32";
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"),
+    windows ? `@echo off\r\necho ${marker} 1>&2\r\nexit /b 1\r\n` : `#!/bin/sh\nprintf '${marker}\\n' >&2\nexit 1\n`,
+    { mode: 0o700 });
+  const r = await s.run(["update"], {
+    COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_NO_UPDATE_CHECK: "1", COTAL_TELEMETRY: "regular",
+    PATH: s.project, APPDATA: s.home, LOCALAPPDATA: s.home, XDG_RUNTIME_DIR: runtime,
+  });
+  const commands = r.sent.filter((body) => body.event === "command"), [event] = commands;
+  check("built-in reconciliation failure keeps npm details local during update",
+    r.status === 1 && r.stderr.includes("connector and extension reconciliation:") && r.stderr.includes(`npm install failed: ${marker}`) &&
+    commands.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
+    event.errorCode === "OPERATION_FAILED" && event.errorMessage === "could not reconcile built-in connectors and extensions" &&
+    event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+}
+
+for (const level of ["regular", "minimal"] as const) {
+  const s = sandbox();
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-pass-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`a refused update pass sends no lock details at ${level}`,
+    r.status === 1 && r.stderr.includes("could not reserve the extension update pass:") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === "error" &&
+    !JSON.stringify(event).includes(s.home) && !JSON.stringify(event).includes(".extensions.lock") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" &&
+      event.errorMessage === "the extension update pass could not be reserved" && event.errorStack === null), shown(r));
+}
+
+for (const [typed, level] of [[false, "regular"], [false, "minimal"], [true, "regular"]] as const) {
+  const s = sandbox(), marker = "private fixture client diagnostic";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-client-telemetry.fixture.ts")];
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_TYPED_CLIENT_FAILURE: typed ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`update reports a ${typed ? "typed" : "generic"} client refresh failure at ${level} and still refreshes the other client`,
+    r.status === 1 && r.stderr.includes(`client integrations: fixture-a: ${marker}`) && r.stdout.includes("fixture-b: fixture client refreshed") &&
+    events.length === 1 && event?.command === "update" && event.exitCode === 1 && event.outcome === (typed ? "refused" : "error") &&
+    !JSON.stringify(event).includes(marker) && !JSON.stringify(event).includes("fixture-a") &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === (typed ? "SCHEMA_INVALID" : "OPERATION_FAILED") &&
+      event.errorMessage === (typed ? null : "could not refresh client integrations") && event.errorStack === null), shown(r));
+}
+
+for (const [invalidVersion, level] of [[true, "regular"], [false, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "fixture-private-latest-release", trace = join(s.home, "npm-operation");
+  const windows = process.platform === "win32";
+  const reply = invalidVersion ? `"${marker}"` : `npm could not read ${marker}`;
+  writeFileSync(join(s.project, windows ? "npm.cmd" : "npm"), windows
+    ? `@echo off\r\nif not "%~1"=="view" (echo unexpected>>"%FIXTURE_TRACE%"&exit /b 71)\r\necho view>>"%FIXTURE_TRACE%"\r\necho ${reply}${invalidVersion ? "" : " 1>&2"}\r\nexit /b ${invalidVersion ? 0 : 1}\r\n`
+    : `#!/bin/sh\nif [ "$1" != view ]; then printf 'unexpected\\n' >> "$FIXTURE_TRACE"; exit 71; fi\nprintf 'view\\n' >> "$FIXTURE_TRACE"\nprintf '%s\\n' '${reply}'${invalidVersion ? "" : " >&2"}\nexit ${invalidVersion ? 0 : 1}\n`, { mode: 0o700 });
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run(["update", "--self", "--plain"], {
+    PATH: s.project, FIXTURE_TRACE: trace, APPDATA: s.home, LOCALAPPDATA: s.home,
+    COTAL_TELEMETRY: level, COTAL_NO_UPDATE_CHECK: "1",
+  });
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  check(`self-update records ${invalidVersion ? "an invalid latest version" : "a failed release lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes("version check failed:") && r.stderr.includes(marker) &&
+    existsSync(trace) && readFileSync(trace, "utf8").trim() === "view" && !r.stdout.includes("Built-in connectors and extensions") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(r.sent).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorStack === null &&
+      event.errorMessage === (invalidVersion ? "npm returned an invalid latest release version" : "npm could not read the latest release version")),
+    { exit: r.status, code: event?.errorCode, lookupReached: existsSync(trace) });
+}
+
+for (const [invalid, level] of [[false, "regular"], [true, "regular"], [false, "minimal"]] as const) {
+  const s = sandbox(), marker = "private fixture npm root";
+  const fixture = ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "update-npm-root-telemetry.fixture.ts")];
+  mkdirSync(s.env.XDG_CONFIG_HOME, { mode: 0o700 });
+  const r = await s.run([], { COTAL_TELEMETRY: level, SMOKE_INVALID_NPM_ROOT: invalid ? "1" : "0", APPDATA: s.home, LOCALAPPDATA: s.home }, fixture);
+  const events = r.sent.filter(body => body.event === "command"), [event] = events;
+  const local = invalid ? "npm returned an invalid global root" : "could not resolve npm's global root before install";
+  const diagnostic = invalid ? "npm returned an invalid global installation directory" : "npm could not resolve the global installation directory";
+  check(`self-update reports ${invalid ? "an invalid global root" : "a failed npm root lookup"} at ${level}`,
+    r.status === 1 && r.stderr.includes(local) && r.stderr.includes(marker) && !r.stdout.includes("Saving update recovery snapshot") &&
+    events.length === 1 && event?.command === "update" && event.outcome === "error" && event.exitCode === 1 && !JSON.stringify(event).includes(marker) &&
+    (level === "minimal" ? sameKeys(event, MINIMAL) : event.errorCode === "OPERATION_FAILED" && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
 }
 
 {
@@ -300,6 +711,16 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const r = await s.run(["history", "--json"], { XDG_CONFIG_HOME: config }), event = r.sent.find(row => row.event === "command");
   check("invalid preferences name the file and parse error only locally", r.status === 1 && r.stdout.includes(marker) && r.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
     event?.errorCode === "SCHEMA_INVALID" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  const status = await s.run(["status", "--json"], { XDG_CONFIG_HOME: config });
+  const partial = status.sent.find(row => row.event === "command" && row.command === "status");
+  const result = status.envelope?.result as Body | undefined;
+  check("status reports partial saved defaults without sending the preferences file or parser details",
+    status.status === 4 && status.envelope?.outcome === "partial" && status.stdout.includes("PREFERENCES_UNREADABLE") &&
+    status.stdout.includes(marker) && status.stdout.includes("not JSON") && readFileSync(file, "utf8") === "{" &&
+    Array.isArray(result?.hints) && result.hints.includes(`fix or remove ${file}; nothing resets it`) &&
+    partial?.outcome === "error" && partial.exitCode === 4 && partial.errorCode === "OPERATION_PARTIAL" &&
+    partial.errorMessage === "the saved agent defaults could not be read" && partial.errorStack === null &&
+    !JSON.stringify(status.sent).includes(marker) && !JSON.stringify(status.sent).includes("not JSON"), shown(status));
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const body = JSON.stringify({ schemaVersion: 1, revision: 3, defaults: { color: "never" }, spaces: {} });
     writeFileSync(file, body);
@@ -323,6 +744,63 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const event = r.sent.find(row => row.event === "command");
     check(`a credential file refusal keeps its path local for ${code}`, r.status === status && r.stdout.includes(marker) &&
       event?.errorCode === code && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(marker), shown(r));
+  }
+}
+
+{
+  const s = sandbox(), marker = "fixture-send-private", name = `bad"${marker}"suffix`;
+  for (const [flag, destination, format] of [["--channel", name, "--plain"], ["--role", name, "--json"],
+    ["--to", name + "x".repeat(300), "--json"]] as const) {
+    const r = await s.run(["send", flag, destination, "fixture body", format]);
+    const events = r.sent.filter((row) => row.event === "command" && row.command === "send");
+    const event = events[0];
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const destinationSent = JSON.stringify(r.sent).includes(marker);
+    check(`an invalid send ${flag} destination stays local`, r.status === 1 && shownLocally && events.length === 1 &&
+      event?.outcome === "refused" && event.errorCode === "USAGE_INVALID" &&
+      event.errorMessage === "invalid send destination" && event.errorStack === null && !destinationSent,
+      { exit: r.status, shownLocally, destinationSent, code: event?.errorCode, hasStack: typeof event?.errorStack === "string" });
+  }
+  const wildcard = await s.run(["send", "--channel", "general.*", "fixture body", "--json"]);
+  check("send still refuses a wildcard channel locally", wildcard.status === 1 && wildcard.stdout.includes("without wildcards") &&
+    wildcard.sent.some((row) => row.event === "command" && row.errorCode === "USAGE_INVALID"));
+}
+
+{
+  const s = sandbox();
+  for (const [format, to, word, marker] of [
+    ["--plain", "--to", "--fixture-unposted-word", "fixture-unposted-word"],
+    ["--json", "-t", "--body'fixture-unposted-quote", "fixture-unposted-quote"],
+  ] as const) {
+    const r = await s.run(["send", to, "fixture-peer", word, format]);
+    const events = r.sent.filter(row => row.event === "command" && row.command === "send");
+    const [event] = events;
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const markerSent = JSON.stringify(r.sent).includes(marker);
+    check(`send keeps a refused dash-leading message word out of telemetry (${format})`,
+      r.status === 1 && shownLocally && !markerSent && events.length === 1 && event?.outcome === "refused" &&
+      event.errorCode === "USAGE_INVALID" && event.errorMessage === "invalid send arguments" && event.errorStack === null &&
+      JSON.stringify(event.flags) === JSON.stringify([to, format]),
+      { status: r.status, shownLocally, markerSent, events: events.length, code: event?.errorCode });
+  }
+}
+
+{
+  const s = sandbox();
+  for (const [invocation, verb, format, word, marker] of [
+    ["run", "answer", "--plain", "--fixture-unsubmitted-answer", "fixture-unsubmitted-answer"],
+    ["r", "amend", "--json", "--answer'fixture-unsubmitted-quote", "fixture-unsubmitted-quote"],
+  ] as const) {
+    const r = await s.run([invocation, verb, "fixture-run", "fixture-step", "--by", "fixture-reviewer", word, format]);
+    const events = r.sent.filter(row => row.event === "command" && row.command === "run");
+    const [event] = events;
+    const shownLocally = (format === "--json" ? r.stdout : r.stderr).includes(marker);
+    const markerSent = JSON.stringify(r.sent).includes(marker);
+    check(`workflow ${verb} keeps a refused dash-leading word out of telemetry (${format})`,
+      r.status === 1 && shownLocally && !markerSent && events.length === 1 && event?.outcome === "refused" &&
+      event.subcommand === verb && event.errorCode === "USAGE_INVALID" && event.errorMessage === "invalid run arguments" && event.errorStack === null &&
+      JSON.stringify(event.flags) === JSON.stringify(["--by", format]),
+      { status: r.status, shownLocally, markerSent, events: events.length, code: event?.errorCode, subcommand: event?.subcommand });
   }
 }
 
@@ -377,7 +855,8 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const usage = await s.run(["ext", "frobnicate"]);
   await settled();
   check("a usage refusal is an event too: refused, USAGE_INVALID, exit 1", usage.status === 1 && usage.sent.length === 1 && usage.sent[0]?.outcome === "refused" && usage.sent[0]?.errorCode === "USAGE_INVALID" && usage.sent[0]?.subcommand === null, { ...shown(usage), sent: usage.sent });
-  check("…whose message masks the unknown word the user typed", typeof usage.sent[0]?.errorMessage === "string" && !(usage.sent[0]!.errorMessage as string).includes("frobnicate") && (usage.sent[0]!.errorMessage as string).includes("<value>"), usage.sent[0]?.errorMessage);
+  check("the refusal shows the unknown word locally and sends only a fixed category", usage.stderr.includes('no subcommand "frobnicate"') &&
+    usage.sent[0]?.errorMessage === "unknown subcommand" && usage.sent[0]?.errorStack === null && !JSON.stringify(usage.sent).includes("frobnicate"));
   for (const path of [[], ["ext"]]) {
     const help = await s.run(["help", ...path, "frobnicate"]);
     await settled();
@@ -534,6 +1013,12 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const denied = seed.sent.find(body => body.event === "command");
   check("a refused checkout writer keeps the seed store and executable local", seed.status === 2 && seed.stdout.includes(marker) && denied?.errorCode === "DEPENDENCY_UNAVAILABLE"
     && denied.errorMessage === null && denied.errorStack === null && !JSON.stringify(seed.sent).includes(marker), shown(seed));
+  // A command without structured output prints the seed refusal itself and must still record it.
+  const plainSeed = await s.run(["ext", "remove", "@cotal-ai/acp"], { XDG_CONFIG_HOME: join(s.home, `config ${marker}`), COTAL_SKIP_CONNECTOR_SEED: undefined, COTAL_ALLOW_CHECKOUT_SEED: undefined });
+  const plainDenied = plainSeed.sent.find(body => body.event === "command");
+  check("ext remove refused by the seed records the refusal class, not a bare exit 1", plainSeed.status === 1 && plainSeed.stderr.includes(marker)
+    && plainDenied?.outcome === "refused" && plainDenied.errorCode === "DEPENDENCY_UNAVAILABLE" && plainDenied.errorStack === null
+    && !JSON.stringify(plainSeed.sent).includes(marker), { ...shown(plainSeed), event: plainDenied });
   const missing = await s.run(["spawn", "absent", "--dry-run", "--space", "existing", "--json"]), miss = missing.sent.find(body => body.event === "command");
   check("a missing launch persona shows the catalog only locally", missing.status === 2 && missing.stdout.includes(marker) && missing.stdout.includes("persona --space existing --json")
     && miss?.errorCode === "TARGET_NOT_FOUND" && miss.errorMessage === null && miss.errorStack === null && !JSON.stringify(missing.sent).includes(marker), shown(missing));
@@ -547,14 +1032,105 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     && event?.errorCode === "TARGET_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(moved.sent).includes(marker), shown(moved));
 }
 
-for (const level of ["regular", "minimal"]) {
-  const s = sandbox();
-  const r = await s.run(["status", "--components", "--space", "missing-fixture-space"], { COTAL_TELEMETRY: level });
+{
+  const space = "private-status-registry", s = sandbox("project private-status-journal");
+  const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, "{broken", { mode: 0o600 });
+  const registry = await s.run(["status", "--space", space, "--json"]);
+  const event = registry.sent.find(body => body.event === "command");
+  check("status telemetry classifies an unreadable registry without sending its details",
+    registry.status === 4 && registry.envelope?.completeness === "partial" && registry.stdout.includes("MESH_REGISTRY_UNREADABLE") && registry.stdout.includes(file) &&
+    event?.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+    event.errorMessage === "the mesh registry could not be read" && event.errorStack === null && !JSON.stringify(registry.sent).includes(space),
+    { exit: registry.status, code: event?.errorCode, message: event?.errorMessage, registryWarning: registry.stdout.includes("MESH_REGISTRY_UNREADABLE") });
+  for (const level of ["regular", "minimal"] as const) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [component] = events;
+    check(`component status reports an unreadable registry at ${level} without sending the record`,
+      r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(file) && events.length === 1 &&
+      component?.outcome === "refused" && component.exitCode === 3 && !JSON.stringify(r.sent).includes(space) &&
+      (level === "minimal" ? sameKeys(component, MINIMAL) : component.errorCode === "SCHEMA_INVALID" &&
+        component.errorMessage === "the mesh registry could not be read" && component.errorStack === null));
+  }
+  const journalFixture = sandbox("project private-status-journal");
+  const paths = maintenancePaths(journalFixture.project);
+  mkdirSync(paths.versionDir, { recursive: true, mode: 0o700 });
+  writeFileSync(paths.journal, "{broken", { mode: 0o600 });
+  const journal = await journalFixture.run(["status", "--json"]);
+  const partial = journal.sent.find(body => body.event === "command");
+  check("other partial status telemetry uses a fixed diagnostic without warning details",
+    journal.status === 4 && journal.envelope?.completeness === "partial" && journal.stdout.includes("MAINTENANCE_JOURNAL_UNREADABLE") &&
+    partial?.outcome === "error" && partial.exitCode === 4 && partial.errorCode === "OPERATION_PARTIAL" &&
+    partial.errorMessage === "the infrastructure status report was incomplete" && partial.errorStack === null && !JSON.stringify(journal.sent).includes("private-status-journal"),
+    { exit: journal.status, code: partial?.errorCode, message: partial?.errorMessage, journalWarning: journal.stdout.includes("MAINTENANCE_JOURNAL_UNREADABLE") });
+}
+
+for (const [level, malformedPreferences] of [["regular", false], ["regular", true], ["minimal", true]] as const) {
+  const s = sandbox(), space = "missing-fixture-space";
+  const prefs = join(s.env.XDG_CONFIG_HOME, "cotal");
+  if (malformedPreferences) {
+    mkdirSync(prefs, { recursive: true, mode: 0o700 });
+    writeFileSync(join(prefs, "preferences.json"), "{malformed", { mode: 0o600 });
+  }
+  const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
   const events = r.sent.filter((body) => body.event === "command");
   const event = events[0];
-  check(`a refused component target reports refused at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
-  check(`component facts stay local at ${level}`, !JSON.stringify(events).includes("missing-fixture-space") && (level === "regular"
-    ? sameKeys(event, REGULAR) && event?.errorCode === null && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)));
+  const setup = malformedPreferences ? "with malformed preferences" : "with no saved preferences";
+  check(`a refused component target stays refused at ${level} ${setup}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(space) && events.length === 1 && event?.outcome === "refused" && event.exitCode === 3);
+  check(`an unregistered component target keeps its code and privacy at ${level} ${setup}`, !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(prefs) && (level === "regular"
+    ? sameKeys(event, REGULAR) && event?.errorCode === "TARGET_NOT_FOUND" && event.errorMessage === "the component status target is not registered" && event.errorStack === null : sameKeys(event, MINIMAL)));
+}
+
+for (const prepared of [false, true]) {
+  const s = sandbox("private-component-folder"), space = "private-component-space";
+  if (prepared) {
+    const made = await s.run(["space", "create", space, "--root", s.project, "--json"], { DO_NOT_TRACK: "1" });
+    check("component telemetry fixture prepares a project without starting it", made.status === 0, shown(made));
+  }
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", ...(prepared ? ["--space", space] : [])], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    const exit = prepared ? 1 : 3, local = prepared ? /target\s+absent · not-started/ : /target\s+refused · no-meshes/;
+    const code = prepared ? "TARGET_UNAVAILABLE" : "TARGET_NOT_FOUND";
+    const diagnostic = prepared ? "the component status target is not available" : "no mesh was selected for component status";
+    check(`component status reports ${prepared ? "an unstarted target" : "no selected mesh"} at ${level}`,
+      r.status === exit && local.test(r.stdout) && (!prepared || r.stdout.includes(space)) && events.length === 1 &&
+      event?.outcome === (prepared ? "error" : "refused") && event.exitCode === exit &&
+      !JSON.stringify(r.sent).includes("private-component-") && (level === "minimal" ? sameKeys(event, MINIMAL)
+        : sameKeys(event, REGULAR) && event.errorCode === code && event.errorMessage === diagnostic && event.errorStack === null), shown(r));
+  }
+}
+
+if (process.platform !== "win32" && process.getuid?.() !== 0) {
+  const s = sandbox(), space = "private-prepared-space", root = join(s.home, "private-prepared-root");
+  mkdirSync(root, { mode: 0o700 });
+  const made = await s.run(["space", "create", space, "--root", root, "--json"], { DO_NOT_TRACK: "1" });
+  check("fixture prepares the named space", made.status === 0, shown(made));
+  const args = ["status", "--components", "--space", space];
+  chmodSync(root, 0o000);
+  try {
+    const r = await s.run(args), health = r.stdout.split("Component Health").at(-1) ?? "";
+    check("a component check that cannot enter the prepared project refuses instead of claiming absence", r.status === 3 && /target\s+refused · inaccessible/.test(health) && health.includes("could not be accessed") && health.includes("restore access"), { exit: r.status, health });
+    const [event] = r.sent.filter(body => body.event === "command");
+    check("the inaccessible target records a refused check without the project path or space", event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === "TARGET_UNAVAILABLE" && ![space, root].some(detail => JSON.stringify(r.sent).includes(detail)), { outcome: event?.outcome, exit: event?.exitCode, code: event?.errorCode });
+  } finally { chmodSync(root, 0o700); }
+  const restored = await s.run(args);
+  check("once the project is accessible its never-started stack is absent", restored.status === 1 && /target\s+absent · not-started/.test(restored.stdout), shown(restored));
+}
+
+{
+  const s = sandbox(), space = "fixture-component-space", root = join(s.home, "fixture-component-path");
+  const dir = join(s.env.COTAL_HOME, "meshes"), file = join(dir, `${spaceSegment(space)}.json`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(root, "fixture obstruction");
+  writeFileSync(file, JSON.stringify({ space, root, server: "nats://127.0.0.1:9", mode: "auth", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+  for (const level of ["regular", "minimal"]) {
+    const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: level });
+    const events = r.sent.filter(body => body.event === "command"), [event] = events;
+    check(`component status refuses a blocked project path locally at ${level}`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes("unreadable-auth") && r.stdout.includes(root), shown(r));
+    check(`component status keeps the target refusal code without local details at ${level}`, events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && !JSON.stringify(r.sent).includes(space) && !JSON.stringify(r.sent).includes(root) && (level === "regular" ? sameKeys(event, REGULAR) && event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null : sameKeys(event, MINIMAL)), { exit: r.status, code: event?.errorCode });
+  }
 }
 
 if (process.platform !== "win32" && process.getuid?.() !== 0) {
@@ -566,9 +1142,13 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     if (code === "PERMISSION_DENIED") chmodSync(file, 0);
     else writeFileSync(file, "{broken");
     try {
-      const r = await s.run(["status", "--components", "--space", space]), event = r.sent.find(body => body.event === "command");
+      const r = await s.run(["status", "--components", "--space", space], { COTAL_TELEMETRY: "regular" });
+      const events = r.sent.filter(body => body.event === "command"), [event] = events;
+      const sent = JSON.stringify(r.sent);
       check(`component health distinguishes a registry ${code} locally and in telemetry`, r.status === 3 && /target\s+refused/.test(r.stdout) && r.stdout.includes(code) && r.stdout.includes(file) &&
-        event?.outcome === "refused" && event.errorCode === code && event.errorMessage === null && event.errorStack === null && !JSON.stringify(r.sent).includes(file), shown(r));
+        events.length === 1 && event?.outcome === "refused" && event.exitCode === 3 && event.errorCode === code &&
+        event.errorMessage === "the mesh registry could not be read" && event.errorStack === null && !sent.includes(file) && !sent.includes(space),
+      { ...shown(r), eventCount: events.length, outcome: event?.outcome, code: event?.errorCode });
     } finally { chmodSync(file, 0o600); }
   }
 }
@@ -583,6 +1163,15 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
     const other = new CommandFailure("refused", code, "no available target", { target: { space } });
     check(`an unpinned ${code} diagnostic still reports its reason`, telemetryErrorText("ps", other).message === other.message);
   }
+  const managerInstanceId = "syntheticmanagerinstance123456";
+  const native = { code: "deadline-exceeded" };
+  const message = `manager instance ${managerInstanceId} did not answer`;
+  const deadline = new CommandFailure("refused", "TARGET_UNAVAILABLE", message, { target: { space, scope: "manager", managerInstanceId }, native });
+  const read = telemetryErrorText("ps", deadline, ["--on"]);
+  check("an unanswered Manager roster read keeps the selected instance and stack local",
+    deadline.message === message && read.message === "the selected manager did not answer the roster read" && read.stack === null);
+  const scatter = new CommandFailure("refused", "TARGET_UNAVAILABLE", "no managers answered the roster read", { target: { space, scope: "all-managers" }, native });
+  check("an unanswered mesh-wide roster read still reports its own diagnostic", telemetryErrorText("ps", scatter).message === scatter.message);
   const recorded = recordedProcessRefusal("manager", { pid: 3123, label: "Manager" }, space, "/fixture", "stop", "json");
   const refused = telemetryErrorText("down", recorded);
   check("a service control refusal names the process locally only", recorded.code === "UNSUPPORTED" && recorded.message.includes(space) && recorded.message.includes("3123") && refused.message === null && refused.stack === null);
@@ -593,6 +1182,28 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const text = telemetryErrorText("up", failure);
   check("a legacy membership refusal keeps the space in its local target but out of the reported diagnostic",
     JSON.stringify(failure.target) === JSON.stringify({ space }) && text.message?.includes("legacy File-backed membership store") === true && !JSON.stringify(text).includes(space));
+}
+
+{
+  // `models` and `ps` report the bare target error; `who` reports it inside a connection error.
+  const candidates = ["fixture-space-alpha (~/fixture-root-alpha)", "fixture-space-beta (~/fixture-root-beta)"];
+  const bare = new MeshTargetError("ambiguous-target", `multiple meshes running: ${candidates.join(", ")}`, { available: candidates, spaces: ["fixture-space-alpha", "fixture-space-beta"] });
+  const wrapped = new ConnectRefusal(`✗ ${bare.message}`, undefined, { cause: bare, code: "TARGET_AMBIGUOUS" });
+  for (const [shape, error] of [["bare", bare], ["connection", wrapped]] as const) {
+    const sent = telemetryErrorText("ps", error);
+    check(`an ambiguous ${shape} target keeps the candidate spaces and roots out of telemetry`,
+      sent.message === "several recorded spaces matched and none was selected" && sent.stack === null && !JSON.stringify(sent).includes("fixture-"));
+  }
+}
+
+if (process.platform !== "win32") {
+  const s = sandbox(), name = "fixture-feedback-key", key = join(s.home, name);
+  writeFileSync(key, "fixture\n");
+  chmodSync(key, 0o644);
+  const r = await s.run(["feedback", "fixture report", "--key-file", key, "--url", url]), event = r.sent.find(row => row.event === "command");
+  check("a credential file directly under the home keeps its name out of telemetry", r.status === 2 && `${r.stdout}${r.stderr}`.includes(name) &&
+    event?.errorCode === "PERMISSION_DENIED" && event.errorMessage === "the referenced credential <path> must be an owned private regular file; its bytes were not read" &&
+    !JSON.stringify(r.sent).includes(name), shown(r));
 }
 
 {
@@ -611,8 +1222,63 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
   const failure = new CommandFailure("failed", "OPERATION_FAILED", message, { native: { code: "failed" } });
   const text = telemetryErrorText("spawn", failure);
   check("native spawn messages and stacks stay local", text.message === null && text.stack === null && failure.message === message);
+  const guardMessage = "the launch precondition refused /fixture/home private-launch-marker";
+  const guard = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition", outcome: "not-executed" } });
+  const refused = telemetryErrorText("spawn", guard);
+  check("spawn reports a confirmed pre-execution refusal without native launch details",
+    guard.message === guardMessage && refused.message === "the manager refused the launch before execution" && refused.stack === null);
+  const unproven = new CommandFailure("refused", "LIFECYCLE_BLOCKED", guardMessage, { native: { code: "failed-precondition" } });
+  const generic = telemetryErrorText("spawn", unproven);
+  check("spawn does not report pre-execution without that native outcome", generic.message === null && generic.stack === null);
   const usage = telemetryErrorText("spawn", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
   check("local spawn usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
+}
+
+{
+  const message = "Private space at /home/example/private-project could not be read.";
+  for (const [code, cause] of [
+    ["TARGET_NOT_FOUND", "NOT_REGISTERED"],
+    ["TARGET_NOT_FOUND", "NOT_REQUESTED"],
+    ["LIFECYCLE_BLOCKED", "ACCOUNT_DESIRED"],
+    ["DEPENDENCY_UNAVAILABLE", "UNAVAILABLE"],
+  ] as const) {
+    const failure = new CommandFailure("refused", code, message, { native: { code: cause } });
+    const text = telemetryErrorText("daemon", failure, [], "status");
+    check(`daemon status ${cause} keeps the diagnostic local`, failure.message === message && text.message === null && text.stack === null);
+  }
+  const usage = telemetryErrorText("daemon", new CommandFailure("refused", "USAGE_INVALID", "expected a flag"));
+  check("daemon usage errors still carry masked diagnostics", usage.message === "expected a flag" && typeof usage.stack === "string");
+}
+
+if (process.platform === "linux") {
+  const s = sandbox();
+  const runtime = join(s.home, "rt");
+  mkdirSync(runtime, { mode: 0o700 });
+  const env = { ...s.env, XDG_RUNTIME_DIR: runtime, COTAL_NO_UPDATE_CHECK: "1" };
+  const daemon = spawn(process.execPath, [BIN, "daemon", "serve"], {
+    cwd: s.project, env: { ...env, DO_NOT_TRACK: "1" }, stdio: ["ignore", "ignore", "ignore"],
+  });
+  try {
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(join(runtime, "cotal", "daemon.sock")) && daemon.exitCode === null && Date.now() < deadline) await wait(25);
+    const space = "private-telemetry-space";
+    for (const subcommand of ["status", "service-status", "service-connect"]) {
+      const r = await s.run(["daemon", subcommand, "--space", space, "--json"], env);
+      const error = r.envelope?.error as { code?: string; message?: string; remedy?: string; cause?: { code?: string } } | undefined;
+      const events = r.sent.filter(body => body.event === "command");
+      const [event] = events;
+      const local = (subcommand === "status" ? error?.message?.includes(space) === true : error?.message === `Space ${space} is not registered on this machine.`)
+        && typeof error?.remedy === "string";
+      const sentSpace = JSON.stringify(r.sent).includes(space);
+      check(`daemon ${subcommand} keeps the unregistered space local`, r.status === 2 && r.stderr === "" && local
+        && error?.code === "TARGET_NOT_FOUND" && error.cause?.code === "NOT_REGISTERED"
+        && events.length === 1 && event?.command === "daemon" && event.subcommand === subcommand
+        && event.outcome === "refused" && event.exitCode === 2 && event.errorCode === "TARGET_NOT_FOUND"
+        && event.errorMessage === null && event.errorStack === null && !sentSpace, { status: r.status, local, sentSpace, events: events.length });
+    }
+  } finally {
+    await killAndAwaitExit(daemon);
+  }
 }
 
 {
@@ -726,6 +1392,27 @@ for (const { level, extra, name } of [
   }
 }
 
+{
+  const valid = "12345678-9abc-4def-8abc-1234567890ab";
+  for (const [label, installId] of [["valid", valid], ["missing separators", "1".repeat(36)],
+    ["wrong version", valid.replace("-4def", "-1def")], ["wrong variant", valid.replace("-8abc", "-0abc")]] as const) {
+    const s = sandbox();
+    mkdirSync(dirname(s.settingsPath), { recursive: true });
+    const saved = JSON.stringify({ v: 1, level: "regular", installId, createdAt: new Date().toISOString() });
+    writeFileSync(s.settingsPath, saved, { mode: 0o600 });
+    const r = await s.run(["version", "--json"]);
+    if (label === "valid") {
+      check("a valid v4 install id is reported unchanged", r.status === 0 && r.sent.some(row => row.event === "command" && row.installId === valid));
+    } else {
+      check(`a saved install id with ${label} refuses before sending or changing the file`, r.status === 1 &&
+        (r.envelope?.error as Body | undefined)?.code === "SCHEMA_INVALID" && r.sent.length === 0 && readFileSync(s.settingsPath, "utf8") === saved,
+        { status: r.status, sent: r.sent.length });
+      const off = await s.run(["version"], { DO_NOT_TRACK: "1" });
+      check(`environment opt-out skips an install id with ${label}`, off.status === 0 && off.sent.length === 0);
+    }
+  }
+}
+
 // ---- an invalid intake cannot block off or a report of off ----
 {
   const s = sandbox();
@@ -749,13 +1436,14 @@ for (const { level, extra, name } of [
 }
 
 // ---- an intake that never answers, and one that is not there ----
+await checkTelemetryExitLatency(BIN, check);
+
 {
   const s = sandbox();
-  // The bound is the send timeout; the slack is for a loaded host, where a bare `version` itself
-  // varies by seconds, so the baseline is the faster of two runs.
+  // Keep the loose ceiling for loaded runners; the paired timing cell checks the tighter bound.
   const baseline = Math.min(...[await s.run(["version"], { COTAL_TELEMETRY: "off" }), await s.run(["version"], { COTAL_TELEMETRY: "off" })].map((r) => r.elapsed));
   const hole = await s.run(["version"], { COTAL_TELEMETRY_URL: `http://127.0.0.1:${blackHolePort}/v1/telemetry` });
-  check("an intake that never answers changes no exit code and adds no more than the 1.5 s timeout (with slack)", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
+  check("an intake that never answers preserves exit status and stays within the loose ceiling", hole.status === 0 && hole.elapsed - baseline < 4_000, { baseline, hole: hole.elapsed, status: hole.status });
   const refused = await s.run(["ext", "list", "--json"], { COTAL_TELEMETRY_URL: "http://127.0.0.1:9/v1/telemetry" });
   check("an intake that refuses the connection changes nothing: same exit code, same stdout document, silent stderr", refused.status === 0 && refused.envelope?.command === "ext" && refused.stderr === "", shown(refused));
 }
@@ -764,10 +1452,12 @@ for (const { level, extra, name } of [
 {
   const s = sandbox();
   const ptyRun = async (): Promise<string> => {
+    const before = received.length;
     let out = "";
     const p = cotalPty(["version"], { cwd: s.project, env: { ...s.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
     p.onData((d) => (out += d));
     await new Promise<void>((resolve) => p.onExit(() => resolve()));
+    await waitForCommand(before);
     return clean(out);
   };
   const first = await ptyRun();
@@ -779,10 +1469,12 @@ for (const { level, extra, name } of [
   check("the second interactive run prints no notice", !second.includes("Cotal collects"), second.slice(0, 300));
   const minimal = sandbox();
   await minimal.run(["telemetry", "minimal"]);
+  const before = received.length;
   let out = "";
   const p = cotalPty(["version"], { cwd: minimal.project, env: { ...minimal.env, PATH: process.env.PATH ?? "", TERM: "xterm-256color" } as Record<string, string> });
   p.onData((d) => (out += d));
   await new Promise<void>((resolve) => p.onExit(() => resolve()));
+  await waitForCommand(before);
   check("no notice at minimal", !clean(out).includes("Cotal collects") && minimal.settings().noticeShownAt === undefined, clean(out).slice(0, 300));
 }
 
@@ -832,6 +1524,29 @@ for (const { level, extra, name } of [
   const minimal = await s.run(["version"], { COTAL_TELEMETRY: "minimal" });
   await settled();
   check("minimal sends no account field", minimal.sent.length === 1 && !("account" in (minimal.sent[0] ?? {})), keysOf(minimal.sent[0]));
+}
+
+// ---- a daemon install or repair records an environment opt-out for the service it starts ----
+if (process.platform !== "win32") {
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-record-"));
+  homes.push(home);
+  const saved = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const file = join(home, ".cotal", "telemetry.json");
+    const level = () => existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Body).level : undefined;
+    const none = recordEnvironmentOptOut({}), minimal = recordEnvironmentOptOut({ COTAL_TELEMETRY: "minimal" });
+    check("an install without an opt-out records nothing and creates no settings file", !none && !minimal && !existsSync(file), { none, minimal });
+    const recorded = recordEnvironmentOptOut({ DO_NOT_TRACK: "1" });
+    check("an install with DO_NOT_TRACK records off before the service starts", recorded && level() === "off", level());
+    const again = recordEnvironmentOptOut({ COTAL_TELEMETRY: "off" }), later = recordEnvironmentOptOut({ COTAL_TELEMETRY: "regular" });
+    check("a recorded off is neither rewritten nor switched back on by a later install", !again && !later && level() === "off", { again, later, level: level() });
+    writeFileSync(file, `${JSON.stringify({ ...(JSON.parse(readFileSync(file, "utf8")) as Body), level: "regular" })}\n`, { mode: 0o600 });
+    const disabled = recordEnvironmentOptOut({ COTAL_TELEMETRY_DISABLED: "1" });
+    check("an install with COTAL_TELEMETRY_DISABLED turns a recorded regular off", disabled && level() === "off", level());
+  } finally {
+    process.env.HOME = saved;
+  }
 }
 
 finish();

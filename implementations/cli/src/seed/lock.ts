@@ -188,9 +188,9 @@ function pidAliveMatching(pid: number, start: string | undefined): boolean {
 /**
  * The durable maintenance-recovery obligation. A `--repair`/`--reset` writes it BEFORE it
  * destructively quarantines a corrupt manifest/cursor, and clears it only at the final commit — so a
- * SIGKILL after the quarantine but before the reinstalls is not forgotten: the next boot fails loud
+ * SIGKILL after the quarantine but before repair commits is not forgotten: the next boot fails loud
  * and the next repair re-derives the same obligation (rebuild the built-ins from on-disk truth, and/or
- * reinstall+verify every seeded built-in) instead of stamping success over missing connectors.
+ * check every seeded built-in for damage) instead of stamping success over missing connectors.
  */
 export interface RecoveryObligation {
   readonly rebuildFromDisk?: boolean;

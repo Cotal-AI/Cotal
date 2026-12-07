@@ -32,13 +32,14 @@ import {
   type FlagValues,
   type ParsedArgs,
 } from "@cotal-ai/core";
-import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
+import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, isWorkspaceTargetError, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
 import { withProvisioner } from "../lib/provisioner.js";
+import { prepareCatalogCommand } from "./sync.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
 import { liveMeshNames } from "../lib/live-names.js";
-import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, retireDeadUserApps, retireUserApp } from "../lib/app-user-identity.js";
+import { ConversationRefusal, ConversationRequestError, isUserAppDir, provisionUserApp, releaseUserApp, retireDeadUserApps, retireUserApp, retireUserAppSession, savedUserAppApproval } from "../lib/app-user-identity.js";
 
 /** Every conversation identity on an open or static mesh has a fresh `mkdtemp` directory with this
  *  prefix, which retire removes. It is made under {@link recordRoot}, which a reboot keeps, so the
@@ -64,8 +65,9 @@ export const appIdentityFlags = [
   { name: "name", type: "string", value: "<name>", description: "provision: the agent name to open, exactly" },
   { name: "space", type: "string", value: "<space>", description: "the mesh to use; defaults as `cotal spawn` does" },
   { name: "dir", type: "string", value: "<dir>", description: "retire: the credential directory provision returned" },
-  { name: "session", type: "string", value: "<id>", description: "provision: the native conversation identity, required" },
+  { name: "session", type: "string", value: "<id>", description: "provision, retire-session or saved-approval: the native conversation identity, required" },
   { name: "events", type: "boolean", description: "provision: a real native transcript source is bound" },
+  { name: "watch-approval", type: "boolean", description: "provision: check an approval without claiming issued material" },
   { name: "selection", type: "string", value: "<json>", description: "provision: channels, role and capabilities to request within your own grant" },
   // Every provision on a signed-in mesh needs a person's approval, with or without this flag. A caller
   // passes it so that an earlier CLI, which opened signed-in identities without approval, refuses
@@ -94,11 +96,11 @@ interface IdentityRecord {
  *  polling without asserting that the identity was never issued. */
 export type AppIdentityReply =
   | { ok: true; env: Record<string, string>; retire?: { dir: string }; grant?: ConversationGrant }
-  | ({ ok: false; pending: true; error?: string } & ConversationPending)
+  | ({ ok: false; pending: true; error?: string; watchOnly?: true } & ConversationPending)
   | { ok: false; taken: true }
   | { ok: false; error: string; refused?: ConversationRefusal["decision"]; retryable?: boolean };
 
-function reply(r: AppIdentityReply | { ok: true }): void {
+function reply(r: AppIdentityReply | { ok: true; savedApproval?: string }): void {
   process.stdout.write(`${JSON.stringify(r)}\n`);
   process.exitCode = r.ok ? 0 : 1;
 }
@@ -113,8 +115,17 @@ export async function appIdentity(args: ParsedArgs): Promise<void> {
   try {
     if (verb === "provision" && args.positionals.length === 1) return reply(await provision(values));
     if (verb === "retire" && args.positionals.length === 1) return reply(await retire(values));
+    if (verb === "release" && args.positionals.length === 1 && values.dir) {
+      releaseUserApp(values.dir);
+      return reply({ ok: true, env: {} });
+    }
+    if (verb === "retire-session" && args.positionals.length === 1 && values.session) {
+      await retireUserAppSession(values.session);
+      return reply({ ok: true, env: {} });
+    }
     if (verb === "reap" && args.positionals.length === 1) return reply(await reap(values));
-    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | reap [--space <space>]" });
+    if (verb === "saved-approval" && args.positionals.length === 1) return reply({ ok: true, savedApproval: await savedUserAppApproval(values.session) });
+    reply({ ok: false, error: "usage: cotal app-identity provision --name <name> [--space <space>] | retire --dir <dir> | release --dir <dir> | retire-session --session <id> | reap [--space <space>] | saved-approval --session <id>" });
   } catch (e) {
     reply({ ok: false, error: errorText(e), ...(e instanceof ConversationRefusal ? { refused: e.decision } : {}),
       ...(e instanceof ConversationRequestError ? { retryable: e.retryable } : {}) });
@@ -134,10 +145,25 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
   const name = values.name?.trim();
   if (!name) return { ok: false, error: "provision needs --name <name>" };
   const selection = values.selection === undefined ? undefined : checkConversationSelection(JSON.parse(values.selection));
-  const t = await target(values.space);
+  let t: MeshTarget;
+  try { t = await target(values.space); }
+  catch (error) {
+    const cause = error instanceof Error ? error.cause : undefined;
+    if (!isWorkspaceTargetError(cause)) throw error;
+    if (values.space !== undefined && cause.code === "unknown-space") {
+      // A conversation can name a space created since the computer last synced. Refresh on a
+      // registry miss only; do not retry an identity or approval operation.
+      await prepareCatalogCommand({ positionals: [], raw: [], values: { space: values.space } }, false, "app-identity");
+      t = await target(values.space);
+    } else {
+      if (values.space !== undefined || cause.code !== "ambiguous-target" || !cause.details.spaces?.length) throw error;
+      const choices = cause.details.spaces.map(space => JSON.stringify(space)).join(", ");
+      return { ok: false, error: `Choose a mesh for this conversation: ${choices}. If the person named one, use it; otherwise ask which mesh they want. Call cotal_connect with that name in the space argument. No approval was requested.` };
+    }
+  }
   if (t.mode === "user") {
-    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection);
-    return "pending" in connection ? { ok: false, pending: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
+    const connection = await provisionUserApp(t, name, values.session, values.events === true, selection, values["watch-approval"] === true);
+    return "pending" in connection ? { ok: false, pending: true, watchOnly: true, ...connection.pending, ...(connection.reason ? { error: connection.reason } : {}) } : { ok: true, ...connection };
   }
   // What a host that died without retiring left behind is retired first.
   const retired = await retireOrphans();
@@ -216,7 +242,7 @@ async function provisionLocalLocked(t: MeshTarget, name: string, session: string
   const records = localRecords();
   const held = records.find(({ record }) => record.session === session && ownerAlive(record));
   if (held) return { ok: false, error: `this native conversation already has a live identity on "${held.record.space}"; disconnect it before connecting again` };
-  const taken = await liveMeshNames(t, retired);
+  const taken = await liveMeshNames({ ...t, tls: t.tlsRequired }, retired);
   // A bare `cotal up` starts this mesh only in its own folder; anywhere else it starts a new space.
   if (!taken) return { ok: false, error: `the mesh "${t.space}" at ${t.server} is not answering. Start it with \`${displayCmd()} up --root ${shellWord(t.root)}\`.` };
   if (taken.has(name) || records.some(({ record }) => record.space === t.space && record.alias === name))
@@ -306,7 +332,7 @@ export async function retireLocalAppIdentity(dirArg: string): Promise<void> {
       await retireTerminalSeat({ server: t.server, space: t.space, tlsRequired: t.tlsRequired, auth: t.auth },
         { actor: record.id, alias: record.alias, lifecycleUid: record.lifecycleUid });
     const creds = await mintCreds(t.auth, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: record.id, lifecycleUid: record.lifecycleUid } });
-    await deprovisionAgent({ servers: t.server, space: t.space, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
+    await deprovisionAgent({ servers: t.server, space: t.space, tls: t.tlsRequired, targetId: record.id, lifecycleUid: record.lifecycleUid, creds });
   }
   rmSync(join(dir, "agent.creds"), { force: true });
   rmSync(join(dir, RECORD), { force: true });

@@ -25,10 +25,11 @@
  * Run: pnpm smoke:chat-static:live
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { pathToFileURL } from "node:url";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { assertRecordIdentity } from "@cotal-ai/workspace";
 import { readStackJournal } from "../src/lib/stack-journal.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
@@ -51,12 +52,125 @@ const cli = (...args: string[]) => {
   return spawnSync(TSX, [CLI, ...args], options);
 };
 
+const partialReason = "fixture-private-retirement-failure";
+
+async function checkRetirementOutcome(space: string, intake: Awaited<ReturnType<typeof openTelemetryIntake>>, arm?: string): Promise<void> {
+  const childEnv: NodeJS.ProcessEnv = { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: undefined };
+  const before = intake.received.length;
+  const built = join(WT, "bin", "dist", "cotal.js");
+  const child = spawn(process.execPath, [built, "chat", "general", "--stdio", "--space", space, "--name", arm ? "fixture-private-partial-chat" : "fixture-confirmed-chat"], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "ignore"] });
+  const closed = new Promise<number | null>(resolve => child.once("close", resolve));
+  let out = "";
+  child.stdout.on("data", chunk => { out += chunk; });
+  const records = () => out.split("\n").slice(0, -1).filter(Boolean).map(line => JSON.parse(line) as { type: string; id?: string; outcome?: string; close?: { retirement: string; connectionClosed: string; message: string } });
+  try {
+    child.stdin.write(`${JSON.stringify({ schemaVersion: 1, type: "connection", id: "before-close" })}\n`);
+    for (let i = 0; i < 150 && child.exitCode === null && !records().some(row => row.id === "before-close"); i++) await sleep(200);
+    const connected = records().some(row => row.id === "before-close" && row.outcome === "ok");
+    check(`the ${arm ? "partial" : "normal"} fixture opens a real static chat`, connected);
+    if (!connected) return;
+    if (arm) writeFileSync(arm, "", { mode: 0o600 });
+    child.stdin.end();
+    const timeout = setTimeout(() => child.kill("SIGTERM"), 65_000);
+    const code = await closed;
+    clearTimeout(timeout);
+    const close = records().find(row => row.type === "end")?.close;
+    await intake.waitForCommand(before);
+    const events = intake.received.slice(before).filter(row => row.event === "command" && row.command === "chat"), [event] = events;
+    if (arm) {
+      check("partial retirement preserves exit 4, confirmed connection close and the local reason",
+        code === 4 && close?.connectionClosed === "confirmed" && close.retirement === "requested" && close.message.includes(partialReason),
+        { exit: code, retirement: close?.retirement, closed: close?.connectionClosed });
+      check("partial retirement records a fixed diagnostic without local reason or chat details",
+        events.length === 1 && event?.outcome === "error" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+        event.errorMessage === "the chat session retirement was requested but not confirmed" && event.errorStack === null &&
+        !JSON.stringify(events).includes("fixture-private-"),
+        { events: events.length, outcome: event?.outcome, code: event?.errorCode, blank: event?.errorMessage === null });
+    } else {
+      check("normal retirement still exits 0 without a failure diagnostic",
+        code === 0 && close?.retirement === "retired" && close.connectionClosed === "confirmed" &&
+        events.length === 1 && event?.outcome === "ok" && event.errorMessage === null);
+    }
+  } finally { await killAndAwaitExit(child, "SIGTERM"); }
+}
+
+/** Fail only the private Manager's retirement terminal. The real admission and reply stay in use. */
+async function checkPartialRetirement(space: string, server: string): Promise<void> {
+  const up = cli("up", "--space", space, "--detach", "--no-manager", "--server", server);
+  if (up.status !== 0) throw new Error("fixture broker did not start");
+  const built = join(WT, "bin", "dist", "cotal.js");
+  const preload = join(home, "retirement-fixture.mjs"), armed = join(home, "arm-retirement-fixture"), released = join(home, "release-retirement-fixture");
+  const lifecycle = pathToFileURL(join(WT, "implementations", "manager", "dist", "managed-static-lifecycle.js")).href;
+  writeFileSync(preload, `import { existsSync } from "node:fs";
+import { ManagedStaticLifecycle } from ${JSON.stringify(lifecycle)};
+const terminal = ManagedStaticLifecycle.prototype.chatTerminal;
+ManagedStaticLifecycle.prototype.chatTerminal = function (...args) {
+  if (existsSync(${JSON.stringify(armed)}) && !existsSync(${JSON.stringify(released)})) throw new Error(${JSON.stringify(partialReason)});
+  return terminal.apply(this, args);
+};
+`, { mode: 0o600 });
+  const intake = await openTelemetryIntake();
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, built, "supervise", "--space", space], { cwd: root, env, stdio: "ignore" });
+  try {
+    let answered = false;
+    for (let i = 0; i < 15 && child.exitCode === null && !answered; i++) {
+      answered = cli("ps", "--space", space, "--json").status === 0;
+      if (!answered) await sleep(200);
+    }
+    check("the native Manager registers for the retirement test", answered);
+    if (answered) {
+      await checkRetirementOutcome(space, intake, armed);
+      writeFileSync(released, "", { mode: 0o600 });
+      await checkRetirementOutcome(space, intake);
+    }
+  } finally {
+    if (!existsSync(released)) writeFileSync(released, "", { mode: 0o600 });
+    await killAndAwaitExit(child, "SIGTERM");
+    intake.server.close();
+  }
+}
+
+function checkUnansweredDescribe(space: string, server: string): void {
+  const roster = cli("ps", "--space", space, "--server", server, "--json");
+  const on = (JSON.parse(roster.stdout) as { result?: { managers: { instanceId: string; state: string }[] } }).result?.managers.find(row => row.state === "answered")?.instanceId;
+  const manager = readStackJournal(root)?.journal.members.find(row => row.role === "manager")?.process;
+  if (roster.status !== 0 || !on || !manager || assertRecordIdentity(manager).kind !== "match")
+    throw new Error("the fixture did not establish the answering manager and its owned process");
+  const built = join(WT, "bin", "dist", "cotal.js");
+  const scope = ["--space", space, "--server", server, "--on", on, "--json"];
+  const note = "fixture-private-terminal-text";
+  const expected = `cotal ps --on ${on} --json --space ${space} --server ${server}`;
+  let recovery: string | undefined;
+  process.kill(manager.pid, "SIGSTOP");
+  try {
+    for (const [verb, ...args] of [["stop", "fixture-seat"], ["input", "fixture-seat", "--text", note]] as const) {
+      const reply = spawnSync(process.execPath, [built, verb, ...args, ...scope], { cwd: home, env, encoding: "utf8", timeout: 45_000 });
+      const error = (JSON.parse(reply.stdout) as { error?: { code: string; message: string; remedy?: string; cause?: { code?: string } } }).error;
+      const unsent = reply.status === 2 && error?.code === "TARGET_UNAVAILABLE" && error.cause?.code === "deadline-exceeded" && error.message.includes("was not sent");
+      check(`${verb}: the registered manager's describe deadline refuses without sending the action`, unsent, { exit: reply.status, code: error?.code, native: error?.cause?.code });
+      const command = /`(cotal ps [^`]+)`/.exec(error?.remedy ?? "")?.[1];
+      check(`${verb}: the unanswered describe points to the original manager, space and broker`,
+        command === expected && error?.remedy?.includes("retry the original command only once the manager answers") === true && !error.remedy.includes(note));
+      if (command === expected) recovery = command;
+    }
+  } finally {
+    if (assertRecordIdentity(manager).kind === "match") process.kill(manager.pid, "SIGCONT");
+  }
+  if (recovery !== undefined) {
+    const followed = spawnSync(process.execPath, [built, ...recovery.slice("cotal ".length).split(" ")], { cwd: home, env, encoding: "utf8", timeout: 45_000 });
+    const target = (JSON.parse(followed.stdout) as { target?: { space: string; managerInstanceId: string } }).target;
+    check("the suggested roster read reaches the original manager after it resumes", followed.status === 0 && target?.space === space && target.managerInstanceId === on);
+  }
+}
+
 try {
   // A bare up can use the retained launcher. The retirement case needs the controller's process pin.
   const space = "chat-static";
   const prepared = cli("space", "create", space, "--json");
   if (prepared.status !== 0) throw new Error("the fixture space could not be prepared");
-  const up = cli("up", "--space", space, "--detach", "--server", `nats://127.0.0.1:${PORT}`);
+  const server = `nats://127.0.0.1:${PORT}`;
+  if (process.platform === "linux") await checkPartialRetirement(space, server);
+  const up = cli("up", "--space", space, "--detach", "--server", server);
   check("up --detach starts the static stack", up.status === 0, plain(up.stdout + up.stderr));
   // The detached manager may still be booting; chat needs it to admit the session.
   let answered = false;
@@ -65,6 +179,7 @@ try {
     if (!answered) await sleep(2000);
   }
   check("the detached manager answers", answered);
+  if (process.platform === "linux") checkUnansweredDescribe(space, `nats://127.0.0.1:${PORT}`);
   check("general starts durable with replay off", cli("channel", "set", "general", "--delivery", "durable", "--no-replay").status === 0);
   check("the channel #-audit is registered", cli("channel", "set", "#-audit", "--desc", "Audit channel").status === 0);
 
@@ -281,6 +396,7 @@ try {
       s.child.stdin.end();
       const exit = await closed;
       const end = s.records().find((row) => row.type === "end");
+      await intake.waitForCommand();
       const event = intake.received.find((row) => row.event === "command" && row.command === "chat");
       check("an unconfirmed retirement reports a fixed diagnostic without the private close report",
         exit === 3 && end?.close?.retirement === "unknown" && end.close.connectionClosed === "confirmed" &&

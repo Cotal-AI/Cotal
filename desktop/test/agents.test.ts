@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
-import { agentInventory, renderAgents, runningFor, shortFolder, shownAgentName } from "../src/agents.js";
+import { agentInventory, applicationName, renderAgents, runningAgentNamesInSpaces, runningFor, shortFolder, shownAgentName } from "../src/agents.js";
 const agent: { name: string; application: string; cwd: string; startedAt: string; state: string; model?: string } = { name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" };
 const read = (space: string, agents = [agent]) => ({ space, state: "read", agents });
 test("none and unavailable are distinct", () => {
@@ -23,8 +23,28 @@ test("refresh keeps row nodes and unknown reads never claim a zero count", () =>
     assert.ok(row.getAttribute("aria-label")?.includes("private-model-pin"));
     assert.equal(row.querySelector(".agent-meta")?.textContent, "Codex · private-model-pin");
     assert.equal(root.querySelector(".agent-folder")?.getAttribute("aria-label"), agent.cwd);
+    assert.equal(root.querySelector(".agent-folder")?.getAttribute("title"), agent.cwd);
+    assert.equal(root.querySelector(".agent-path")?.textContent, agent.cwd);
+    assert.equal(root.querySelector(".agent-space")?.textContent, "· team");
     renderAgents({ agents: [{ space: "team", state: "unreadable" }, ...status.agents] }, root);
     assert.match(root.querySelector(".agent-count")!.textContent!, /could not read/);
+  } finally { globalThis.document = prior; dom.window.close(); }
+});
+test("the folder line keeps the last segment apart from the head that is cut first", () => {
+  const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+  const prior = globalThis.document;
+  globalThis.document = dom.window.document;
+  try {
+    const root = dom.window.document.getElementById("running-agents")!;
+    for (const [cwd, head, tail] of [["/projects/cotal", "/projects", "/cotal"], ["/cotal", "", "/cotal"], ["/projects/cotal/", "/projects", "/cotal/"], ["C:\\work\\cotal", "C:\\work", "\\cotal"], ["/", "", "/"]]) {
+      renderAgents({ agents: [read("team", [{ ...agent, cwd }])] }, root);
+      const pieces = [".agent-path-head", ".agent-path-tail"].map(selector => root.querySelector(selector)!);
+      assert.deepEqual(pieces.map(piece => piece.textContent), [head, tail], cwd);
+      assert.equal(`${pieces[0]!.textContent}${pieces[1]!.textContent}`, cwd);
+      assert.deepEqual(pieces.map(piece => piece.getAttribute("title")), [head, tail], cwd);
+      assert.equal(root.querySelector(".agent-folder")?.getAttribute("aria-label"), cwd);
+      assert.equal(root.querySelector(".agent-folder")?.getAttribute("title"), cwd);
+    }
   } finally { globalThis.document = prior; dom.window.close(); }
 });
 test("one records public application and pinned model", () => {
@@ -33,8 +53,8 @@ test("one records public application and pinned model", () => {
   assert.equal(result.agents[0]?.model, "model-pin");
 });
 test("many and several spaces keep deterministic ordering", () => {
-  const result = agentInventory({ agents: [read("z"), read("a", Array.from({ length: 12 }, (_, i) => ({ ...agent, name: `agent-${i}` })))] });
-  assert.equal(result.agents.length, 13);
+  const result = agentInventory({ agents: [read("z"), read("a", Array.from({ length: 80 }, (_, i) => ({ ...agent, name: `agent-${i}` })))] });
+  assert.equal(result.agents.length, 81);
   assert.equal(result.agents[0]?.space, "a");
 });
 test("could not read remains explicit beside successful spaces", () => {
@@ -89,4 +109,22 @@ test("exited agents render with Exited status in the agent row", () => {
     renderAgents({ agents: [read("team", [{ ...agent, state: "exited" }])] }, root);
     assert.equal(root.querySelector(".agent-time")?.textContent, "Exited");
   } finally { globalThis.document = prior; dom.window.close(); }
+});
+test("running agent names filter by space, ignore exited agents, and refuse partial inventory", () => {
+  assert.equal(applicationName("claude"), "Claude Code");
+  assert.equal(applicationName("codex"), "Codex");
+  assert.equal(runningAgentNamesInSpaces({}), undefined);
+  assert.equal(runningAgentNamesInSpaces({ agents: [read("team"), { space: "other", state: "unreadable" }] }), undefined);
+  const status = {
+    agents: [
+      read("team", [agent, { ...agent, name: "done", state: "exited" }]),
+      read("other", [{ ...agent, name: "reviewer", application: "claude" }]),
+    ],
+  };
+  const all = runningAgentNamesInSpaces(status);
+  assert.equal(all?.length, 2);
+  assert.deepEqual(all, ["reviewer (Claude Code)", "writer (Codex)"]);
+  const teamOnly = runningAgentNamesInSpaces(status, ["team"]);
+  assert.equal(teamOnly?.length, 1);
+  assert.deepEqual(teamOnly, ["writer (Codex)"]);
 });

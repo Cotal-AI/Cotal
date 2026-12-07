@@ -11,6 +11,25 @@ fn preference_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("presence.json"))
 }
 
+/// Shared by both copies: the config folder belongs to the bundle identifier, not to the bundle's location.
+fn relocated_setup_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_config_dir().map_err(|e| e.to_string())?.join("relocated-setup.json"))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// The space whose setup the person started before the move to Applications, read once. The record is
+/// deleted on this first read whatever it held, so a later launch never continues setup by itself.
+#[tauri::command]
+pub fn take_relocated_setup(app: AppHandle) -> Result<Option<String>, String> {
+    let path = relocated_setup_path(&app)?;
+    let record = fs::read(&path).ok();
+    let _ = fs::remove_file(&path);
+    Ok(crate::presence::relocated_setup(std::env::args(), record.as_deref(), now_ms()))
+}
+
 pub fn load(app: &AppHandle) -> Result<Presence, String> {
     let (preferences, notice) = crate::presence::load_preferences(&preference_path(app)?)?;
     Ok(Presence(Mutex::new(preferences), notice))
@@ -32,38 +51,52 @@ fn bundle() -> Result<PathBuf, String> {
 }
 
 #[cfg(all(cotal_updater, target_os = "macos"))]
-pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn updater_location(app: &AppHandle, _explicit: bool) -> Result<PathBuf, String> {
     let source = bundle()?;
-    if crate::presence::relocation_source(&source, &app.path().download_dir().map_err(|error| error.to_string())?) {
+    if update_needs_move(app)? {
         return Err("Move Cotal to Applications before updating it. Disk image and Downloads copies cannot update themselves.".into());
     }
     Ok(source)
 }
 
+/// The built-in updater's own location rule, kept as it was: only a copy on a mounted volume or in Downloads
+/// is asked to move before it updates, so no update is refused that was allowed before.
+pub(crate) fn update_needs_move(app: &AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if cfg!(debug_assertions) { return Ok(false); }
+        return Ok(crate::presence::update_refused_location(&bundle()?, &app.path().download_dir().map_err(|e| e.to_string())?));
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = app; Ok(false) }
+}
+
 #[cfg(all(cotal_updater, target_os = "windows"))]
-pub(crate) fn updater_location(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn updater_location(app: &AppHandle, explicit: bool) -> Result<PathBuf, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let directory = executable.parent().ok_or_else(|| "Run the installed Cotal application to update it.".to_string())?;
     if !directory.join("uninstall.exe").is_file() || !directory.join("runtime").join("desktop-runtime.json").is_file() {
         return Err("Run the installed Cotal application to update it.".into());
     }
-    // Unattended updates also encounter this gate when reading policy through
-    // the packaged client. Explicit updates must not depend on a policy read.
+    // An explicit retry may hand a verified installer back to NSIS recovery,
+    // but never while another setup owns the handover.
     let install = app.path().resource_dir().map_err(|_| "The packaged installation is unavailable.")?;
-    if crate::setup_state::interrupted(&install)? {
+    if crate::setup_state::running() || (crate::setup_state::interrupted(&install)? && !explicit) {
         return Err("Setup was interrupted. Run the installer again to finish updating Cotal.".into());
     }
     Ok(directory.to_path_buf())
 }
 
 pub(crate) fn transient(app: &AppHandle) -> Result<bool, String> {
+    // Only the bundle's own location decides; the handle is kept for callers on every platform.
+    let _ = app;
     #[cfg(target_os = "macos")]
     {
         if cfg!(debug_assertions) { return Ok(false); }
-        return Ok(crate::presence::relocation_source(&bundle()?, &app.path().download_dir().map_err(|e| e.to_string())?));
+        return Ok(crate::presence::temporary_bundle(&bundle()?));
     }
     #[cfg(not(target_os = "macos"))]
-    { let _ = app; Ok(false) }
+    { Ok(false) }
 }
 
 #[cfg(windows)]
@@ -288,30 +321,66 @@ pub fn dismiss_presence_offer(app: AppHandle, offer: String) -> Result<(), Strin
 }
 
 /// The source is this executable's bundle and the destination is fixed. Existing apps are never replaced.
+/// `for_setup` names the space whose setup the person started, from setup's refusal. Only then does the
+/// reopened copy continue that setup, through a one-shot record; `--relocated` alone never does.
 #[tauri::command]
-pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>) -> Result<(), String> {
+pub async fn move_to_applications(app: AppHandle, for_update: Option<bool>, for_setup: Option<String>) -> Result<(), String> {
     let _activity = app.state::<crate::app_activity::Activity>().request()?;
     #[cfg(target_os = "macos")]
     {
-        if !transient(&app)? { return Err("This application is not running from a disk image or Downloads.".into()); }
+        // A temporary copy may move; so may a copy the updater asks to move before it updates (in Downloads),
+        // or that update's own Move to Applications button would answer that no move is needed.
+        if !transient(&app)? && !(for_update == Some(true) && update_needs_move(&app)?) { return Err("MOVE_NOT_NEEDED: This copy isn't running from a disk image or a temporary App Translocation folder, so it doesn't need moving.".into()); }
         let source = bundle()?;
         let destination = PathBuf::from("/Applications/Cotal.app");
         // Reserve the destination exclusively before copying. Never overwrite another installation.
-        fs::create_dir(&destination).map_err(|_| "Cotal already exists in Applications, or Applications is not writable. Quit and open the installed app, or move Cotal in Finder.".to_string())?;
-        let status = std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().map_err(|e| e.to_string())?;
-        if !status.success() { return Err("Cotal could not be copied. A partial copy remains in Applications; inspect it in Finder before trying again.".into()); }
+        // Each failure names its own code, so the window shows its own true sentence and step.
+        crate::presence::copy_into_new(&destination, || {
+            std::process::Command::new("/usr/bin/ditto").arg(&source).arg(&destination).status().is_ok_and(|status| status.success())
+        })?;
+        // Only the bundle this move just made, only after the copy succeeded, and only when it satisfies this
+        // running app's own signing requirement: ditto keeps the source's com.apple.quarantine, and with it
+        // macOS would reopen this copy translocated.
+        crate::presence::clear_moved_quarantine(&destination, crate::presence::same_signed_app, crate::presence::remove_quarantine)?;
         tauri_plugin_single_instance::destroy(&app);
+        // Best effort: without the record the reopened copy just waits for Connect, and the copy
+        // already in Applications is never left behind by a failed write here.
+        let record = relocated_setup_path(&app).ok();
+        if let Some(record) = &record { let _ = fs::remove_file(record); }
+        if let (Some(record), Some(space)) = (&record, for_setup.filter(|space| !space.is_empty() && for_update != Some(true))) {
+            if let (Some(parent), Ok(bytes)) = (record.parent(), serde_json::to_vec(&crate::presence::RelocatedSetup { space, written_ms: now_ms() })) {
+                let _ = fs::create_dir_all(parent).and_then(|_| fs::write(record, bytes));
+            }
+        }
         let mut reopen = std::process::Command::new("/usr/bin/open");
         reopen.args(["-n", "/Applications/Cotal.app"]);
         // Moving to update reopens the app normally. It must not resume onboarding.
         if for_update != Some(true) { reopen.args(["--args", "--relocated"]); }
-        let status = reopen.status().map_err(|e| e.to_string())?;
-        if !status.success() { return Err("Cotal was copied but could not reopen. Open it from Applications.".into()); }
+        let status = reopen.status().map_err(|_| "MOVE_REOPEN_FAILED: Cotal was copied to Applications but could not reopen. Open it from Applications.".to_string())?;
+        if !status.success() { return Err("MOVE_REOPEN_FAILED: Cotal was copied to Applications but could not reopen. Open it from Applications.".into()); }
         app.exit(0);
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
-    { let _ = (app, for_update); Err("Moving to Applications is available only on macOS.".into()) }
+    { let _ = (app, for_update, for_setup); Err("Moving to Applications is available only on macOS.".into()) }
+}
+
+/// Open the copy already in Applications, then quit this one. It never replaces or touches that copy.
+/// When nothing is there, it says so and this copy keeps running.
+#[tauri::command]
+pub fn open_installed_app(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let installed = PathBuf::from("/Applications/Cotal.app");
+        if !installed.join("Contents").is_dir() { return Err("MOVE_INSTALLED_MISSING: Cotal isn't in Applications. Move this copy there first.".into()); }
+        tauri_plugin_single_instance::destroy(&app);
+        let opened = std::process::Command::new("/usr/bin/open").args(["-n", "/Applications/Cotal.app"]).status().is_ok_and(|status| status.success());
+        if !opened { return Err("MOVE_OPEN_FAILED: Cotal is in Applications but could not be opened from here. Open it from Applications.".into()); }
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    { let _ = app; Err("Opening Cotal from Applications is available only on macOS.".into()) }
 }
 
 pub fn explain_close(app: &AppHandle) -> Result<bool, String> {

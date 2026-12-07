@@ -1,5 +1,5 @@
 /**
- * The `agent` endpoint, revision 7 (SPEC 13.22): the fixed command set an agent serves about itself
+ * The `agent` endpoint, revision 12 (SPEC 13.22): the fixed command set an agent serves about itself
  * on the principal route (SPEC 13.21). `prompts`, `prompt` and `prompt-answer` serve the questions
  * an agent's harness stops to ask: a tool permission, a question, a plan, a form. `commands` lists
  * the harness commands and skills the agent runs, `command` queues one, `command-cancel` cancels a
@@ -7,7 +7,13 @@
  * turn on the same queue. `interrupt` stops the turn the agent is running. `usage` reads what the
  * harness reports about its context window and cost. `set-model` switches the model or the variant
  * the harness runs from its next turn. `set-name` changes the agent's display name, and `set-label`
- * the label it shows in place of that name.
+ * the label it shows in place of that name. `sent` lists what the owner sent it this endpoint open,
+ * and `sent-item` reads one item's words, answer and state. `steer` hands the owner's words to the
+ * turn the agent is running, for the run the owner is looking at. `options` and `set-option` read and
+ * change the harness's session settings. `native-controls` reads the harness's native controls (its
+ * MCP servers, extensions, saved sessions and the like) as closed typed rows, `native-action` acts on
+ * one row, and `native-action-state` reads how far an action got. `model-choices` searches the
+ * model and variant IDs available to the running harness.
  *
  * The names, bounds, types and schemas live in the node-free `agent-endpoint-schema.ts`; this module
  * adds what needs Node's hashing: the synchronous prompt digest, the compiled contracts, the cluster
@@ -42,7 +48,7 @@ const TABLE = serviceContractTable(AGENT_COMMANDS);
 /** The compiled input and output pair per command, compiled on first access. */
 export const AGENT_CONTRACTS = TABLE.contracts;
 
-/** The cluster document of revision 7, deep-frozen. */
+/** The cluster document of the current revision, deep-frozen. */
 export const AGENT_CLUSTER: Readonly<ClusterDocument> = deepFreeze(buildClusterDocument(AGENT_CLUSTER_URN, AGENT_CLUSTER_REVISION, AGENT_COMMANDS));
 
 /** The cluster document's two digests: the root artifact and the closure manifest a caller pins

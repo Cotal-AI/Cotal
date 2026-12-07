@@ -8,15 +8,68 @@
  * process's identity before Node sees the connection. So a squatter under another user, a process
  * that is not this daemon, or a socket in a loosened directory never receives a request.
  */
-import { closeSync } from "node:fs";
+import { closeSync, lstatSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { validAccountComputerStatus } from "./account-state.js";
 import { randomUUID } from "node:crypto";
 import { connectPipe, windowsUserSid, type PipePeer } from "@cotal-ai/seat";
 import { DAEMON_PROTOCOL_VERSION, MAX_LINE_BYTES, EndpointRefusal, adoptPipe, assertSupportedPlatform, checkDir, checkSocket, defaultPeerPid, defaultPeerUid, type DaemonPaths, type PeerPid, type PeerUid } from "./endpoint.js";
-import { encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
+import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, encode, type ConnectCheckResult, type DaemonRequest, type DaemonResponse, type DaemonStatus, type HostedManager, type LoginPrompt, type LoginResult, type LogoutChange, type LogoutResult, type LogoutRunningAgent, type RegisterResult, type ServiceConnectionResult } from "./protocol.js";
 import { observeLifetimeRecord, processBirth, readLifetimeRecord } from "./lifetime.js";
 import { CommandFailure } from "@cotal-ai/workspace";
+
+export type LogoutDaemonReply =
+  | { readonly ok: true; readonly result: LogoutResult }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly remedy?: string;
+      readonly outcome?: "failed" | "refused" | "unknown" | "partial";
+      readonly changed?: readonly LogoutChange[];
+      readonly agents?: readonly LogoutRunningAgent[];
+    };
+
+/** Ask the daemon to disconnect this account's spaces and sign out its session. */
+export async function logoutViaDaemon(
+  opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & {
+    readonly idp: string;
+    readonly local?: boolean;
+    readonly stopAgents?: boolean;
+  },
+): Promise<LogoutDaemonReply> {
+  const sock = await openVerified({ ...opts, timeoutMs: 5000 });
+  try {
+    const id = randomUUID().replaceAll("-", "");
+    sock.write(encode({
+      v: DAEMON_PROTOCOL_VERSION,
+      id,
+      op: "logout",
+      idp: opts.idp,
+      ...(opts.local !== undefined ? { local: opts.local } : {}),
+      ...(opts.stopAgents !== undefined ? { stopAgents: opts.stopAgents } : {}),
+    }));
+    const reply = JSON.parse(await readLine(sock, 160_000)) as DaemonResponse;
+    if (reply.id !== id || "event" in reply) throw new Error("the daemon answered logout with an unexpected frame");
+    if (!reply.ok) {
+      return {
+        ok: false,
+        code: reply.error.code,
+        message: reply.error.message,
+        ...(reply.error.remedy ? { remedy: reply.error.remedy } : {}),
+        ...(reply.error.outcome ? { outcome: reply.error.outcome } : {}),
+        ...(reply.error.changed ? { changed: reply.error.changed } : {}),
+        ...(reply.error.agents ? { agents: reply.error.agents } : {}),
+      };
+    }
+    if (!("kind" in reply.result) || reply.result.kind !== "logout") {
+      throw new Error("the daemon answered logout with something else");
+    }
+    return { ok: true, result: reply.result };
+  } finally {
+    sock.destroy();
+  }
+}
 
 /** Read or change shared update preferences, or run the existing cached check without installing. */
 export async function updateViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: { op: "update-settings"; auto?: boolean; notify?: boolean } | { op: "update-check" }): Promise<DaemonStatus> {
@@ -49,13 +102,13 @@ export async function connectCheckViaDaemon(opts: Pick<QueryOptions, "paths" | "
 }
 
 /** Ask the daemon to submit its own service registration for `space` and report the space's answer. */
-export async function registerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string }): Promise<
+export async function registerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid"> & { readonly space: string; readonly repair?: true }): Promise<
   { readonly ok: true; readonly result: RegisterResult } | { readonly ok: false; readonly code: string; readonly message: string }> {
   const sock = await openVerified({ ...opts, timeoutMs: 5000 });
   try {
-    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "register", space: opts.space }));
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id: randomUUID().replaceAll("-", ""), op: "register", space: opts.space, ...(opts.repair ? { repair: true } : {}) }));
     // Cold readiness has two reads, followed by the stock register call (30 s each).
-    const reply = JSON.parse(await readLine(sock, 95_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.repair ? 195_000 : 95_000)) as DaemonResponse;
     if (!reply.ok) return { ok: false, code: reply.error.code, message: reply.error.message };
     if ("event" in reply || !("outcome" in reply.result) || !("space" in reply.result)) return { ok: false, code: "BAD_REPLY", message: "the daemon answered the registration with something else" };
     return { ok: true, result: reply.result as RegisterResult };
@@ -69,20 +122,37 @@ export interface ClientCounters {
 }
 
 /** Send a bounded machine-control request after authenticating the daemon's live process. */
-export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid">, request: { op: "manager-start" | "manager-status" | "manager-repair-cleanup"; space: string } | { op: "managers-stop" | "managers-prepare-restart" | "managers-abort-restart" | "connectors-repair" }): Promise<HostedManager | DaemonStatus> {
+export async function managerViaDaemon(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "timeoutMs">, request: { op: "manager-start"; space: string } | { op: "manager-status"; space: string; afterRemoval?: true } | { op: "manager-repair-cleanup"; space: string; withdrawnOnly?: true } | { op: "managers-stop" | "managers-abort-restart" } | { op: "managers-prepare-restart"; checkWorkflowsOnly?: true; holdWorkflowsOnly?: true; checkHostedHandoff?: true } | { op: "connectors-repair"; spaces?: readonly string[] }): Promise<HostedManager | DaemonStatus> {
   const sock = await openVerified(opts);
   try {
     const id = randomUUID().replaceAll("-", "");
     sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, ...request } as DaemonRequest));
     // A start or a connector repair may reconcile connectors for up to ten minutes.
-    const reply = JSON.parse(await readLine(sock, request.op === "manager-start" || request.op === "manager-repair-cleanup" || request.op === "connectors-repair" ? 730_000 : 130_000)) as DaemonResponse;
+    const reply = JSON.parse(await readLine(sock, opts.timeoutMs ?? (request.op === "manager-start" ? DAEMON_MANAGER_START_READ_TIMEOUT_MS :
+      request.op === "manager-repair-cleanup" || request.op === "connectors-repair" ? 730_000 : 130_000))) as DaemonResponse;
     if (!reply.ok) {
+      if (request.op === "manager-start" && reply.id === id && reply.error.code === "MANAGER_START_NOT_ADMITTED")
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reply.error.message, { native: { code: reply.error.code } });
       const cleanup = request.op === "manager-repair-cleanup";
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", cleanup ? `the old registration was not removed: ${reply.error.code} ${reply.error.message}` : `the daemon refused ${request.op}: ${reply.error.code} ${reply.error.message}`, { native: { code: reply.error.code }, remedy: reply.error.remedy ?? (reply.error.code === "UNKNOWN_OP" ? "restart the recorded Cotal daemon user service with this platform's service manager, then retry" : cleanup ? "run `cotal daemon repair` to check this computer again" : "inspect the daemon's hosting records and retry the operation") });
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", cleanup ? `the old registration was not removed: ${reply.error.code} ${reply.error.message}` : `the daemon refused ${request.op}: ${reply.error.code} ${reply.error.message}`, { native: { code: reply.error.code }, remedy: reply.error.remedy ?? (reply.error.code === "OPERATION_FAILED" ? undefined : reply.error.code === "UNKNOWN_OP" ? "restart the recorded Cotal daemon user service with this platform's service manager, then retry" : cleanup ? "run `cotal daemon repair` to check this computer again" : "inspect the daemon's hosting records and retry the operation") });
     }
     if (reply.id !== id || "event" in reply || !("state" in reply.result)) throw new Error("invalid Manager response");
     return reply.result as HostedManager | DaemonStatus;
   } finally { sock.destroy(); }
+}
+
+/** Read the live workflow gate, or hold it for this updater while it stops consented seats. */
+export async function pendingHostedWorkflow(paths: DaemonPaths, hold = false): Promise<string | undefined> {
+  const field = hold ? "holdWorkflowsOnly" : "checkWorkflowsOnly";
+  try { await managerViaDaemon({ paths, ...(hold ? {} : { timeoutMs: 12_000 }) }, { op: "managers-prepare-restart", [field]: true }); }
+  catch (error) {
+    if (!(error instanceof CommandFailure)) throw error;
+    if (error.native?.code === "GENERATION_PENDING") return error.remedy ?? error.message;
+    // Older daemons reject the extra field before taking any action.
+    if (error.native?.code !== "UNKNOWN_FIELD" || !error.message.includes(field)) throw error;
+    if (hold) return await pendingHostedWorkflow(paths) ?? "The running daemon cannot hold workflow admission while stopping agents. Stop the agents when their work is finished, then run `cotal update --self` to activate.";
+  }
+  return undefined;
 }
 
 /** Ask the daemon to connect, disconnect or report its own service connection to `space`. */
@@ -116,6 +186,12 @@ export interface QueryOptions {
   readonly counters?: ClientCounters;
   /** Test/contract hook: send this exact line instead of a well-formed status request. */
   readonly rawLine?: string;
+}
+
+/** Match a busy connect to this exact socket, not an EAGAIN from another operation. */
+export function isDaemonConnectBusy(error: unknown, path: string): boolean {
+  const native = error as (NodeJS.ErrnoException & { address?: string }) | null | undefined;
+  return native?.code === "EAGAIN" && native.syscall === "connect" && native.address === path;
 }
 
 function connectTo(path: string, timeoutMs: number): Promise<Socket> {
@@ -174,6 +250,27 @@ export function daemonConnectionLost(error: unknown): boolean {
  *  so no sign-in event can arrive on its connection. */
 type QueryReply = Extract<DaemonResponse, { ok: false }> | { readonly v: DaemonResponse["v"]; readonly id: string | null; readonly ok: true; readonly result: DaemonStatus };
 
+/**
+ * The first `status-watch` frame. The server builds it from the hosted Managers it already holds
+ * (`snapshotStatus(true)`), so this read does not ask a Manager to refresh. The socket closes after
+ * that frame. A missing daemon, a peer that does not hold this installation's lifetime lock, or a
+ * reply that is not that frame yields nothing. It never sends `status`, which does refresh.
+ */
+export async function cachedDaemonStatus(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid">): Promise<DaemonStatus | undefined> {
+  let sock: Socket;
+  try { sock = await openVerified({ ...opts, timeoutMs: 1000 }); }
+  catch { return undefined; }
+  const id = randomUUID().replaceAll("-", "");
+  try {
+    sock.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status-watch" }));
+    const reply = JSON.parse(await readLine(sock, 1000)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("event" in reply) || reply.event !== "status") return undefined;
+    if (reply.result.account !== undefined && !validAccountComputerStatus(reply.result.account)) return undefined;
+    return reply.result;
+  } catch { return undefined; }
+  finally { sock.destroy(); }
+}
+
 /** Send one request and return the daemon's parsed reply. */
 export async function queryDaemon(opts: QueryOptions): Promise<QueryReply> {
   const sock = await openVerified(opts);
@@ -198,6 +295,24 @@ export async function queryDaemon(opts: QueryOptions): Promise<QueryReply> {
 export async function openVerified(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">): Promise<Socket> {
   assertSupportedPlatform();
   if (process.platform === "win32") return openPipe(opts.paths, opts.timeoutMs ?? 5000);
+  return openUnixPeer(opts);
+}
+
+/** Recovery can ask only the kernel-verified systemd MainPID to restore its own missing lock. */
+export async function recoverServiceLifetime(paths: DaemonPaths, pid: number, birth: string, verifyNativeLifetime: () => void): Promise<void> {
+  if (process.platform !== "linux") throw new Error("unsupported lifetime recovery");
+  if (lstatSync(paths.lock, { throwIfNoEntry: false })) throw new Error("the lifetime lock path is already occupied");
+  const socket = await openUnixPeer({ paths }, { pid, birth });
+  try {
+    verifyNativeLifetime();
+    const id = randomUUID();
+    socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "restore-lifetime" }));
+    const reply = JSON.parse(await readLine(socket, 5000)) as DaemonResponse;
+    if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || !("result" in reply) || !isLockOwner(paths.lock, pid, birth) || processBirth(pid) !== birth) throw new Error("the incumbent did not restore its lifetime lock");
+  } finally { socket.destroy(); }
+}
+
+async function openUnixPeer(opts: Pick<QueryOptions, "paths" | "peerUid" | "peerPid" | "uid" | "timeoutMs">, recovery?: { pid: number; birth: string }): Promise<Socket> {
   const uid = opts.uid ?? process.geteuid!();
   const { paths } = opts;
   try {
@@ -235,7 +350,7 @@ export async function openVerified(opts: Pick<QueryOptions, "paths" | "peerUid" 
     }
     pid = undefined;
   }
-  if (pid === undefined || !isLockOwner(paths.lock, pid, processBirth(pid))) {
+  if (pid === undefined || (recovery ? pid !== recovery.pid || processBirth(pid) !== recovery.birth : !isLockOwner(paths.lock, pid, processBirth(pid)))) {
     sock.destroy();
     throw new EndpointRefusal("PEER_NOT_LOCK_OWNER", `the process answering at ${paths.socket} is not the daemon holding ${paths.lock}; nothing was sent`);
   }

@@ -1,5 +1,14 @@
 import type { ParsedArgs } from "@cotal-ai/core";
-import { streamRecord, type CommandFailure } from "@cotal-ai/workspace";
+import { streamRecord, type CommandFailure, type StreamRecord } from "@cotal-ai/workspace";
+import { reportLostOutput, writeWholeSync } from "./stdout-owner.js";
+
+/** End a failed setup after cleanup and before any other records. A failed dial can still hold a socket. */
+export function exitAfterStreamSetupFailure(records: readonly StreamRecord[], status: number): never {
+  const lines = records.map(record => `${JSON.stringify(record)}\n`).join("");
+  try { writeWholeSync(1, Buffer.from(lines)); }
+  catch (error) { reportLostOutput(error as NodeJS.ErrnoException); }
+  process.exit(status);
+}
 
 /** Loose argument recovery can represent a missing value as true or an empty string. */
 function setupSpace(value: unknown): string | null {

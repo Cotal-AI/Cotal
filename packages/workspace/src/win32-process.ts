@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { copyVerifiedBinding } from "./win32-binding-copy.js";
 
 /** What one job launch starts: an absolute executable, its full command line (see
  *  {@link windowsCommandLine}), its directory, its environment block (see
@@ -21,6 +22,8 @@ export interface Win32ProcessBinding {
   pinProcess(pid: number): Win32ProcessPin;
   processTree(pid: number, token: string): Win32TreePin[];
   userSid(): string;
+  /** One path's owner and access list, read on the entry itself without following a link. */
+  securityInfo(path: string): import("./windows-writer-gap.js").WindowsSecurity;
   /** Windows' system ID for this app's publisher, as hex, and its SystemIdentificationSource:
    *  0 none, 1 TPM, 2 UEFI, 3 registry. */
   systemId(): { id: string; source: number };
@@ -57,10 +60,24 @@ export function win32ProcessBinding(): Win32ProcessBinding {
       const path = creationBindingUrl();
       loaded = require(fileURLToPath(path));
     } catch (cause) { throw new Error("could not load the shipped Windows creation identity binding; reinstall this version", { cause }); }
-    if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
-      throw new Error("the shipped Windows creation identity binding is missing a reader");
-    binding = loaded as Win32ProcessBinding;
+    binding = checkedBinding(loaded);
   }
+  return binding;
+}
+
+function checkedBinding(loaded: unknown): Win32ProcessBinding {
+  if (loaded === null || typeof loaded !== "object" || !["creationToken", "pinProcess", "processTree", "userSid", "securityInfo", "systemId", "bootId", "accounting", "drain", "launch", "rootExit", "jobProcesses", "inJob", "terminate"].every((name) => typeof (loaded as Record<string, unknown>)[name] === "function"))
+    throw new Error("the shipped Windows creation identity binding is missing a reader");
+  return loaded as Win32ProcessBinding;
+}
+
+/** Load the binding from a verified private copy in `parent`, for a process that must leave the installed
+ *  tree free while npm replaces it. It never loads the installed file instead, and it refuses once the
+ *  installed file is already loaded. Windows will not delete the copy while this process maps it, so
+ *  whoever owns `parent` removes it after this process exits. */
+export function win32ProcessBindingFromCopy(parent: string): Win32ProcessBinding {
+  if (binding !== undefined) throw new Error("the Windows identity binding is already loaded from the installed tree");
+  binding = checkedBinding(require(copyVerifiedBinding(fileURLToPath(creationBindingUrl()), parent)));
   return binding;
 }
 
@@ -76,6 +93,27 @@ export function nativeWin32CreationToken(pid: number): string | undefined {
     return result.stdout || undefined;
   }
   return win32ProcessBinding().creationToken(pid);
+}
+
+/** Read boot and process evidence without leaving a handle open on the installed addon. */
+export function windowsHolderEvidence(pid: number): { boot: number; start: string; exited: boolean } {
+  return readWindowsBinding((binding, pid) => {
+    const boot = binding.bootId(), pin = binding.pinProcess(pid);
+    try { return { boot, start: pin.token, exited: pin.exited() }; }
+    finally { pin.close(); }
+  }, pid);
+}
+
+/** A self-contained, read-only native query. Self-update runs it in a helper so npm can replace the addon.
+ * The callback must close over no values and return JSON data. */
+export function readWindowsBinding<A, T>(read: (binding: Win32ProcessBinding, args: A) => T, args: A): T {
+  if (!outsideInstall.getStore()) return read(win32ProcessBinding(), args);
+  const script = `const binding = require(process.argv[1]); process.stdout.write(JSON.stringify((${read.toString()})(binding, JSON.parse(process.argv[2]))));`;
+  const result = spawnSync(process.execPath, ["-e", script, fileURLToPath(creationBindingUrl()), JSON.stringify(args)], {
+    timeout: 5_000, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error || result.status !== 0) throw new Error("could not read Windows identity through the update helper");
+  return JSON.parse(result.stdout) as T;
 }
 
 /** One argument as the Microsoft C runtime parses it back, quoted the way libuv quotes a spawn's

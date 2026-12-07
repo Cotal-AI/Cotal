@@ -14,9 +14,9 @@
  * A lane that loses a store connection or the broker closes itself and settles {@link CalloutLane.lost}.
  * It never answers a connect it cannot authorize from live reads.
  */
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, type SecretStore } from "@cotal-ai/core";
+import { dialerFor, EpEnvelopeError, holdIssuerSession, isReachable, nativeCredsAuthenticator, type SecretStore } from "@cotal-ai/core";
 import { loadManagerInstanceIdentity, userAuthStateDir } from "@cotal-ai/workspace";
 import { calloutReplicaGrants, openAuthorityClient, openAuthorityClientInternal, type AuthorityClient, type AuthorityClientOpts, type AuthorityRenewalProbe } from "./authority-client.js";
 import { makeDeliveryAdminEvictor } from "./barrier-evict.js";
@@ -225,7 +225,7 @@ export async function openCalloutLaneInternal(options: CalloutLaneOptions, probe
     });
     calloutNc = await dialerFor(server)({
       servers: server,
-      authenticator: credsAuthenticator(new TextEncoder().encode(callout.calloutCreds)),
+      authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-callout-replica:${space}`,
     });
     // This space's signing material enters the request path here and nowhere else.

@@ -1,3 +1,4 @@
+import { setInterval } from "node:timers/promises";
 import { CotalEndpoint, deliveryBucket } from "@cotal-ai/core";
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
@@ -19,6 +20,6 @@ const ep = new CotalEndpoint({
 });
 ep.on("error", (error) => console.error(error.message));
 await ep.start();
-await ep.acquireDeliveryLease(0);
+let revision = await ep.acquireDeliveryLease(0);
 console.log(process.pid);
-await new Promise(() => {});
+for await (const _ of setInterval(2_000)) revision = await ep.markDeliveryLeaseNotReady(0, revision);

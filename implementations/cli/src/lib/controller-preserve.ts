@@ -12,7 +12,7 @@ import {
   issuedUserCaller, recompileContractClosure, resolveService, standaloneConnectOpts,
 } from "@cotal-ai/core";
 import {
-  CommandFailure, MAINTENANCE_RESUME_DOCUMENT_VERSION, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
+  CommandFailure, maintenanceResumeVersion, MANAGER_PIDFILE, acquireMaintenanceLock, appendPreservedStopAttempt,
   beginMaintenanceCut, canonicalLocalProcessPath, clearPreservationCommitIntent, clearPreservationPrepareIntent,
   completeMaintenanceCut, cutController, identityRecord, markPreservedStopPublished, readLocalRecordSource,
   readMaintenanceJournal, readMaintenanceResumeDocument, readPreservationPrepareIntent, readServedContract, readServiceIdentity,
@@ -267,7 +267,7 @@ export async function preserveControllerStack(rootInput: string, storeOverride: 
       } else if (delivery) hold("preservation refused, but the manager abort was not confirmed; delivery stays stopped", { root, space }, `cotal service start ${STACK_DEFINITION.delivery} --instance ${delivery.instance.name} --space ${space} after inspection`);
       throw cause;
     }
-    const resume = writeMaintenanceResumeDocument(lock, { version: MAINTENANCE_RESUME_DOCUMENT_VERSION, inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
+    const resume = writeMaintenanceResumeDocument(lock, { version: maintenanceResumeVersion(inventory), inventory: inventory as JsonValue, launch: { attemptId, space, server: journal0.server, storeDir, mode: journal0.mode, custody: "controller" } });
     // Recheck (b): the cut's manager binding is the proved one, not a fresh read.
     const broker = members.find((row) => row.role === "broker")!;
     const controller = { stackOperationId: stack.journal.operation.id, brokerDefinitionRevision: broker.instance.record.value.definitionRevision, members: members.map((row) => memberBinding(space, row)), manager: { instanceId: capability.instanceId, epoch: capability.epoch, lifecycleUid: capability.uid } };

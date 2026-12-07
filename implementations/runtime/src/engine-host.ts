@@ -10,12 +10,12 @@
  *     second answer to "what does this source compile to" with no way to notice the disagreement.
  *
  *   - THE EVALUATOR CHOICE, made by naming the worker entry and refusing every alternative. The
- *     entry is the compiled `worker-entry.js` of the installed `@cotal-ai/lang` — the file whose
- *     `lockdown()` and zero-endowment Compartment the engine suite grades — resolved through the
- *     package's own exports map. There is no in-process route here on purpose: evaluating the
- *     module in this process would either lock down the daemon's own realm or skip confinement,
- *     and both are decisions nobody made. A missing artifact is a loud refusal naming the build
- *     step, never a quiet fall back to the walker.
+ *     entry comes from the compiled `@cotal-ai/lang` package, whose `lockdown()` and
+ *     zero-endowment Compartment the engine suite grades. The host retains the bundled entry
+ *     at initialization so a fresh worker does not need the old files. Evaluating the module in
+ *     this process would either lock down the daemon's own realm or skip confinement,
+ *     and both are decisions nobody made. A missing, unreadable or mismatched retained entry
+ *     stops initialization and names the file and build step.
  *
  *   - WHERE THE EFFECTS LIVE. The driver's handler is a live object (sockets, a mesh client, a
  *     lease-bound appender), so the run uses the BRIDGED route: handler and durable store stay in
@@ -31,7 +31,8 @@
  * into an error carrying the same name, code and message it failed with inside the thread.
  */
 
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   EffectError,
@@ -93,23 +94,30 @@ interface EngineHostRequest {
   readonly onLog?: (line: { readonly scope: string; readonly values: readonly unknown[] }) => void;
 }
 
-/**
- * The compiled worker entry of the installed `@cotal-ai/lang`, and the refusal when it is absent.
- *
- * `import.meta.resolve` answers from the exports map without touching the disk, so existence is
- * checked here: in this repo the artifact exists only after `pnpm --filter @cotal-ai/lang
- * build:emit`, and a driver that cannot name a confined evaluator does not get to invent one.
- */
-export function resolveWorkerEntry(): URL {
-  const url = new URL(import.meta.resolve("@cotal-ai/lang/engine/worker-entry"));
-  if (!existsSync(fileURLToPath(url))) {
-    throw new Error(
-      `the compiled engine's worker entry is not built: ${fileURLToPath(url)} does not exist. ` +
-        `The version-2 engine runs only the compiled artifact (its thread cannot load TypeScript sources); ` +
-        `build it with \`pnpm --filter @cotal-ai/lang build:emit\`.`,
-    );
+function captureWorkerEntry(): URL {
+  let file = "@cotal-ai/lang/dist/engine/worker-entry.retained.js";
+  try {
+    const entry = import.meta.resolve("@cotal-ai/lang/engine/worker-entry");
+    file = fileURLToPath(new URL("worker-entry.retained.js", entry));
+    const bytes = readFileSync(file);
+    const newline = bytes.indexOf(0x0a);
+    const { version } = JSON.parse(readFileSync(new URL("../../package.json", entry), "utf8"));
+    const code = bytes.subarray(newline + 1);
+    const digest = createHash("sha256").update(code).digest("hex");
+    if (newline < 0 || !code.length || typeof version !== "string" || !version.trim()
+      || bytes.subarray(0, newline).toString("utf8") !== `// retained worker ${JSON.stringify(version)} ${digest}`)
+      throw new Error("the artifact does not match the installed language package or its build checksum");
+    return new URL(`data:text/javascript;base64,${code.toString("base64")}`);
+  } catch (cause) {
+    throw new Error(`Could not load the retained workflow worker at ${file}. Rebuild it with \`pnpm --filter @cotal-ai/lang build\` or reinstall the release.`, { cause });
   }
-  return url;
+}
+
+const capturedWorkerEntry = captureWorkerEntry();
+
+/** Use the stock entry captured and checked at host initialization. */
+export function resolveWorkerEntry(): URL {
+  return capturedWorkerEntry;
 }
 
 /**

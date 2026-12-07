@@ -1,12 +1,13 @@
 import { spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { JcodeClient, launchInstance, type ApiEvent } from "@1jehuang/jcode-sdk";
-import { loadAgentFile, type PresenceCondition } from "@cotal-ai/core";
+import { loadAgentFile, processRuntime, type PresenceCondition } from "@cotal-ai/core";
 import { mirrorJcodeCredentials, removeJcodeCredentials, shortSocketHome, type ShortSocketHome } from "./private-state.js";
 import { captureProcessIdentity, launchIdentityEnv, recordLaunch, recordOnceLaunch, stopOrphanedTree, stopPrivateTree, type ProcessIdentity } from "./private-lifecycle.js";
 import { connectSteerClient } from "./steer-replies.js";
 import { chooseSessionToResume, type ResumeCandidate } from "./session-resume.js";
+import { jcodeForkSource } from "./fork-source.js";
 import { forkJcodeSession, markJcodeForkBriefed, type JcodeFork } from "./session-fork.js";
 import { activeModelRoute, describeRoute, effectiveProvider } from "./route-identity.js";
 import { checkJcodeLaunchModel } from "./model-catalog.js";
@@ -51,8 +52,10 @@ import {
   TUI_STOP_GRACE_MS,
   readinessTurnTimeoutMs,
   requestTimeoutOverrideMs,
+  probeJcodeRelease,
   privateAgentHome,
   assertNoProjectMcpConfig,
+  inboundQueueActivity,
   writeMcpConfig,
   relayEndpoint,
   instructions,
@@ -70,6 +73,40 @@ export {
   permanentBridgeRecoveryFailure,
   isJcodeBusyRefusal,
 } from "./host-support.js";
+
+function prepareJcodePrivateState(home: string, cwd: string, resumeSource: string | undefined): { fork: JcodeFork | undefined; socketHome: ShortSocketHome } {
+  // SDK 1.1.0 has no socket-path launch option: it derives `run/jcode-api.sock` below jcodeHome.
+  // The managed home stays in the workspace, but this private short alias keeps that fixed API
+  // path below AF_UNIX's platform limit. Failure is fatal; a long-path fallback is the reported bug.
+  let socketHome: ShortSocketHome;
+  let fork: JcodeFork | undefined;
+  try {
+    mirrorJcodeCredentials(home);
+    // `cotal spawn --resume`: the fork is on disk before the seat's instance first reads its sessions.
+    // A live fork's export rides a private launch file; the seat records the launch's opaque reference.
+    const snapshotPath = process.env.COTAL_JCODE_RESUME_SNAPSHOT?.trim();
+    const snapshotSession = process.env.COTAL_JCODE_RESUME_SESSION?.trim();
+    delete process.env.COTAL_JCODE_RESUME_SNAPSHOT;
+    delete process.env.COTAL_JCODE_RESUME_SESSION;
+    if (resumeSource && snapshotPath) {
+      if (!snapshotSession) throw new Error("COTAL_JCODE_RESUME_SESSION is not set — a live fork must name the session its export holds");
+      fork = forkJcodeSession({ snapshot: { bytes: readFileSync(snapshotPath), sessionId: snapshotSession }, sessionId: resumeSource, seatHome: home, cwd });
+    } else if (resumeSource) {
+      const sourceHome = process.env.COTAL_JCODE_RESUME_HOME?.trim();
+      if (!sourceHome) throw new Error("COTAL_JCODE_RESUME_HOME is not set — the launch must name the home it validated the source in");
+      fork = forkJcodeSession({ sourceHome, sessionId: resumeSource, seatHome: home, cwd });
+    }
+    socketHome = shortSocketHome(home);
+  } catch (error) {
+    // Cursor's refusal carries its own public code and connector-owned text.
+    if (error instanceof JcodeCursorStateUnreadable) throw error;
+    // These refusals name local paths, which the public startup diagnostic never renders, so
+    // without their own code they all reported as `(unknown)` and an operator could not tell a
+    // wedged seat from a broken connector (#1211).
+    throw new JcodeConnectorError("private_state", "jcode connector: the seat's private Jcode state could not be prepared", { cause: error });
+  }
+  return { fork, socketHome };
+}
 
 export async function runJcodeHost(): Promise<void> {
   const config = configFromEnv();
@@ -116,26 +153,8 @@ export async function runJcodeHost(): Promise<void> {
   // SDK 1.1.0 has no socket-path launch option: it derives `run/jcode-api.sock` below jcodeHome.
   // The managed home stays in the workspace, but this private short alias keeps that fixed API
   // path below AF_UNIX's platform limit. Failure is fatal; a long-path fallback is the reported bug.
-  let socketHome: ShortSocketHome;
   const resumeSource = process.env.COTAL_JCODE_RESUME?.trim();
-  let fork: JcodeFork | undefined;
-  try {
-    mirrorJcodeCredentials(home);
-    // `cotal spawn --resume`: the fork is on disk before the seat's instance first reads its sessions.
-    if (resumeSource) {
-      const sourceHome = process.env.COTAL_JCODE_RESUME_HOME?.trim();
-      if (!sourceHome) throw new Error("COTAL_JCODE_RESUME_HOME is not set — the launch must name the home it validated the source in");
-      fork = forkJcodeSession({ sourceHome, sessionId: resumeSource, seatHome: home, cwd });
-    }
-    socketHome = shortSocketHome(home);
-  } catch (error) {
-    // Cursor's refusal carries its own public code and connector-owned text.
-    if (error instanceof JcodeCursorStateUnreadable) throw error;
-    // These refusals name local paths, which the public startup diagnostic never renders, so
-    // without their own code they all reported as `(unknown)` and an operator could not tell a
-    // wedged seat from a broken connector (#1211).
-    throw new JcodeConnectorError("private_state", "jcode connector: the seat's private Jcode state could not be prepared", { cause: error });
-  }
+  const { fork, socketHome } = prepareJcodePrivateState(home, cwd, resumeSource);
   // Jcode gets its home by real path: from 1.1 a shell command loads the project's saved environment
   // through JCODE_HOME and fails if any part of that path is a symlink. The alias names only sockets.
   const jcodeHome = realpathSync(home);
@@ -162,7 +181,9 @@ export async function runJcodeHost(): Promise<void> {
 
   // The card reports the captured event-plane decision because COTAL_EVENTS is stripped above.
   let runOwnerTurn: ((turn: AgentTurn) => Promise<void>) | undefined;
-  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn)) });
+  // Bound once drive exists: a model switch that released the session drives what waited for it.
+  let switchReleased: (() => void) | undefined;
+  const agent = new MeshAgent(config, undefined, { eventsArmed, eventsWorkspaceRoot, commands: jcodeCommands(hostState, (turn) => runOwnerTurn!(turn), () => switchReleased?.(), cwd) });
   const relayServer = await startRelay(agent, config, relay);
   writeMcpConfig(home, relay, config);
 
@@ -452,6 +473,7 @@ export async function runJcodeHost(): Promise<void> {
     // created. The next launch of this home reads it to tell an orphan from a live seat (#1211).
     recordLaunch(home, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
     if (onceUid) recordOnceLaunch(home, onceUid, { identity: launchBound.value, host: captureProcessIdentity(process.pid) });
+    const release = probeJcodeRelease(binary, remaining());
     hostState.instance = await launchInstance({
       binary,
       jcodeHome: socketHome.jcodeHome,
@@ -489,7 +511,10 @@ export async function runJcodeHost(): Promise<void> {
     // The recovery deadline still wins when one is set: it bounds the whole replacement window, and
     // a fixture knob must not be able to extend it past that.
     const perRequestMs = remaining() ?? requestTimeoutMs;
-    return connectSteerClient(hostState.instance.socketPath, perRequestMs);
+    const client = await connectSteerClient(hostState.instance.socketPath, perRequestMs);
+    hostState.jcodeRelease = await release;
+    hostState.historyPoints = hostState.jcodeRelease === "0.99.0" || hostState.jcodeRelease === "1.3.2";
+    return client;
   };
 
   const onTuiExit = (code: number | null): void => void shutdown(code ?? 0);
@@ -647,8 +672,7 @@ export async function runJcodeHost(): Promise<void> {
       if (at === undefined) continue;
       if (oldest === undefined || at < oldest) oldest = at;
     }
-    const ageS = oldest === undefined ? 0 : Math.max(0, Math.round((Date.now() - oldest) / 1000));
-    const activity = `inbound: ${queued} automatic queued, oldest ${ageS}s`;
+    const activity = inboundQueueActivity(queued, oldest, hostState.consecutiveFailures > 0);
     void agent.setStatus(sessionBusy() ? "working" : "waiting", activity).catch(() => {});
   };
 
@@ -702,6 +726,9 @@ export async function runJcodeHost(): Promise<void> {
     finishHostIdleTurn,
   });
   runOwnerTurn = ownerTurn;
+  switchReleased = () => {
+    if (!sessionBusy() && !hostState.reconnecting && !hostState.stopping && hasDriveWork()) void drive();
+  };
 
   // A run turn arriving on a quiet seat has no "incoming" item to ride — the intake poll asks
   // for a wake instead. drive()'s own head guards re-entry and a busy session.
@@ -744,9 +771,21 @@ export async function runJcodeHost(): Promise<void> {
     startControl?.close();
     await shutdown();
   };
+  // The Manager's live fork reads the session through the seat's own home (src/fork-source.ts).
+  const onForkSource = process.platform === "linux" ? jcodeForkSource({
+    directory: realpathSync(cwd),
+    home,
+    state: () => ({
+      busy: hostState.stopping || hostState.reconnecting || !hostState.initialized || hostState.driving || hostState.turnActive,
+      viewer: hostState.tui !== undefined,
+      sessionId: hostState.sessionId,
+    }),
+    runtimeId: () => processRuntime(config.lifecycleUid).id,
+  }) : undefined;
   startControl = startControlServer(agent, control, async () => ({ ok: false, error: "jcode has no lifecycle hook relay" }), {
     fatalBind: true,
     onShutdown: () => void shutdownControl(),
+    ...(onForkSource && { onForkSource }),
   });
 
   process.on("SIGINT", () => void shutdown(0, "SIGINT"));

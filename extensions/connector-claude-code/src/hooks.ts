@@ -22,6 +22,7 @@ import {
   fmtChannel,
   fmtKind,
   channelMeta,
+  stalledInboxNotice,
   type MeshAgent,
   type InboxItem,
   type HookEvent,
@@ -203,6 +204,15 @@ const REPEAT_LABEL_CAP = 512;
 // host framing and count the assembled context, including briefing, run turns and notices.
 export const HOOK_CONTEXT_CHARS = 9_000;
 const WAITING_NOTE_RESERVE = 160;
+
+function fittingMessages(pending: readonly InboxItem[], budget: number): InboxItem[] {
+  const items: InboxItem[] = [];
+  for (const item of pending) {
+    const candidate = formatInjection([...items, item]);
+    if (candidate && candidate.length <= budget) items.push(item);
+  }
+  return items;
+}
 
 /** The hook side of the connector: the handler plus the delivery callback that commits what it
  *  injected. Both must be wired into {@link startControlServer} — the handler surfaces, the
@@ -436,20 +446,12 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
   const surfaceAutomatic = async (agent: MeshAgent, ev: HookEvent, reserved = 0): Promise<string | undefined> => {
     if (deps.delivery === false) return undefined;
     const budget = HOOK_CONTEXT_CHARS - reserved - WAITING_NOTE_RESERVE - REPEAT_NOTE.length - 1;
-    const fitting = (pending: readonly InboxItem[]): InboxItem[] => {
-      const items: InboxItem[] = [];
-      for (const item of pending) {
-        const candidate = formatInjection([...items, item]);
-        if (candidate && candidate.length <= budget) items.push(item);
-      }
-      return items;
-    };
     // A refused take leaves room another message can use, so the frame is chosen again without it, as
     // cotal_inbox chooses its reply. A take still undecided ends the choosing.
     let items: InboxItem[] = [];
     for (let round = 0; round < READ_TAKE_ROUNDS; round++) {
       let chosen: InboxItem[] = [];
-      items = await agent.takeChosen("automatic", (pending) => (chosen = fitting(pending)));
+      items = await agent.takeChosen("automatic", (pending) => (chosen = fittingMessages(pending, budget)));
       const shown = new Set(items.map((i) => i.recvKey));
       const missed = chosen.filter((i) => !shown.has(i.recvKey));
       if (!missed.length) break;
@@ -463,14 +465,16 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       : undefined;
     const body = formatInjection(items);
     // A note with no room beside what the frame already carries stays out; a later frame says it.
-    if (!body) return waiting !== undefined && waiting.length <= HOOK_CONTEXT_CHARS - reserved ? waiting : undefined;
+    const stallNote = () => HOOK_CONTEXT_CHARS - reserved >= WAITING_NOTE_RESERVE ? stalledInboxNotice(agent) : undefined;
+    const fittingNote = (note: string | undefined) => note && note.length <= HOOK_CONTEXT_CHARS - reserved ? note : undefined;
+    if (!body) return fittingNote(stallNote()) ?? fittingNote(waiting);
     const ids = items.map((i) => i.recvKey);
     // These stay in the inbox until the verdict, so the overflow valve could otherwise ack one out
     // from under us mid-delivery — unrecoverable, since an acked id is never redelivered. If the
     // agent cannot protect the whole batch (too many frames already open), DO NOT SURFACE IT: an
     // unprotected in-flight batch is the very loss this guards against. The messages stay buffered
     // and go out on a later frame once a verdict frees capacity.
-    if (!agent.holdInFlight(ids)) return undefined;
+    if (!agent.holdInFlight(ids)) return fittingNote(stallNote());
     inFlight.set(ev, { ids, agent });
     deps.surfaced?.(items);
     // At-least-once, deliberately: an unconfirmed batch is re-surfaced rather than dropped, so a
@@ -493,19 +497,16 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     return peek.text;
   };
 
-  /** One injectable frame. A once task takes the hook budget first; the card and briefing that still
-   *  fit come next, then peer messages in what is left. The task is claimed once the text is fixed,
-   *  with nothing awaited between the claim and the reply. A task that does not fit, whose claim
-   *  fails, or whose frame a terminal overtook since `begun` leaves the frame without it, claimed by
-   *  nothing. Taking the role requests the messages carry is the one await, and it comes before the
-   *  claim, so a terminal during it is one that overtook the frame. */
+  /** Tool hooks carry only the once task. Other injectable frames give it first claim on the
+   *  budget. Claim once the text is fixed and only if a terminal has not overtaken the frame. */
   const injectFrame = async (agent: MeshAgent, ev: HookEvent, event: string, extras: (string | undefined)[], begun: number): Promise<Record<string, unknown>> => {
+    const onceOnly = event === "PreToolUse";
     const peek = agent.peekPendingTurns();
     if (peek?.once && peek.text.length <= HOOK_CONTEXT_CHARS) {
       const join = (parts: (string | undefined)[]): string => parts.filter(Boolean).join("\n\n");
       const kept: string[] = [];
       for (const x of extras) if (x && join([...kept, x, peek.text]).length <= HOOK_CONTEXT_CHARS) kept.push(x);
-      const messages = await surfaceAutomatic(agent, ev, join([...kept, peek.text]).length + 2);
+      const messages = onceOnly ? undefined : await surfaceAutomatic(agent, ev, join([...kept, peek.text]).length + 2);
       const text = join([...kept, messages, peek.text]);
       if (terminals === begun && text.length <= HOOK_CONTEXT_CHARS && agent.claimTurns(peek.goalIds)) {
         const rec = inFlight.get(ev);
@@ -516,6 +517,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
       }
       return withContextFor(agent, ev, event, join([...kept, messages]) || undefined);
     }
+    if (onceOnly) return {};
     // surfaceAutomatic first: it creates this frame's inFlight record, and surfaceTurns extends it.
     const reserved = extras.reduce((n, x) => n + (x?.length ?? 0) + 2, 0) + (peek && !peek.once ? peek.text.length + 2 : 0);
     const messages = await surfaceAutomatic(agent, ev, reserved);
@@ -607,7 +609,8 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           const card = cardOwed ? await orientation() : undefined;
           return await injectFrame(agent, ev, event, [card], begun);
         }
-        case "PreToolUse":
+        case "PreToolUse": {
+          const begun = terminals;
           // A channel-started turn can reach its first tool without UserPromptSubmit. The
           // main agent's tool is evidence of work; a successful nudge alone is not. Do not
           // let a subagent open the main turn or a later tool clear an unresolved prompt.
@@ -621,16 +624,21 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
           // below names it without publishing its input. Auto-approved tools overwrite it.
           pendingTool = typeof ev.tool_name === "string" && ev.tool_name ? ev.tool_name : undefined;
           flushEvents(ev.transcript_path); // near-live: each tool boundary ships the turn so far
-          return {};
+          if (ev.agent_id !== undefined || deps.delivery === false) return {};
+          return await injectFrame(agent, ev, event, [], begun);
+        }
         case "PostToolBatch":
           // Every tool in the batch resolved, so a prompt raised during it was answered and the turn
           // went on. Left `waiting`, its Stop would be `waiting → idle`, which is no turn boundary:
           // the run turn never yields and the condition outlives the turn. `working` also clears it.
           // A subagent's batch carries `agent_id` and answers nothing the main agent is blocked on.
-          if (!promptOpen || ev.agent_id !== undefined) return {};
-          promptOpen = false;
-          await safeStatus(agent, "working");
-          return {};
+          if (ev.agent_id !== undefined) return {};
+          if (promptOpen) {
+            promptOpen = false;
+            await safeStatus(agent, "working");
+          }
+          if (!turnOpen || deps.delivery === false || !stalledInboxNotice(agent)) return {};
+          return withContextFor(agent, ev, event, await surfaceAutomatic(agent, ev));
         case "Notification": {
           // Claude Code's Notification carries the human-readable reason the session is
           // blocked in `message`. Name a pending tool without exposing any tool arguments.
@@ -728,7 +736,7 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
    */
   const onReply = (ev: HookEvent, delivered: boolean, handoff = false): void => {
     const batch = inFlight.get(ev);
-    if (!batch) return; // this frame carried no peer messages or turns (PreToolUse, Notification, Stop, …)
+    if (!batch) return; // this frame carried no peer messages or turns
     inFlight.delete(ev);
     const { ids, agent, turnIds, onceIds } = batch;
     // A once task confirms only on the relay's receipt that its write to Claude's pipe completed.
@@ -750,14 +758,11 @@ export function createClaudeHandle(deps: ClaudeHandleDeps = {}): ClaudeHooks {
     for (const id of ids) unconfirmed.delete(id);
     try {
       const committed = agent.drainInboxDeliveries(ids);
+      if (committed.failedAckKeys?.length) markUnconfirmed(committed.failedAckKeys);
       if (committed.items.length)
         lastDelivery = { count: committed.items.length, event: ev.hook_event_name ?? "" };
     } catch {
-      // The ack itself failed — a JetStream ack publishes, so a closed connection throws. Whatever
-      // did not ack is also not marked handled, so JetStream redelivers it and nothing is lost. But
-      // it WAS shown, so re-flag the batch: the repeat arrives labelled instead of looking fresh.
-      // Imprecise on purpose — a mid-batch throw may have acked a prefix we cannot identify from
-      // here, so ids already committed linger as stale labels until the cap clears them.
+      // If the drain could not report individual outcomes, any replay may have been shown already.
       markUnconfirmed(ids);
     }
   };

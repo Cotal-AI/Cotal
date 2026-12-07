@@ -9,6 +9,7 @@ import { spacePrefix } from "./subjects.js";
 import { epRequestSubject, parseEpSubject, callerRailTokens, epPlaneTokens, assertIdToken, assertLifecycleToken, assertBoundedOwner, epPrincipalRequestSubject, epPrincipalReplySubject, epPrincipalCallerReplyFilter, epPrincipalNoRespondersSubject, isIssuedCaller, EP_PRINCIPAL_MAX_DEADLINE_MS, type EpCaller, type EpPrincipal, type EpRoute, type EpTarget, type PrincipalAuthority } from "./endpoint-subjects.js";
 import { EpEnvelopeError, EP_UNBOUND_RESPONDER, EP_UNANSWERED, EP_REGISTRY_READ_FAILED, EP_UNDECLARED_ARG, EP_BIND_REFUSED, EP_REQUEST_SIZE, type EpRequestSizeDetail, bindRefusalMarked, parseEndpointReply, assertArgsValid, assertOutputValid, type EndpointRequest, type EndpointReply, type EpCorrelation, type EpTargetBlock, type EpUnboundResponderDetail, type EpBindRefusedDetail, type EpUnansweredDetail, type EpRegistryReadFailedDetail, type EpErrorDetail, type EpBindBlock } from "./endpoint-envelope.js";
 import type { CompiledContract } from "./schema-profile.js";
+import { trackServiceReply } from "./endpoint-service-replies.js";
 
 // ---- shared request construction ---------------------------------------------------------------
 
@@ -155,6 +156,24 @@ export function buildRequest(
   });
   return { subject, n, ...requestEnvelope(op, verb, args) };
 }
+
+/** The bytes one call puts on the wire before any header: its subject plus its serialized body, built
+ *  by {@link buildRequest} itself, so it cannot disagree with what is sent. `deadlineMs` is serialized
+ *  into the body, so it is measured with the value the attempt sends. */
+export function requestFrameBytes(space: string, route: EpRoute, op: EpVerbOp, deadlineMs?: number): number {
+  const req = buildRequest(space, route, op, { replyExpected: true, ...(deadlineMs !== undefined ? { deadlineMs } : {}) });
+  return new TextEncoder().encode(req.subject).byteLength + req.body.byteLength;
+}
+
+/** Headroom under `max_payload` for the headers a request carries. */
+export const EP_REQUEST_HEADER_ALLOWANCE = 256;
+
+/** Sizes one attempt's args against its own frame (E6, E21). Called INSIDE the attempt, once per
+ *  attempt (a re-issue or a re-resolve measures again), with `measure(args)` the bytes that attempt
+ *  would put on the wire for `args` (its real route, bind, caller, nonce length and deadline) and
+ *  `budget` the connection's `max_payload` less {@link EP_REQUEST_HEADER_ALLOWANCE}. Returns the args to
+ *  send; throws to refuse before anything is published. */
+export type EpArgsFit = (measure: (args: Record<string, unknown>) => number, budget: number) => Record<string, unknown>;
 
 // Node clamps a `setTimeout` delay beyond 2^31-1 ms (~24.8 days) to 1ms, so an over-large deadline
 // would fire IMMEDIATELY (an unbounded budget masquerading as a huge one). Bound every budget to the
@@ -343,7 +362,7 @@ function staleEpochRefusal(
     answeredEpoch: responder.epoch, heldEpoch: held, reference, pinned: rail === "inst",
   };
   return new EpEnvelopeError("expired",
-    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; verify the outcome ('ps'/'inspect'/roster) before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
+    `${situation}. THIS SAYS NOTHING ABOUT WHETHER THE COMMAND RAN: ${responder.instanceId} received the request and answered it, so if "${op.command}" mutates, that effect may already have landed; check whether the requested change took effect before re-issuing (SPEC 13.2, the stale-reply rejection rule)`,
     [detail]);
 }
 
@@ -412,12 +431,18 @@ export async function epCall(
   space: string,
   route: { mode: "one" } | { mode: "inst"; instanceId: string; epoch: number },
   op: EpVerbOp,
-  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; signal?: AbortSignal },
+  opts: { deadlineMs: number; currentEpoch?: (instanceId: string) => Promise<number> | number; currencyReference?: "bind" | "registry"; signal?: AbortSignal; fitArgs?: EpArgsFit },
 ): Promise<EpAttributedReply> {
   opts.signal?.throwIfAborted();
   const deadlineMs = assertDeadline(opts.deadlineMs);
   if (route.mode === "one" && opts.currentEpoch === undefined)
     throw new EpEnvelopeError("bad-request", "epCall on the `one` rail requires opts.currentEpoch: the queue winner is not implicitly current, and a superseded-but-connected member's reply must be rejected (SPEC 13.2, the stale-reply rejection rule)");
+  if (opts.fitArgs) {
+    const max = nc.info?.max_payload;
+    if (typeof max !== "number" || !Number.isSafeInteger(max) || max <= 0)
+      throw new EpEnvelopeError("unavailable", `${op.endpoint}.${op.command}: the connection reports no payload limit, so the request cannot be sized; nothing was sent`, undefined, "not-executed");
+    op = { ...op, args: opts.fitArgs((args) => requestFrameBytes(space, route, { ...op, args }, deadlineMs), max - EP_REQUEST_HEADER_ALLOWANCE) };
+  }
   const req = buildRequest(space, route, op, { replyExpected: true, deadlineMs });
   const expect = route.mode === "inst" ? { instanceId: route.instanceId, epoch: route.epoch } : undefined;
   const started = Date.now();
@@ -534,6 +559,7 @@ async function exchange(
   let denialWatch: { denied: Promise<never>; release(): void } | undefined;
   let onAbort: (() => void) | undefined;
   let published = false;
+  let settleReply: (() => void) | undefined;
   /** A refused reply read, waiting for its flush. */
   let readRefusal: EpEnvelopeError | undefined;
   const cancelled = new Promise<never>((_, reject) => {
@@ -574,11 +600,13 @@ async function exchange(
       x.signal?.throwIfAborted();
       nc.publish(x.subject, x.body, { reply: x.sentinel });
       published = true;
+      settleReply = trackServiceReply(nc, sub);
     });
     const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(readRefusal ?? new EpEnvelopeError("deadline-exceeded", `no reply to ${x.what} within the ${x.deadlineMs}ms budget (SPEC 13.5)`, [{ ...x.unanswered, requestId: x.requestId }], "unknown")), x.deadlineMs); });
     return await Promise.race([outcome, timeout, denialWatch.denied, cancelled]);
   } finally {
     sub?.unsubscribe();
+    settleReply?.();
     if (timer !== undefined) clearTimeout(timer);
     denialWatch?.release();
     if (onAbort) x.signal?.removeEventListener("abort", onAbort);

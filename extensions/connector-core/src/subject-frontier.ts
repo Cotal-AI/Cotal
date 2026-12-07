@@ -29,7 +29,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import {
   EVENT_SUBJECT_RECORD_VERSION, SubjectFrontierCorruptError,
   readEventSubjectRecord, recoverEventSubjectTip, recordedEventTip,
@@ -105,9 +105,8 @@ export class FileSubjectFrontier implements SubjectFrontier {
   static async open(path: string, opts: { space: string; principal: string }): Promise<FileSubjectFrontier> {
     const record = await readEventSubjectRecord(path, opts);
     if (record === undefined) {
-      // ABSENT, so this record has never existed. Before calling the principal virgin, look at the
-      // thread logs that already sit beside it. Recovery is persisted only by this writer.
-      const recovered = await recoverEventSubjectTip(dirname(path), opts.principal);
+      // Thread logs can seed the public subject only. The payload subject has its own sequence.
+      const recovered = basename(path) === "subject.json" ? await recoverEventSubjectTip(dirname(path), opts.principal) : 0;
       const fresh = new FileSubjectFrontier(path, { v: EVENT_SUBJECT_RECORD_VERSION, space: opts.space, principal: opts.principal, tip: 0 });
       if (recovered > 0) await fresh.write({ ...fresh.doc, tip: recovered });
       return fresh;

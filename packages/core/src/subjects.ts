@@ -327,6 +327,12 @@ export function unicastSubject(
   return `${spacePrefix(space)}.inst.${ownerToken(recipOwner)}.${ownerToken(recipActor)}.${ownerToken(sndOwner)}.${ownerToken(sndActor)}`;
 }
 
+/** Authority marker in the DM stream. Its two post-inst tokens cannot be a DM's four,
+ * and its first token cannot be a principal owner. No recipient's inbox filter matches it. */
+export function dmAddressFenceSubject(space: string, owner: string, actor: string, lifecycleUid: string): string {
+  return `${spacePrefix(space)}.inst.dm-fence.${lifecycleNameKey(owner, actor, lifecycleUid)}`;
+}
+
 /** The receive-side DM filter/grant for a recipient principal: `inst.<owner>.<actor>.>` — every DM
  *  addressed to me, from any sender. (The send side is the 4-token {@link unicastSubject}.) */
 export function unicastRecvFilter(space: string, owner: string, actor: string): string {
@@ -552,10 +558,21 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
+/** The publish subject of one sleeping agent's presence key (`$KV.cotal_presence_<space>.<owner>.<actor>`),
+ *  using `presenceKeySubject`'s strict `owner` and `actor` token checks (`.`/`*`/`>`/`-` refused,
+ *  never widened). Because NATS KV writes on a key (puts and key-level delete/purge markers) ride
+ *  this `<owner>.<actor>` subject without carrying `lifecycleUid`, broker permissions on it confine
+ *  the writer to this one actor key without inspecting KV headers/payloads or binding `lifecycleUid`;
+ *  verifying the `asleep` table or current lifecycle head before minting, writing `status: "asleep"`,
+ *  and closing/revoking the keeper before wake or handoff belong to the holding Manager and authority. */
+export function presenceAsleepKeySubject(space: string, owner: string, actor: string): string {
+  return presenceKeySubject(space, owner, actor);
+}
+
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel"];
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -569,9 +586,10 @@ function presenceOptionalString(value: unknown): boolean {
  *  its KV key, whose `card.name` is blank or has the wrong type, whose `status` has the wrong type,
  *  whose `ts` is not finite, whose printed display fields are present and not strings, whose
  *  `condition` is present and is not an object with a string `code`, whose `prompts` is present
- *  and is not an object with non-negative integer `open` and `seq`, or whose `agentEndpoint` is
+ *  and is not an object with non-negative integer `open` and `seq`, whose `sent` is present and is not
+ *  an object with non-negative integer `waiting` and `seq`, or whose `agentEndpoint` is
  *  present and is not an object with boolean `interrupt`, `turn`, `images` and `usage` and, where
- *  present, a boolean `setModel`, is not a row. `card.id` must be
+ *  present, a boolean `setModel` and `sent`, is not a row. `card.id` must be
  *  a non-empty string and equal the key it was read under: the key is the identity the write grant
  *  proves, and an empty id matches no key. `card.name` must be a non-blank string: a blank name
  *  cannot identify the participant a refusal prints. */
@@ -604,6 +622,19 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
     if (!presenceRecord(value.prompts)) return "prompts";
     for (const k of ["open", "seq"] as const)
       if (!Number.isSafeInteger(value.prompts[k]) || (value.prompts[k] as number) < 0) return `prompts.${k}`;
+  }
+  if (value.options !== undefined) {
+    if (!presenceRecord(value.options)) return "options";
+    if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
+  }
+  if (value.nativeControls !== undefined) {
+    if (!presenceRecord(value.nativeControls)) return "nativeControls";
+    if (!Number.isSafeInteger(value.nativeControls.seq) || (value.nativeControls.seq as number) < 0) return "nativeControls.seq";
+  }
+  if (value.sent !== undefined) {
+    if (!presenceRecord(value.sent)) return "sent";
+    for (const k of ["waiting", "seq"] as const)
+      if (!Number.isSafeInteger(value.sent[k]) || (value.sent[k] as number) < 0) return `sent.${k}`;
   }
   if (value.agentEndpoint !== undefined) {
     if (!presenceRecord(value.agentEndpoint)) return "agentEndpoint";
@@ -841,6 +872,22 @@ export function managerBucket(space: string): string {
  *  space's resources are listed, never swept by prefix. {@link objectStoreStream} is that name. */
 export function artifactBucket(space: string): string {
   return `cotal_artifacts_${token(space)}`;
+}
+
+/** The artifact attachment index: `<channel>.<digestToken>` rows, plus `=d.<digestToken>.<channel>`
+ *  digest-index rows. Written only by the delivery daemon's artifacts service. */
+export function artifactAttachBucket(space: string): string {
+  return `cotal_artattach_${token(space)}`;
+}
+
+/** The artifact possession rows: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactPossessBucket(space: string): string {
+  return `cotal_artpossess_${token(space)}`;
+}
+
+/** The artifact commit reservations: `<digestToken>.<owner>.<actor>.<lifecycleUid>`. */
+export function artifactReserveBucket(space: string): string {
+  return `cotal_artreserve_${token(space)}`;
 }
 
 /** Name of one manager instance's **transfer bucket**: the Object Store a carried resume transcript

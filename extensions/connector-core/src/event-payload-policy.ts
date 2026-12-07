@@ -1,12 +1,30 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { NATIVE_GATEWAY_TOOLS, registerCotalGatewayTools } from "./gateway.js";
 import { cotalToolSpecs } from "./tool-specs.js";
 
-// Enumerate the actual registered tools, including capability-gated ones. No payload text is scanned.
-const ownTools = new Set(cotalToolSpecs({
-  space: "catalog", name: "catalog", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
-  subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run"],
-}).flatMap(spec => [spec.name, `mcp__cotal__${spec.name}`]));
+function registeredToolNames(): Set<string> {
+  const names = new Set(cotalToolSpecs({
+    space: "catalog", name: "catalog", servers: "nats://127.0.0.1:1", kind: "agent", tls: false,
+    subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: ["spawn", "run"],
+  }).map(spec => spec.name));
+  // Collect the gateway's actual registrations without connecting its server or running any tools.
+  const server = new McpServer({ name: "catalog", version: "0" });
+  const register = server.registerTool.bind(server);
+  server.registerTool = (name, config, run) => {
+    names.add(name);
+    return register(name, config, run);
+  };
+  const unavailable = (): never => { throw new Error("The tool catalog does not serve calls."); };
+  registerCotalGatewayTools(server, {
+    account: unavailable, open: unavailable, find: unavailable, close: unavailable, participate: unavailable,
+  }, "catalog", { tools: NATIVE_GATEWAY_TOOLS });
+  return names;
+}
+
+let ownTools: Set<string> | undefined;
+const mcpTool = /^mcp__.+__(cotal_[a-z0-9_]+)$/;
 
 /** Cotal tool payloads are excluded by registered identity, not by secret-shaped text. */
 export function isCotalPayloadExcludedTool(name: string): boolean {
-  return ownTools.has(name);
+  return (ownTools ??= registeredToolNames()).has(mcpTool.exec(name)?.[1] ?? name);
 }

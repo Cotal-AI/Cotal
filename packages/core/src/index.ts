@@ -2,9 +2,12 @@
 export { ReconnectBusyError, requestSafeReconnect } from "./request-safe-reconnect.js";
 export * from "./types.js";
 export { decodeNatsJwt, nativeNkeySigner } from "./nkey-signer.js";
+export { nativeCredsAuthenticator } from "./creds-authenticator.js";
+export { retryAfterSeconds } from "./deadline.js";
 export * from "./advisory-lock.js";
 export * from "./local-consumer-custody.js";
 export * from "./subjects.js";
+export * from "./dm-address-fence.js";
 export * from "./endpoint-subjects.js";
 export * from "./digest-id.js";
 export * from "./endpoint-auth-digest.js";
@@ -107,6 +110,7 @@ export * from "./fs-safe.js";
 export {
   createPrivateRecord,
   hardenPrivate,
+  hardenPrivateAsync,
   mkSecretDir,
   openPrivateAppend,
   writePrivateRecord,
@@ -115,6 +119,7 @@ export {
   writeSecretFileCreateOnly,
 } from "./secret-fs.js";
 export * from "./launch-material.js";
+export * from "./fixed-options.js";
 export * from "./control-exchange.js";
 export * from "./launch-artifacts.js";
 export * from "./connector-config.js";
@@ -143,8 +148,13 @@ export * from "./endpoint-capability-policy.js";
 export * from "./delegated-recovery.js";
 export * from "./canonical.js";
 export * from "./artifact.js";
+export * from "./artifact-index-stores.js";
+export * from "./artifacts-contract.js";
+export * from "./artifact-store.js";
+export * from "./artifacts-client.js";
 export * from "./parts.js";
 export * from "./agui-kind.js";
+export * from "./tool-view.js";
 export * from "./event-channel.js";
 export * from "./event-state.js";
 export * from "./schema-profile.js";

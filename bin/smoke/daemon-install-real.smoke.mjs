@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSy
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const disposableLinux = process.platform === "linux" && process.env.COTAL_TEST_DISPOSABLE_USER_SERVICE === "1";
 if (process.env.COTAL_TEST_REAL_SERVICE !== "1" || (!disposableLinux && (process.env.GITHUB_ACTIONS !== "true"
@@ -20,6 +21,11 @@ if (process.env.COTAL_TEST_REAL_SERVICE !== "1" || (!disposableLinux && (process
 const packageRoot = process.env.COTAL_TEST_PACKAGE_ROOT ? resolve(process.env.COTAL_TEST_PACKAGE_ROOT) : fileURLToPath(new URL("..", import.meta.url));
 const cli = join(packageRoot, "dist", "cotal.js");
 const installedImport = name => pathToFileURL(join(packageRoot, "dist", "daemon", name)).href;
+if (process.platform === "darwin") {
+  // The CLI install fixture supplies the same login-shell PATH the desktop bridge sends to install.
+  const { discoverDesktopApplicationPath } = await import(installedImport("desktop-path.js"));
+  process.env.PATH = (await discoverDesktopApplicationPath()).path;
+}
 const coreRoot = join(packageRoot, "node_modules", "@cotal-ai", "core");
 const coreManifest = JSON.parse(readFileSync(join(coreRoot, "package.json"), "utf8"));
 assert.equal(coreManifest.name, "@cotal-ai/core");
@@ -47,6 +53,7 @@ function check(name, condition) {
 
 function call(verb, ...flags) {
   const child = spawnSync(process.execPath, [cli, "daemon", verb, "--daemon-home", home, "--json", ...flags], {
+    env: smokeTelemetryEnv(),
     encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -69,6 +76,66 @@ function ok(verb, ...flags) {
   assert.equal(r.exit, 0, `${verb}: ${r.body.error?.code ?? r.body.outcome}`);
   assert.equal(r.body.outcome, "ok", `${verb}: expected confirmed success`);
   return r.body.result;
+}
+
+function desktop(op) {
+  const child = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
+    env: smokeTelemetryEnv(),
+    encoding: "utf8", timeout: 300_000, maxBuffer: 256 * 1024, windowsHide: true,
+    input: `${JSON.stringify(op)}\n`,
+  });
+  const frame = JSON.parse((child.stdout ?? "").trim().split("\n").at(-1) || "{}");
+  report.calls.push({ verb: `desktop ${op.op}`, exit: child.status, ok: frame.ok, code: frame.error?.code });
+  check(`desktop ${op.op} completes on the isolated installation`, child.status === 0 && frame.ok === true);
+  return frame.result;
+}
+
+async function checkDesktopControls() {
+  const service = desktop({ op: "service" });
+  check("Settings reads the active service's verified entry, version and empty roster", service.availability === "running"
+    && equivalentPath(service.location, cli) && typeof service.version === "string" && service.agents?.length === 0);
+  for (const op of ["stop", "restart"]) {
+    const preview = desktop({ op });
+    check(`Settings ${op} previews an empty roster`, preview.state === "needs-confirm" && preview.lines?.length === 0);
+  }
+  check("confirmed Settings Stop leaves the service registered", desktop({ op: "stop", confirm: true, agents: [] }).state === "stopped" && existsSync(receipt));
+  await statusUntil(false);
+  check("Settings reports the service stopped", desktop({ op: "service" }).availability === "stopped");
+  check("confirmed Settings Restart starts the stopped service", desktop({ op: "restart", confirm: true, agents: [] }).state === "restarted");
+  await statusUntil(true);
+  desktop({ op: "stop", confirm: true, agents: [] });
+  await statusUntil(false);
+  check("Settings Start starts the installed service", desktop({ op: "start" }).state === "start-requested");
+  await statusUntil(true);
+}
+
+function equivalentPath(a, b) {
+  if (typeof a !== "string") return false;
+  const [left, right] = [realpathSync(a), realpathSync(b)];
+  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+}
+
+async function checkCorruptReceiptRecovery(first) {
+  const sourceBefore = readFileSync(plan.unitPath);
+  const receiptBefore = readFileSync(receipt);
+  let restored = false;
+  writeFileSync(receipt, '{"v":');
+  try {
+    check("a corrupt receipt for the installed service is not reported absent", desktop({ op: "service" }).availability === "unknown");
+    const repair = desktop({ op: "repair-plan" });
+    check("the in-app Repair offers to restore the service record", repair.steps.find(step => step.step === "service-owner")?.outcome === "fix");
+    const applied = desktop({ op: "repair-apply", digest: repair.digest, consent: [] });
+    check("Repair completes the service record step", !!applied.steps.find(step => step.step === "service-owner")?.changed);
+    const recorded = JSON.parse(readFileSync(receipt, "utf8"));
+    check("Repair records the verified service and leaves its definition unchanged", recorded.unit === plan.unit
+      && recorded.unitSha256 === plan.sha256 && readFileSync(plan.unitPath).equals(sourceBefore));
+    restored = true;
+    const after = (await statusUntil(true)).body.result;
+    check("receipt Repair preserves the running instance", after.pid === first.pid && after.startedAt === first.startedAt);
+  } finally {
+    // On the red path, return the fixture's original authority to its own cleanup.
+    if (!restored) writeFileSync(receipt, receiptBefore);
+  }
 }
 
 async function statusUntil(ready) {
@@ -142,8 +209,10 @@ try {
     && recorded.unitSha256 === plan.sha256 && recorded.unitPath === plan.unitPath && recorded.daemonHome === home);
   const first = (await statusUntil(true)).body.result;
   check("installed service answers with a PID and start time", Number.isInteger(first.pid) && first.pid > 0 && typeof first.startedAt === "string");
+  if (process.platform === "win32" || (process.platform === "darwin" && process.env.COTAL_TEST_RECEIPT_RECOVERY === "1")) await checkCorruptReceiptRecovery(first);
   // The app's Background service log reads the file the native supervisor writes; drive the shipped reader.
   const logRead = spawnSync(process.execPath, [cli, "daemon", "desktop", "--daemon-home", home], {
+    env: smokeTelemetryEnv(),
     encoding: "utf8", timeout: 60_000, maxBuffer: 256 * 1024, windowsHide: true, input: `${JSON.stringify({ op: "log" })}\n`,
   });
   const logFrame = JSON.parse((logRead.stdout ?? "").trim().split("\n").at(-1) || "{}");
@@ -253,15 +322,23 @@ try {
     clean = false;
     uninstallAttempted = false;
     ok("install");
-    await statusUntil(true);
+    const incumbent = (await statusUntil(true)).body.result;
+    const invocation = spawnSync("systemctl", ["--user", "show", plan.unit, "--property=InvocationID", "--value"], { encoding: "utf8" });
+    const reload = spawnSync("systemctl", ["--user", "daemon-reload"], { encoding: "utf8" });
+    check("reload leaves the isolated service running", invocation.status === 0 && /^[a-f0-9]{32}$/.test(invocation.stdout.trim()) && reload.status === 0
+      && (await statusUntil(true)).body.result.pid === incumbent.pid);
     rmSync(home, { recursive: true });
     check("lost-home install preview verifies ownership without recreating state", ok("install", "--dry-run").recovered === true && !existsSync(home));
     check("install restores the receipt of an unchanged surviving Linux service", ok("install").recovered === true && existsSync(receipt));
-    await statusUntil(true);
+    const restored = (await statusUntil(true)).body.result;
+    check("lost-home recovery preserves the running daemon", restored.pid === incumbent.pid && restored.startedAt === incumbent.startedAt);
+    const after = spawnSync("systemctl", ["--user", "show", plan.unit, "--property=InvocationID", "--value"], { encoding: "utf8" });
+    check("post-reload recovery keeps the native invocation", after.status === 0 && after.stdout === invocation.stdout);
   }
+  await checkDesktopControls();
   uninstallAttempted = true;
-  const removed = ok("uninstall", "--yes");
-  check("uninstall confirms the planned service", removed.state === "removed" && removed.unit === plan.unit);
+  const removed = desktop({ op: "remove-service", confirm: true, agents: [] });
+  check("confirmed Settings Remove removes the planned service", removed.state === "removed" && removed.unit === plan.unit);
   await verifyRemoved();
   if (process.platform === "win32") {
     // End only the just-installed, receipt-verified direct-Node task. This models a

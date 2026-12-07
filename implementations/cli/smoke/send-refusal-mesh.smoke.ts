@@ -35,6 +35,7 @@ import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
+import { execWords } from "../src/lib/exec-words.js";
 import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
@@ -199,6 +200,19 @@ try {
     const { messages, last_seq } = (await jsm.streams.info(stream)).state;
     return { messages, last_seq };
   };
+  const chat = chatStream(space);
+  const withAcks = await state(chat);
+  try {
+    await jsm.streams.update(chat, { no_ack: true });
+    const refused = run(["send", "-c", "general", "do not store", "--space", space, "--json"]);
+    const after = await jsm.streams.info(chat);
+    check("send refuses before publication when the destination stream disables publish acknowledgements",
+      refused.status === 2 && refused.envelope?.error?.code === "UNSUPPORTED" &&
+      refused.envelope.error.message?.includes("no message was sent") === true && refused.envelope.error.remedy?.includes("no_ack: false") === true &&
+      after.config.no_ack === true && after.state.messages === withAcks.messages && after.state.last_seq === withAcks.last_seq, shown(refused));
+  } finally {
+    await jsm.streams.update(chat, { no_ack: false });
+  }
   for (const [label, flags] of [
     ["observer", ["--profile", "observer"]], ["admin", ["--profile", "admin"]],
     ["readonly", ["--allow-subscribe", "general", "--no-persona"]], ["poster", ["--allow-publish", "general", "--no-persona"]],
@@ -232,11 +246,16 @@ try {
 import { appendFileSync } from 'node:fs';
 const get = CotalEndpoint.prototype.getRoster;
 CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify(reads)}, '.'); return get.call(this); };`);
-  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"], root, false, preload);
+  const relativeCreds = "fixture observer.creds";
+  copyFileSync(credsPath("observer"), join(root, relativeCreds));
+  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", relativeCreds, "--json"], root, false, preload);
   check("a missing mention on a live observer watch is checked again", existsSync(reads) && readFileSync(reads, "utf8").length > 1, shown(mention));
   check("mention: the roster retry keeps the space, server and credential file",
     mention.status === 2 && mention.envelope?.error?.code === "TARGET_NOT_FOUND" && mention.envelope.target?.space === space &&
     mention.envelope.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
+  const rosterWords = / (who --all [^`]+)`/.exec(mention.envelope?.error?.remedy ?? "")?.[1];
+  const rosterRead = rosterWords ? run(execWords(rosterWords), empty) : undefined;
+  check("the printed roster read uses the original credential from a different folder", rosterRead?.status === 0 && rosterRead.envelope?.target?.space === space, { status: rosterRead?.status, code: rosterRead?.envelope?.error?.code });
   const generalMint = `cotal auth mint <label> --space ${space} --allow-publish general --no-persona --out <file>`;
   for (const [flag, destination, stream] of [
     ["-t", "alice", dmStream(space)], ["-r", "reviewer", taskStream(space)], ["-c", "general", chatStream(space)],
@@ -485,6 +504,7 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
       const refusal = (JSON.parse(matched.stdout) as Envelope).error;
       check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && refusal?.cause?.code === "10023" &&
         refusal.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true);
+      await intake.waitForCommand();
       const event = intake.received.find(body => body.event === "command" && body.command === "send");
       check("the full-store refusal sends its stable code without any local path text or stack", event?.outcome === "refused" &&
         event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes("private fixture"));

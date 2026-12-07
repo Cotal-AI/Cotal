@@ -12,14 +12,16 @@
  * emits it on a faster-than-interval poll this client never sends; the handling is code-reviewed.
  * Loopback HTTP only; broker-free. Run: pnpm smoke:auth-login
  */
-import { execFile } from "node:child_process";
+import { exec, execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { checkBusyCatalog } from "./_catalog-busy.js";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { performance } from "node:perf_hooks";
-import { AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
+import { acquireLock, AGENT_LIFECYCLE_HELD, mintLifecycleUid } from "@cotal-ai/core";
 import { exportJWK, generateKeyPair, jwtVerify } from "jose";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
@@ -484,12 +486,18 @@ console.log("C2) advertised space catalog cache");
   const priorHome = process.env.COTAL_HOME;
   process.env.COTAL_HOME = catalogDir;
   rejectSession = true;
-  const rejected = await syncMod.sync({ positionals: [], raw: [], values: { idp: catalogIdp, json: true } }).then(() => undefined, (e: unknown) => e);
-  check("sync classifies a real catalog 401 as a rejected sign-in, with a scoped retry",
-    (await import("@cotal-ai/workspace")).isCommandFailure(rejected) && rejected.code === "AUTH_REQUIRED" &&
-    rejected.remedy?.includes(`cotal sync --idp ${catalogIdp}`) === true && !rejected.remedy.includes("check the IdP is reachable"));
+  const cliEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))), HOME: catalogDir, USERPROFILE: catalogDir, XDG_CONFIG_HOME: join(catalogDir, "config"), COTAL_HOME: catalogDir, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+  const options = { cwd: catalogDir, env: cliEnv, timeout: 30_000 };
+  const entry = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
+  const rejected = await promisify(execFile)(process.execPath, ["--import", import.meta.resolve("tsx"), entry, "sync", "--idp", catalogIdp, "--json"], options)
+    .then(() => undefined, (e: { code?: number; stdout?: string }) => e.code === 2 ? JSON.parse(e.stdout ?? "{}").error : undefined);
+  const retry = /then run `([^`]+)` again$/.exec(rejected?.remedy ?? "")?.[1];
+  check("sync classifies a real catalog 401 as a rejected sign-in, with a scoped retry", rejected?.code === "AUTH_REQUIRED" && retry?.endsWith(` sync --idp ${catalogIdp} --json`) === true);
   rejectSession = false;
-  await prepareCatalogTargets({ idpUrl: catalogIdp, force: true });
+  if (!retry) throw new Error("catalog refusal did not provide a retry");
+  const requestsBeforeRetry = catalogRequests;
+  const refreshed = JSON.parse((await promisify(exec)(retry, options)).stdout);
+  check("the complete printed retry refreshes the same account and returns JSON", catalogRequests === requestsBeforeRetry + 1 && refreshed.outcome === "ok" && refreshed.target?.idp === catalogIdp && refreshed.result?.accounts?.length === 1);
   const discoveredRequired = (await import("@cotal-ai/workspace")).findMesh("shared_project");
   check("catalog reconciliation preserves registration.policy.events required",
     discoveredRequired?.policy?.events === "required", discoveredRequired);
@@ -544,12 +552,23 @@ console.log("C2) advertised space catalog cache");
   check("a stale snapshot makes one conditional request and accepts 304 only with prior bytes",
     refresh[0]?.state === "not-modified" && tokenRequests === staleTokenBase && catalogRequests === staleCatalogBase + 1 && conditional >= 1, refresh);
   makeStale();
+  const holder = acquireLock(join(catalogDir, "space-catalogs.lock"));
+  // The holder can release only if the waiting preparation lets the event loop run.
+  const released = new Promise<void>((resolve) => setImmediate(() => {
+    holder.release();
+    resolve();
+  }));
   const beforeConcurrent = catalogRequests;
-  await Promise.all([
+  const [firstWaiting, secondWaiting] = await Promise.all([
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
     prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, validate, apply }),
+    released,
   ]);
-  check("two concurrent preparations coalesce behind the account lock", catalogRequests === beforeConcurrent + 1, catalogRequests);
+  check("two preparations wait without blocking the lock holder and make one catalog request",
+    firstWaiting[0]?.state === "not-modified" && secondWaiting[0]?.state === "not-modified" && catalogRequests === beforeConcurrent + 1,
+    catalogRequests);
+  await checkBusyCatalog(cacheFile, () => prepareIdpSpaceCatalogs({ dir: catalogDir, idpUrl: catalogIdp, force: true, validate, apply }), () => catalogRequests, () => applied.length);
+  check("a busy catalog save retries only the local file and preserves the application checkpoint", true);
   // An application that never finished. The provider commits a fetched candidate as `applied: false`
   // before the consumer's first registry write and marks it applied after the last, so a process
   // that dies or is paused mid-way leaves exactly this cache. The next preparation must apply that
@@ -751,6 +770,26 @@ console.log("C2) advertised space catalog cache");
     readFileSync(outside, "utf8") === "operator file" && existsSync(project), cleared.credentialsKept);
   check("another account's and a manual registration's credentials and records stay",
     existsSync(otherAccount) && findMesh("d_one") !== undefined && existsSync(manualSentinel) && findMesh("manual_creds")?.origin === "manual");
+  const firstOwner = "1".repeat(64);
+  const movedRoot = custodyRoot(firstOwner, "moved");
+  const movedSentinel = sentinelIn(movedRoot, "moved");
+  const moved = { space: "moved", server: "nats://127.0.0.1:55110", root: project, catalogRoot: movedRoot, mode: "user", origin: "catalog", catalogOwner: "next-owner", userAuth: userAuth(movedSentinel), ts: new Date().toISOString() } as const;
+  recordMesh(moved);
+  recordMesh({ ...moved, space: "shared", catalogRoot: undefined, origin: "manual" });
+  const shared = removeCatalogAccount("next-owner");
+  check("account cleanup leaves a sentinel referenced by a retained registration", shared.credentialsKept.length === 0 && existsSync(movedSentinel) && findMesh("shared") !== undefined && findMesh("moved") === undefined, shared);
+  if (process.platform !== "win32") {
+    const alias = join(project, "shared-sentinel");
+    symlinkSync(movedSentinel, alias);
+    recordMesh({ ...findMesh("shared")!, userAuth: userAuth(alias) });
+    recordMesh(moved);
+    const linkedShare = removeCatalogAccount("next-owner");
+    check("account cleanup leaves a sentinel reached through a retained registration's link", linkedShare.credentialsKept.length === 0 && existsSync(alias) && existsSync(movedSentinel) && findMesh("moved") === undefined, linkedShare);
+  }
+  recordMesh({ ...findMesh("shared")!, userAuth: userAuth(manualSentinel) });
+  recordMesh(moved);
+  const unshared = removeCatalogAccount("next-owner");
+  check("a project-bound registration may remove its unshared sentinel under the original owner", unshared.credentialsKept.length === 0 && !existsSync(movedSentinel) && existsSync(project), unshared);
   const told = keptCatalogCredentials(cleared.credentialsKept);
   check("the kept-file report names each path and why", told.message.includes(outside) && told.message.includes("outside the space's catalog credential folder") && told.remedy.length > 0, told);
   if (process.platform !== "win32") {
@@ -763,6 +802,13 @@ console.log("C2) advertised space catalog cache");
     const linked = removeCatalogAccount("account-e");
     check("a symbolic link in place of the credential is reported, and its target is not followed",
       linked.credentialsKept[0]?.reason === "it is a symbolic link" && readFileSync(target, "utf8") === "target bytes" && findMesh("e_link") === undefined, linked);
+    const otherRoot = join(project, "moved-custody");
+    rmSync(movedRoot, { recursive: true });
+    sentinelIn(otherRoot, "moved");
+    symlinkSync(otherRoot, movedRoot);
+    recordMesh(moved);
+    const movedLink = removeCatalogAccount("next-owner");
+    check("account cleanup refuses symlinked custody after an owner move", movedLink.credentialsKept[0]?.reason === "a folder above it is a symbolic link" && existsSync(movedSentinel) && findMesh("moved") === undefined, movedLink);
     // A symbolic link above the file passes a lexical containment check and a leaf lstat. The file it
     // reaches lies outside the catalog, so it stays, both for the credential's own folder and for a
     // folder higher up, and the registration still goes.
@@ -920,19 +966,33 @@ await rejects("a deny at the verification page is a legible throw, not a retry l
 console.log("D2) a poll the provider could not answer waits for the next one, until the code's own expiry");
 {
   // A scripted IdP whose second /device/token poll fails the way a restarting edge does, then approves.
-  // `down` fails every poll after the first, so the code expires while the provider is unreachable.
+  // `http502` fails every poll after the first; the two stalls leave the first poll open.
   let polls = 0;
-  let failure: "html521" | "drop" | "down" | "plain" = "plain";
+  let failure: "html521" | "drop" | "http502" | "headers" | "body" | "timeout" | "plain" = "plain";
+  const pollStartedAt: number[] = [], pollClosedAt: number[] = [];
   const jwtFor = (sub: string) =>
     `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify({ sub, iss: "x" })).toString("base64url")}.sig`;
   const idp = createServer((req, res) => {
     const route = new URL(req.url!, "http://x").pathname;
     const send = (status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body)); };
-    if (route === "/api/auth/device/code")
-      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: failure === "down" ? 4 : 30, interval: 1 });
+    if (route === "/api/auth/device/code") {
+      const lifetime = failure === "http502" ? 4 : failure === "headers" || failure === "body" ? 3.0005 : 30;
+      return send(200, { device_code: "d", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: lifetime, interval: 1 });
+    }
     if (route === "/api/auth/device/token") {
       polls++;
-      if (polls >= 2 && failure === "down") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
+      if (failure === "timeout") {
+        const index = polls - 1;
+        pollStartedAt[index] = performance.now();
+        if (polls <= 2) {
+          res.once("close", () => { pollClosedAt[index] = performance.now(); });
+          req.resume();
+          return;
+        }
+      }
+      if (failure === "headers") return;
+      if (failure === "body") return void res.writeHead(200, { "content-type": "application/json" }).write("{");
+      if (polls >= 2 && failure === "http502") return void res.writeHead(502, { "content-type": "text/html" }).end("<html>Bad gateway</html>");
       if (polls === 2 && failure === "html521") return void res.writeHead(521, { "content-type": "text/html" }).end("<html>Web server is down</html>");
       if (polls === 2 && failure === "drop") return void req.socket.destroy();
       return polls >= 3 ? send(200, { access_token: "opaque-unanswered-session", expires_in: 3600 }) : send(400, { error: "authorization_pending" });
@@ -948,11 +1008,34 @@ console.log("D2) a poll the provider could not answer waits for the next one, un
     check(`a ${kind === "html521" ? "proxy's HTTP 521 page" : "dropped connection"} on one poll does not end the sign-in, the next poll completes it`,
       !(session instanceof Error) && session.token === "opaque-unanswered-session" && polls === 3, { session: String(session?.message ?? session?.token), polls });
   }
-  polls = 0; failure = "down";
-  const down = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then(() => undefined, (e) => e);
+  polls = 0; failure = "http502";
+  const unavailable = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then(() => undefined, (e) => e);
   check("a provider still unanswered when the code expires is refused as unreachable, not as an expiry the person caused",
-    down instanceof IdpUnreachableError && /HTTP 502 while waiting for approval/.test(down.message) && polls >= 2, { err: String(down), polls });
-  idp.close();
+    unavailable instanceof IdpUnreachableError && /HTTP 502 while waiting for approval/.test(unavailable.message) && polls >= 2, { err: String(unavailable), polls });
+  const previousTimeout = process.env.COTAL_IDP_TIMEOUT_MS;
+  process.env.COTAL_IDP_TIMEOUT_MS = "12000";
+  try {
+    for (const kind of ["headers", "body"] as const) {
+      polls = 0; failure = kind;
+      let grantedAt = 0;
+      const error = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => { grantedAt = performance.now(); } }).then(() => undefined, (e) => e);
+      const elapsed = performance.now() - grantedAt;
+      check(`a device poll stalled at ${kind} is cut off by the grant lifetime`, grantedAt > 0 && elapsed < 8_000 && polls === 1 &&
+        error instanceof IdpUnreachableError && /timed out/.test(error.message), { elapsed, polls, err: String(error) });
+    }
+    process.env.COTAL_IDP_TIMEOUT_MS = "1200";
+    polls = 0; failure = "timeout";
+    const session = await deviceLogin({ idpUrl: uBase, clientId: CLIENT_ID, onPrompt: () => {} }).then((r) => r, (e) => e);
+    const firstWait = (pollStartedAt[1] ?? 0) - (pollClosedAt[0] ?? Infinity);
+    const secondWait = (pollStartedAt[2] ?? 0) - (pollClosedAt[1] ?? Infinity);
+    check("two device poll timeouts double the waits before retry and approval still works", polls === 3 && firstWait >= 1_800 && secondWait >= 3_800 &&
+      !(session instanceof Error) && session.token === "opaque-unanswered-session", { polls, firstWait, secondWait });
+  } finally {
+    if (previousTimeout === undefined) delete process.env.COTAL_IDP_TIMEOUT_MS;
+    else process.env.COTAL_IDP_TIMEOUT_MS = previousTimeout;
+    idp.closeAllConnections();
+    idp.close();
+  }
 }
 
 // ---- a hostile / broken IdP: the client must refuse, never spin or cache ----
@@ -1080,9 +1163,19 @@ console.log("E) hostile-IdP responses");
   // so revokeIdpSession must throw loudly — this is the signal `cotal logout` keys off to KEEP the
   // local session for a retry rather than silently dropping the handle.
   let signOuts = 0;
-  const so = createServer((_req, res) => { signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}"); });
+  let redirect = false;
+  let maintenance = 0;
+  const so = createServer((req, res) => {
+    if (req.url === "/maintenance") { maintenance++; res.writeHead(200).end("Maintenance"); return; }
+    if (redirect) { res.writeHead(302, { location: "/maintenance" }).end(); return; }
+    signOuts++; res.writeHead(503, { "content-type": "application/json" }).end("{}");
+  });
   await new Promise<void>((r) => so.listen(0, "127.0.0.1", r));
   const soBase = `http://127.0.0.1:${(so.address() as AddressInfo).port}/api/auth`;
+  redirect = true;
+  await rejects("sign-out refuses a redirect to a successful response", () => revokeIdpSession(soBase, "sess"), "HTTP 302");
+  check("the redirect target received nothing", maintenance === 0);
+  redirect = false;
   await rejects("a non-401 sign-out failure is a loud throw (server-side session may still be alive)",
     () => revokeIdpSession(soBase, "sess"), "may still be alive");
   // The command keeps the login on that failure and names `--local`, which clears it here without
@@ -1090,13 +1183,13 @@ console.log("E) hostile-IdP responses");
   const logoutHome = mkdtempSync(join(tmpdir(), "cotal-logout-"));
   saveIdpSession(logoutHome, soBase, { token: "cached-login", expiresAt: Date.now() / 1000 + 600 });
   // Asynchronous, so this process's sign-out server can answer the child.
-  const cli = (...args: string[]) => new Promise<{ status: number | null; envelope?: { outcome?: string; result?: { serverRevoked?: boolean; localLoginCleared?: boolean; daemonNotice?: string } | null; error?: { code?: string; remedy?: string } }; stderr: string }>((done) => {
-    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), "logout", "--idp", soBase, "--json", ...args],
+  const cli = (...args: string[]) => new Promise<{ status: number | null; stdout: string; envelope?: { outcome?: string; noOp?: boolean; result?: { serverRevoked?: boolean; localLoginCleared?: boolean; localLogin?: string; daemonNotice?: string } | null; error?: { code?: string; remedy?: string } }; stderr: string }>((done) => {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), "logout", "--idp", soBase, ...(args.includes("--plain") ? [] : ["--json"]), ...args],
       { env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: logoutHome, COTAL_HOME: logoutHome, XDG_CONFIG_HOME: join(logoutHome, "xdg"), COTAL_SKIP_CONNECTOR_SEED: "1" }, encoding: "utf8", timeout: 60_000 },
       (error, stdout, stderr) => {
         let envelope;
         try { envelope = JSON.parse(stdout); } catch { envelope = undefined; }
-        done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, envelope, stderr: stderr.slice(0, 400) });
+        done({ status: error ? (typeof error.code === "number" ? error.code : null) : 0, stdout, envelope, stderr: stderr.slice(0, 400) });
       });
   });
   const before = signOuts;
@@ -1107,11 +1200,11 @@ console.log("E) hostile-IdP responses");
   check("logout --local clears the login without contacting the provider",
     local.status === 0 && local.envelope?.result?.serverRevoked === false && local.envelope.result.localLoginCleared === true && loadIdpSession(logoutHome, soBase) === undefined && signOuts === before + 1, { local, signOuts, before });
   const absent = await cli("--local");
-  for (const [label, reply] of [["cleared", local], ["already absent", absent]] as const) {
-    const notice = reply.envelope?.result?.daemonNotice ?? "";
-    check(`logout ${label} explains the service proof and both retirement choices`, reply.status === 0
-      && notice.includes("own service proof") && notice.includes("service-disconnect") && notice.includes("dashboard"));
-  }
+  check("logout cleared omits stale daemonNotice", local.status === 0 && local.envelope?.result?.daemonNotice === undefined, local);
+  check("logout already absent reports no-op without stale daemonNotice", absent.status === 0 && absent.envelope?.outcome === "no-op" && absent.envelope.result?.localLogin === "absent" && absent.envelope.result.daemonNotice === undefined, absent);
+  saveIdpSession(logoutHome, soBase, { token: "cached-login-2", expiresAt: Date.now() / 1000 + 600 });
+  const plainLocal = await cli("--local", "--plain");
+  check("logout --local --plain prints computer sign-out guidance without service-disconnect step", plainLocal.status === 0 && plainLocal.stdout.includes("Signed out on this computer") && plainLocal.stdout.includes("Sign in again to use this computer from your spaces.") && !plainLocal.stdout.includes("service-disconnect"), plainLocal);
   so.close();
 }
 

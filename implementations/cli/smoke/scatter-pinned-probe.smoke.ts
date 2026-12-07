@@ -28,14 +28,17 @@
  * Run: pnpm smoke:scatter-pinned-probe   (needs nats-server + node on PATH; boots its own JWT broker)
  */
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { exec, execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { execWords } from "../src/lib/exec-words.js";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { EpCaller } from "@cotal-ai/core";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 // The manager is the FIXTURE, reached by source path rather than as a dependency: `implementations/*`
 // never depend on each other, and a smoke must not be the thing that creates one. It is here because
 // only a real registration can produce the state under test, and `packages/workspace/smoke/pid.smoke.ts`
@@ -46,14 +49,14 @@ process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, standaloneConnectOpts, DEV_OWNER, instancePinnedInstrumentCapabilities,
-  freezeExpectedSet, resolveService, scatterCommand,
+  freezeExpectedSet, recordsBucket, resolveService, scatterCommand,
 } = await import("@cotal-ai/core");
 const { authDir, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../../manager/src/manager.js");
 const { managerRailGone, pinnedLivenessProbe, scatterResolveCommands } = await import("../../../packages/workspace/dist/control/index.js");
 const { pickFreePort } = await import("../../../packages/core/smoke/_free-port.js");
 
-const EXPECTED_CELLS = 33; // Includes three stopped-broker deregistration checks.
+const EXPECTED_CELLS = 44;
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let pass = 0, fail = 0;
@@ -92,20 +95,6 @@ try {
 
   const rootLive = mkRoot("live"), rootCorpse = mkRoot("corpse project");
   for (const r of [rootLive, rootCorpse]) recordMesh({ space: SPACE, server: SERVERS, root: r, mode: "auth", ts: new Date().toISOString() });
-  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootLive });
-  corpse = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootCorpse });
-  await live.start();
-  await corpse.start();
-  const IID_LIVE = (live as unknown as MgrPriv).managerInstanceId;
-  const IID_CORPSE = (corpse as unknown as MgrPriv).managerInstanceId;
-  // The crash shape: connections drop, nothing is written, the registration survives.
-  // The manager treats any serve-connection close that is not its own stop() as a fault and
-  // re-dials it (#2073), which would bring this corpse back to answer. Set the stop fence first,
-  // as a host that dies mid-teardown does, so the close stays a close and nothing deregisters.
-  (corpse as unknown as MgrPriv).leaseStopping = true;
-  await ((corpse as unknown as MgrPriv).servePlane.serviceServe as { nc: NatsConnection }).nc.close();
-  await wait(500);
-
   /** One connection under a `control-caller-privileged` instrument pinned to exactly `pins` — the
    *  credential the CLI re-mints after its freeze, built here the same way and from the same seed. */
   const openPinned = async (pins: string[]): Promise<{ nc: NatsConnection; caller: EpCaller; creds: string }> => {
@@ -126,14 +115,56 @@ try {
   const cliEnv: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(cliEnv)) if (key.startsWith("COTAL_")) delete cliEnv[key];
   Object.assign(cliEnv, { HOME: join(dir, "cli-home"), XDG_CONFIG_HOME: join(dir, "cli-xdg"), COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" });
-  const cli = (args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> => new Promise((resolve) => {
-    const child = spawn(process.execPath, ["--import", import.meta.resolve("tsx"), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts"), ...args], { cwd: rootLive, env: cliEnv, stdio: ["ignore", "pipe", "pipe"] });
+  const cli = (args: string[], extraEnv: NodeJS.ProcessEnv = {}, preload?: string): Promise<{ status: number | null; stdout: string; stderr: string }> => new Promise((resolve) => {
+    const entry = ["--import", import.meta.resolve("tsx"), ...(preload ? ["--import", preload] : []), join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts")];
+    const child = spawn(process.execPath, [...entry, ...args], { cwd: rootLive, env: { ...cliEnv, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"], ...(preload ? { timeout: 45_000 } : {}) });
     kids.push(child);
     let stdout = "", stderr = "";
     child.stdout!.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
     child.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
     child.on("close", (status) => resolve({ status, stdout, stderr }));
   });
+
+  const fault = new URL("./fixtures/second-manager-freeze-fault.mjs", import.meta.url).href;
+  const trace = join(dir, "last-manager-freeze"), release = join(dir, "release-last-manager-freeze"), bucket = recordsBucket(SPACE);
+  // The withdrawal case owns a different identity from the managers in the remaining cells.
+  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: mkRoot("withdrawing") });
+  await live.start();
+  const withdrawal = cli(["ps", "--space", SPACE, "--server", SERVERS, "--json"], {
+    SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`,
+    SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`, SMOKE_FREEZE_RELEASE: release,
+  }, fault);
+  try {
+    const deadline = Date.now() + 25_000;
+    while (!existsSync(trace) || !readFileSync(trace, "utf8").includes("paused\n")) {
+      if (Date.now() >= deadline) throw new Error("the last Manager never reached the second registry read");
+      await wait(20);
+    }
+    await live.stop();
+    live = undefined;
+  } finally { writeFileSync(release, "release\n"); }
+  const empty = await withdrawal;
+  let emptyReport: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; cause?: { code?: string } } } | undefined;
+  try { emptyReport = JSON.parse(empty.stdout); } catch { /* reported below */ }
+  check("the last Manager withdrawing after the first freeze leaves an unavailable roster",
+    empty.status === 2 && readFileSync(trace, "utf8") === "forwarded\npaused\nforwarded\n" &&
+    emptyReport?.outcome === "refused" && emptyReport.target?.space === SPACE && emptyReport.result === null &&
+    emptyReport.error?.code === "TARGET_UNAVAILABLE" && emptyReport.error.cause?.code === "failed-precondition" &&
+    emptyReport.error.message?.includes("no roster request was sent") === true, { exit: empty.status, code: emptyReport?.error?.code });
+
+  live = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootLive });
+  corpse = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot: rootCorpse });
+  await live.start();
+  await corpse.start();
+  const IID_LIVE = (live as unknown as MgrPriv).managerInstanceId;
+  const IID_CORPSE = (corpse as unknown as MgrPriv).managerInstanceId;
+  // The crash shape: connections drop, nothing is written, the registration survives.
+  // The manager treats any serve-connection close that is not its own stop() as a fault and
+  // re-dials it (#2073), which would bring this corpse back to answer. Set the stop fence first,
+  // as a host that dies mid-teardown does, so the close stays a close and nothing deregisters.
+  (corpse as unknown as MgrPriv).leaseStopping = true;
+  await ((corpse as unknown as MgrPriv).servePlane.serviceServe as { nc: NatsConnection }).nc.close();
+  await wait(500);
 
   console.log("1. the freeze names both, because a record is all the freeze knows");
   const observer = await openPinned([IID_LIVE, IID_CORPSE]);
@@ -290,15 +321,86 @@ try {
   const ps = await cli(["ps", "--space", SPACE]);
   check("ps lists the corpse as stale and names endpoint deregister from this space's own root",
     ps.status === 4 && ps.stdout.includes(`remove the record from this space's own root: \`cotal endpoint deregister manager ${IID_CORPSE} --yes\``), { status: ps.status, out: ps.stdout.slice(-700) });
-  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"]);
+  const retryEnv = { PATH: join(dir, "no-global-cli") };
+  for (const flags of [[], ["--slots"]]) {
+    const trace = join(dir, flags.length ? "slots-freeze" : "ps-freeze"), bucket = recordsBucket(SPACE);
+    const timeout = await cli(["ps", ...flags, "--space", SPACE, "--server", SERVERS, "--json"], {
+      ...retryEnv, NODE_OPTIONS: `--import=${fault}`,
+      SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.INFO.KV_${bucket}`, SMOKE_FREEZE_FILTER: `$KV.${bucket}.svc.manager.*.spec`,
+    });
+    let report: { outcome?: string; target?: { space?: string }; result?: unknown; error?: { code?: string; message?: string; remedy?: string; cause?: { code?: string } } } | undefined;
+    try { report = JSON.parse(timeout.stdout); } catch { /* reported below */ }
+    const copy = /^retry (`+)(.+)\1 once the broker's registry responds$/.exec(report?.error?.remedy ?? "")?.[2];
+    const retry = copy && await new Promise<{ status: number | string; out: string }>(resolve => {
+      exec(copy, { cwd: rootLive, env: { ...cliEnv, ...retryEnv }, timeout: 45_000 }, (error, out) => resolve({ status: error?.code ?? 0, out }));
+    });
+    const view = retry && retry.status === 4 ? JSON.parse(retry.out) : undefined;
+    check(`the second registry freeze timeout is unavailable and its printed ${flags.length ? "slots" : "ps"} retry reads the same Manager`,
+      timeout.status === 2 && existsSync(trace) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n" &&
+      report?.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
+      report.error?.code === "TARGET_UNAVAILABLE" && report.error.cause?.code === "failed-precondition" &&
+      /registry.*unreadable.*timeout/.test(report.error.message ?? "") &&
+      copy?.endsWith(` ps ${flags.length ? "--slots " : ""}--json --space ${SPACE} --server ${SERVERS}`) === true &&
+      view?.target?.space === SPACE && view.result?.kind === (flags.length ? "slots" : "seats") &&
+      view.result.managers.some((row: { instanceId: string; state: string }) => row.state === "answered" && row.instanceId === IID_LIVE),
+      { exit: timeout.status, code: report?.error?.code, remedy: report?.error?.remedy });
+  }
+  const intake = await openTelemetryIntake();
+  try {
+    const trace = join(dir, "ps-frozen-instance"), key = `svc.manager.${IID_LIVE}.spec`;
+    const timedOut = await cli(["ps", "--space", SPACE, "--server", SERVERS, "--json"], {
+      SMOKE_FREEZE_TRACE: trace, SMOKE_FREEZE_SUBJECT: `$JS.API.STREAM.MSG.GET.KV_${bucket}`,
+      SMOKE_FREEZE_FIELD: "last_by_subj", SMOKE_FREEZE_FILTER: `$KV.${bucket}.${key}`,
+      DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url,
+    }, fault);
+    const report = JSON.parse(timedOut.stdout);
+    check("a timed-out second freeze leader read names the affected registry key locally",
+      timedOut.status === 2 && report.outcome === "refused" && report.target?.space === SPACE && report.result === null &&
+      report.error?.code === "TARGET_UNAVAILABLE" && report.error?.cause?.code === "failed-precondition" &&
+      report.error?.message?.includes(key) && readFileSync(trace, "utf8") === "forwarded\nunanswered\n", { status: timedOut.status, code: report.error?.code });
+    await intake.waitForCommand();
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    const privateFree = !JSON.stringify(event ?? {}).includes(IID_LIVE);
+    check("a roster registry timeout sends a fixed diagnostic without the Manager instance id",
+      events.length === 1 && event?.command === "ps" && event.exitCode === 2 && event.outcome === "refused" &&
+      event.errorCode === "TARGET_UNAVAILABLE" && event.errorMessage === "the Manager registry read timed out" &&
+      event.errorStack === null && privateFree, { count: events.length, code: event?.errorCode, privateFree });
+  } finally { await new Promise<void>(resolve => intake.server.close(() => resolve())); }
+  const partialIntake = await openTelemetryIntake();
+  try {
+    for (const [kind, verb, ...args] of [["seats", "ps"], ["slots", "ps", "--slots"], ["agent", "status", "manager"]] as const) {
+      const before = partialIntake.received.length;
+      const partial = await cli([verb, ...args, "--space", SPACE, "--server", SERVERS, "--json"], {
+        DO_NOT_TRACK: "0", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: partialIntake.url,
+      });
+      const report = JSON.parse(partial.stdout);
+      const managers = report.result?.managers as { instanceId: string; state: string }[] | undefined;
+      check(`a partial ${kind} roster still names the answering and stale Managers locally`,
+        partial.status === 4 && report.outcome === "partial" && report.error?.code === "OPERATION_PARTIAL" && report.result?.kind === kind &&
+        managers?.some(row => row.instanceId === IID_LIVE && row.state === "answered") === true &&
+        managers.some(row => row.instanceId === IID_CORPSE && row.state === "silent"), { exit: partial.status, code: report.error?.code });
+      await partialIntake.waitForCommand(before);
+      const events = partialIntake.received.slice(before).filter(row => row.event === "command"), [event] = events;
+      check(`a partial ${kind} roster records a fixed diagnostic without Manager details`,
+        events.length === 1 && event?.command === verb && event.outcome === "error" && event.exitCode === 4 &&
+        event.errorCode === "OPERATION_PARTIAL" && event.errorStack === null && event.errorMessage === "the Manager roster read was incomplete" &&
+        ![IID_LIVE, IID_CORPSE, SPACE, SERVERS].some(detail => JSON.stringify(events).includes(detail)),
+        { events: events.length, code: event?.errorCode, blank: event?.errorMessage === null });
+    }
+  } finally { await new Promise<void>(resolve => partialIntake.server.close(() => resolve())); }
+  const noLauncher = { PATH: join(dir, "empty-path") };
+  mkdirSync(noLauncher.PATH);
+  const slotRead = await cli(["ps", "--slots", "--space", SPACE, "--server", SERVERS, "--json"], noLauncher);
   const slotReport = JSON.parse(slotRead.stdout);
-  // All fixture arguments are single shell words after substituting the answering instance ID.
-  const next = /`cotal ps ([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace(/'?<instance>'?/, IID_LIVE);
-  const pinned = next && await cli(["ps", ...next.split(" ")]);
-  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string } } | undefined;
-  if (pinned && pinned.status === 0) try { view = JSON.parse(pinned.stdout); } catch { /* a text retry is the regression */ }
-  check("the partial JSON slot read's suggested command retrieves JSON slots from the answering manager at the same broker",
-    slotRead.status === 4 && next?.includes(`--space ${SPACE} --server ${SERVERS}`) === true && view?.result?.kind === "slots" && view.target?.managerInstanceId === IID_LIVE, slotReport.error);
+  const next = /read one manager with `([^`]+)`/.exec(slotReport.error?.remedy ?? "")?.[1].replace("<instance>", IID_LIVE);
+  const [file, ...args] = next ? execWords(next) : [];
+  let view: { result?: { kind?: string }; target?: { managerInstanceId?: string; space?: string } } | undefined;
+  if (file) try {
+    const pinned = await promisify(execFile)(file, args, { cwd: rootLive, env: { ...cliEnv, ...noLauncher }, timeout: 45_000 });
+    view = JSON.parse(pinned.stdout);
+  } catch { /* a missing launcher or a non-JSON answer fails the assertion below */ }
+  check("the partial JSON slot read's printed retry works off PATH and reads the answering manager at the same broker",
+    slotRead.status === 4 && args.includes(SERVERS) && view?.result?.kind === "slots" && view.target?.space === SPACE && view.target.managerInstanceId === IID_LIVE);
   const legacy = await cli(["deregister-instance", "--instance", IID_CORPSE]);
   check("deregister-instance refuses naming endpoint deregister and the static authority it needs, and prints no usage after it",
     legacy.status === 1 && legacy.stderr.includes("the legacy deregistration spelling no longer executes") && legacy.stderr.includes("cotal endpoint deregister <class> <full-instance-id>") &&

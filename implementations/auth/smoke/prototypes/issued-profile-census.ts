@@ -9,6 +9,7 @@ import {
   eptStreamName, eptReqStreamName, epwStreamName,
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
+  artifactBucket, artifactIndexBuckets,
   type Profile, type MintOpts, type MintPrincipal, type EpCapability,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
@@ -52,6 +53,7 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     provisioner: () => one("provisioner"),
     deprovisioner: () => one("deprovisioner", { deprovisionTarget: { principal: "local.worker", lifecycleUid: uid } }),
     "retirement-requester": () => one("retirement-requester", { retirementRequester: { owner: "local", actor: "census", uid, target: { owner: "local", actor: "worker", lifecycleUid: uid } } }),
+    "presence-keeper": () => one("presence-keeper", { presenceKeeper: { owner: "local", actor: "worker", lifecycleUid: uid } }),
     "lifecycle-executor": () => one("lifecycle-executor", { lifecycleExecutor: { owner: "local", actor: "worker", lifecycleUid: uid, alias: "worker" } }),
     "endpoint-serve-executor": () => one("endpoint-serve-executor", { endpointServeExecutor: { endpoint: "manager", instanceId: instance } }),
     operator: () => one("operator"), purger: () => one("purger"),
@@ -92,6 +94,8 @@ export async function profileFixtures(space: string): Promise<ProfileFixture[]> 
     "run-admitter": () => one("run-admitter", { runAdmitter: { endpoint: "manager", runId: "census-run" } }),
     "transfer-writer": () => one("transfer-writer", { transferWriter: { instanceId: instance, hex: "0".repeat(64) } }),
     "transfer-reader": () => one("transfer-reader", { transferReader: { instanceId: instance } }),
+    "artifact-data": () => one("artifact-data"),
+    "artifact-sweeper": () => one("artifact-sweeper"),
     "remote-manager"() {
       for (const actor of [`manager_${instance}`, `manager_exec_${instance}`]) {
         one("remote-manager", { remoteManager: { owner: "local", instanceId: instance, actor } }, actor.startsWith("manager_exec") ? "executor" : "server", { ...principal, actor });
@@ -202,6 +206,10 @@ export function streamSubjects(space: string): Record<string, string> {
     [`KV_${anycastBucket(space)}`]: kv(anycastBucket(space)),
     // The census instance's transfer bucket (SPEC 8): its writer and reader read it raw.
     [objectStoreStream(transferBucket(space, CENSUS_INSTANCE))]: `$O.${transferBucket(space, CENSUS_INSTANCE)}.>`,
+    // The artifact object store and its three index buckets: the daemon's artifact-data credential
+    // writes and reads them, the named trusted overlap the census must see.
+    [objectStoreStream(artifactBucket(space))]: `$O.${artifactBucket(space)}.>`,
+    ...Object.fromEntries(artifactIndexBuckets(space).map((bucket) => [`KV_${bucket}`, kv(bucket)])),
   };
 }
 
@@ -259,11 +267,17 @@ export const PEER_HELD_PROFILES: readonly Profile[] = Object.freeze(["agent", "o
  */
 export const TRUSTED_PROFILES: readonly Profile[] = Object.freeze([
   "supervisor", "operator", "provisioner", "deprovisioner", "admin", "purger", "probe", "delivery",
+  // The delivery daemon's artifacts store and sweep credentials: a write plus a body-selected read
+  // on the index buckets, so never a peer's.
+  "artifact-data", "artifact-sweeper",
   "teardown", "issued-store-recreate", "channel-writer", "channel-purger", "membership-rw", "deployer", "goal-writer",
   "session-ledger", "session-serving", "run-mediator", "run-operator", "remote-manager",
   "lifecycle-executor", "endpoint-serve-executor", "endpoint-serve", "control-caller-privileged",
   "control-caller-admin", "backup", "restore", "endpoint-evictor", "retirement-requester",
   "issuer", "run-admitter", "transfer-writer", "transfer-reader",
+  // The sleeping agent's presence heartbeat: one exact key, minted by the holding manager, so
+  // never a peer's credential.
+  "presence-keeper",
   // The registry's reads: the evidence store stream-wide, so never a peer's.
   "registry-reader", "space-quiescence-reader",
   // The operator/embedding host holds this one-shot credential only for a stopped-space

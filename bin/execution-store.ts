@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { claimGlobalNpmUpdateLock, readUpdateRecovery, resolveOnPath } from "@cotal-ai/workspace";
 import { inspectLock, processStartToken } from "@cotal-ai/core";
 import { executionBinding, executionDescriptorPath, executionInventory, executionLocation, executionRecord, executionSha256, executionShared, executionStore, protectedExecutionEntry, type ExecutionDescriptor } from "./cotal.js";
+import { protectExecutionCopy } from "./execution-copy-modes.js";
 
 export interface RetainedExecutionGeneration {
   id: string;
@@ -59,18 +60,6 @@ export function writableExecutionStore(installed: string, shared: boolean): stri
   return store;
 }
 
-/** Remove group and other write from a tree this process just created. Node before 24.22 applies the
- *  process umask to the folders a recursive `cpSync` creates, not the source modes, so a umask of 0002
- *  leaves them group-writable. A copy that stands in for a package other accounts run is readable by
- *  them whatever the umask. */
-function withoutSharedWrite(path: string, shared: boolean): void {
-  const info = lstatSync(path);
-  if (info.isSymbolicLink()) return;
-  const mode = (info.mode & 0o7755) | (shared ? (info.isDirectory() || (info.mode & 0o100) !== 0 ? 0o055 : 0o044) : 0);
-  if (mode !== (info.mode & 0o7777)) chmodSync(path, mode);
-  if (info.isDirectory()) for (const name of readdirSync(path)) withoutSharedWrite(join(path, name), shared);
-}
-
 /** Prepare one complete, caller-verified package. Does not change the active artifact or run npm. */
 export function retainExecutionGeneration(installedRoot: string, verifiedSource: string): RetainedExecutionGeneration {
   if (existsSync(join(installedRoot, "desktop-runtime.json")) || existsSync(join(verifiedSource, "desktop-runtime.json")))
@@ -94,7 +83,7 @@ export function retainExecutionGeneration(installedRoot: string, verifiedSource:
   try {
     const root = join(staging, "cotal-ai");
     cpSync(verifiedSource, root, { recursive: true, dereference: false, verbatimSymlinks: true });
-    withoutSharedWrite(root, shared);
+    protectExecutionCopy(root, shared);
     if (JSON.stringify(before) !== JSON.stringify(executionInventory(root)) ||
         JSON.stringify(before) !== JSON.stringify(executionInventory(verifiedSource))) throw new Error("verified execution source changed during retention");
     const meta = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { name?: unknown; version?: unknown };

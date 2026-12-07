@@ -1,5 +1,5 @@
 import { readWindowsUpdatePause, WINDOWS_INTERRUPTED_UPDATE } from "./update-windows-state.js";
-import { readUpdateRecovery } from "./updates.js";
+import { isWaitingRestore, readUpdateRecovery } from "./updates.js";
 import { recoveryDisposition } from "./update-recovery.js";
 import { spawn } from "node:child_process";
 import { acquireLock, acquireLockAsync } from "@cotal-ai/core";
@@ -25,7 +25,8 @@ export interface UpdateCheck {
 export function readUpdateCheck(): UpdateCheck | undefined {
   try {
     const value = JSON.parse(readFileSync(join(homeCotalDir(), "update-check.json"), "utf8"));
-    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt) || value.latest !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest)) return undefined;
+    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt)) return undefined;
+    if (value.latest !== undefined && (typeof value.latest !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest))) return undefined;
     return value;
   } catch { return undefined; }
 }
@@ -110,7 +111,7 @@ export function cachedUpdateSummary(current: string): string {
     const recovery = readUpdateRecovery();
     if (recovery) {
       const decision = recoveryDisposition(recovery);
-      return decision.action === "active" ? decision.instruction : `update needs repair: installed ${recovery.installed}; ${decision.instruction}`;
+      return decision.action === "active" || decision.action === "restore" && isWaitingRestore(recovery) ? decision.instruction : `update needs repair: installed ${recovery.installed}; ${decision.instruction}`;
     }
   } catch { return "update state unreadable; automatic updates paused"; }
   const cached = readUpdateCheck();

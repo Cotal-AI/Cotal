@@ -88,7 +88,7 @@ export async function bootDeliveryDaemon(opts: {
     evictPrincipal: async (principal, connections) => {
       await opts.onEvict?.([principal]);
       const result = await evictDeniedPrincipalWithCreds({
-        servers, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
+        servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principal,
         options: { maxVerifyRounds: 12, ...(connections !== undefined ? { connections } : {}) },
       });
       return { ...result, ...(connections !== undefined ? { connections: connections.map((target) => ({ ...target })) } : {}) };
@@ -96,7 +96,7 @@ export async function bootDeliveryDaemon(opts: {
     evictPrincipals: async (principals) => {
       await opts.onEvict?.(principals);
       return evictDeniedPrincipalsWithCreds({
-        servers, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
+        servers, tls: false, observerCreds, evictorCreds, accountId: auth.account.pub, principals,
         options: { maxVerifyRounds: 12 },
       });
     },

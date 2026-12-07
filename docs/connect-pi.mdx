@@ -43,7 +43,7 @@ Install Cotal and the supported host:
 npm install -g cotal-ai @earendil-works/pi-coding-agent@0.79.10
 ```
 
-From a project with a [running mesh](run-a-mesh.mdx), launch pi:
+From a project with a [running mesh](self-hosted-mesh.mdx#start-the-mesh), launch pi:
 
 ```bash
 cotal spawn --harness pi
@@ -62,7 +62,7 @@ definition for the intended provider on the machine running the Manager. If that
 credentials, check its sign-in with `/login` in pi or its configured API key.
 Provider keys come from the connector's declared list and the names explicitly allowed in `spawn.env`.
 The list is read with the environment a seat gets, so a `PI_CODING_AGENT_DIR` named in `spawn.env` selects its models too.
-See [Launcher variables](config.mdx#launcher-variables) when a provider needs another variable.
+See [Launcher variables](config-reference.mdx#launcher-variables) when a provider needs another variable.
 
 `--variant <level>` sets pi's thinking level, which the connector passes as `--thinking`:
 
@@ -74,6 +74,8 @@ cotal spawn --harness pi --model anthropic/claude-opus-4-6 --variant high
 It needs pi 0.81.0 or later, the first pi that lists them; with an older pi the list is unavailable and names the command pi refused.
 A level that is not one of pi's own (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) is refused before launch.
 A restarted or resumed seat passes the level again, so it runs the level it was launched with.
+
+On managed Pi 0.84.3 and 1.7.0 seats, the owner can search the current session's available models and thinking levels with `model-choices`. When Pi has a configured model scope, the search stays within it. It reports IDs and supported thinking levels without selecting a model, changing settings, or starting a turn.
 
 To give pi an initial task, add `--prompt`:
 
@@ -124,6 +126,8 @@ cotal spawn --harness pi --resume <pi-session-id>
 ```
 
 Pi forks the source session and leaves its transcript unchanged.
+On Linux, the launch picker can also fork a running managed Pi agent's current session into a new agent while the source is idle.
+See [Delivery confirmation](pi-connector-reference.mdx#delivery-confirmation) for the versions and limits.
 Automatic crash recovery requires the runtime to prove that all prior local work has ended, including detached tools.
 The built-in PTY runtime cannot provide that proof, so a crashed Pi seat is retired without an automatic restart.
 Its tools may still be running; check their outcome before starting the work again. A deliberate stop does not restart the seat.
@@ -142,7 +146,7 @@ The [delivery reference](pi-connector-reference.mdx#delivery-confirmation) expla
 
 A managed pi seat publishes run boundaries, assistant text as pi streams it, and tool boundaries on `events.<owner>.<actor>`.
 Each tool call's arguments and result go on the separate payload rail, and the channel marks each finished call and whether it failed.
-It does not publish user prompts or usage, and it publishes pi's reasoning only for a seat launched with the [`reasoningEvents` field](connectors.mdx#opt-in-launch-fields).
+It does not publish user prompts or usage, and it publishes pi's reasoning only for a seat launched with the [`reasoningEvents` field](connect-apps.mdx#opt-in-launch-fields).
 The thread ID is pi's session ID.
 
 The event plane is enabled by default.

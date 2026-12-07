@@ -2,11 +2,12 @@
  * The Hermes seat's side of its `agent` endpoint (SPEC 13.22): the owner's turns, run in the
  * gateway's operator chat as the user's own words, images included; the gateway's slash commands and
  * skill commands the operator chat may run, each run there as `/<name> <args>`; the stop for the
- * Cotal messages and turns in progress; and the operator chat's context window and cost.
+ * Cotal messages and turns in progress; the operator chat's context window and cost; and, on a
+ * managed profile, the model and reasoning effort the whole gateway runs.
  */
-import type { CommandEntry, CommandTarget, InterruptOutput } from "@cotal-ai/core";
+import { AGENT_CONTRACTS, AGENT_MODEL_CHOICE_VARIANTS_MAX, type CommandEntry, type CommandTarget, type InterruptOutput, type ModelChoice, type SetModelOutput } from "@cotal-ai/core";
 import { CommandRefused, type AgentUsage, type CommandDispatcher, type MeshAgent } from "@cotal-ai/connector-core";
-import type { BridgeServer } from "./bridge.js";
+import { GatewayRefused, type BridgeServer } from "./bridge.js";
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
@@ -42,8 +43,11 @@ function entriesOf(data: Record<string, unknown>): CommandEntry[] {
   });
 }
 
-/** `bridge` is read at each call: the sidecar starts the bridge after the agent that serves this. */
-export function hermesCommands(bridge: () => BridgeServer | undefined): CommandDispatcher {
+/** The Hermes seat's dispatcher. `bridge` is read at each call: the sidecar starts the bridge after
+ *  the agent that serves this. `managedProfile` says the gateway runs the profile the launch wrote,
+ *  whose model and reasoning effort `set-model` rewrites; an operator's own profile is not edited, so
+ *  there `set-model` is not served. */
+export function hermesCommands(bridge: () => BridgeServer | undefined, opts: { managedProfile?: boolean } = {}): CommandDispatcher {
   const live = (): BridgeServer => {
     const b = bridge();
     if (!b) throw new Error("the Hermes bridge is not started");
@@ -71,7 +75,39 @@ export function hermesCommands(bridge: () => BridgeServer | undefined): CommandD
     async usage() {
       return usageOf(await live().ask("usage"));
     },
+    ...(opts.managedProfile ? {
+      setModel: (model: string | undefined, variant: string | undefined) => switchModel(live(), model, variant),
+      listModelChoices: async (signal: AbortSignal) => modelChoices(await live().ask("model_choices", undefined, signal)),
+    } : {}),
   };
+}
+
+/** Project the bridge's gateway-level effort settings alongside each selectable model. */
+function modelChoices({ models, efforts }: Record<string, unknown>): ModelChoice[] {
+  const valid = AGENT_CONTRACTS["set-model"].input.validate;
+  if (!Array.isArray(models) || !Array.isArray(efforts) || efforts.length > AGENT_MODEL_CHOICE_VARIANTS_MAX ||
+    efforts.some((variant) => typeof variant !== "string" || !valid({ variant })))
+    throw new Error("the gateway answered invalid model choices");
+  const variants = [...new Set<string>(efforts)];
+  return [...new Set<unknown>(models)].map((model) => {
+    if (typeof model !== "string" || !valid({ model })) throw new Error("the gateway answered an invalid model ID");
+    return { model, variants };
+  });
+}
+
+/** The owner's switch, written by the adapter to the profile for the whole gateway, from its next
+ *  turn (plugin/cotal/model_switch.py). It answers the model and effort Hermes resolves afterwards. */
+async function switchModel(bridge: BridgeServer, model: string | undefined, variant: string | undefined): Promise<SetModelOutput> {
+  let ran: Record<string, unknown>;
+  try {
+    ran = await bridge.ask("model", { ...(model !== undefined ? { model } : {}), ...(variant !== undefined ? { variant } : {}) });
+  } catch (e) {
+    if (e instanceof GatewayRefused && e.code !== "bad-request") throw new CommandRefused(e.code, e.message);
+    throw e;
+  }
+  if (typeof ran.model !== "string" || !ran.model || (ran.variant !== undefined && typeof ran.variant !== "string"))
+    throw new Error(`the gateway answered an invalid model: ${JSON.stringify(ran).slice(0, 200)}`);
+  return { model: ran.model, ...(typeof ran.variant === "string" ? { variant: ran.variant } : {}) };
 }
 
 /** The owner's queued turns start one at a time, each only once the gateway has no Cotal message

@@ -47,6 +47,7 @@ import { epfSubject, assertIdToken, endpointToken, type EpCaller, type ParsedEpR
 import { RECORD_KINDS, recordSpecKey, recordStatusKey, recordAtomicKey, createRecordEntry, updateRecordEntry, assertStatusValue, openRecordsBucket, readRecordLeader, decodeEntry, decodeRecordJson, isCasLoss } from "./endpoint-records.js";
 import { epfStreamName, epfGoalBindSubject, readLastFact, parseDecisionFact } from "./endpoint-journal.js";
 import { readCheckpointSpec, readCheckpointSettle } from "./endpoint-checkpoint.js";
+import { liveKvEntries } from "./kv-scan.js";
 import {
   mintReceiptFromFacts, receiptOutcomeOfGoal, publishReceipt, readReceipt,
   assertReceiptAttestsSameFacts, assertReceiptStoreContext, assertReceiptStoreConnection,
@@ -1358,8 +1359,6 @@ export async function readGoalIndex(ctx: ActionContext, ref: GoalRef): Promise<G
  *  never dropped across a manager restart. Returns each recorded GoalRef + the accepting `iid` (the
  *  hook a multi-instance sweep filters on so it never settles a live sibling's goal). */
 export async function listGoalIndex(kv: KV, endpoint: string): Promise<{ ref: GoalRef; iid: string; allocated?: GoalIndexEntry["allocated"]; note?: string }[]> {
-  // The scan imports the endpoint's permission classifier. Load it after endpoint initialization.
-  const { liveKvEntries } = await import("./kv-scan.js");
   const filter = `${RECORD_KINDS.goalidx.kind}.${endpointToken(endpoint)}.>`;
   const out: { ref: GoalRef; iid: string; allocated?: GoalIndexEntry["allocated"]; note?: string }[] = [];
   for (const e of await liveKvEntries(kv, filter)) {

@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/acp",
   "description": "Cotal as an Agent Client Protocol agent: spawn and manage mesh agents from T3 Code, Zed and other ACP clients.",
-  "version": "0.186.0",
+  "version": "0.198.0",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -34,10 +34,14 @@
   },
   "peerDependencies": {
     "@cotal-ai/core": "*",
+    "@cotal-ai/owner-session": "*",
     "@cotal-ai/workspace": "*"
   },
   "peerDependenciesMeta": {
     "@cotal-ai/core": {
+      "optional": true
+    },
+    "@cotal-ai/owner-session": {
       "optional": true
     },
     "@cotal-ai/workspace": {
@@ -46,6 +50,7 @@
   },
   "devDependencies": {
     "@cotal-ai/core": "workspace:*",
+    "@cotal-ai/owner-session": "workspace:*",
     "@cotal-ai/workspace": "workspace:*"
   },
   "files": [

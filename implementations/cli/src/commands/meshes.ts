@@ -52,7 +52,7 @@ import {
   type UserBundle,
 } from "./meshes-add.js";
 import { addWizard, canPrompt, clackIO } from "./meshes-wizard.js";
-import { handAddedRegistration } from "./space-registration.js";
+import { handAddedRegistration, validateRootFlag } from "./space-registration.js";
 
 /**
  * `cotal meshes` — the registry of meshes this machine can reach, and the two verbs that maintain
@@ -187,6 +187,7 @@ async function addMesh(positionals: string[], v: Values): Promise<void> {
     process.exit(1);
   }
   if (space !== undefined) take(checkSpaceName(space));
+  validateRootFlag(v.root);
   // THE USER ARM — its own path because everything about it inverts the static flow: the server
   // comes from the supplied bundle rather than --server, trust composes against a pinned exchange
   // rather than on-disk material, and the enforcement PASS is the broker's refusal.

@@ -30,8 +30,8 @@ type AccountReadOutcome =
 
 /** A route refusal during an outage is transient. A removed computer, or a session the provider rejected, is not. */
 function classifyAccountRead(status: number, body: unknown, sessionRejected: boolean, retryAfterMs?: number): AccountReadOutcome {
-  if (sessionRejected) return { kind: "sign-in" };
   if (accountRemoval(body)) return { kind: "sign-in", reason: "computer-removed" };
+  if (sessionRejected) return { kind: "sign-in" };
   if (status === 429) return { kind: "transient", reason: "rate-limited", ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
   if (status === 401 || status === 403 || status === 408 || status >= 500) return { kind: "transient", reason: "refused" };
   return { kind: "answered" };
@@ -88,6 +88,7 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
 interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
+  intentGeneration?: number;
   lastHeartbeat: number;
   sentHosting?: string;
   sentAck?: string;
@@ -130,7 +131,7 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
   const managers = reconciler.hostedManagers(spaces);
-  const managerStartFailures = reconciler.managerStartFailures(account, spaces);
+  const managerStartFailures = reconciler.managerStartFailures(account, spaces, name);
   const hosting = { managers, managerStartFailures };
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
@@ -159,11 +160,15 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
   }
   context.abort.signal.throwIfAborted();
+  const generation = context.intentGeneration;
+  const current = () => context.intentGeneration === generation;
   const result = await call("GET");
   context.abort.signal.throwIfAborted();
+  if (!current()) return { transient: false };
   if (result.status === 304) {
     repair?.offer(repairAccount, undefined, false);
-    if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal));
+    if (context.snapshot && context.revision !== undefined) await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, false, context.abort.signal, current));
+    if (!current()) return { transient: false };
     // The host answered with the same snapshot, so this read is finished and its notice is cleared.
     hooks.finishRetry(context);
     delete state.message;
@@ -180,7 +185,8 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   state.mode = "account"; delete state.message; state.desiredRevision = Number(snapshot.revision);
   context.snapshot = snapshot as unknown as SpaceCatalogSnapshot;
   context.revision = Number(snapshot.revision);
-  await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal));
+  await withSession(home, () => reconciler.apply(account, context.snapshot!, context.revision!, context.bindingRevisions!, true, context.abort.signal, current));
+  if (!current()) return { transient: false };
   context.etag = result.etag;
   repair?.offer(repairAccount, snapshot.repair, true);
   return { transient: false };

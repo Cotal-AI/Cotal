@@ -34,6 +34,7 @@ const WORKSPACE_PACKAGE_DIRS = {
   "@cotal-ai/herdr": "extensions/herdr",
   "@cotal-ai/orca": "extensions/orca",
   "@cotal-ai/smoke-kit": "packages/smoke-kit",
+  "@cotal-ai/reference-direct-store": "packages/reference-direct-store",
   "@cotal-ai/tmux": "extensions/tmux",
   "@cotal-ai/delivery": "implementations/delivery",
   "@cotal-ai/connector-hermes": "extensions/connector-hermes",
@@ -51,6 +52,7 @@ const WORKSPACE_PACKAGE_DIRS = {
   "@cotal-ai/lang": "packages/lang",
   "@cotal-ai/seat": "packages/seat",
   "@cotal-ai/workspace": "packages/workspace",
+  "@cotal-ai/owner-session": "packages/owner-session",
   "@cotal-ai/registry": "implementations/registry",
   "@cotal-ai/docs-content": "tools/docs-content",
   "@cotal-ai/docs-checks": "tools/docs-checks",
@@ -106,7 +108,7 @@ const check = (name: string, condition: boolean, detail?: unknown): void => {
 const discovered = discoverWorkspacePackages();
 const pinnedEntries = Object.entries(WORKSPACE_PACKAGE_DIRS).sort(([a], [b]) => a.localeCompare(b));
 const discoveredEntries = Object.entries(discovered).sort(([a], [b]) => a.localeCompare(b));
-check("the pinned workspace inventory contains exactly 35 packages", pinnedEntries.length === 35, pinnedEntries);
+check("the pinned workspace inventory contains exactly 37 packages", pinnedEntries.length === 37, pinnedEntries);
 check("independent workspace discovery exactly matches the pinned package inventory", JSON.stringify(discoveredEntries) === JSON.stringify(pinnedEntries), { discoveredEntries, pinnedEntries });
 check("the pinned affected package set contains exactly 12 packages", AFFECTED.length === 12, AFFECTED);
 

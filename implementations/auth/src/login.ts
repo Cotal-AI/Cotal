@@ -37,7 +37,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
 import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -171,11 +171,20 @@ export class IdpUnreachableError extends Error {
   readonly remedy = "check that this computer can reach the identity provider, then retry the original command";
 }
 
+/** The HTTP request deadline elapsed before the provider sent response headers. */
+class IdpRequestTimeoutError extends IdpUnreachableError {}
+
 /** The IdP answered a token request with a server error. */
 export class IdpTokenServerError extends Error {}
 
 /** The provider refused the initial device-code request, before approval or persistence. */
 export class IdpDeviceAuthorizationRefusedError extends Error {}
+
+/** The provider explicitly denied this device approval. */
+export class IdpDeviceApprovalDeniedError extends Error {}
+
+/** The device approval grant expired without a session. An unanswered provider is a separate failure. */
+export class IdpDeviceCodeExpiredError extends Error {}
 
 /** The IdP answered 401 to a cached session: it expired or was revoked there. */
 export class IdpSessionRejectedError extends Error {
@@ -239,7 +248,7 @@ async function idpFetch(url: string, init?: RequestInit, cancel?: AbortSignal, m
   } catch (e) {
     throwIfCancelled(cancel);
     if (e instanceof DOMException && e.name === "TimeoutError")
-      throw new IdpUnreachableError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
+      throw new IdpRequestTimeoutError(`idp request to ${url} timed out after ${ms}ms - the IdP is unreachable or not responding`);
     throw new IdpUnreachableError(`idp request to ${url} failed: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -307,6 +316,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
+  if (res.status >= 500) {
+    await res.body?.cancel().catch(() => {});
+    throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
+  }
   if (!res.ok) {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
@@ -351,7 +364,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
         userCode: grant.user_code,
         expiresInSec: grant.expires_in,
       }),
-      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(expired)), deadline - Date.now()); }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new IdpDeviceCodeExpiredError(expired)), deadline - Date.now()); }),
       stop.promise,
     ]);
   } finally {
@@ -369,7 +382,8 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     const remaining = Math.max(0, deadline - Date.now());
     const interval = intervalSec * 1000;
     await sleepUnlessCancelled(Math.min(interval, remaining), opts.signal);
-    if (remaining <= interval || Date.now() >= deadline) throw unanswered ?? new Error(expired);
+    const remainingForPoll = deadline - Date.now();
+    if (remaining <= interval || remainingForPoll <= 0) throw unanswered ?? new IdpDeviceCodeExpiredError(expired);
     let poll: Response;
     try {
       poll = await idpFetch(`${base}/device/token`, {
@@ -380,9 +394,11 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
           device_code: grant.device_code,
           client_id: opts.clientId,
         }),
-      }, opts.signal);
+      }, opts.signal, Math.min(idpTimeoutMs(), Math.ceil(remainingForPoll)));
     } catch (e) {
       if (!(e instanceof IdpUnreachableError)) throw e;
+      // RFC 8628 §3.5 requires slower polling after a connection timeout.
+      if (e instanceof IdpRequestTimeoutError) intervalSec *= 2;
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
@@ -420,9 +436,10 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       intervalSec += 5;
       continue;
     }
-    if (e.error === "access_denied") throw new Error("idp login: the sign-in was denied at the verification page");
+    if (e.error === "access_denied")
+      throw new IdpDeviceApprovalDeniedError("idp login: the sign-in was denied at the verification page");
     if (e.error === "expired_token")
-      throw new Error(`idp login: the device code expired before the sign-in was approved - ${retry}`);
+      throw new IdpDeviceCodeExpiredError(`idp login: the device code expired before the sign-in was approved - ${retry}`);
     throw new Error(
       `idp login: ${base} rejected the poll (${e.error ?? `HTTP ${poll.status}`}: ${e.error_description ?? "no detail"})`,
     );
@@ -687,6 +704,27 @@ function writeCatalogsFile(dir: string, file: CatalogsFile): void {
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
 }
 
+class CatalogCacheBusy extends CommandFailure {
+  constructor() {
+    super("failed", "OPERATION_FAILED", "the local space catalog cache was busy and could not be replaced", {
+      native: { code: "EBUSY" }, remedy: "retry the command once the local catalog cache is no longer busy",
+    });
+  }
+}
+
+/** Retry only the local save while the preparation lock is held, never the fetch or registry apply. */
+async function savePreparedCatalog(dir: string, file: CatalogsFile): Promise<void> {
+  for (let retried = false; ; retried = true) {
+    try { writeCatalogsFile(dir, file); return; }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException & { dest?: string };
+      if (e?.code !== "EBUSY" || e.syscall !== "rename" || e.dest !== join(dir, CATALOG_FILE)) throw error;
+      if (retried) throw new CatalogCacheBusy();
+      await new Promise<void>((done) => setTimeout(done, 50));
+    }
+  }
+}
+
 function catalogUrlFromLink(idpUrl: string, link: string | null): string | undefined {
   if (!link) return undefined;
   const base = normalizeIdpUrl(idpUrl);
@@ -888,7 +926,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     if (requested) throw signedOut();
     return [];
   }
-  const lock = acquireLock(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
+  const lock = await acquireLockAsync(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
   try {
     const current = readCatalogPreparationState(opts.dir);
     const sessions = current.sessions;
@@ -983,7 +1021,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         // Commit the candidate as NOT applied before the first registry write. A death anywhere in
         // the application leaves a cache that names the snapshot and says it is incomplete.
         file.accounts[key] = state;
-        writeCatalogsFile(opts.dir, file);
+        await savePreparedCatalog(opts.dir, file);
         changed = false;
         const result: AuthSpaceCatalogResult = { account: accountView(state), state: "updated", snapshot, fetchedAt: state.fetchedAt };
         opts.apply(result);
@@ -992,6 +1030,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         changed = true;
         results.push(result);
       } catch (e) {
+        if (e instanceof CatalogCacheBusy) throw e; // A local save failure is not an account outage.
         const ongoing = state.failing === true;
         if (!ongoing) {
           state = { ...state, failing: true };
@@ -1011,7 +1050,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         results.push(result);
       }
     }
-    if (changed) writeCatalogsFile(opts.dir, file);
+    if (changed) await savePreparedCatalog(opts.dir, file);
     return results;
   } finally {
     lock.release();
@@ -1040,11 +1079,14 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
     method: "POST",
+    redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
   });
-  if (!res.ok && res.status !== 401)
+  if (!res.ok && res.status !== 401) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
+  }
 }
 
 // ---- the machine-local session cache ----

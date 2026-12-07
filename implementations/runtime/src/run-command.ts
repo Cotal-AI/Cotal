@@ -1265,6 +1265,14 @@ function managerPinRemedy(values: RunValues): string {
   return `find the full Manager instance ID with ${codeSpan(`cotal ps${retryFlag("space", values.space)}${retryFlag("server", values.server)}${output}`)}, ${retry}`;
 }
 
+function validateRunPin(values: RunValues, verb: string, usage: (message: string, remedy?: string) => never): void {
+  if (values.on === undefined) return;
+  if (values.local === true || ["validate", "plan", "simulate", "turns", "yield", "revoke"].includes(verb))
+    usage("--on pins a hosted run command; local and offline commands take no manager instance");
+  try { assertLifecycleToken(values.on, "instanceId"); }
+  catch { usage("--on requires a full Manager instance ID", managerPinRemedy(values)); }
+}
+
 function runInventory(values: RunValues, mode: "local" | "hosted"): string {
   const list = mode === "local" ? "cotal run list --local" : "cotal run list";
   const output = values.json ? " --json" : values.plain ? " --plain" : "";
@@ -1287,7 +1295,11 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     if (!/^[1-9][0-9]*$/.test(values.limit) || Number(values.limit) > 1000) usage(`run ${raw}: --limit must be between 1 and 1000`);
     if (values.json) usage(`run ${raw}: --limit bounds the text view, and --json returns the whole journal`, "omit --json for a limited text view, or omit --limit for the full JSON journal");
   }
-  if (verb === "journal" && (first === undefined || second !== undefined)) usage(`run ${raw} takes one identifier`, journalIdRemedy(raw, values));
+  if (verb === "journal") {
+    // The ID recovery copies the selected Manager, so validate the selection before suggesting it.
+    validateRunPin(values, verb, usage);
+    if (first === undefined || second !== undefined) usage(`run ${raw} takes one identifier`, journalIdRemedy(raw, values));
+  }
   if (extra.length || !["start", "resume", "ps", "journal", "answer", "amend", "revoke", "migrate", "validate", "plan", "simulate", "turns", "yield"].includes(verb)) usage("choose a declared run command; run it bare to list workflows");
   // A run id is an id token, so a malformed one is refused here, before any contact, rather than
   // by whichever plane reads it first.
@@ -1401,22 +1413,13 @@ export function workflowArguments(args: ParsedArgs): { values: RunValues; verb: 
     if (values.creds !== undefined || values.endpoint !== undefined || values.local !== undefined || values.by !== undefined) usage("run turns/yield use the managed seat's own identity, not an operator override");
   }
   if (values.file !== undefined && !["start", "resume", "migrate"].includes(verb)) usage("this run command takes no --file");
-  if (values.on !== undefined) {
-    if (values.local === true || ["validate", "plan", "simulate", "turns", "yield", "revoke"].includes(verb)) usage("--on pins a hosted run command; local and offline commands take no manager instance");
-    try { assertLifecycleToken(values.on, "instanceId"); }
-    catch { usage("--on requires a full Manager instance ID", managerPinRemedy(values)); }
-  }
-  // A local drive, a revoke and a check print text only. Name the manager's form where one takes the
-  // flag, and the same command without it where none does.
+  if (verb !== "journal") validateRunPin(values, verb, usage);
+  // Local drives, revocation and checks print text only. A hosted drive could change the endpoint,
+  // the start's channel ceiling or the resume's source, so keep the retry on the original command.
   if ((values.json || values.plain) && values.local && !["ps", "journal", "answer", "amend"].includes(verb)) {
     const flag = values.json ? "--json" : "--plain";
-    if (verb === "start" || verb === "resume") {
-      const localRetry = `remove ${flag} from the original command to keep driving it locally`;
-      const pins = (["space", "server", "creds", "timeout"] as const).map((key) => retryFlag(key, values[key])).join("");
-      const hosted = `cotal run ${verb === "start" ? `start${retryFlag("file", values.file)}` : `resume ${a}`} ${flag}${pins}`;
-      usage(`run ${raw} --local prints no ${flag} output`, values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server
-        ? localRetry : `${localRetry}, or ${raw} it on the manager with ${codeSpan(hosted)}`);
-    }
+    if (verb === "start" || verb === "resume")
+      usage(`run ${raw} --local prints no ${flag} output`, `remove ${flag} from the original command to keep driving it locally`);
     if (verb === "revoke" || (verb === "migrate" && values.server !== undefined && brokerAddressForDisplay(values.server) !== oneLine(values.server)))
       usage(`run ${raw} prints no ${flag} output`, `remove ${flag} from the original command and rerun it`);
     const flags = (["file", "space", "server", "creds", "endpoint"] as const).map((key) => retryFlag(key, values[key])).join("") + (args.values.local === true ? " --local" : "");

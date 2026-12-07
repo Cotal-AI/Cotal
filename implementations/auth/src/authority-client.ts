@@ -26,10 +26,10 @@
  * only when the old credential eventually expires. A downed reader never comes back without a
  * service restart; there is no file-only fallback.
  */
-import { AuthorizationError, UserAuthenticationExpiredError, jwtAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { decode, encodeUser } from "@nats-io/jwt";
-import { fromPublic } from "@nats-io/nkeys";
-import { ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
+import { AuthorizationError, UserAuthenticationExpiredError, type NatsConnection } from "@nats-io/transport-node";
+import { encodeUser, type ClaimsData, type User } from "@nats-io/jwt";
+import { encode, fromPublic } from "@nats-io/nkeys";
+import { decodeNatsJwt, ReconnectBusyError, requestSafeReconnect } from "@cotal-ai/core";
 import { armRenewal, jitteredBackoffMs, nativeNkeySigner, epRequestObservationFilter, EpEnvelopeError, admissionBucket, dialerFor, sessionsBucket, assertInboxConnId, endpointToken, epAuthBucket, epcStreamName, epfStreamName, newIdentity, recordsBucket, retirementFrontierStreams, spacePrefix, assertPoolToken, principalTags, principalKey, remoteManagerRegistrationProof, assertLifecycleToken, epcredFamilyPrefix, epgateKey, eprepairKey, GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey, recordStatusKey, BASELINE_LIFECYCLE_ENDPOINT, epCallerGrantRows, instanceOnlyManagerCapabilities, type EpCaller, type PlaneConnTuple } from "@cotal-ai/core";
 import { chatAuthorityWriteSubjects } from "./chat-session-store.js";
 import { authConnectReaderGrants, openConnectReader, type ConnectReader } from "./connect-reader.js";
@@ -150,6 +150,10 @@ export function remoteManagerIssuerGrants(space: string, connId: string): { publ
       // issuance family is reachable through this server-side connection.
       `$KV.${epAuthBucket(space)}.epgate.manager.>`,
       `$KV.${epAuthBucket(space)}.epcred.manager.>`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildprepared.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildadmitted.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildreleased.*`,
+      `$KV.${epAuthBucket(space)}.agentlinkchildconsumed.*`,
       // Standing renewal re-derives the serve surface from the registered spec's content-addressed
       // cluster artifacts: read-only Direct Get on the space's contract store, nothing else.
       `$JS.API.DIRECT.GET.${epcStreamName(space)}.${spacePrefix(space)}.epc.>`,
@@ -682,7 +686,7 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
       (fresh) => {
         if (!renewing) return;
         if (refreshCallout) {
-          const expiresAt = decode(currentJwt).exp! * 1000;
+          const expiresAt = decodeNatsJwt<ClaimsData<User>>(currentJwt).exp! * 1000;
           probe?.onAttempt?.(expiresAt);
           void refreshCallout.refresh(nc, expiresAt, () => { currentJwt = fresh; }).then(() => armRenewalFor(fresh), renewalFailed);
           return;
@@ -701,7 +705,7 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
       cancelRenewal = () => clearTimeout(timer);
       return;
     }
-    const { iat, exp } = decode(jwt);
+    const { iat, exp } = decodeNatsJwt<ClaimsData<User>>(jwt);
     cancelRenewal = armRenewal(opts.space, iat * 1000, (exp ?? iat + AUTHORITY_CLIENT_TTL_SEC) * 1000, fire, AUTHORITY_RENEWAL_FLOOR_MS);
   };
   const stopRenewal = (): void => {
@@ -713,7 +717,14 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
       servers: opts.server,
       ...(opts.tlsRequired === true ? { tls: {} } : {}),
       name: opts.label,
-      authenticator: jwtAuthenticator(() => currentJwt, new TextEncoder().encode(identity.seed)),
+      authenticator: (nonce) => {
+        const seed = new TextEncoder().encode(identity.seed);
+        let userSigner: ReturnType<typeof nativeNkeySigner> | undefined;
+        try {
+          userSigner = nativeNkeySigner(seed);
+          return { jwt: currentJwt, nkey: identity.id, sig: nonce ? encode(userSigner.sign(new TextEncoder().encode(nonce))) : "" };
+        } finally { seed.fill(0); userSigner?.clear(); }
+      },
       inboxPrefix: `_INBOX_${identity.id}`,
       // Custody, plane candidates and per-call repairs never reconnect. Other standing
       // authority connections use stock renewal/reconnect semantics.
@@ -751,7 +762,7 @@ export async function openAuthorityClientInternal(opts: AuthorityClientOpts, pro
     ...(opts.principal ? { principal: principalKey(opts.principal.owner, opts.principal.actor).key } : {}),
     ...(tuple ? { tuple } : {}),
     ...(gone ? { gone } : {}),
-    ...(opts.onRenewalDue ? { exp: decode(currentJwt).exp } : {}),
+    ...(opts.onRenewalDue ? { exp: decodeNatsJwt<ClaimsData<User>>(currentJwt).exp } : {}),
     close: async () => {
       stopRenewal();
       try { await nc.close(); }

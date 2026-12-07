@@ -15,7 +15,8 @@
  *  - a frame mapped once maps to nothing the second time, so a history read and a live tap overlap;
  *  - RUN_ERROR ends the frame's run with the seat's message; an interrupt outcome is told apart;
  *  - `closeOpen` closes every tool call still open, once;
- *  - `frameOf` reads the frame part of an event-channel message and nothing else;
+ *  - `frameOf` reads the frame part of an event-channel message and nothing else: a message of any
+ *    shape is no frame rather than a throw, and so is a frame the seat's emitter would refuse;
  *  - `managerPlan` starts new threads where the auth service's own rule would, and reads agents from
  *    every live manager the person may use;
  *  - `runningManagers` offers the listed managers whose rail is not gone, and with none left rejects as
@@ -39,11 +40,11 @@ import type { CotalMessage, Presence } from "@cotal-ai/core";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { FrameMapper } from "../src/frames.js";
 import { patchDiffs } from "../src/tools.js";
-import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "../src/live-mesh.js";
+import { agentCatalogs, answeredReads, frameOf, listedChoice, managerChoice, managerPlan, namesDeregister, runningManagers } from "@cotal-ai/workspace/owner-session";
 import { launchManagers } from "../src/manager-start.js";
 import { applyOption, configOptions, initialSelection, modelState, noMachine, refusal, spawnModel, type Offer } from "../src/options.js";
-import { NoLaunchManager } from "../src/mesh.js";
-import type { AguiEventLike, ManagerChoice, SeatFrame } from "../src/mesh.js";
+import { NoLaunchManager } from "@cotal-ai/workspace/owner-session";
+import type { AguiEventLike, ManagerChoice, SeatFrame } from "@cotal-ai/workspace/owner-session";
 
 let pass = 0, fail = 0;
 const check = (n: string, c: boolean, x?: unknown): void => { if (c) { pass++; console.log(`  ✓ ${n}`); } else { fail++; console.log(`  ✗ FAIL: ${n}`, x ?? ""); } };
@@ -98,6 +99,23 @@ check("frameOf ignores a message off an event channel", frameOf(message("general
 check("frameOf ignores a message with no frame part", frameOf(message("events.local.a1", [{ kind: "text", text: "x" }])) === undefined);
 const forged = { ...message("events.local.a1", [{ kind: "ag-ui.frame", threadId: "t", runId: "r", seq: 1, events: [] }]), from: { id: "local.a2", name: "a2" } } as unknown as CotalMessage;
 check("frameOf ignores a frame that another sender put on an agent's event channel", frameOf(forged) === undefined);
+// The payload rail's parts reach the reader unread (core checks only the event plane's), so a
+// message of any shape reads as no frame rather than throwing inside the live tap.
+const shaped = (parts: unknown): CotalMessage => ({ ...message("events.local.a1", []), parts }) as unknown as CotalMessage;
+const throwsOn = (parts: unknown): string | undefined => { try { return frameOf(shaped(parts), "payloads") === undefined ? undefined : "read as a frame"; } catch (e) { return (e as Error).message; } };
+for (const [what, parts] of [["parts that are not an array", "not-an-array"], ["no parts", undefined], ["a null part", [null]], ["a part that is a string", ["ag-ui.frame"]]] as const)
+  check(`frameOf reads a payload message with ${what} as no frame, without throwing`, throwsOn(parts) === undefined, throwsOn(parts));
+const good = { kind: "ag-ui.frame", protocol: "ag-ui", threadId: "t", runId: "r", epoch: "e", seq: 3, events: [{ type: "RUN_STARTED" }] };
+for (const [what, over] of [["no epoch", { epoch: undefined }], ["an empty epoch", { epoch: "" }], ["an empty thread", { threadId: "" }], ["an empty run", { runId: "" }], ["seq -1", { seq: -1 }], ["seq 1.5", { seq: 1.5 }], ["seq past the safe integers", { seq: 2 ** 53 }]] as const)
+  check(`frameOf ignores a frame with ${what}, which the seat's emitter refuses to write`, frameOf(message("events.local.a1", [{ ...good, ...over }])) === undefined, frameOf(message("events.local.a1", [{ ...good, ...over }])));
+check("frameOf reads seq 0, which the emitter writes", frameOf(message("events.local.a1", [{ ...good, seq: 0 }]))?.seq === 0);
+// Each rail carries its own events (SPEC 13.19): tool arguments and results only on the payload rail.
+const railed = (events: unknown[]) => message("events.local.a1", [{ ...good, events }]);
+const mixed = [{ type: "TOOL_CALL_ARGS", toolCallId: "c", delta: "{}" }, { type: "TOOL_CALL_RESULT", toolCallId: "c", content: "out" }, { type: "RUN_FINISHED" }];
+const onEvents = frameOf(railed(mixed));
+check("frameOf drops tool arguments and results that arrive on the event channel", JSON.stringify(onEvents?.events.map((e) => e.type)) === '["RUN_FINISHED"]', onEvents?.events);
+const onPayloads = frameOf(railed(mixed), "payloads");
+check("frameOf drops an event that is not a tool argument or result from the payload rail", JSON.stringify(onPayloads?.events.map((e) => e.type)) === '["TOOL_CALL_ARGS","TOOL_CALL_RESULT"]', onPayloads?.events);
 
 // The payload rail: arguments and results on the calls they belong to.
 {
@@ -210,6 +228,28 @@ check("frameOf ignores a frame that another sender put on an agent's event chann
   const hTerm = view("hermes", "ht", "terminal", { command: "echo ok" }, 1006);
   const hSearch = view("hermes", "hs", "search_files", { pattern: "TODO", path: "src" }, 1007);
   check("Hermes's terminal and search_files read by kind", hTerm.kind === "execute" && hTerm.title === "echo ok" && hSearch.kind === "search", [hTerm, hSearch]);
+}
+
+// A seat's own view (SPEC 13.19) draws the call; the tables draw a frame with none.
+{
+  const drawn = (harness: string, id: string, name: string, args: unknown, cotal: unknown, at: number) => {
+    const fm = new FrameMapper(harness, "/w");
+    fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: id, delta: JSON.stringify(args), ...(cotal === undefined ? {} : { cotal }) }], { plane: "payloads", seq: at }));
+    return fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: id, toolCallName: name }], { seq: at })).updates[0] as unknown as Record<string, unknown>;
+  };
+  const seatView = { kind: "edit", title: "Edit src/v.ts", locations: [{ path: "src/v.ts", line: 3 }], diffs: [{ path: "src/v.ts", oldText: "a", newText: "b" }] };
+  const fromSeat = drawn("some-harness-no-table-names", "sv1", "custom_edit", { anything: 1 }, { view: seatView }, 2001);
+  check("a seat's view draws a call no table names, its paths in the seat's folder",
+    fromSeat.kind === "edit" && fromSeat.title === "Edit /w/src/v.ts" && JSON.stringify(fromSeat.locations) === JSON.stringify([{ path: "/w/src/v.ts", line: 3 }]) &&
+      JSON.stringify(fromSeat.content) === JSON.stringify([{ type: "diff", path: "/w/src/v.ts", oldText: "a", newText: "b" }]), fromSeat);
+  const bad = drawn("jcode", "sv2", "bash", { command: "ls" }, { view: { kind: "browse", title: "x" } }, 2002);
+  check("a view outside the closed shape is ignored and the table draws the call", bad.kind === "execute" && bad.title === "ls", bad);
+  const none = drawn("claude", "sv3", "Bash", { command: "npm test" }, undefined, 2003);
+  check("a frame with no view, from an older seat, is drawn by the table as before", none.kind === "execute" && none.title === "npm test", none);
+  const fm = new FrameMapper("claude", "/w");
+  fm.map(frame([{ type: "TOOL_CALL_START", toolCallId: "sv4", toolCallName: "TodoWrite" }], { seq: 2004 }));
+  const planned = fm.map(frame([{ type: "TOOL_CALL_ARGS", toolCallId: "sv4", delta: JSON.stringify({ todos: [{ content: "ship", status: "pending" }] }), cotal: { view: { kind: "other", title: "x" } } }], { plane: "payloads", seq: 2004 })).updates;
+  check("a to-do tool stays the session's plan even beside a view", planned.length === 1 && (planned[0] as { sessionUpdate?: string }).sessionUpdate === "plan", planned);
 }
 
 // A patch envelope as diffs.

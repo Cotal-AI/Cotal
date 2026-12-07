@@ -1,0 +1,113 @@
+---
+title: "Desktop app"
+description: "Install Cotal Desktop, choose which spaces can use a computer, and check its status in Cotal Cloud."
+kind: "Guide"
+audience: "everyone"
+---
+
+import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
+
+Connect a computer to Cotal Cloud so the spaces you choose can launch agents using the apps and project folders on that computer.
+
+## Install Cotal Desktop
+
+In Cotal Cloud, open **Computers** and choose **Add computer**. Use **Download** for the current computer, or open **Another computer or a server** for the other installers.
+
+| System | Installer | Which to choose |
+| --- | --- | --- |
+| macOS | `.dmg` | Apple silicon or Intel, depending on your Mac |
+| Windows | `.exe` | Windows x64 |
+| Linux | `.deb` or `.rpm` | Linux x64; choose the package format your distribution uses |
+
+<Tabs items={['macOS', 'Windows', 'Linux']}>
+<Tab value="macOS">
+Open the `.dmg`, drag **Cotal.app** to **Applications**, and open it from there. Don't set up the background service from the mounted disk image.
+</Tab>
+<Tab value="Windows">
+Run the x64 `.exe` installer, then open Cotal.
+</Tab>
+<Tab value="Linux">
+Install the `.deb` or `.rpm` with your distribution's package manager, then open Cotal from the app launcher. Desktop needs WebKitGTK 4.1. On RHEL, AlmaLinux, or Rocky Linux 9, the Desktop `.rpm` cannot install. Use the [shell installer](installation.mdx#enterprise-linux-9) and the [headless CLI](headless-cli.mdx) instead.
+</Tab>
+</Tabs>
+
+Desktop bundles the Cotal CLI, Node.js, and npm. You don't need to install them separately.
+
+## Sign in to spaces
+
+1. In Desktop, choose **Continue with Cotal Cloud**. In the browser, approve the computer using the same Cloud account.
+2. In **Add computer**, open **Choose which spaces can use it**, check the spaces for this computer, and confirm with **Use in 1 space** (the button counts how many you checked). If the dialog is closed, choose **Open dashboard** in Desktop. In **Computers**, select the computer and turn on the spaces under **Spaces**.
+3. Check **Spaces using this computer** in Desktop once the connection is up. A row says **Connected** when that space can launch agents. In a team space, the owner must approve the connection before you can launch.
+
+When you switch accounts, Cotal removes the previous account's space credentials it can verify and safely delete. Desktop tells you if it left files in place.
+
+Choose **Home** in the sidebar to return to the computer overview during sign-in, connection or
+Repair. Work already started can finish in the background. The computer overview shows when a
+space it is set up to use is still starting or can't connect.
+If a sign-in is waiting for browser approval, **Home** keeps the sign-in open. If the sign-in service doesn't answer, choose **Try again** to start a new approval request.
+During a connection attempt, Desktop shows which step is in progress. Repair shows what it's checking
+or changing while it works. While an update, connection attempt or Repair is waiting, Desktop shows
+how long it has been waiting.
+When you turn off a space for this computer in the dashboard, the background service tries to clear any old registration that blocks removal. Desktop shows the progress on that space's row. If removal still can't finish, choose **Repair** on that row.
+
+If the account still wants the space on this computer and its agent host is stopped on an old registration, choose **Remove** on the space's row before using Repair to finish the cleanup.
+After Repair, Desktop shows which steps finished and which still need attention.
+You can add a space in Desktop while another space is unreachable.
+If the space owner needs to allow this computer to start agents, Cotal checks again in the background. Choose **Check again** on the space's row to check now.
+
+In Settings, **Disconnect** stops the listed spaces and removes their saved renewal records from this computer.
+The running-agents list updates while Settings is open.
+
+If an old agent host registration blocks startup, the background service first tries to remove it. Choose **Repair** on the space's row if that check cannot finish. The service keeps any agent host that still answers.
+If this computer lost its machine-service registration, **Repair** can close the old request and send a new one for the space owner to approve. The old registration stays in place if the space cannot confirm that it is closed.
+If the saved machine-service identity is damaged, Repair keeps it aside before requesting a replacement. Removing the space from this computer also keeps the damaged entry aside.
+If Desktop confirms sign-out but some space records still need cleanup, choose **Repair** to finish. When Repair asks you to sign in, the button opens the account provider named by the step.
+If Desktop couldn't save a space's connection for the next restart, choose **Repair** on its row to retry the save.
+To sign out, open **Settings**. If this computer holds more than one account, choose the account before selecting **Sign out**.
+If Desktop can't confirm that a saved conversation ended at sign-out, the conversation may still be able to use its space. Cotal checks again after you sign in to the same account.
+
+<ScreenshotPlaceholder title="Spaces using this computer" description="Cotal Desktop showing a connected space and the Remove action beside it." screen="Cotal Desktop" />
+
+*Check the space's row, not just whether the computer is signed in.*
+
+## Check computer vitals
+
+In Cloud, **Computers** reports status for the space you selected. A computer on your account may not be enabled in that space.
+
+| Status | Where you see it | What it means |
+| --- | --- | --- |
+| **Ready** | Older Desktop versions | The computer is signed in, but no space is enabled. Current Desktop can say **This computer is connected to your account** at this stage. |
+| **Connected** | A space row in Desktop | The space can launch agents on this computer. The Desktop header can also say **Connected** when only the account is connected, so check the row. |
+| **Online** | Cotal Cloud | The computer answered in the selected space. |
+| **Offline** | Desktop | The computer couldn't look up the space's host. Cloud uses **Not answering** when it can't reach an existing connection in that space. |
+
+Open a computer in Cloud to see **Vitals**: CPU, memory, disk, and uptime when reported. Check the sample time before relying on the numbers. **Agent apps** shows which applications the computer reports as installed. In Desktop, use **Agent apps** to set up an app or finish its sign-in where offered.
+
+On Windows, if an older standalone Codex blocks installation, choose **Update Codex** in the Codex row to let OpenAI's installer replace it.
+The row shows the folder before you choose **Update Codex** and keeps it visible if the update fails. If the installer finds an npm- or Bun-managed copy on your current Windows Path, the progress text says Cotal is keeping it. The row also says when Cotal is using the standalone location chosen by **Update Codex**, even if another copy comes first in terminals. If unrelated files block the update, choose **Open folder** to move them, then choose **Try again**. If the installer already replaced Codex, **Try again** verifies the new copy without running the installer again. Verification can take up to a minute while Windows starts the new executable. If the folder is missing, choose **Check again** to see whether Codex needs a fresh install. **Check again** clears the last install or sign-in result and reads the current status.
+
+If OpenAI switches that standalone installation to a newer release, Cotal keeps using it while the executable stays in the same managed installation, even if it cannot refresh the saved record. If the executable is temporarily unavailable, Cotal uses Windows Path for that check and keeps the saved selection for the next check.
+
+If the installer asks an unexpected question, Cotal stops it and offers **Check again**. If the installer already replaced Codex, the fresh check offers **Try again** to finish verification using the installation recorded when the update began. Open **Details** on a failed update to see the installer’s output.
+
+<ScreenshotPlaceholder title="Computer details in Cotal Cloud" description="A computer detail page with Vitals, Agent apps, and its space controls." screen="cotal.cloud/computers" />
+
+*Check when the vitals were sampled and which apps the computer reports.*
+
+If the computer stops answering, wake it, check its network, and make sure the Cotal background service is running. Then choose **Check again** on the computer's page.
+
+## Remove a computer
+
+- **From one space:** In Cloud, open the computer and turn off that space under **Spaces**, or choose **Remove** on its row in Desktop. Keep Cotal running so it can apply the change. Agents from that space stop on this computer; other spaces stay enabled.
+- **From your account:** In Cloud, open the computer and choose **Forget** under **Danger > Forget this computer**. Review the warning before confirming. This revokes the computer's sign-in and removes it from your account and every space.
+
+For a server without Desktop, follow [Headless CLI](headless-cli.mdx).
+
+## Good to know
+
+- Closing the Desktop window hides it in the menu bar or system tray. **Quit app (computer stays connected)** exits the app but leaves the background service running.
+- A sleeping computer can't answer launch requests. After it wakes or the network returns, Cotal reconnects on its own when the space is reachable again.
+- **Stop background service** is different from quitting the app. It stops the service and turns off its automatic start until you start it again.
+- The folder picker browses the agent's computer, not the one with your browser open.
+- **Installed** in **Agent apps** doesn't confirm an app is signed in or has a model configured.
+- If Desktop couldn't check an app's sign-in, choose **Check again** on its row.

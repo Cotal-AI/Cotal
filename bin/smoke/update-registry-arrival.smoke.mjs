@@ -495,6 +495,7 @@ export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/di
   if (scenario === 'gate-env' || scenario === 'gate-env-dash' || scenario === 'gate-env-bash')
     return gateEnvCell(entry, parent, scenario);
   const versionNamedNode = scenario === 'version-named-node';
+  const plain = scenario === 'arrives';
   const ptyPhase = scenario === 'pty-install-hangup' ? 'install' : scenario === 'pty-reconcile-hangup' ? 'reconcile' : undefined;
   const orphanSignal = scenario === 'reconcile-orphan' ? 'SIGHUP' : scenario === 'reconcile-orphan-sigkill' ? 'SIGKILL' : undefined;
   const reconcileOrphan = orphanSignal !== undefined;
@@ -556,7 +557,8 @@ export async function registryArrivalCell({ scenario, entry = join(repo, 'bin/di
       ? `import { ownStdoutErrors, stdoutError } from ${JSON.stringify(pathToFileURL(join(repo, 'implementations/cli/dist/lib/stdout-owner.js')).href)};\nprocess.stdout.on("error", stdoutError);\nconst releaseStdout = process.argv[2] === "update" ? ownStdoutErrors(() => {}) : undefined;\n`
       : '';
     const releaseStdoutTail = ptyPhase && version === target ? `releaseStdout?.();\n` : '';
-    writeFileSync(join(root, 'payload/package/dist/cotal.js'), `#!/usr/bin/env node\nimport { execFileSync } from "node:child_process";\nimport { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";\nimport { tmpdir } from "node:os";\nimport { join } from "node:path";\n${stdoutGuard}${contention}${hold}const scratch = mkdtempSync(join(tmpdir(), "reconcile-child-"));\nrmSync(scratch, { recursive: true });\nconsole.log("fixture reconciled with writable temporary directory");\n${releaseStdoutTail}`, { mode: 0o755 });
+    const plainProbe = plain && version === target ? 'console.log("fixture reconciliation output:", true);\n' : '';
+    writeFileSync(join(root, 'payload/package/dist/cotal.js'), `#!/usr/bin/env node\nimport { execFileSync } from "node:child_process";\nimport { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";\nimport { tmpdir } from "node:os";\nimport { join } from "node:path";\n${stdoutGuard}${contention}${hold}const scratch = mkdtempSync(join(tmpdir(), "reconcile-child-"));\nrmSync(scratch, { recursive: true });\nconsole.log("fixture reconciled with writable temporary directory");\n${plainProbe}${releaseStdoutTail}`, { mode: 0o755 });
     if (staged || globalConfig) {
       const fail = scenario === 'selection-rollback' && version === target
         ? `if (process.argv.includes('update')) { console.error('fixture reconciliation failed'); process.exit(7); }\n` : '';
@@ -862,7 +864,7 @@ exec npm "$@"
           import { automaticUpdates } from ${JSON.stringify(pathToFileURL(automatic).href)};
           globalThis[Symbol.for('cotal.execution.identity')] = Object.freeze({ logicalEntry: ${JSON.stringify(entry)}, loadedEntry: ${JSON.stringify(entry)} });
           const timer = setTimeout(() => process.exit(2), 120000);
-          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
+          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
           await new Promise(resolve => process.once('beforeExit', resolve));
           await updates.close();
         `], 130000);
@@ -1010,7 +1012,7 @@ exec npm "$@"
           import { automaticUpdates } from ${JSON.stringify(pathToFileURL(automatic).href)};
           globalThis[Symbol.for('cotal.execution.identity')] = Object.freeze({ logicalEntry: ${JSON.stringify(entry)}, loadedEntry: ${JSON.stringify(entry)} });
           const timer = setTimeout(() => process.exit(2), 120000);
-          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
+          const updates = automaticUpdates({ version: ${JSON.stringify(previous)}, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report(line) { console.log(line); clearTimeout(timer); } });
           await new Promise(resolve => process.once('beforeExit', resolve));
           await updates.close();
         `], 130000);
@@ -1624,7 +1626,8 @@ exec npm "$@"
     }
     const scratchFixtures = scenario === 'cache' ? reconciliationScratch(join(root, 'tmp'), cacheWorker?.pid) : undefined;
     if (lifecycle) env.PATH = lifecycle.path;
-    const updates = await Promise.all(Array.from({ length: scenario === 'concurrent' ? 2 : 1 }, () => run(lifecycle?.node ?? process.execPath, [entry, 'update', '--self'], 660000)));
+    if (plain) Object.assign(env, { FORCE_COLOR: '1', npm_config_progress: 'true', npm_config_color: 'true' });
+    const updates = await Promise.all(Array.from({ length: scenario === 'concurrent' ? 2 : 1 }, () => run(lifecycle?.node ?? process.execPath, [entry, 'update', '--self', ...(plain ? ['--plain'] : [])], 660000)));
     const update = updates[0];
     if (interrupt) {
       checkNpmrc();
@@ -1793,6 +1796,8 @@ exec npm "$@"
       } else if (scenario === 'arrives') {
         assert.equal(selected, target);
         assert.match(update.output, /installed globally and reconciled/);
+        assert.match(update.output, /^fixture reconciliation output: true$/m);
+        assert(!update.output.includes('\x1b'), update.output);
         assert(elapsedMs >= 15000 && missing >= 2);
       } else {
         assert.match(update.output, /Keeping cotal-ai@/);

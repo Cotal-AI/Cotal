@@ -151,7 +151,14 @@ const generalTargetRemedy = "sign in to Cotal Cloud with `cotal login`, run `cot
   check("models --json --space <unknown> names the space it could not find", named.status === 2 && named.envelope?.error?.code === "TARGET_NOT_FOUND" && /no space named "nope"/.test(named.envelope.error.message), shown(named));
   check("an unknown --space refusal names the JSON inventory", named.envelope?.error?.remedy?.endsWith(" space --json`") === true, named.envelope?.error);
   const noLauncher = { PATH: "" };
-  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"]]) {
+  const watch = run(["watch", "--space", "nope", "--json"], noLauncher);
+  const records = watch.stdout.trim().split("\n").map(line => JSON.parse(line));
+  const inventory = /`([^`]+ space --json)`$/.exec(records[0]?.data?.remedy ?? "")?.[1];
+  const listed = inventory ? run(inventory, noLauncher) : undefined;
+  check("JSON watch offers a runnable JSON inventory for an unknown space before ending the stream",
+    watch.status === 2 && records.length === 2 && records[0]?.type === "error" && records[0].data.code === "TARGET_NOT_FOUND" &&
+    records[1]?.type === "end" && records[1].data.reason === "setup-failed" && listed?.status === 0 && listed.envelope?.command === "space", shown(watch));
+  for (const request of [["space", "show", "nope"], ["who", "--space", "nope"], ["send", "-t", "peer", "message", "--space", "nope"], ["service", "remove", "fixture", "--space", "nope", "--yes"]]) {
     const refusal = run([...request, "--json"], noLauncher);
     const printed = /`([^`]+ space --json)`$/.exec(refusal.envelope?.error?.remedy ?? "")?.[1];
     const list = printed && run(printed, noLauncher);
@@ -167,6 +174,7 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
   const run = sandbox();
   const store = join(run.home, ".cotal");
   const project = join(run.home, "project");
+  let expectedStderr = "";
   if (state === "prepared") {
     mkdirSync(project);
     const prepared = run(["space", "create", "prepared", "--root", project]);
@@ -178,6 +186,13 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
       space: "offline", root: project, server: `nats://127.0.0.1:${await freePort()}`,
       mode: "open", origin: "up", ts: new Date(0).toISOString(),
     }));
+    const noLauncher = { PATH: "" };
+    const badLabel = run(["send", "--to", "reader/role", "message", "--space", "offline", "--json"], noLauncher);
+    const lookup = /`([^`]+ who --all --json --space offline)`/.exec(badLabel.envelope?.error?.remedy ?? "")?.[1];
+    const roster = lookup ? run(lookup, noLauncher) : undefined;
+    check("a pasted roster label offers a runnable JSON lookup without a global CLI",
+      badLabel.envelope?.error?.code === "USAGE_INVALID" && roster?.status === 2 && roster.envelope?.command === "who" &&
+      roster.envelope.error?.code === "TARGET_UNAVAILABLE", shown(badLabel));
   } else {
     mkdirSync(store, { recursive: true });
     const issuer = `http://127.0.0.1:${await freePort()}`, idpUrl = `${issuer}/api/auth`, sub = "smoke-account";
@@ -185,18 +200,19 @@ for (const state of ["prepared", "offline", "signed-in"] as const) {
     writeFileSync(join(store, "idp-sessions.json"), JSON.stringify({
       ver: 1, sessions: { [idpUrl]: { sub, token: "smoke-session", expiresAt: Date.now() + 3_600_000 } },
     }), { mode: 0o600 });
-    // A fresh no-catalog result needs neither network access nor a real sign-in.
+    // An expired advertisement makes `ps` try discovery before resolving its target.
     writeFileSync(join(store, "space-catalogs.json"), JSON.stringify({
-      ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date().toISOString() } },
+      ver: 1, accounts: { [ownerKey]: { ownerKey, idpUrl, issuer, sub, advertised: true, advertisementCheckedAt: new Date(0).toISOString() } },
     }), { mode: 0o600 });
+    expectedStderr = `space catalog for ${idpUrl} failed: idp request to ${idpUrl}/token failed: fetch failed; its last snapshot stays in use, and this warning is not repeated while it keeps failing`;
   }
-  const selection = run(["use", "--json"]);
-  check(`${state}: there is no space selected`, selection.status === 0 && selection.envelope?.target === null, shown(selection));
   const refusal = run(["ps", "--json"]);
   const remedies = ["cotal", "cotal.cmd", "pnpm cotal"].map((cli) => generalTargetRemedy.replaceAll("`cotal ", `\`${cli} `));
   check(`${state}: ps keeps the general target refusal and startup advice`,
-    refusal.status === 2 && refusal.stderr === "" && refusal.envelope?.error?.code === "TARGET_NOT_FOUND" &&
+    refusal.status === 2 && refusal.stderr.trimEnd() === expectedStderr && refusal.envelope?.error?.code === "TARGET_NOT_FOUND" &&
       refusal.envelope.error.message === "no mesh running" && remedies.some((remedy) => remedy === refusal.envelope?.error?.remedy), shown(refusal));
+  const selection = run(["use", "--json"]);
+  check(`${state}: there is no space selected and no catalog warning`, selection.status === 0 && selection.envelope?.target === null && selection.stderr === "", shown(selection));
 }
 
 // ── ps and models: a home reached through a symlink is still no project ──────────────────────────

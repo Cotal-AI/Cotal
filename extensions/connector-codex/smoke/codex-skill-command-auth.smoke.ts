@@ -16,7 +16,10 @@
  * they attach, as a turn of its own on the same thread: `turn/start` carries the text and the image as
  * a data URL, and live Codex puts both into the model request. `usage` answers no context until
  * Codex reports token usage, then the last call's total tokens in the model's window. Presence says
- * the agent serves interrupt, turn, images, usage and set-model.
+ * the agent serves interrupt, turn, images, usage and set-model, and reads native controls: the
+ * catalog names Codex's native kinds, only sessions writable. The skills and the seat's Cotal MCP server read
+ * with no path or URL, `checkpoints` and an action Codex does not carry out are `unimplemented`, and
+ * presence carries the native controls counter.
  *
  * `set-model` (fake only) reads every page of `model/list`, then sends `thread/settings/update` with
  * the model and effort, and answers them. The next turn runs on them, and its `turn/start` names
@@ -25,6 +28,15 @@
  * `failed-precondition`, both before Codex is asked, and an update Codex refuses is
  * `failed-precondition`. After the app-server crashes, the host sends the switch to the restarted
  * thread before any `turn/start`, and the new thread's first turn runs on it.
+ *
+ * `options` (fake only) lists the collaboration mode, Default or Plan, applying from the next turn,
+ * and Codex's approval policy and sandbox as it reports them, both locked. `set-option` plan sends one
+ * `thread/settings/update` with the mode and the model and effort the thread runs, answers plan
+ * pending, moves presence `options.seq`, and the next turn runs in plan, after which plan is in force.
+ * A mode Codex does not list is `bad-request`, an unknown setting `not-found` and a locked one
+ * `failed-precondition`, none sent to Codex. A `set-model` keeps the mode. A mode chosen at an
+ * attached TUI shows on the next read. After a crash the host sends the owner's mode to the new
+ * thread before any `turn/start`.
  *
  * Run: pnpm smoke:codex-skill-command:auth   (needs `nats-server` on PATH; local-only)
  */
@@ -245,9 +257,30 @@ try {
   const presence = webEp.getRoster().find((p) => p.card.id === `${A}.cody`);
   if (presence?.runtime) cody = { owner: A, actor: "cody", uid: W.cody.uid, runtimeId: presence.runtime.id };
   check(`the host came online${live ? " on the installed codex" : ""}`, served && cody !== undefined, served ? undefined : hostOut.join("").slice(-3000));
-  check("presence says the agent serves interrupt, turn, images, usage and set-model",
-    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true }), presence?.agentEndpoint);
+  check("presence says the agent serves interrupt, turn, images, usage, set-model, sent, options, set-option, native controls and native actions",
+    same(presence?.agentEndpoint, { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: true, setOption: true, nativeControls: true, nativeActions: true }), presence?.agentEndpoint);
   const fresh = await call("usage");
+  // Revision 11 over the shipped principal route: the catalog, one kind's rows, an unserved kind, and
+  // an action the seat does not carry out.
+  const runtimeId = cody?.runtimeId;
+  const nativeCatalog = await call("native-controls", { runtimeId, kind: "catalog" });
+  const catalogKinds = nativeCatalog.ok && nativeCatalog.value.ok ? (nativeCatalog.value.data as { items: { kind: string; writable: boolean }[] }).items : undefined;
+  check("native-controls lists Codex's nine kinds, only sessions writable",
+    same(catalogKinds?.map((r) => r.kind), ["mcp", "extensions", "sessions", "history", "tasks", "accounts", "limits", "hooks", "settings"]) && same(catalogKinds?.filter((r) => r.writable).map((r) => r.kind), ["sessions"]), nativeCatalog.ok ? nativeCatalog.value : verdict(nativeCatalog));
+  const skillRows = await call("native-controls", { runtimeId, kind: "extensions" });
+  const skillTitles = skillRows.ok && skillRows.value.ok ? (skillRows.value.data as { items: { title: string; category: string; enabled?: boolean }[] }).items : undefined;
+  // Every entry `skills/list` names is a row, a disabled and a shadowed skill included.
+  check("native-controls extensions reads the skills Codex lists, with no path on the wire",
+    (live ? (skillTitles?.length ?? 0) > 0 : skillTitles?.filter((r) => r.category === "skill").length === 4) && !JSON.stringify(skillRows).includes("SKILL.md"), skillRows.ok ? skillRows.value : verdict(skillRows));
+  const mcpRows = await call("native-controls", { runtimeId, kind: "mcp" });
+  const cotalRow = mcpRows.ok && mcpRows.value.ok ? (mcpRows.value.data as { items: Record<string, unknown>[] }).items.find((r) => r.title === "cotal") : undefined;
+  check("native-controls mcp reads the seat's Cotal server connected over http, with no URL",
+    cotalRow?.connection === "connected" && cotalRow.transport === "http" && (live || cotalRow.tools === 2) && !JSON.stringify(mcpRows).includes("127.0.0.1"), mcpRows.ok ? mcpRows.value : verdict(mcpRows));
+  const checkpoints = await call("native-controls", { runtimeId, kind: "checkpoints" });
+  check("native-controls checkpoints is unimplemented", verdict(checkpoints).startsWith("unimplemented"), verdict(checkpoints));
+  const act = await call("native-action", { runtimeId, revision: "AAAAAAAAAAAAAAAA", key: "codex-native-action-1", action: "mcp-reconnect", resourceId: "AAAAAAAAAAAAAAAA", args: {} });
+  check("native-action for an action Codex does not carry out is unimplemented, not-executed", verdict(act) === "unimplemented/not-executed", verdict(act));
+  check("presence carries the native controls counter", typeof webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.nativeControls?.seq === "number");
   check("before Codex reports token usage, usage answers supported with no context",
     fresh.ok && fresh.value.ok && same(fresh.value.data, { supported: true }), fresh.ok ? fresh.value : verdict(fresh));
 
@@ -350,7 +383,7 @@ try {
       same(lists, [{ includeHidden: true }, { includeHidden: true, cursor: "page-2" }]) && same(updates(), [{ threadId: "t_skills", model: "fake-next", effort: "low" }]), [lists, updates()]);
     const switched = await ownerTurn("AFTER-SWITCH");
     check("the next turn runs on fake-next at low effort, and its turn/start names neither, so the thread's setting decides",
-      same(switched?.runs, { model: "fake-next", effort: "low" }) && switched?.model === undefined && switched?.effort === undefined, switched);
+      same(switched?.runs, { model: "fake-next", effort: "low", mode: "default" }) && switched?.model === undefined && switched?.effort === undefined, switched);
     await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
 
     const effortOnly = await call("set-model", { variant: "high" });
@@ -371,14 +404,14 @@ try {
     check("a switch Codex refuses with an error answer is failed-precondition",
       verdict(codexSaidNo) === "failed-precondition/not-executed" && updates().length === sent + 1 && updates().at(-1)?.model === "fake-refused", [verdict(codexSaidNo), updates().slice(sent)]);
 
-    // An app-server restart starts a new thread on the launch config. The switch goes to it first.
+    // The restarted app-server resumes the thread and reapplies the switch before taking a turn.
     const kept = await call("set-model", { model: "fake-next", variant: "low" });
     const mark = fakeEntries().length;
     writeFileSync(`${fakeLog}.crash`, "");
     await until(() => fakeEntries().slice(mark).some((e) => e.method === "thread/settings/update"), 30_000);
     const tail = fakeEntries().slice(mark);
     const died = tail.findIndex((e) => e.ev === "died");
-    const restarted = tail.findIndex((e, i) => i > died && e.method === "thread/start");
+    const restarted = tail.findIndex((e, i) => i > died && e.method === "thread/resume" && e.params?.threadId === "t_skills");
     const reapplied = tail.findIndex((e, i) => i > restarted && e.method === "thread/settings/update");
     const firstTurn = tail.findIndex((e, i) => i > restarted && e.method === "turn/start");
     check("after the app-server crashes, the host sends the switch to the restarted thread before any turn/start",
@@ -386,7 +419,82 @@ try {
       && same(tail[reapplied]?.params, { threadId: "t_skills", model: "fake-next", effort: "low" }), { tail: tail.map((e) => e.method ?? e.ev), host: hostOut.join("").slice(-1500) });
     const reborn = await ownerTurn("AFTER-RESTART");
     check("the restarted thread's first turn runs on fake-next at low effort",
-      same(reborn?.runs, { model: "fake-next", effort: "low" }), reborn);
+      same(reborn?.runs, { model: "fake-next", effort: "low", mode: "default" }), reborn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+
+    // options and set-option: the collaboration mode, written with thread/settings/update.
+    type Opt = { id: string; value: unknown; pending?: unknown; unsettled?: unknown; locked?: string; applies?: string; choices?: { value: string }[] };
+    const optionsNow = async (): Promise<{ seq: number; options: Opt[] } | string> => {
+      const r = await call("options");
+      return r.ok && r.value.ok ? (r.value.data as { seq: number; options: Opt[] }) : verdict(r);
+    };
+    const opt = (o: { options: Opt[] } | string, id: string): Opt | undefined => (typeof o === "string" ? undefined : o.options.find((x) => x.id === id));
+    const seqOf = () => webEp.getRoster().find((p) => p.card.id === `${A}.cody`)?.options?.seq;
+    const first = await optionsNow();
+    const mode0 = opt(first, "collaboration-mode");
+    check("options lists the collaboration mode, Default or Plan, in force default, applying from the next turn, with nothing pending",
+      mode0?.value === "default" && mode0.applies === "next-turn" && mode0.pending === undefined && mode0.locked === undefined
+      && same(mode0.choices?.map((c) => c.value), ["default", "plan"]), first);
+    check("approvals and sandbox are listed as Codex reports them, and locked",
+      opt(first, "approval-policy")?.value === "never" && opt(first, "sandbox")?.value === "workspace-write"
+      && typeof opt(first, "approval-policy")?.locked === "string" && typeof opt(first, "sandbox")?.locked === "string", first);
+    const seq0 = seqOf();
+    const sentBefore = updates().length;
+    const planned = await call("set-option", { id: "collaboration-mode", value: "plan" });
+    const written = planned.ok && planned.value.ok ? (planned.value.data as { written: string; options: Opt[] }) : undefined;
+    check("set-option plan answers with plan pending for the next turn, and default still in force",
+      written?.written === "collaboration-mode" && opt(written, "collaboration-mode")?.value === "default" && opt(written, "collaboration-mode")?.pending === "plan", written ?? verdict(planned));
+    check("the host sent one thread/settings/update with the mode and the model and effort the thread runs, so the mode changes nothing else",
+      updates().length === sentBefore + 1 && same(updates().at(-1), { threadId: "t_skills", collaborationMode: { mode: "plan", settings: { model: "fake-next", reasoning_effort: "low", developer_instructions: null } } }), updates().slice(sentBefore));
+    check("presence options.seq moved", await until(() => (seqOf() ?? -1) > (seq0 ?? -1)), [seq0, seqOf()]);
+    const planTurn = await ownerTurn("IN-PLAN");
+    check("the next turn runs in plan mode, on the same model and effort", same(planTurn?.runs, { model: "fake-next", effort: "low", mode: "plan" }), planTurn);
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const after = await optionsNow();
+    check("once a turn started in plan, plan is in force and nothing is pending", opt(after, "collaboration-mode")?.value === "plan" && opt(after, "collaboration-mode")?.pending === undefined, after);
+
+    const sentNow = updates().length;
+    const bad = await call("set-option", { id: "collaboration-mode", value: "execute" });
+    const unknownId = await call("set-option", { id: "nope", value: "x" });
+    const lockedWrite = await call("set-option", { id: "approval-policy", value: "untrusted" });
+    const sandboxWrite = await call("set-option", { id: "sandbox", value: "danger-full-access" });
+    check("a mode Codex does not list is bad-request, an unknown setting not-found, and a locked one failed-precondition, all before Codex is asked",
+      verdict(bad) === "bad-request/not-executed" && verdict(unknownId) === "not-found/not-executed"
+      && verdict(lockedWrite) === "failed-precondition/not-executed" && verdict(sandboxWrite) === "failed-precondition/not-executed" && updates().length === sentNow,
+      [verdict(bad), verdict(unknownId), verdict(lockedWrite), verdict(sandboxWrite), updates().length - sentNow]);
+
+    // A set-model after plan keeps plan: Codex's model write leaves the mode alone.
+    const remodel = await call("set-model", { model: "fake-model", variant: "high" });
+    const keptMode = await optionsNow();
+    check("set-model after plan answers, and the mode stays plan", verdict(remodel) === "ok" && opt(keptMode, "collaboration-mode")?.value === "plan", [verdict(remodel), keptMode]);
+
+    // A change at an attached TUI arrives as thread/settings/updated alone, and shows on the next read.
+    await call("set-option", { id: "collaboration-mode", value: "default" });
+    await ownerTurn("BACK-TO-DEFAULT");
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const seqBeforeTui = seqOf();
+    await ownerTurn("TUI-PLAN from the terminal");
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"));
+    const tui = await optionsNow();
+    check("a mode chosen at the TUI shows as pending plan on the next read, and moves options.seq",
+      opt(tui, "collaboration-mode")?.pending === "plan" && (seqOf() ?? -1) > (seqBeforeTui ?? -1), [tui, seqBeforeTui, seqOf()]);
+
+    // The owner's mode survives an app-server restart: it is reapplied before any turn.
+    await call("set-option", { id: "collaboration-mode", value: "plan" });
+    const mark2 = fakeEntries().length;
+    writeFileSync(`${fakeLog}.crash`, "");
+    await until(() => fakeEntries().slice(mark2).filter((e) => e.method === "thread/settings/update").length >= 2, 30_000);
+    const tail2 = fakeEntries().slice(mark2);
+    const restarted2 = tail2.findIndex((e) => e.method === "thread/resume" && e.params?.threadId === "t_skills");
+    const modeAgain = tail2.findIndex((e, i) => i > restarted2 && e.method === "thread/settings/update" && (e.params as { collaborationMode?: unknown })?.collaborationMode !== undefined);
+    const firstTurn2 = tail2.findIndex((e, i) => i > restarted2 && e.method === "turn/start");
+    check("after a restart, the host sends the plan mode to the resumed thread before any turn/start",
+      restarted2 >= 0 && modeAgain > restarted2 && (firstTurn2 < 0 || firstTurn2 > modeAgain), tail2.map((e) => e.method ?? e.ev));
+    await until(() => webEp.getRoster().some((p) => p.card.id === `${A}.cody` && p.status === "idle"), 20_000);
+    const reborn2 = await optionsNow();
+    check("and the restarted thread reads plan in force", opt(reborn2, "collaboration-mode")?.value === "plan", reborn2);
+    // A write Codex never answers (unknown, unsettled) is the option lane's, covered with a fake
+    // dispatcher in smoke:option-lane.
   }
 } catch (e) {
   check(`scenario threw: ${(e as Error).stack ?? (e as Error).message}`, false);

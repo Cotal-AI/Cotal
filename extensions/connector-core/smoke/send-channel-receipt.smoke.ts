@@ -128,18 +128,19 @@ const proto = MeshAgent.prototype as unknown as {
 
   const known = await send.run(agent, cfg, { text: "hi", channel: "lane.ci" });
   const typo = await send.run(agent, cfg, { text: "hi", channel: "lane.cj" });
+  const withId = (text: string) => `${text}\nmessage_id: m`;
   check("cotal_send still succeeds on a new name (create is allowed)", !typo.isError, typo.text);
   check("cotal_send on a known name does not say new channel", !known.text.includes("new channel"), known.text);
   check("cotal_send on a typo says new channel so the caller can TELL", typo.text.includes("new channel"), typo.text);
   // #5490: the result says where the post went and the next move, and claims nothing about who woke.
   check(
     "cotal_send on a known channel says who sees it and how to make one act",
-    known.text === "Posted to #lane.ci. Agents on it see it; mention one to make it act.",
+    known.text === withId("Posted to #lane.ci. Agents on it see it; mention one to make it act."),
     known.text,
   );
   check(
     "cotal_send on a typo names the close match and tells the sender to point others at it",
-    typo.text === "Posted to #lane.cj, a new channel. Did you mean #lane.ci? Others see it once they join; tell them where it is.",
+    typo.text === withId("Posted to #lane.cj, a new channel. Did you mean #lane.ci? Others see it once they join; tell them where it is."),
     typo.text,
   );
   replays = false;
@@ -149,12 +150,12 @@ const proto = MeshAgent.prototype as unknown as {
   const mentionedNew = await send.run(agent, cfg, { text: "hi", channel: "lane.cj", mentions: ["bob"] });
   check(
     "cotal_send with a mention names it and says the channel sees the post too",
-    mentioned.text === "Posted to #lane.ci and mentioned @bob. Agents on it see it too.",
+    mentioned.text === withId("Posted to #lane.ci and mentioned @bob. Agents on it see it too."),
     mentioned.text,
   );
   check(
     "cotal_send with a mention on a new channel keeps the new-channel guidance",
-    mentionedNew.text === "Posted to #lane.cj, a new channel, and mentioned @bob. Did you mean #lane.ci? Others see it once they join; tell them where it is.",
+    mentionedNew.text === withId("Posted to #lane.cj, a new channel, and mentioned @bob. Did you mean #lane.ci? Others see it once they join; tell them where it is."),
     mentionedNew.text,
   );
   check(
@@ -182,17 +183,17 @@ const proto = MeshAgent.prototype as unknown as {
   check("cotal_send still succeeds when the channel list read fails", !unread.isError, unread.text);
   check(
     "cotal_send under a failed list read does not call the name new and gives the read's error",
-    unread.text === "Posted to #lane.cj. Whether #lane.cj already existed could not be checked: reconnecting - try again shortly. Did you mean #lane.ci?",
+    unread.text === withId("Posted to #lane.cj. Whether #lane.cj already existed could not be checked: reconnecting - try again shortly. Did you mean #lane.ci?"),
     unread.text,
   );
   check(
     "cotal_send with a mention under a failed list read names the mention and does not call the name new",
-    unreadMentioned.text === "Posted to #lane.cj and mentioned @bob. Whether #lane.cj already existed could not be checked: reconnecting - try again shortly. Did you mean #lane.ci?",
+    unreadMentioned.text === withId("Posted to #lane.cj and mentioned @bob. Whether #lane.cj already existed could not be checked: reconnecting - try again shortly. Did you mean #lane.ci?"),
     unreadMentioned.text,
   );
   check(
     "cotal_send to a joined name under a failed list read still reports it as existing",
-    unreadJoined.text === "Posted to #lane.ci. Agents on it see it; mention one to make it act.",
+    unreadJoined.text === withId("Posted to #lane.ci. Agents on it see it; mention one to make it act."),
     unreadJoined.text,
   );
 
@@ -383,7 +384,7 @@ const proto = MeshAgent.prototype as unknown as {
     check(
       `1229:i cotal_dm text for a ${status} recipient says where it went and points shared facts at the channel`,
       dmText.text.startsWith("Sent to otto.") &&
-        dmText.text.endsWith("Other agents can't read it. If others could use it, post it on the task's channel."),
+        dmText.text.endsWith(`Other agents can't read it. If others could use it, post it on the task's channel.\nmessage_id: ${dmResult.msg.id}`),
       dmText.text,
     );
     // Only an offline recipient gets the notice of what happens to the stored DM.

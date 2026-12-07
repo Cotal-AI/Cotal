@@ -62,6 +62,12 @@ function isNoMeshRefusal(e: unknown): boolean {
 export async function isStoppedLocalMesh(target: MeshTarget): Promise<boolean> {
   const registered = localMeshesForRoot(target.root).some((m) => m.space === target.space && m.server === target.server);
   if (!registered && target.source !== "local-space") return false;
+  if (process.platform === "win32") {
+    // A broker not proven stopped cannot use this shortcut. Read Manager custody normally;
+    // ordinary Windows users cannot inspect every other account's process command lines.
+    const brokerStopped = await assertEndpointUnreachable(target.server).then(() => true, () => false);
+    return brokerStopped && !supervisorMayServe(target.space);
+  }
   if (supervisorMayServe(target.space)) return false;
   return assertEndpointUnreachable(target.server).then(() => true, () => false);
 }
@@ -137,6 +143,10 @@ export async function admitReconciliation(current: string, rt: UpdateRuntime, ta
     if (isMeshRegistryError(e)) {
       const { outcome, code } = registryFailure(e);
       recordTelemetryFailure(outcome, code, "the mesh registry could not be read during the Manager continuity check");
+    } else if (isConnectRefusal(e)) {
+      recordTelemetryFailure("refused", e.code, "the Manager continuity check could not access its target");
+    } else if (isCommandFailure(e)) {
+      recordTelemetryFailure(e.outcome, e.code, "the Manager continuity check stopped the update");
     }
     return false;
   }

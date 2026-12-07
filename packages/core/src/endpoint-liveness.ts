@@ -90,14 +90,15 @@ export class EndpointLiveness {
    *  as {@link armDeliveryControl} does. */
   bindLiveness(plane: LivenessPlane): void {
     const held = this.delivery.livenessResponders.get(plane);
-    if (!held || !this.conn.nc) return;
+    const nc = this.conn.nc;
+    if (!held || !nc) return;
     if (held.sub) {
       try { held.sub.unsubscribe(); } catch { /* dead with the old connection */ }
       const i = this.delivery.subs.indexOf(held.sub);
       if (i >= 0) this.delivery.subs.splice(i, 1);
     }
     const { readState } = held;
-    const sub = this.conn.nc.subscribe(livenessServeFilter(this.identity.space, plane), { queue: `live.${plane}` });
+    const sub = nc.subscribe(livenessServeFilter(this.identity.space, plane), { queue: `live.${plane}` });
     held.sub = sub;
     this.delivery.subs.push(sub);
     // The responder token this bind answers under: AN OPAQUE VALUE MINTED HERE, and deliberately
@@ -117,6 +118,7 @@ export class EndpointLiveness {
     const instance = randomUUID();
     void (async () => {
       for await (const m of sub) {
+        if (this.conn.nc !== nc) break;
         // Sender-bound reply guard. Drop silently rather than publishing somewhere else: a reply
         // aimed outside the sender's own subtree is not a request we can answer safely.
         //

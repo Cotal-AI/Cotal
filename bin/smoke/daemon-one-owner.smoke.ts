@@ -88,9 +88,9 @@ try {
   const again = owners(), view = reconciler.view();
   check("the old address's apply never moves the spaces back", SPACES.every(slug => again[slug]?.owner === keyOf(CURRENT) && readMesh(slug)?.catalogOwner === keyOf(CURRENT)), again);
   check("the old address's apply never says another account holds them, and offers no custody move", SPACES.every(slug => { const item = view.find(entry => entry.space === slug); return item && !/is held by/.test(item.lastRefusal ?? "") && !item.custodyRecovery; }), view);
-  const oldFailures = reconciler.managerStartFailures(account(OLD) as never, oldSnapshot.spaces);
+  const oldFailures = reconciler.managerStartFailures(account(OLD) as never, oldSnapshot.spaces, "Smoke computer");
   check("the old address reports no start failure for a space served under the current one", oldFailures.length === 0, oldFailures);
-  const foreignFailures = reconciler.managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "alpha")]);
+  const foreignFailures = reconciler.managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "alpha")], "Smoke computer");
   check("any other account still sees that space as held elsewhere", foreignFailures.length === 1, foreignFailures);
 
   // Each fold condition failing alone folds nothing, in custody or in the registry. Each space is
@@ -126,6 +126,24 @@ try {
   const negativeScope = fresh.custody(keyOf(CURRENT));
   check("none of them joins this account's repair scope", negatives.every(slug => !negativeScope.has(slug)), [...negativeScope]);
   check("a re-key stopped between its two writes is finished by the next run", negative["half-moved"]?.owner === keyOf(CURRENT) && readMesh("half-moved")?.catalogOwner === keyOf(CURRENT), { saved: negative["half-moved"], reg: readMesh("half-moved")?.catalogOwner });
+
+  // Custody already on the person's current key, but the registration is another provider's. The
+  // old address's snapshot must not count that space as moved: it is held elsewhere and reported.
+  importAccountComputerSpace(account(FOREIGN), row(FOREIGN, "foreign-moved"));
+  const held = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8"));
+  held.spaces["foreign-moved"] = { owner: keyOf(CURRENT), id: "stable-foreign-moved", revision: 1 };
+  writeFileSync(join(home, "daemon", "account-spaces.json"), JSON.stringify(held));
+  const later = createAccountReconciler(home, services as never, managers as never);
+  await later.apply(account(OLD) as never, { v: 1, account: account(OLD), spaces: [row(OLD, "foreign-moved")] } as never, 3, { "stable-foreign-moved": 1 }).catch(() => undefined);
+  check("custody on the current key with another provider's registration is not taken as moved", later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")], "Smoke computer").length === 1, later.managerStartFailures(account(OLD) as never, [row(OLD, "foreign-moved")], "Smoke computer"));
+
+  // A Manager refused because the user service manager was silent: the account report is read on other devices, so it names this computer.
+  const silent = { ...managers, status: () => ({ space: "gamma", state: "refused" }), startupFailure: () => "service-manager-silent" };
+  const silentReport = createAccountReconciler(home, services as never, silent as never).managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "gamma")], "Ada's laptop");
+  check("the silent-manager code is reported with the computer's name and no action", JSON.stringify(silentReport) === JSON.stringify([{ spaceId: "stable-gamma", code: "service-manager-silent", message: "Ada's laptop's service manager didn't answer in time, so Managers can't start there yet.", action: "none" }]), silentReport);
+  const other = { ...managers, status: () => ({ space: "gamma", state: "refused" }), startupFailure: () => "start-failed" };
+  const otherReport = createAccountReconciler(home, services as never, other as never).managerStartFailures(account(FOREIGN) as never, [row(FOREIGN, "gamma")], "Ada's laptop");
+  check("another code keeps its fixed sentence", otherReport[0]?.message === "Cotal could not start the Manager on this computer.", otherReport);
 } finally {
   if (previousHome === undefined) delete process.env.COTAL_HOME;
   else process.env.COTAL_HOME = previousHome;

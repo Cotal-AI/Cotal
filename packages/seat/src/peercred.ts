@@ -28,6 +28,14 @@ export function nativeHelperPath(arch: string = process.arch, platform: string =
   return join(here, "..", "build", "Release", `${platform}-${arch}`, "peercred.node");
 }
 
+// Keep a successfully loaded binding for the life of this process. A missing or unloadable
+// binding is still diagnosed by the operation that needs it, and can be retried after repair.
+// On Windows a mapped addon can block npm from replacing the installation. Importing the
+// seat surface alone must not pin it in the updater; host operations load it when needed.
+if (process.platform !== "win32") {
+  try { loadNativeHelper(); } catch { /* Optional at import time. */ }
+}
+
 /** Load the helper for this platform and arch, or throw naming what is missing. Never compiles. */
 export function loadNativeHelper<T>(): T {
   if (loaded) return loaded as T;

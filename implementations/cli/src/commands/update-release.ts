@@ -3,8 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isIP, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, type OutputWarning } from "@cotal-ai/workspace";
+import { isCommandFailure, isReleaseExtension, oneLine, processStartToken, recordUpdateDeferral, timeUpdatePart, updateStep, type OutputWarning } from "@cotal-ai/workspace";
 import { displayRemedy } from "../lib/self-exec.js";
+import { releaseArchiveMetadata } from "../lib/release-archive.js";
+import { readUpdatePending } from "../lib/update-pending.js";
+import { readStamp } from "../seed/authority.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { c } from "../ui.js";
 import { updateCacheInstallKey } from "./update-caches.js";
 import { type CommandResult, RegistryUnavailable, StagingTimeout, parseNpmVersion, failure, message, rawStagingDiagnostic } from "./update-process.js";
@@ -64,23 +68,50 @@ export function reportConnectorAccessRestored(rt: UpdateRuntime, permissionsRest
   if (permissionsRestored) rt.out(`Restored owner access to the Cotal connector configuration${offline ? "; no installed packages were replaced." : "."}`);
 }
 
-export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false): Promise<number> {
+export function reportRestartAdmission(error: unknown, targetVersion: string, rt: UpdateRuntime): number {
+  if (isCommandFailure(error) && error.native?.code === "GENERATION_PENDING") {
+    const reason = error.remedy ?? error.message;
+    recordUpdateDeferral(targetVersion, reason);
+    rt.out(reason);
+    return 0;
+  }
+  recordUpdateDeferral(targetVersion, "waiting for agents to stop");
+  rt.err(`update admission refused: ${message(error)}`);
+  return 1;
+}
+
+function offlineGenerationMismatch(current: string): boolean {
+  if (readUpdatePending(current).kind === "version-mismatch") return true;
+  // The package-only repair does not commit the seed or refresh harness integrations.
+  try {
+    const seed = readStamp();
+    return seed !== undefined && seed.generation !== current;
+  } catch { return false; }
+}
+
+export async function handleLatestVersionFailure(latest: LatestVersionFailure, current: string, rt: UpdateRuntime, unavailable: string, promotionRecovered: boolean, permissionsRestored = false, repair?: (skewed: boolean) => Promise<void>): Promise<number> {
   if (latest.missingNpm) {
+    recordTelemetryFailure("failed", "DEPENDENCY_UNAVAILABLE", "npm is not on PATH");
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm availability", true);
     reportConnectorAccessRestored(rt, permissionsRestored);
     rt.err(c.red(`✗ cotal-ai version check failed: ${latest.error}. ${MISSING_NPM_REMEDY}`));
     return 1;
   }
   if (latest.offline) {
+    const skewed = repair !== undefined && offlineGenerationMismatch(current);
     if (rt.env.COTAL_AUTO_UPDATE === "1") recordUpdateDeferral(current, "waiting for npm offline mode to be disabled", true);
     rt.onOfflineVersionCheckSkipped?.();
     if (promotionRecovered) rt.out("Completed an interrupted extension promotion.");
-    reportConnectorAccessRestored(rt, permissionsRestored, true);
+    reportConnectorAccessRestored(rt, permissionsRestored, !skewed);
     rt.out(`${latest.error}. The latest-version check was skipped.`);
+    if (repair) await repair(skewed);
     return 0;
   }
   reportConnectorAccessRestored(rt, permissionsRestored);
   if (!latest.npmResult || !(releaseReadError(latest.npmResult, "cotal-ai version check failed") instanceof RegistryUnavailable)) {
+    recordTelemetryFailure("failed", "OPERATION_FAILED", latest.npmResult
+      ? "npm could not read the latest release version"
+      : "npm returned an invalid latest release version");
     rt.err(c.red(`✗ cotal-ai version check failed: ${oneLine(latest.error.split(/\r?\n/, 1)[0]!)}`));
     return 1;
   }
@@ -95,6 +126,12 @@ export async function handleLatestVersionFailure(latest: LatestVersionFailure, c
       rt.out(`The npm proxy refused the connection (ECONNREFUSED). No installed packages were replaced. Check \`${setting}\` in your npm configuration, then retry.`);
       return 0;
     }
+  }
+  if (repair && offlineGenerationMismatch(current)) {
+    rt.onOfflineVersionCheckSkipped?.();
+    rt.out("The registry cannot be reached. The latest-version check was skipped.");
+    await repair(true);
+    return 0;
   }
   rt.out(unavailable);
   return 0;
@@ -179,9 +216,79 @@ async function checkInstalledClosure(version: string, releasePackages: ReadonlyS
   }
 }
 
+/** npm processes running at once while release packages are read and downloaded, counting the target's check and the check of the
+ *  release being left together. */
+const ARCHIVE_CHECK_CONCURRENCY = 4;
+
+/** The npm processes of the archive checks running now, and the calls waiting for one to end. One counter serves every check in this
+ *  process, so two checks that run beside each other still keep to {@link ARCHIVE_CHECK_CONCURRENCY}. */
+const archiveSlots = { running: 0, waiting: [] as (() => void)[] };
+
+/** Run `work` once fewer than {@link ARCHIVE_CHECK_CONCURRENCY} archive-check npm processes are running, and free the slot when it
+ *  ends, whatever the outcome. A waiting call is woken when a slot frees and looks again, so it can be passed by a call that arrives
+ *  at that moment; every call still runs, and none is dropped. */
+async function inArchiveSlot<R>(work: () => Promise<R>): Promise<R> {
+  while (archiveSlots.running >= ARCHIVE_CHECK_CONCURRENCY) await new Promise<void>(resolve => archiveSlots.waiting.push(resolve));
+  archiveSlots.running++;
+  try { return await work(); }
+  finally { archiveSlots.running--; archiveSlots.waiting.shift()?.(); }
+}
+
+/** Run `work` for every item, starting them in order, each in an archive slot. Resolves when every one has settled, in item order; a
+ *  rejection is a settled result, so no started work is abandoned. */
+async function settleBounded<T, R>(items: readonly T[], work: (item: T) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
+  return Promise.all(items.map(async (item): Promise<PromiseSettledResult<R>> => {
+    try { return { status: "fulfilled", value: await inArchiveSlot(() => work(item)) }; }
+    catch (reason) { return { status: "rejected", reason }; }
+  }));
+}
+
+/** Read the metadata of the release's first-party packages, level by level from `cotal-ai`, with the reads of one level running at
+ *  once. A level is validated in discovery order after every read of it has settled, so which failure is reported does not depend on
+ *  which request finished first. `names` grows with each dependency found; `pending` is the set of names already queued. */
+async function readReleaseMetadata(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], pending: Set<string>, names: string[]): Promise<void> {
+  for (let offset = 0; offset < names.length;) {
+    const level = names.slice(offset);
+    const manifests = await settleBounded(level, name => rt.npmAsync(["view", `${name}@${version}`, "--json", ...options], cache));
+    offset += level.length;
+    for (const [index, name] of level.entries()) {
+      const spec = `${name}@${version}`;
+      const result = manifests[index]!;
+      if (result.status === "rejected") throw new Error(`metadata for ${spec} is unavailable`);
+      const manifest = result.value;
+      if (manifest.status !== 0) throw releaseReadError(manifest, `metadata for ${spec} is unavailable`, { metadataSpec: spec });
+      const meta = releaseArchiveMetadata(manifest.stdout, name, version);
+      for (const field of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
+        const deps = meta[field];
+        if (deps === undefined) continue;
+        if (!deps || typeof deps !== "object" || Array.isArray(deps)) throw new Error(`invalid ${field} for ${spec}`);
+        for (const [dependency, range] of Object.entries(deps)) {
+          if (!dependency.startsWith("@cotal-ai/")) continue;
+          if (!/^@cotal-ai\/[a-z0-9][a-z0-9._-]*$/.test(dependency) || typeof range !== "string" ||
+              (field !== "peerDependencies" && range !== version)) throw new Error(`invalid first-party dependency in ${spec}`);
+          if (!pending.has(dependency)) { pending.add(dependency); names.push(dependency); }
+        }
+      }
+    }
+  }
+}
+
+/** Download and verify every package's archive, in groups of six specs per npm process with the groups running at once. Every group
+ *  settles before the first failure in group order is reported, so no download is left running against a cache that is about to be removed. */
+async function cacheReleaseArchives(version: string, rt: UpdateRuntime, cache: string, options: readonly string[], names: readonly string[]): Promise<void> {
+  const groups: string[][] = [];
+  for (let offset = 0; offset < names.length; offset += 6) groups.push(names.slice(offset, offset + 6).map(name => `${name}@${version}`));
+  const archives = await settleBounded(groups, specs => rt.npmAsync(["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache));
+  for (const [index, specs] of groups.entries()) {
+    const result = archives[index]!;
+    if (result.status === "rejected") throw new Error(`archives for ${specs.join(", ")} could not be downloaded and verified`);
+    if (result.value.status !== 0) throw releaseReadError(result.value, `archives for ${specs.join(", ")} could not be downloaded and verified`);
+  }
+}
+
 /** Fetch the target's first-party install closure through npm, including integrity verification.
  *  A private cache forces a registry read without changing the installed packages or running scripts. */
-export async function checkReleaseArchives(version: string, rt: UpdateRuntime): Promise<ReadonlySet<string>> {
+export async function checkReleaseArchives(version: string, rt: UpdateRuntime, timed = true): Promise<ReadonlySet<string>> {
   const cache = mkdtempSync(join(tmpdir(), "cotal-release-check-"));
   const options = ["--cache", cache, "--logs-max=0", "--update-notifier=false", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000", "--prefer-online"];
   const pending = new Set(["cotal-ai"]);
@@ -192,54 +299,30 @@ export async function checkReleaseArchives(version: string, rt: UpdateRuntime): 
       if (!start) throw new Error("cannot identify the archive cache owner");
       writeFileSync(join(cache, ".owner"), `${process.pid}\n${start}\n`, { mode: 0o600, flag: "wx" });
     }
-    for (let offset = 0; offset < names.length;) {
-      const batch = names.slice(offset, offset + 3);
-      // Settle every read before validating or removing its shared private cache. Validation below
-      // stays in discovery order, including when independent registry requests finish out of order.
-      const manifests = await Promise.allSettled(batch.map(name => rt.npmAsync(["view", `${name}@${version}`, "--json", ...options], cache)));
-      offset += batch.length;
-      for (const [index, name] of batch.entries()) {
-        const spec = `${name}@${version}`;
-        const result = manifests[index]!;
-        if (result.status === "rejected") throw new Error(`metadata for ${spec} is unavailable`);
-        const manifest = result.value;
-        if (manifest.status !== 0) throw releaseReadError(manifest, `metadata for ${spec} is unavailable`, { metadataSpec: spec });
-        let meta: Record<string, unknown>;
-        try {
-          const payload: unknown = JSON.parse(manifest.stdout);
-          const parsed = Array.isArray(payload) && payload.length === 1 ? payload[0] : payload;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-          meta = parsed as Record<string, unknown>;
-          if (meta.name !== name || meta.version !== version) throw new Error();
-          const dist = meta.dist as { tarball?: unknown; integrity?: unknown } | undefined;
-          if (typeof dist?.tarball !== "string" || !dist.tarball || typeof dist.integrity !== "string" || !dist.integrity) throw new Error();
-        } catch {
-          throw new Error(`metadata for ${spec} is incomplete or invalid`);
-        }
-        for (const field of ["dependencies", "optionalDependencies", "peerDependencies"] as const) {
-          const deps = meta[field];
-          if (deps === undefined) continue;
-          if (!deps || typeof deps !== "object" || Array.isArray(deps)) throw new Error(`invalid ${field} for ${spec}`);
-          for (const [dependency, range] of Object.entries(deps)) {
-            if (!dependency.startsWith("@cotal-ai/")) continue;
-            if (!/^@cotal-ai\/[a-z0-9][a-z0-9._-]*$/.test(dependency) || typeof range !== "string" ||
-                (field !== "peerDependencies" && range !== version)) throw new Error(`invalid first-party dependency in ${spec}`);
-            if (!pending.has(dependency)) { pending.add(dependency); names.push(dependency); }
-          }
-        }
-      }
-    }
+    const part = <T>(name: "archives-view" | "archives-cache", work: () => Promise<T>): Promise<T> => timed ? timeUpdatePart(name, work) : work();
+    await part("archives-view", () => readReleaseMetadata(version, rt, cache, options, pending, names));
     // npm verifies each archive's integrity and applies registry, scoped auth and proxy/TLS policy.
     // Its cache add accepts multiple specs. Bound each group rather than starting npm per archive.
-    for (let offset = 0; offset < names.length; offset += 6) {
-      const specs = names.slice(offset, offset + 6).map(name => `${name}@${version}`);
-      const archive = await rt.npmAsync(["cache", "add", ...specs, "--json", "--ignore-scripts", ...options], cache);
-      if (archive.status !== 0) throw releaseReadError(archive, `archives for ${specs.join(", ")} could not be downloaded and verified`);
-    }
+    await part("archives-cache", () => cacheReleaseArchives(version, rt, cache, options, names));
     return pending;
   } finally {
     rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
   }
+}
+
+/** Start checking the archives of `version`, the release being left, while the caller checks the target's. The two checks read
+ *  different packages into different private caches, so neither can change what the other verifies, and they share one limit on how
+ *  many npm processes run. Only the target's check is timed into the update record: this one ends after the archives step has, and its
+ *  time would put more in the parts than the step holds. `wait` reports
+ *  this check's outcome, and is to be called only once the caller has accepted the target, so the target's refusal is still the one
+ *  reported when both fail. `settle` waits for the check to finish and drops its outcome; call it on every path out, so no npm
+ *  process outlives the caller's decision. */
+export function startRecoveryArchiveCheck(version: string, rt: UpdateRuntime): { wait(): Promise<void>; settle(): Promise<void> } {
+  const outcome = checkReleaseArchives(version, rt, false).then(() => undefined, (error: unknown) => ({ error }));
+  return {
+    async wait() { const failed = await outcome; if (failed) throw failed.error; },
+    async settle() { await outcome; },
+  };
 }
 
 export class ReleaseNotAvailable extends Error {
@@ -249,18 +332,35 @@ export class ReleaseDateExcluded extends Error {}
 export class DependencyCheckInterrupted extends Error {}
 export class DependencyCheckNoSpace extends Error {}
 
-const NETWORK_ERROR_CODE = /^(?:ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EIDLETIMEOUT|ESOCKETTIMEDOUT|EAI_AGAIN|ENOTFOUND)$/;
+const UNREACHABLE_ERROR_CODE = /^(?:ENETUNREACH|EHOSTUNREACH|ENETDOWN|EHOSTDOWN|ECONNREFUSED|EAI_AGAIN|ENOTFOUND)$/;
+const NETWORK_TIMEOUT_CODE = /^(?:ETIMEDOUT|EIDLETIMEOUT|ESOCKETTIMEDOUT)$/;
+const isNetworkErrorCode = (code: string): boolean => UNREACHABLE_ERROR_CODE.test(code) || NETWORK_TIMEOUT_CODE.test(code) || code === "ECONNRESET" || code === "ECONNABORTED";
 
 /** npm's HTTP layer reports a response that never arrives as FETCH_ERROR, not a socket code. */
 function registryFetchTimeout(code: unknown, text: unknown): boolean {
   return code === "FETCH_ERROR" && typeof text === "string" && /(?:^|\n)(?:npm (?:error|ERR!) )?network timeout at: \S/.test(text);
 }
 
+function npmErrorCode(detail: string): string | undefined {
+  return /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z0-9_]+)(?:\s|$)/.exec(detail)?.[1];
+}
+
+export function npmRegistryFailure(detail: string): "timeout" | "unreachable" | "uncached" | "transient" | undefined {
+  const code = npmErrorCode(detail);
+  if (registryFetchTimeout(code, detail)) return "timeout";
+  if (code === "ENOTCACHED") return "uncached";
+  const requestCode = /^npm (?:error|ERR!) request to \S+ failed: (?:connect |getaddrinfo )?([A-Z_]+)\b/m.exec(detail)?.[1];
+  const networkCode = (code === "FETCH_ERROR" ? requestCode : code ?? requestCode) ?? "";
+  if (UNREACHABLE_ERROR_CODE.test(networkCode)) return "unreachable";
+  if (NETWORK_TIMEOUT_CODE.test(networkCode)) return "timeout";
+  if (/^(?:ECONNRESET|ECONNABORTED|E408|E429|E5\d\d)$/.test(networkCode)) return "transient";
+}
+
 export function registryNetworkFailure(error: unknown): boolean {
   if (error instanceof RegistryUnavailable) return true;
   const detail = rawStagingDiagnostic(error);
-  const code = /(?:^|\n|^target staging failed: )npm (?:error|ERR!) code ([A-Z_]+)(?:\s|$)/.exec(detail)?.[1];
-  return code !== undefined && (NETWORK_ERROR_CODE.test(code) || !detail.startsWith("target staging failed: ") && registryFetchTimeout(code, detail));
+  const code = npmErrorCode(detail);
+  return code !== undefined && (isNetworkErrorCode(code) || !detail.startsWith("target staging failed: ") && registryFetchTimeout(code, detail));
 }
 
 export function offlineUpdateMessage(repaired: boolean): string {
@@ -293,7 +393,7 @@ export function releaseReadError(result: CommandResult, detail: string, { instal
       // first-party scoped read. A refusal, a 4xx, or a TLS or authentication error on a scoped
       // read can still happen while the public registry answers, so those keep the scoped remedy.
       const registryDetail = installedSpecs ? failure(result.stderr.trim() ? { ...result, stdout: "" } : result, true) : detail;
-      if (registryFetchTimeout(error?.code, error?.summary) || (!registryDetail.includes("@cotal-ai/") && typeof error?.code === "string" && NETWORK_ERROR_CODE.test(error.code))) return new RegistryUnavailable(detail);
+      if (registryFetchTimeout(error?.code, error?.summary) || (!registryDetail.includes("@cotal-ai/") && typeof error?.code === "string" && isNetworkErrorCode(error.code))) return new RegistryUnavailable(detail);
       if (error?.code === "E404" || error?.code === "ETARGET") {
         if (error.code === "E404" && metadataSpec?.startsWith("@cotal-ai/")) {
           const request = typeof error.summary === "string" ? /\bGET (https?:\/\/\S+) - /.exec(error.summary)?.[1] : undefined;
@@ -330,10 +430,12 @@ export async function waitForReleasePreflight(version: string, current: string, 
   for (;;) {
     try {
       if (!releasePackages) {
+        updateStep("archives");
         releasePackages = await checkReleaseArchives(version, rt);
         if (!prepareExtensions()) return "refused";
         rt.out(`Checking installed extension dependencies for ${version}`);
       }
+      updateStep("closure");
       await checkInstalledClosure(version, releasePackages, rt);
       return "ready";
     } catch (error) {

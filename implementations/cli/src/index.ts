@@ -35,6 +35,7 @@ import { mint } from "./commands/mint.js";
 import { revokeCredential } from "./commands/revoke-credential.js";
 import { channels, channelArguments, channelComplete, channelFlags } from "./commands/channels.js";
 import { history, historyComplete, historyFlags, historySubcommands, validateHistoryArguments } from "./commands/history.js";
+import { artifacts, artifactsFlags, artifactsSubcommands, validateArtifactsArguments } from "./commands/artifacts-store.js";
 import { clean, cleanComplete, validateCleanArguments } from "./commands/clean.js";
 import { reset, resetComplete, resetFlags, validateResetArguments } from "./commands/reset.js";
 import { feedback, feedbackFlags, validateFeedbackArguments } from "./commands/feedback.js";
@@ -180,7 +181,7 @@ const baseCommands: Command[] = [
     name: "update",
     group: "Setup",
     summary: "reconcile first-party extensions and check for a coherent cotal-ai upgrade",
-    usage: "cotal update [--self [--stop-agents]] [-s|--space <s>] [--server <url>] [--creds <path>] [--on <instance>]\n" +
+    usage: "cotal update [--self [--stop-agents]] [--plain] [-s|--space <s>] [--server <url>] [--creds <path>] [--on <instance>]\n" +
       "cotal update --check [-j|--json|--plain]\n" +
       "cotal update --auto [off|on] [-j|--json|--plain]\n" +
       "cotal update --notify [off|on] [-j|--json|--plain]",
@@ -663,10 +664,10 @@ const baseCommands: Command[] = [
     kind: "command",
     name: "app-identity",
     group: "Agents",
-    // Machine-facing: the Claude connector's local server runs it; nobody types it.
+    // Machine-facing: the native connectors' local servers run it.
     hidden: true,
-    summary: "open or retire one Claude app conversation's identity on a local mesh (plumbing)",
-    positionals: "<provision|retire>",
+    summary: "Manage or inspect a native conversation identity (plumbing).",
+    positionals: "<provision|retire|release|retire-session|reap|saved-approval>",
     flags: appIdentityFlags,
     run: appIdentity,
   },
@@ -818,6 +819,21 @@ const baseCommands: Command[] = [
       { name: "list", flagNames: ["space", "server", "creds", "live", "json", "plain"], hidden: true, summary: "read only the selected space's local references", reads: true },
     ] as const).map((sub) => ({ ...sub, outputs: sub.name === "invoke" ? ["json", "ndjson", "plain"] as const : ["json", "plain"] as const })),
     validate: validateEndpointReferenceArguments, run: endpoint,
+  },
+  {
+    kind: "command",
+    name: "artifacts",
+    group: "Endpoints",
+    summary: "show where a space's artifacts are stored, or move it back to the default store: `artifacts store`, run from the space's root on the broker host",
+    usage: "cotal artifacts store [show] [--json|--plain] | artifacts store unbind [-y]",
+    positionals: "store [show | unbind]",
+    subcommands: artifactsSubcommands,
+    flags: artifactsFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    examples: [{ command: "cotal artifacts store", note: "show the binding and its last bind proof" }, { command: "cotal artifacts store unbind", note: "go back to the default store" }],
+    validate: validateArtifactsArguments,
+    run: artifacts,
   },
   {
     kind: "command",

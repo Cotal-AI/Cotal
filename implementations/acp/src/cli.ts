@@ -10,7 +10,8 @@ import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { mkSecretDir, openPrivateAppend, type ParsedArgs } from "@cotal-ai/core";
 import { homeCotalDir, isConnectRefusal, resolveTargetOrThrow } from "@cotal-ai/workspace";
 import { cotalAgent, type HiddenSessions, type ThreadLink, type ThreadLinks } from "./agent.js";
-import { openLiveMesh } from "./live-mesh.js";
+import { openLiveMesh } from "@cotal-ai/workspace/owner-session";
+import { recordedManager, startManager } from "./manager-start.js";
 
 export const USAGE = "cotal acp [--space <name>] [--server <url>] | cotal acp --auth [--space <name>]";
 
@@ -135,7 +136,7 @@ export async function acp(args: ParsedArgs): Promise<void> {
     process.exit(1);
   };
   const canSignIn = () => signInTarget(space, server).then((target) => !target || target.idp !== undefined, () => false);
-  const app = cotalAgent({ mesh: () => openLiveMesh({ space, server, log, stop }), hidden: hiddenStore(), links: threadStore(), log, version, canSignIn });
+  const app = cotalAgent({ mesh: () => openLiveMesh({ space, server, log, stop, startManager, recordedManager }), hidden: hiddenStore(), links: threadStore(), log, version, canSignIn });
   const connection = app.connect(ndJsonStream(output, input));
   await connection.closed;
 }

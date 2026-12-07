@@ -5,6 +5,7 @@ import type { DeliveryState } from "./endpoint-delivery-state.js";
 import type { LifecycleState } from "./endpoint-lifecycle-state.js";
 import type { ChannelRegistryState } from "./endpoint-channel-registry-state.js";
 import type { ConnectionState } from "./endpoint-connection-state.js";
+import { watchCleanupScope } from "./endpoint-reply-waits.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import type { RuntimeReplay } from "./endpoint-history.js";
@@ -611,7 +612,8 @@ export class EndpointSubscriptions {
         return;
       }
       try {
-        const deleted = await consumer.delete();
+        const nc = this.conn.nc ?? this.conn.retiringConnection?.nc;
+        const deleted = await (nc ? watchCleanupScope.run(nc, () => consumer.delete()) : consumer.delete());
         if (deleted) { watch.consumerStream = undefined; watch.consumerName = undefined; }
       } catch (err) {
         if (membershipConsumerReleased(err)) {

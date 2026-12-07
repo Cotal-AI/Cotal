@@ -34,16 +34,23 @@ test("each platform explains the control that can actually work", () => {
   }
   assert.equal(updatePolicy("npm", "linux").label, "Install updates automatically");
   for (const platform of ["darwin", "win32"]) assert.equal(updatePolicy("npm", platform).label, "Notify me about updates");
-  for (const automatic of [true, false]) assert.equal(updateNotice({ ...status, automatic }, "0.160.5"), status.latest);
+  for (const automatic of [true, false]) {
+    const observed = { ...status, automatic };
+    assert.equal(updateNotice(observed, "0.160.5"), status.latest);
+  }
 });
 test("installer links require an observed matching release asset", () => {
-  for (const [platform, arch, suffix] of [["darwin", "arm64", "aarch64.dmg"], ["darwin", "x64", "x64.dmg"], ["win32", "x64", "x64-setup.exe"], ["linux", "x64", "amd64.deb"]]) {
-    const name = `Cotal_0.161.0_${suffix}`;
+  for (const [platform, arch, name, linuxPackage] of [["darwin", "arm64", "Cotal_0.161.0_aarch64.dmg"], ["darwin", "x64", "Cotal_0.161.0_x64.dmg"], ["win32", "x64", "Cotal_0.161.0_x64-setup.exe"], ["linux", "x64", "Cotal_0.161.0_amd64.deb", "deb"], ["linux", "x64", "Cotal-0.161.0-1.x86_64.rpm", "rpm"]] as const) {
     const url = `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}`;
-    assert.equal(installerName("0.161.0", platform, arch), name);
-    assert.equal(installerLink("0.161.0", platform, arch, [{ name, url }]).url, url);
-    assert.equal(installerLink("0.161.0", platform, arch, [{ name, url: "https://evil.example/file" }]).available, false);
+    assert.equal(installerName("0.161.0", platform, arch, linuxPackage), name);
+    assert.equal(installerLink("0.161.0", platform, arch, [{ name, url }], linuxPackage).url, url);
+    assert.equal(installerLink("0.161.0", platform, arch, [{ name, url: "https://evil.example/file" }], linuxPackage).available, false);
   }
+  // A Linux install with no package marker is never offered a guessed file.
+  assert.equal(installerName("0.161.0", "linux", "x64"), undefined);
+  const both = ["Cotal_0.161.0_amd64.deb", "Cotal-0.161.0-1.x86_64.rpm"].map(name => ({ name, url: `https://github.com/Cotal-AI/Cotal/releases/download/v0.161.0/${name}` }));
+  assert.deepEqual(installerLink("0.161.0", "linux", "x64", both), { url: releaseUrl("0.161.0"), label: "Open release page", available: false });
+  assert.equal(installerLink("0.161.0", "linux", "x64", both, "rpm").url.endsWith(".rpm"), true, "an rpm install is offered the rpm, never the deb");
   assert.equal(installerLink("0.161.0", "linux", "arm64", []).url, releaseUrl("0.161.0"));
   assert.equal(installerLink("0.161.0", "win32", "arm64", []).label, "Open release page");
   assert.throws(() => releaseUrl("../latest"));

@@ -3,6 +3,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
 
+test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {
+  const space = { space: "team", desired: true, observed: "not-requested" };
+  for (const [serviceIdentityNeedsRepair, sentence] of [
+    ["lost", "This computer's registration in this space was lost. Repair registers it again."],
+    ["unconfirmed", "The space couldn't confirm the old registration is closed, so nothing changed."],
+  ] as const) {
+    const row = { ...space, serviceIdentityNeedsRepair };
+    assert.equal(computerSpaceState(row), sentence);
+    assert.deepEqual(spaceRowRefusal(row), { text: sentence, action: "repair", label: "Repair" });
+  }
+});
+
 test("computer list follows desired intent while retaining connected local spaces", () => {
   const desired = { space: "mine", desired: true, observed: "starting" };
   const local = { space: "legacy", desired: false, observed: "connected" };
@@ -15,7 +27,7 @@ test("computer rows use observed account state and actionable refusal", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   assert.equal(computerSpaceState(row), "Starting");
   assert.equal(computerSpaceState(row, true), "Connected");
-  assert.equal(computerSpaceState({ ...row, observed: "approval-pending" }), "Waiting for owner approval");
+  assert.equal(computerSpaceState({ ...row, observed: "approval-pending" }), "Approval requested. Waiting for the space owner to approve this computer.");
   assert.equal(computerSpaceState({ ...row, observed: "removed on this computer" }), "Removed on this computer");
   // A space that was just turned on reports not-requested until its Manager has booted.
   for (const observed of ["not-requested", "connecting", "starting", "restarting"]) assert.equal(computerSpaceState({ ...row, observed }), "Starting");
@@ -46,16 +58,28 @@ const SAVED_REFUSALS: Record<string, { text: string; action: string; label: stri
   "account space is currently unavailable": { text: "Can't reach this space. Cotal keeps trying by itself.", action: "check", label: "Check again" },
   "disconnect refused; inspect daemon status before retrying": { text: "Couldn't remove this space from this computer. Cotal keeps trying by itself.", action: "check", label: "Check again" },
   "local removal could not stop the space; inspect daemon status": { text: "Couldn't remove this space from this computer.", action: "check", label: "Check again" },
-  "space connection refused; inspect daemon status": { text: "Can't connect this space.", action: "check", label: "Check again" },
-  "not-registered": { text: "Can't connect this space.", action: "check", label: "Check again" },
-  "refused": { text: "Can't connect this space.", action: "check", label: "Check again" },
-  "local-state-error": { text: "Can't connect this space.", action: "check", label: "Check again" },
-  "account-mismatch": { text: "Can't connect this space.", action: "check", label: "Check again" },
-  "ended": { text: "Can't connect this space.", action: "check", label: "Check again" },
+  "space connection refused; inspect daemon status": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "not-registered": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "refused": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "local-state-error": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "account-mismatch": { text: "Can't connect this space.", action: "repair", label: "Repair" },
+  "ended": { text: "Can't connect this space.", action: "repair", label: "Repair" },
   // A refusal code no version of this app has mapped still ends in a true sentence and one action.
-  "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine` at https://example.test/x": { text: "Can't connect this space.", action: "check", label: "Check again" },
+  "NEVER_SEEN_REFUSAL: run `cotal daemon setup --space mine` at https://example.test/x": { text: "Can't connect this space.", action: "repair", label: "Repair" },
 };
 const RAW = /`|\bcotal [a-z]|https?:\/\/|\bdaemon\b|\bManager\b|inspect |;/;
+
+test("only a structured Windows deferred-activation refusal offers background service Restart", () => {
+  const row = { space: "mine", desired: true, observed: "refused", lastRefusal: "An arbitrary service diagnostic." };
+  const deferred = { ...row, windowsActivationDeferred: true as const };
+  assert.deepEqual(spaceRowRefusal(deferred), {
+    text: "The installed release takes effect the next time the background service starts.",
+    action: "restart-service",
+    label: "Restart background service",
+  });
+  assert.equal(spaceRowRefusal({ ...row, lastRefusal: "The installed release takes effect the next time the background service starts." }).action, "repair");
+  assert.equal(spaceRowRefusal({ ...row, lastRefusal: "an update is in progress, retry in a minute" }).action, "repair");
+});
 
 test("each saved space refusal shows one plain sentence and one action, never the service's text", () => {
   const row = { space: "mine", desired: true, observed: "not-requested" };
@@ -101,12 +125,12 @@ test("every space state the daemon can report has a decided label", () => {
   const service = members(/export type ServiceConnectionState =([^;]+);/);
   const manager = members(/export interface HostedManager \{[\s\S]*?\n  readonly state: ([^;]+);/);
   const connection = members(/export interface ManagerConnection \{[\s\S]*?\n  readonly state: ([^;]+);/);
-  assert.equal(service.length, 16);
+  assert.equal(service.length, 17);
   assert.equal(manager.length, 6);
   assert.deepEqual(connection, ["offline", "unreachable"]);
   // The daemon reports an answering Manager as connected, and a lost connection by its kind.
   const reported = [...new Set([...service, ...manager.filter(state => state !== "answering"), ...connection])];
-  assert.equal(reported.length, 22);
+  assert.equal(reported.length, 23);
   assert.deepEqual(reported.filter(state => !spaceStateKnown(state)), []);
   assert.equal(spaceStateKnown("a state added later"), false);
 });
@@ -116,7 +140,7 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   const words: SurfaceWord[] = ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"];
   const cases: { name: string; input: Parameters<typeof surfaceState>[0]; word: SurfaceWord; dot: "ok" | "waiting" | "problem" }[] = [
     { name: "a space answers", input: { rows: [row], anyConnected: true }, word: "Connected", dot: "ok" },
-    { name: "one refused row cannot make the computer connected", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Connected", dot: "ok" },
+    { name: "a ready row does not hide a refused space", input: { rows: [row, { space: "other", desired: true, observed: "connected", lastRefusal: "The connector could not start." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "every desired row is refused", input: { rows: [{ space: "one", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }, { space: "two", desired: true, observed: "connected", lastRefusal: "Held by another sign-in." }], anyConnected: true }, word: "Can't connect", dot: "problem" },
     { name: "a space is starting", input: { rows: [{ ...row, observed: "starting" }], anyConnected: false }, word: "Starting", dot: "waiting" },
     { name: "the network is off", input: { rows: [{ ...row, observed: "offline" }], anyConnected: false }, word: "Offline", dot: "problem" },
@@ -142,6 +166,11 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   assert.equal(surfaceState({ rows: [], anyConnected: false, diskFull: true }).description, "Free up space on this computer. Cotal continues by itself once there is room.");
   assert.equal(surfaceState({ rows: [], anyConnected: false, service: "stopped" }).description, "You stopped the background service. Start it to run agents on this computer again.");
   assert.equal(surfaceState({ rows: [], anyConnected: false, signInRequired: true, computerRemoved: true }).description, "This computer was removed from your account. Sign in to add it back.");
+  assert.deepEqual(surfaceState({ rows: [], anyConnected: false, signedOut: true }), { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." }, "deliberate sign-out uses Not set up and You signed out");
+  assert.equal(surfaceState({ rows: [], anyConnected: false, signedOut: true, service: "stopped" }).word, "Service stopped", "a stopped service still names itself after sign-out");
+  const signedOutInputs = surfaceInputs({ account: { mode: "signed-out", idpUrl: "https://cotal.cloud/api/auth", spaces: [] } }, [], false);
+  assert.equal(signedOutInputs.signedOut && !signedOutInputs.signInRequired, true, "deliberate sign-out is distinct from sign-in-required");
+  assert.equal(surfaceInputs({ account: { mode: "signed-out", spaces: [] } }, [], false).signedOut, false, "never-signed-in account status is not a deliberate sign-out");
   const frame = { diskFull: true, generation: { installed: "2", running: "1", waiting: "preparing" }, recovery: { code: "DAEMON_LOST" }, account: { mode: "sign-in-required", reason: "computer-removed" } };
   const read = surfaceInputs(frame, [row], true);
   assert.equal(read.diskFull && read.updating && read.repairNeeded && read.signInRequired && read.computerRemoved, true, "the frame's fields reach the shared state");

@@ -11,6 +11,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { cotalToolSpecs, type ToolResult } from "./tool-specs.js";
 import type { MeshAgent } from "./agent.js";
 import type { AgentConfig } from "./config.js";
+import { stalledInboxNotice } from "./tool-specs-inbox.js";
 
 function toContent(r: ToolResult) {
   const content = [{ type: "text" as const, text: r.text }];
@@ -24,7 +25,7 @@ function toContent(r: ToolResult) {
  *  channel_info, join, leave, spawn, feedback) on an MCP server. `source` names the
  *  hosting connector for outgoing feedback. `emptyInboxNote` describes a prior hook handoff
  *  only when an ordinary inbox read has no unread items. */
-export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined): void {
+export function registerCotalTools(server: McpServer, agent: MeshAgent, config: AgentConfig, source?: string, env?: NodeJS.ProcessEnv, emptyInboxNote?: () => string | undefined, inboxScope?: "pull-only"): void {
   // No schemaless branch. Registering a tool WITHOUT an `inputSchema` is what let a no-argument
   // tool accept `{owner, actor}` and drop it: the host has nothing to check against, so it forwards
   // whatever arrived. Every spec now carries a closed object, empty ones included, and the host
@@ -32,8 +33,16 @@ export function registerCotalTools(server: McpServer, agent: MeshAgent, config: 
   for (const spec of cotalToolSpecs(config, source, env, undefined, emptyInboxNote)) {
     server.registerTool(
       spec.name,
-      { title: spec.title, description: spec.description, inputSchema: spec.schema },
-      async (args: Record<string, unknown>) => toContent(await spec.run(agent, config, args)),
+      { title: spec.title, description: spec.description, inputSchema: spec.schema, annotations: spec.annotations },
+      async (args: Record<string, unknown>, extra) => {
+        const input = inboxScope && spec.name === "cotal_inbox" ? { ...args, scope: inboxScope } : args;
+        const result = toContent(await spec.run(agent, config, input, inboxScope ? { signal: extra.signal } : undefined));
+        if (source === "claude-code" && spec.name !== "cotal_inbox") {
+          const notice = stalledInboxNotice(agent);
+          if (notice) result.content.push({ type: "text", text: notice });
+        }
+        return result;
+      },
     );
   }
 }

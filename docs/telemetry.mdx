@@ -18,6 +18,9 @@ a hashed account identifier can also link usage across machines. You can turn it
 | `minimal` | One `command` event per command with the command name, outcome, exit code, duration, Cotal version, OS, architecture, Node major and CI flag. |
 | `regular` (default) | The `command` event with the registered subcommand, flag names, typed error code, the failure's error text with values and paths masked, whether stdout is a terminal, and the shell and terminal program names; plus one `install` event per UTC day with the installed connectors, extensions, runtimes and mesh count. |
 
+If `status --components` cannot read a space because its registered project path is blocked,
+regular telemetry reports `DEPENDENCY_UNAVAILABLE`. The project path and space name stay local.
+
 ```bash
 cotal telemetry            # the level in force, where it comes from, and the intake URL if valid
 cotal telemetry off
@@ -32,16 +35,23 @@ environment forces `off`, `cotal telemetry <level>` saves nothing and creates no
 `no-op` with an `ENVIRONMENT_OPT_OUT` warning. Otherwise `cotal telemetry <level>` is a `no-op` only
 when the file already holds that level, so the run that creates the file reports `ok`.
 
-These variables, `COTAL_TELEMETRY_URL` and `CI` reach the processes Cotal starts from the environment
-that sets them: the daemons, the services `cotal service start` launches and the agents a manager
-spawns. A `cotal` command one of them runs therefore reports, or stays off, as the command that
-started it would. A seat a running manager launches carries the manager's environment, not that of
-the `cotal spawn` that asked for it, and a service your login starts after `cotal service install`
-carries its unit's. `cotal telemetry off` is in the file every one of them reads.
+These variables, `COTAL_TELEMETRY_URL` and `CI` apply to the process they are set for and to the
+processes it starts: the services `cotal service start` launches and the agents a manager spawns.
+A `cotal` command one of them runs therefore reports, or stays off, as the command that started it
+would. A seat a running manager launches carries the manager's environment, not that of the
+`cotal spawn` that asked for it.
+
+A background service that your login or the system starts carries its unit's environment instead.
+That covers the daemon after `cotal daemon install` or setup, and a service after
+`cotal service install`. Such a service, and everything it starts, follows the level in the settings
+file. A daemon install or repair that runs with `DO_NOT_TRACK=1`, `COTAL_TELEMETRY_DISABLED=1` or
+`COTAL_TELEMETRY=off` records `off` in that file before the service starts, creating the file if
+needed. An install without those variables never switches a recorded `off` back on.
+`cotal telemetry off` records the same setting.
 
 The settings live in the OS user's own Cotal directory, `~/.cotal/telemetry.json`
 (`%LOCALAPPDATA%\Cotal\telemetry.json` on Windows), mode `0600`: the level, a random install id
-(uuid v4), the file's creation time, and the times of the one-time notice and the last install
+(a lowercase UUID v4), the file's creation time, and the times of the one-time notice and the last install
 event. `COTAL_HOME` does not move this file, so every workspace one person runs under their own
 account reports the same install id, across upgrades and git worktrees too. An invalid file is not
 replaced: a command that reads telemetry settings refuses with `SCHEMA_INVALID`. Environment
@@ -61,9 +71,16 @@ The event builders do not collect command argument values, mesh, space, agent, u
 names, prompts or messages. They do collect the environment-derived fields listed below,
 including `TERM_PROGRAM` at `regular`. Failure text is sent at `regular` after pattern-based
 masking (see `errorMessage`); masking is not a guarantee that arbitrary error text contains no
-identifying information. When `spawn` reports a failure with a native cause, its message and
+identifying information. When `spawn` reports a failure with a native cause, its original message and
 stack stay local because the diagnostic can include the agent's terminal output. The event still
-records the typed error code. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
+records the typed error code. If a Manager confirms that a precondition blocked the launch or that
+an accepted launch failed, the event reports that result with a fixed diagnostic. A failed result
+does not establish whether a child process started. If the Manager refuses before launch because
+its connector is missing, the event reports `DEPENDENCY_UNAVAILABLE` with fixed text. The connector
+and Manager names stay local. When the local model policy refuses a foreground launch, regular telemetry records `USAGE_INVALID` with fixed text. The model, role, allowed values and persona path stay local.
+If the foreground launcher cannot read the model catalog needed to check a variant or mode, it refuses before launch with `DEPENDENCY_UNAVAILABLE` (exit 2). Regular telemetry records the code and a fixed description; the application's diagnostic and stack stay local. A choice rejected by a readable catalog still reports `USAGE_INVALID`.
+
+A foreground agent that exits nonzero without a signal reports `OPERATION_FAILED` with fixed text. A signal interruption has a separate fixed diagnostic and no error code. The child or signal exit status is preserved. When `input` refuses a Manager pin, its retry can contain the text meant for the terminal. The event omits that diagnostic and its stack. When a local session lookup refuses a resume, or the session needs a
 manager pin, `spawn` also keeps the message and stack local. Session IDs, candidate transcripts and
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
@@ -93,17 +110,54 @@ If `up` refuses because the selected project's folder is unavailable, its path a
 If a startup registration has a relative project path, its conflict message and stack stay local. If `--store-dir` starts with a tilde the shell did not expand, the supplied value and working folder stay in the local refusal.
 When a file occupies the requested broker store directory or one of its parents, the event omits the paths, message and stack. Startup and restore also keep those details local when a control directory blocks the requested store or the account cannot create it under its parent. The local refusal identifies the blocking path. When startup or a roster read reports that the local broker store is unreadable or unwritable, the event carries `PERMISSION_DENIED` without the diagnostic message or stack. If startup would leave the last broker store behind and open an empty one, both paths stay in the local diagnostic. If another space uses the requested store, its name, project path and streams also stay in the local diagnostic. The event reports `CONFLICT` without the message or stack.
 When the answering managers report that none hosts a requested agent, the local refusal lists their instance IDs. The event omits the message and stack. If a pinned manager reports that an agent is absent during `attach`, the agent name and manager instance ID also stay local.
+If `stop` cannot resolve its target before submission, the event keeps the refusal code and a fixed diagnostic. The supplied name, native lookup details and stack stay local.
+When a send validation refusal names an invalid channel, role or recipient value, the event reports `USAGE_INVALID` with a fixed diagnostic. The supplied destination, validation details and stack stay local.
+When the shared parser refuses `send` or `run` arguments, the event reports `USAGE_INVALID` and a fixed diagnostic: `invalid send arguments` or `invalid run arguments`. The local diagnostic still explains the refusal. Unknown options on these commands stay local because they can contain unsubmitted message or workflow text.
+When `run answer` reports `TARGET_NOT_FOUND`, the event uses a fixed diagnostic. Run IDs, step keys, Manager details and the stack stay local.
+When a command refuses because several recorded spaces match and none is selected, the event reports `TARGET_AMBIGUOUS` with a fixed diagnostic. The space names, project paths and stack stay local.
+If the selected manager does not answer a `ps` roster read before the deadline, the event reports `TARGET_UNAVAILABLE`. If the local stack manager does not answer, the event reports that with fixed text. The instance ID, PID, native diagnostic and stack stay local.
+If a Manager registry read times out before `ps` submits a roster request, including with `--slots`, the event reports `TARGET_UNAVAILABLE` with a fixed diagnostic. The registry key and stack stay local.
+When `ps` or `status <agent>` receives an incomplete Manager roster, regular telemetry reports `OPERATION_PARTIAL` with a fixed diagnostic. The requested name, Manager instance IDs, warnings and recovery instructions stay local.
+When a legacy shutdown preview can only inspect local records, its `OPERATION_PARTIAL` event says that no stop was attempted. The records stay local.
 If `down` refuses because another project owns the stack, space names and paths stay in the local diagnostic. If `space add` refuses an explicit registration root, its path stays in the local remedy.
 When a project name is already prepared elsewhere, another space already uses the root, or self-hosted setup requests a different folder than the registration, the local conflict names the folders involved. The event reports `CONFLICT` without that diagnostic text or stack.
 When `space create` or `setup` cannot write the project's `.cotal` directory, the event reports `PERMISSION_DENIED`. The project path, message and stack stay local.
 If a broker requires authentication and the registration folder holds trust for a different space, the event reports the mismatch. The names, broker address and trust path stay in the local remedy.
 If a project command refuses to use a control directory as the project folder, the paths stay local. A refusal to write the machine's connector store from a checkout or unrecognized executable also keeps the store and executable paths local.
 When a foreground launch or its preview refuses a missing or malformed persona, the file path and validation details stay in the local diagnostic. A connection refusal for a space that has not started also keeps its restart path and space name local.
+When the foreground broker exits unexpectedly and `up` ends as a failure, the event reports `OPERATION_FAILED` with a fixed diagnostic. Broker output, addresses, paths and recovery details stay local.
 If a foreground connector reports an overlong control socket path, the CLI shows the path and the shorter-directory remedy locally. The command event reports `USAGE_INVALID` without the message or stack.
+If the operating system cannot start a foreground agent, the event reports `OPERATION_FAILED` with fixed text. The executable path, system error and stack stay local.
+When no local daemon answers, the command event reports that fact with `TARGET_UNAVAILABLE`. The endpoint path and stack stay out of telemetry.
+When `daemon serve` refuses an occupied endpoint or a held lifetime lock, the event reports `CONFLICT` with a fixed message for that reason. The socket or lock path, holder details and stack stay local.
+When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
+If a `login` device code expires before approval, the event reports `AUTH_REQUIRED`. An explicit device approval denial reports `PERMISSION_DENIED`. Both use fixed diagnostics; the provider URL, approval details and stack stay local.
+If the provider refuses to start device authorization, the `login` event reports `OPERATION_FAILED` with fixed text. The provider URL, response details and stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
+Cancelling a guided prompt with Ctrl-C or Esc exits 130. The command event records `a guided prompt was cancelled` at `regular` level without sending prompt content or a stack.
+If `setup` saves preparation while the chosen application is unavailable, the `OPERATION_PARTIAL` event reports that with fixed text. The application name, project path and stack stay out of the diagnostic.
 If `update` refuses an unprotected parent of the config folder, the event records `refused` and `PERMISSION_DENIED`. The folder path and repair instructions stay local.
+If `update --self` finds a malformed extensions inventory, the event reports `SCHEMA_INVALID` with fixed text. If the account lacks read access, the event reports `PERMISSION_DENIED` without the diagnostic. The file path, contents and stack stay local.
+If `update --self` cannot find npm, it records `DEPENDENCY_UNAVAILABLE` at regular level without sending the search path.
+If npm returns a non-network error or an invalid version for the latest-release lookup, `update --self` records `OPERATION_FAILED` and distinguishes the two cases. The npm output and stack stay local.
+If npm cannot resolve its global installation directory or returns an invalid path, `update --self` reports `OPERATION_FAILED` with separate fixed diagnostics. The path, npm output and stack stay local.
 If `update` cannot read the mesh registry while checking Manager continuity, the event reports a registry refusal without the file name, local diagnostic or stack.
+If the continuity connection refuses, the event keeps its error code and reports fixed text about the failed check. The target, connection details and stack stay local.
+If the local daemon refuses access during the Manager continuity check, `update` reports the classified refusal, such as `PERMISSION_DENIED` for unsafe runtime permissions. The runtime path, mode and stack stay local.
+If built-in connector and extension reconciliation fails without a typed reason, the `update` event reports `OPERATION_FAILED` and names the failed step. Package manager details and the stack stay local.
+When the connector reconciliation that runs before another command refuses, that command's event reports the refusal's own code, or `DEPENDENCY_UNAVAILABLE` when it has none, with or without `--json`.
+If refreshing connector integrations fails without a typed reason, `update` reports `OPERATION_FAILED` and names that step. Connector names, local paths and diagnostic details stay local.
+If `update` cannot reserve the extension update pass, the event reports `OPERATION_FAILED` with fixed text. Lock paths, owner details and the stack stay local.
+If client integration refreshes fail without a shared typed reason, `update` reports `OPERATION_FAILED` with fixed text. Client names, local settings details and stacks stay local.
+When npm completes an extension install without putting the package in the managed folder, the event reports `OPERATION_FAILED`. If npm leaves a candidate with an invalid `package.json`, the event reports `SCHEMA_INVALID`. For both, package names, diagnostics and stacks stay local.
+If `service list` cannot read a local process record, its `OPERATION_PARTIAL` event reports that reason. The process name, path and warning details stay local.
+If `models` cannot read every catalog, the event reports `OPERATION_PARTIAL` and says a catalog could not be read. The application names, catalog details and stack stay local.
+If `who` cannot read the full presence roster or the Manager census, the `OPERATION_PARTIAL` event names the failed read with fixed text. `endpoint list --live` does the same for an incomplete live inventory. The caller's space, warnings and stack stay local.
+For infrastructure `status` without `--components`, an `OPERATION_PARTIAL` event names an unreadable default launch persona, saved agent defaults or mesh registry. Other incomplete infrastructure reports use a fixed diagnostic. Warning details, names, paths and stacks stay local.
+If `status --components` has no selected mesh or refuses an unregistered space, the event reports `TARGET_NOT_FOUND` and distinguishes the two cases. An unstarted target reports `TARGET_UNAVAILABLE`. If the mesh registry cannot be read, regular telemetry says so and keeps the refusal code. When components are absent, not serving or refuse a probe, the event names only the components that determined the exit code, using fixed labels. A more specific diagnostic, such as a suspended broker process, takes precedence. Infrastructure warnings do not replace the component verdict. Space names, paths, process details, restart advice and stacks stay local.
+For `whoami`, an `OPERATION_PARTIAL` event distinguishes a broker address where the space is not registered from a registration whose mode was never verified. Neither message includes the space, broker address or local path.
+For `doctor auth`, an `OPERATION_PARTIAL` event distinguishes missing local credential scope from an unreadable renewal record. Paths, record contents and stacks stay local.
 Use `minimal` to exclude all error text or `off` to send nothing.
 
 The install id is a persistent identifier for the settings file. The `account` field at
@@ -128,8 +182,9 @@ overlap share the same daily record. `cotal docs` leaves that event for another 
 can run without reading the extension inventory. If another process is still creating the install
 ID, the command runs without sending telemetry. Each event
 is one `POST` of JSON, `content-type: application/json`, to `https://cotal.ai/v1/telemetry`. The
-command and install posts share one 1.5 second send deadline, with no retry. Send failures are
-ignored and do not change the command's exit code; the exit hook waits at most 1.5 seconds for delivery.
+command hands the events to a short-lived sender as it exits, without waiting for the network.
+The posts share one 1.5 second send deadline, with no retry. Oversized events and failed sends are
+discarded without changing the command's output or exit code.
 `COTAL_TELEMETRY_URL` points to a self-hosted intake. An invalid value refuses with `USAGE_INVALID`
 when a command would send events, when `cotal telemetry` reports an active level, or when you set
 a sending level without an environment opt-out. `cotal telemetry off` and reports of `off` still
@@ -159,6 +214,7 @@ a later terminal run still shows it. An environment-selected level does not trig
 | `ci` | boolean | Whether `CI` is set to anything but `0` or `false`. |
 
 When the `help` command encounters an unknown command or subcommand, it reports `refused` and exits 1. At `regular`, its code is `USAGE_INVALID`. The event omits the requested topic, diagnostic text and stack.
+When another command rejects an unknown subcommand before running, the event reports `USAGE_INVALID` with the fixed diagnostic `unknown subcommand`. The supplied word and any spelling suggestion stay in the local diagnostic.
 
 At `regular` the event also carries:
 
@@ -166,16 +222,31 @@ At `regular` the event also carries:
 |---|---|---|
 | `account` | string or `null` | A sha256 hash of the IdP URL and subject id of the home's cached sign-in, cut to 32 hex characters, so one person counts once across machines; with several sign-ins, the first by IdP URL. `null` without a sign-in. It is read as the command starts, so a `login` reports the sign-in cached before it and a `logout` the one it removes. |
 | `subcommand` | string or `null` | The registered subcommand the first positional names (`ext add`, `daemon status`), never a user value. |
-| `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped; an unknown flag counts by name. |
+| `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped. Unknown flags count by name except on `send` and `run`. |
 | `errorCode` | string or `null` | The typed code of a refusal or failure (`USAGE_INVALID`, `AUTH_REQUIRED`, `OPERATION_PARTIAL`); `null` on success or when the exit carried no code. |
-| `errorMessage` | string or `null`, at most 500 characters | The failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or for a `spawn` failure with a native cause. |
+| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` (including a single folder after `~` or a drive letter, such as `~/notes`) and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
 | `errorStack` | string or `null`, at most 2000 characters | At most 12 frames of the failure's stack, each file path cut down to its part inside `node_modules` (the installed package and file, never the directory it is installed under); a frame outside one reads `<path>`. `null` on success, when the failure had no stack, or for a `spawn` failure with a native cause. |
 | `interactive` | boolean | Whether stdout is a terminal. |
 | `shell` | string or `null` | The basename of `SHELL`. |
 | `terminal` | string or `null` | `TERM_PROGRAM` as set. |
 
 When `chat` exits 3 from its close report, regular telemetry says whether the report was missing or
-whether connection closure or retirement was not confirmed. It omits the local close text.
+whether connection closure or retirement was not confirmed. When a session cannot continue and
+confirms connection closure, it keeps exit 5 and reports `OPERATION_FAILED` with fixed text. The
+close report and stack stay local.
+
+When `history --follow` ends on `SIGINT` or `SIGTERM`, regular telemetry names the handled signal without a stack or error code. The shell still sees exit 130 or 143.
+
+When `watch` handles `SIGINT` or `SIGTERM` and closes its observer, regular telemetry names the
+signal without a stack. The exit stays 130 or 143, respectively. If setup or observation fails in
+the plain or JSON stream, the `OPERATION_PARTIAL` event keeps the stream's fixed diagnostic.
+Broker details and the stack stay local.
+
+When foreground `up` ends after handling `SIGINT` or `SIGTERM`, regular telemetry names the signal.
+For a controller stack it also reports `SIGHUP` if the hangup releases the foreground hold. If a
+controller stack's guarded stop refuses after startup, the event keeps the stop's code and reports
+the refusal with fixed text. Stack paths, recovery instructions and stack traces stay local. The
+signal exit status and stack lifecycle behavior stay unchanged.
 
 ## The `install` event
 

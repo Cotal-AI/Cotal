@@ -138,6 +138,7 @@ let attachedExisting;
 let createdFresh = false;
 let sessionWorkingDir;
 let orientationTurns = 0;
+let failOnceOn = process.env.FAKE_JCODE_FAIL_ONCE_ON_CONTENT;
 let heldSteer = false;
 // Busy model, opt-in via FAKE_JCODE_BUSY_MODEL=1 so every existing suite keeps its exact
 // behaviour. What it encodes was MEASURED against real jcode 0.81.5 (R1, 2026-09-09), not invented:
@@ -318,6 +319,13 @@ function runTurn(frame, socket) {
   // The delay knob keeps a failure-path test observable: a host that tears down on the
   // refusal is faster than a 100ms poll, so the turn must outlast the observer's window.
   setTimeout(() => {
+    if (failOnceOn && String(frame.content).includes(failOnceOn)) {
+      failOnceOn = undefined;
+      turnBusy = false;
+      busyOwner = undefined;
+      event({ ev: "error", session_id: frame.session_id, code: "internal", message: "synthetic turn failure" });
+      return;
+    }
     if (String(frame.content).includes("cotal_orientation") && process.env.FAKE_JCODE_FAIL_READINESS !== "1") {
       const readyAfter = Number(process.env.FAKE_JCODE_ORIENTATION_DELAY_TURNS ?? "0");
       orientationTurns++;

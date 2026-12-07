@@ -22,11 +22,13 @@ On Linux, `cotal update` and `cotal update --self` leave a running controller st
 alone when its recorded process proves it was launched from a separate installation. This also
 applies when the stack is selected in the current folder.
 
-A local Manager whose launch entry cannot be attributed also refuses the update. The refusal
-reports its start time, working directory, launch entry arguments, and missing paths. Stop that
-process if it is a leftover, or run the update from the installation that owns it. Restore that
-installation first if its launch entry is gone. A missing external entry can have been a symlink
-into this installation, so its location alone does not prove that the Manager belongs elsewhere.
+When a standalone Manager's launch entry is missing, the Linux update census can skip it if its
+Cotal home, project state, runtime directory and connector config are separate, and the census
+finds no local record or live reference tying it to this installation. A missing launch entry
+alone does not show where the Manager belongs because it could have been a symlink.
+If the Manager may hold this installation's state, the refusal gives its PID, owner, start time
+and a `kill -TERM <pid>` command. Confirm the process still matches and stop it through its host
+or with the printed command. Stopping can end its running seats. Retry after it exits.
 
 On Windows, after a local stack has stopped, updates use Windows process inspection to check
 whether another local Manager may serve the space. A failed inspection does not establish that
@@ -39,16 +41,47 @@ identity, which is not a saved service instance. Stop through that host, run `co
 then restart with the original start command. Stopping ends the listed seats.
 
 For empty Managers hosted by the machine daemon, `cotal update --self` acquires a caller-owned
-admission fence before replacing packages. A seat started after the custody report refuses
-replacement. The fence stays held through reconciliation and the installed-generation handoff.
-A failed update releases its claim so the unchanged Manager can accept work again. Hosted legacy
-Managers with running seats still require stopping those seats before replacement.
+admission fence for the restart. If a seat starts after the custody report, the staged updater can
+publish the new software but defers daemon activation and leaves the seat running. Run
+`cotal update` after the seats exit to confirm activation of the installed release. During a restart,
+the updater uses the background service's current Manager identity for continuity checks.
+A hosted workflow run also
+defers activation, without asking to stop agents. On a recorded service, a workflow-only deferral
+retries automatically when all runs and seats are idle. `cotal daemon status` names the blocking run
+and space, even if a checkpoint can hold activation for days. An in-place update returns successfully
+without installing while a hosted run is active. Retry `cotal update --self` after it finishes.
+If verification fails after deferred activation, the
+updater restores the previous release without restarting the daemon. Existing seats keep running,
+and the same Manager can accept new work after reconciliation.
+
+If a launch is in progress while a failed update restores the previous release, the updater waits
+up to 30 seconds for Manager admission. It does not stop the launch or bypass the installation lock.
+If the wait expires, `cotal update --check` reports a waiting restore. The next automatic update
+attempt or daemon start continues the restore. A damaged installation that cannot be restored still
+reports that repair is needed.
 
 ## Updating the installation
 
 On Linux, when `cotal update --self` finds no newer CLI version and proves the installed package closure
 current, it skips package replacement, full connector reconciliation, and the running Manager continuity
 check. It does not restart a running daemon.
+A prefix that was seeded and still has packages installed is not current when `extensions.json` is
+missing. The same is true when the packages are gone but `package-lock.json` remains.
+`cotal version`, `cotal update --check`, and `cotal ext list` say the inventory is missing
+and name `cotal ext seed --repair`.
+`cotal up` and `cotal backup restore` print that hint and continue when only the inventory is missing.
+An older CLI still refuses a newer seed store.
+Plain `cotal update` and `cotal update --self` rebuild the inventory.
+Self-update registers the built-in packages that are still on disk, or writes an empty
+inventory when none remain, and names a real `@cotal-ai` directory left on disk without a
+registration. Register one again with `cotal ext add` and its original spec.
+`cotal ext remove` says an unregistered extension package is not registered and leaves its
+files only when the extensions prefix lists that package as its own dependency.
+A dependency of one of those packages, such as `zod`, keeps the answer it has when the
+package is absent.
+An ordinary command that still reconciles, such as `cotal space forget`, prints the repair hint,
+returns its own result and does not rebuild the inventory. Reads such as `cotal ext list` do not
+rebuild it either. A prefix that was never seeded, and an empty prefix, are unchanged.
 A manual `cotal update --self` also repairs a complete Codex marketplace moved into the current
 Cotal home when Codex still points to the missing old path. Run `cotal update` to refresh other
 harness integrations. If the package closure needs repair, the usual continuity guards still apply.
@@ -66,7 +99,7 @@ recorded systemd service.
 Read the receipt and source paths named by the refusal. If the receipt is stale, remove only
 that receipt to forget it, then run `cotal daemon install`. To remove the owning installation,
 stop its local spaces and agents and run `cotal daemon uninstall` before removing the CLI.
-Follow [Remove Cotal](installation.mdx#remove-cotal) before reinstalling. Update does not remove receipts automatically.
+Follow [Remove Cotal](computers.mdx) before reinstalling. Update does not remove receipts automatically.
 These checks do not guarantee that later downloads, connector refreshes, or native restarts succeed.
 
 ## `manager reconcile` [#reconcile-gate]
@@ -317,16 +350,31 @@ current boot continues to block the replacement.
 
 ## manager [#manager]
 
+### Change the slot limit without a restart [#manager-set]
+
+Run `cotal manager set --max-agents <n>` to save a new limit on a running Manager in an
+authenticated space. The value is a whole number from 1 to 120. Use `--space <space>` to select
+the space and `--instance <id>` to select one full Manager instance ID. Without an instance pin,
+the command selects the Manager recorded in the root or the single Manager selected by your
+user-auth grant. Only the space owner for a local Manager or the hosted Manager's owner with
+administrative authority can change the limit.
+
+The new value applies to the next spawn and persists across a restart. Lowering it leaves all
+running seats in place. New spawns are refused while the Manager's occupied slots meet or exceed
+the limit. A corrupt or unreadable setting is refused without changing the saved or running value.
+This command does not change `--seat-cap` or `--max-sessions`.
+
 ```bash
 cotal manager start [--runtime <name>] [--roster <file>] [--name <name>] [--launch <file> --launch-sha256 <digest>] [--idle-exit <seconds>] [--foreground] [--dry-run] [--space <s>]
 cotal manager stop [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager restart [--with-agents] [--yes|--dry-run] [--space <s>]
 cotal manager status [--instance <full-id>] [--space <s>] [--json]
 cotal manager logs [--tail <n>] [--follow] [--space <s>]
-cotal manager install [--space <s>]
+cotal manager install [--dry-run] [--space <s>]
 cotal manager uninstall [--yes|--dry-run] [--space <s>]
 cotal manager reconcile ...
 cotal manager seats [--drain]
+cotal manager set --max-agents <n> [--space <s>] [--instance <id>] [--json|--plain]
 ```
 
 The manager starts and keeps your agents running. `cotal up` starts one with the rest of the stack;
@@ -334,7 +382,7 @@ The manager starts and keeps your agents running. `cotal up` starts one with the
 selected, with the `pty` runtime and the broker the space is registered at. Nothing has to be added
 first, and no other service is started for it. `mgr` is an alias.
 
-`cotal manager <verb>` is `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
+The lifecycle verbs use `cotal service <verb> manager`: every [`service`](cli-services.mdx#service) rule applies,
 and its flags and the manager preset's options (`--runtime`, `--roster`, `--name`, `--server`,
 `--console-port`, `--console-host`, `--ws-port`, `--max-sessions`, `--launch`, `--launch-sha256`) are
 taken on the line. Pass both launch flags together: `--launch` takes the absolute path to an
@@ -368,7 +416,8 @@ as `cotal up` does for its manager. On a user-auth space registered here from an
 need your sign-in. Before anything is saved, stopped or launched, they confirm the sign-in with its
 IdP. Without one, or when the IdP rejects it because it expired or was revoked, they refuse
 `AUTH_REQUIRED` (exit 2). After signing in with `cotal login --idp <base>`, retry the original
-command. The printed retry keeps an explicit space, dry run and output format. If you supplied
+command. If the local sign-in state could not be read, check that the sign-in cache and the space's
+authentication records are readable and valid before retrying. The printed retry keeps an explicit space, dry run and output format. If you supplied
 an instance or launch settings, the advice asks you to repeat your original options. A
 refused `restart` leaves a running manager as it was and says the running manager was left
 running. Any other failure of that check, such as an IdP that does not answer, is left to the start.
@@ -447,20 +496,22 @@ later start without it runs until stopped. While the manager runs, `status` show
 `Idle exit` row. Once the manager stopped itself, `status` shows when on the `Stopped` row and names `cotal manager start` under Next, and the
 log's last lines say why. A start with `--idle-exit` while the manager runs with another value, or
 with none, refuses `LIFECYCLE_BLOCKED`. `--idle-exit` on another service refuses before anything
-launches. [`cotal acp`](acp-clients.mdx) passes `--idle-exit 600` when it starts a manager for a thread.
+launches. [`cotal acp`](connect-more-apps.mdx) passes `--idle-exit 600` when it starts a manager for a thread.
 
 A started manager gets the environment of a [service child](cli-services.mdx#service-child-environment)
-and the [`spawn.env`](config.mdx#launcher-variables) names that are set where it starts. Its seats
+and the [`spawn.env`](config-reference.mdx#launcher-variables) names that are set where it starts. Its seats
 take their provider keys and harness folders from that environment, so one reaches them only when
 `spawn.env` lists it.
 
 `--foreground` keeps the manager in this terminal until Ctrl-C, which stops it through its native
 stop. A unit or container you write that runs a manager uses `cotal manager start --foreground`.
 `cotal manager install` refuses `UNSUPPORTED` even with `--dry-run`, because a Cotal-written unit runs
-only a direct-process service. On Windows, run `cotal up` from the folder that hosts the local
-space to start its Manager. On Linux, the refusal names the `ExecStart=` line for a systemd user
-unit of your own. While a manager that `cotal up` started with no saved service runs, `install`
-refuses it as `stop` does and names `cotal down`.
+only a direct-process service. Without `--dry-run`, it names the `ExecStart=` line for a systemd user
+unit of your own on Linux, or `cotal up` from the folder that hosts the local space on Windows.
+With `--dry-run`, it points to the service inventory in the requested space and output format.
+Following that advice starts nothing and works after `cotal down` stops the stack. While a manager
+that `cotal up` started with no saved service is running, `install` names `cotal down` instead,
+or a `cotal down --dry-run` preview if you asked for a preview.
 
 A manager that fails while it starts writes one last line that names the cause:
 `the manager did not start`, then the failure's code and message, the error it wraps and its
@@ -470,7 +521,7 @@ length where the middle was cut. `cotal service logs manager --instance <id>` sh
 When the error ends in a certificate this machine does not trust, such as
 `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, Node's message stays as the cause, and the next step is to set
 `NODE_EXTRA_CA_CERTS` to the CA file, or the self-signed certificate, for the command that starts
-the manager, as the `--tls-cert` row of [up](cli-startup.mdx#up) says. The manager forwards that CA-file path to
+the manager, as the `--tls-cert` row of [up](cli-startup-reference.mdx#up) says. The manager forwards that CA-file path to
 the seats it launches without a `spawn.env` entry. With `--foreground` the line goes to this
 terminal on stderr, wrapped at its width as the CLI's own lines are, after the `Mesh:` heading and
 lifetime notice that `start` prints there first, and the refusal says
@@ -481,7 +532,7 @@ so a fresh machine or container has its connectors before the manager boots; `st
 `stop` and the maintenance verbs install nothing.
 
 A manager publishes this machine's id as `machine` in its `status` and presence, so a client on the
-same machine, such as [`cotal acp`](acp-clients.mdx), knows it runs there even after the host name
+same machine, such as [`cotal acp`](connect-more-apps.mdx), knows it runs there even after the host name
 changes. The id is an HMAC of the OS machine identity: `/etc/machine-id` on Linux, the hardware UUID
 on macOS, and the system ID on Windows. Where the manager cannot read that identity, as in a
 container without `/etc/machine-id`, it leaves `machine` out and its log says so in one line. No

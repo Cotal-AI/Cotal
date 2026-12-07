@@ -3,7 +3,7 @@
  * submits validated notifications or complete inline messages with plugin attribution. Private
  * admission receipts travel back over the session's local socket, never through model text.
  * A session Cotal launched has its own channel, so there it exits. With `--hold` it is instead the
- * silent hold that keeps an Agent SDK host's session running (`sdk-hold.ts`).
+ * silent hold that keeps a session running under a host that stops idle ones (`sdk-hold.ts`).
  */
 import { createConnection } from "node:net";
 import { hasIdentity } from "@cotal-ai/connector-core/relay";

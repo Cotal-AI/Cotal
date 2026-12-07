@@ -1,10 +1,15 @@
 import type { SecretStore } from "@cotal-ai/core";
-import type { SeatCap } from "@cotal-ai/workspace";
+import { DEFAULT_MANAGER_MAX_AGENTS, MAX_MANAGER_MAX_AGENTS, validManagerMaxAgents, type SeatCap } from "@cotal-ai/workspace";
 import type { ManagerOptions } from "./manager.js";
 
+export function normalizeManagerMaxAgents(value = DEFAULT_MANAGER_MAX_AGENTS): number {
+  if (validManagerMaxAgents(value)) return value;
+  throw new Error(`maxAgents must be a whole number from 1 to ${MAX_MANAGER_MAX_AGENTS}`);
+}
+
 /** What the Manager knows about itself from construction: its identity, its operator settings and its
- *  timing. The Manager builds one and hands every part the same object, read-only. No shipped code
- *  writes a member after the constructor returns. The three timings (readinessTimeoutMs,
+ *  timing. The Manager builds one and hands every part the same object, read-only. The launch
+ *  path can add a warning if it cannot save the slot limit after start. The three timings (readinessTimeoutMs,
  *  staticReconcileRetryDelaysMs, goalAcceptanceRetentionMs) are writable so a test can shorten them
  *  through the Manager's own reference, and a test may overwrite another member through a cast; a
  *  part reads every member at use, so an overwritten value is current. */
@@ -20,8 +25,12 @@ export interface ManagerConfig {
   readonly eventPayloadsWithheld: boolean;
   /** The operator-set global live-session ceiling (see {@link ManagerOptions.maxSessions}). */
   readonly maxSessions?: number;
+  /** Shared with live admission and status; settings writes publish only after persistence. */
+  maxAgents: number;
+  maxAgentsWarning?: string;
+  readonly maxAgentsReady?: () => boolean;
   /** The operator-set per-owner seat ceiling (see {@link ManagerOptions.seatCap}). */
-  readonly seatCap: SeatCap;
+  seatCap: SeatCap;
   /** The ONE secret store for every kind this manager touches (daemon-cred remint + agent kinds).
    *  See {@link ManagerOptions.secretStore}. */
   readonly secrets: SecretStore;
@@ -44,6 +53,8 @@ export interface ManagerConfig {
   readonly shutdownReadiness: AbortController;
   readonly resumeAttemptId?: string;
   readonly preserveStopTimeoutMs: number;
+  readonly sleepStopTimeoutMs?: number;
+  readonly sleepMaxDurationMs: number;
   /** Readiness-race backstop: the READINESS_TIMEOUT_MS constant, writable so a test can
    *  shorten it (the join/exit signals are event-driven; only the backstop is timed). Production
    *  leaves it at the constant. */

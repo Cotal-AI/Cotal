@@ -675,7 +675,10 @@ c("split:a-task-notification-opens-NO-run", (() => {
     promptSource: "system",
     message: { content: "harness plumbing" },
   } as ClaudeEntry));
-  return unit === null && openRunOf(m) === null;
+  // The record itself maps to no unit. The run of the turn it begins opens at that turn's first
+  // work (`mechanism:the-first-work-of-a-task-notification-turn-opens-a-NOTIFICATION-run`), so the
+  // probe below, which is work, is not asked here.
+  return unit === null;
 })());
 
 c("mechanism:the-compaction-marker-ALONE-excludes-a-record-promptSource-does-not", (() => {
@@ -703,18 +706,19 @@ if (OPENERS > 0) c("split:every-RUN_STARTED-carries-a-cotal.turnSource", (() => 
   return starts.length > 0 && starts.every((s) => typeof (s as { cotal?: { turnSource?: string } }).cotal?.turnSource === "string");
 })());
 
-// FAILS LOUD on an unseen provenance — asserted as a REFUSAL, and asserting WHICH refusal. A
-// mapper that threw on everything would satisfy a bare "it threw", so the message is matched and a
-// control requires the same path to SUCCEED on a provenance that is known.
-c("split:an-unseen-origin.kind-REFUSES-rather-than-guessing", (() => {
+// AN UNSEEN PROVENANCE IS PUBLISHED AS UNKNOWN, NOT REFUSED. The refusal stopped the plane at that
+// record for good, so one prompt of a provenance nobody had measured hid every later turn of the
+// session. The run opens with `turnSource: "unknown"`, the prompt's text is withheld because its
+// author cannot be named, and the value is reported so it can be measured and enumerated.
+c("split:an-unseen-origin.kind-opens-an-UNKNOWN-run-withholds-its-text-and-reports-the-value", (() => {
   let n = 0;
-  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
-  try {
-    unitOf(m.map({ ...OPENER, uuid: "future-harness", origin: { kind: "telepathy" } } as ClaudeEntry));
-    return false;
-  } catch (err) {
-    return /unrecognised origin\.kind/.test((err as Error).message);
-  }
+  const reported: string[] = [];
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0, onUnmeasured: (what) => reported.push(what) });
+  const unit = unitOf(m.map({ ...OPENER, uuid: "future-harness", origin: { kind: "telepathy" } } as ClaudeEntry));
+  const started = unit?.events.filter((e) => e.type === "RUN_STARTED") ?? [];
+  return started.length === 1 && (started[0] as { cotal?: { turnSource?: string } }).cotal?.turnSource === "unknown" &&
+    unit!.events.length === 1 && openRunOf(m) === unit!.runId &&
+    reported.length === 1 && reported[0]!.includes('"telepathy"') && reported[0]!.includes("ORIGIN_RULE") && !reported[0]!.includes("ABSENT_ORIGIN_RULE");
 })());
 c("control:a-KNOWN-origin.kind-on-the-same-path-does-NOT-refuse", (() => {
   let n = 0;
@@ -798,28 +802,101 @@ c("mechanism:an-origin-less-record-with-promptSource-system-is-refused-WITHOUT-t
   }
 })());
 
-// WHICH REFUSAL. A mapper that refused because the value is unmeasured and one that refused because
-// it is broken are identical from the refusing side, so the message is asserted, not just the throw.
-c("mechanism:an-origin-less-record-with-an-UNMEASURED-promptSource-THROWS-naming-the-table", (() => {
-  try {
-    mapOnce(originLess("some-future-harness-value"));
-    return false;
-  } catch (err) {
-    const m = err instanceof Error ? err.message : "";
-    return m.includes("ABSENT_ORIGIN_RULE") && m.includes("some-future-harness-value");
-  }
+// WHICH TABLE. An unmeasured value is published as a run of unknown source and reported with the
+// table it belongs in, so the report says where the measurement goes.
+const mapReporting = (e: ClaudeEntry) => {
+  let n = 0;
+  const reported: string[] = [];
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0, onUnmeasured: (what) => reported.push(what) });
+  return { unit: unitOf(m.map(e)), reported };
+};
+c("mechanism:an-origin-less-record-with-an-UNMEASURED-promptSource-opens-an-UNKNOWN-run-and-reports-its-table", (() => {
+  const { unit, reported } = mapReporting(originLess("some-future-harness-value"));
+  return turnSourceOf(unit) === "unknown" && unit!.events.length === 1 &&
+    reported.length === 1 && reported[0]!.includes("ABSENT_ORIGIN_RULE") && reported[0]!.includes("some-future-harness-value");
 })());
 
-// And the control for THAT: the sibling table must not be the one that fires, or the cell above
-// passes on a throw raised for the wrong reason.
-c("mechanism:an-UNMEASURED-origin.kind-throws-naming-the-OTHER-table", (() => {
-  try {
-    mapOnce({ ...originLess(undefined), origin: { kind: "some-future-origin" } } as ClaudeEntry);
-    return false;
-  } catch (err) {
-    const m = err instanceof Error ? err.message : "";
-    return m.includes("ORIGIN_RULE") && !m.includes("ABSENT_ORIGIN_RULE") && m.includes("some-future-origin");
-  }
+// And the control for THAT: the sibling table must be the one named for an unmeasured origin.kind.
+c("mechanism:an-UNMEASURED-origin.kind-reports-the-OTHER-table", (() => {
+  const { unit, reported } = mapReporting({ ...originLess(undefined), origin: { kind: "some-future-origin" } } as ClaudeEntry);
+  return turnSourceOf(unit) === "unknown" && unit!.events.length === 1 &&
+    reported.length === 1 && reported[0]!.includes("(ORIGIN_RULE)") && reported[0]!.includes("some-future-origin");
+})());
+
+// A TURN THAT OPENED NO RUN PUBLISHES ITS WORK. A task notification opens no run by itself (the cell
+// `split:a-task-notification-opens-NO-run`), and the turn it begins used to publish nothing: a
+// session woken by its own finished background task worked unseen. Its first work opens the run.
+const notified = (uuid: string): ClaudeEntry => ({
+  type: "user", uuid, timestamp: "2026-08-14T21:00:05.000Z", origin: { kind: "task-notification" }, promptSource: "system",
+  message: { content: "harness plumbing" },
+}) as ClaudeEntry;
+const worked = (uuid: string): ClaudeEntry => ({
+  type: "assistant", uuid, timestamp: "2026-08-14T21:00:06.000Z",
+  message: { id: "msg", content: [{ type: "tool_use", id: `call-${uuid}`, name: "Bash", input: { command: "true" } }] },
+}) as ClaudeEntry;
+c("mechanism:the-first-work-of-a-task-notification-turn-opens-a-NOTIFICATION-run", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const none = unitOf(m.map(notified("n1")));
+  const first = unitOf(m.map(worked("w1")));
+  const second = unitOf(m.map(worked("w2")));
+  return none === null && turnSourceOf(first) === "notification" && first!.events[0]!.type === "RUN_STARTED" &&
+    first!.events.some((e) => e.type === "TOOL_CALL_START") && openRunOf(m) === first!.runId &&
+    second !== null && second.runId === first!.runId && !second.events.some((e) => e.type === "RUN_STARTED") &&
+    !JSON.stringify(first!.events).includes("harness plumbing");
+})());
+c("mechanism:a-turn-with-no-work-and-work-after-a-terminal-still-publish-nothing", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  // No turn began: the record follows its turn's terminal, and opens nothing.
+  const stray = unitOf(m.map(worked("stray")));
+  // A notification turn that does no work, then a prompt: the prompt opens its own run, and the
+  // pending notification is not carried onto work after that run closed.
+  m.map(notified("n2"));
+  const prompt = unitOf(m.map({ ...OPENER, uuid: "prompt-after-notification" } as ClaudeEntry));
+  m.forgetOpenRun(prompt!.runId);
+  const after = unitOf(m.map(worked("after-terminal")));
+  // A local command's output is a turn that opens no run, and work after it opens none either.
+  m.map(originLess(undefined));
+  const afterPlumbing = unitOf(m.map(worked("after-plumbing")));
+  return stray === null && prompt !== null && turnSourceOf(prompt) !== "notification" && after === null && afterPlumbing === null && openRunOf(m) === null;
+})());
+// A PROMPT THE HARNESS FIRED ON A SCHEDULE OPENS A RUN. It has no `origin` and `promptSource:
+// "system"`, as plumbing has; `turnOrigin: "scheduled"` is what tells them apart. Read as plumbing,
+// a session driven by `/loop` published nothing of the turns its schedule began.
+const scheduled = (uuid: string, extra: Partial<ClaudeEntry> = {}): ClaudeEntry => ({
+  type: "user", uuid, timestamp: "2026-12-06T13:41:19.816Z", promptSource: "system", turnOrigin: "scheduled", promptId: `prompt-${uuid}`,
+  message: { content: "the scheduled words" }, ...extra,
+}) as ClaudeEntry;
+c("mechanism:a-scheduled-prompt-opens-an-AUTO-CONTINUATION-run-and-withholds-its-text", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const opened = unitOf(m.map(scheduled("s1")));
+  const work = unitOf(m.map(worked("ws1")));
+  return turnSourceOf(opened) === "auto-continuation" && opened!.events.length === 1 && opened!.events[0]!.type === "RUN_STARTED" &&
+    !JSON.stringify(opened!.events).includes("the scheduled words") && openRunOf(m) === opened!.runId &&
+    work !== null && work.runId === opened!.runId && work.events.some((e) => e.type === "TOOL_CALL_START");
+})());
+c("mechanism:a-scheduled-prompt-closes-the-run-before-it-and-plumbing-of-the-same-shape-opens-none", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const first = unitOf(m.map(scheduled("s2")));
+  const second = unitOf(m.map(scheduled("s3")));
+  const closesFirst = second !== null && second.events[0]!.type === "RUN_FINISHED" && second.events[1]!.type === "RUN_STARTED" && second.runId !== first!.runId;
+  // The same record without the harness's mark, and with another mark, stays plumbing.
+  const q = createClaudeMapper({ threadId: THREAD, mintRunId: () => "run-q", now: () => 0 });
+  const unmarked = unitOf(q.map(scheduled("p1", { turnOrigin: undefined })));
+  const otherMark = unitOf(q.map(scheduled("p2", { turnOrigin: "system" })));
+  const after = unitOf(q.map(worked("wp")));
+  return closesFirst && unmarked === null && otherMark === null && after === null && openRunOf(q) === null;
+})());
+c("mechanism:a-notification-during-an-open-run-does-not-open-a-second-one", (() => {
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `run-${(n += 1)}`, now: () => 0 });
+  const prompt = unitOf(m.map({ ...OPENER, uuid: "prompt-before-notification" } as ClaudeEntry));
+  m.map(notified("n3"));
+  const next = unitOf(m.map(worked("w3")));
+  return prompt !== null && next !== null && next.runId === prompt.runId && !next.events.some((e) => e.type === "RUN_STARTED");
 })());
 
 // ---------------------------------------------------------------------------------------------
@@ -1197,6 +1274,36 @@ c("real:the-drop-path-runs-and-no-record-produces-an-EMPTY-unit", (() => {
   c("seam:forgetOpenRun-keyed-on-the-open-run-clears-it", openRunOf(m) === null);
 }
 
+// STEER (SPEC 13.22). The open run names the prompt whose record opened it, which is the guard the
+// command mod checks, and the mod's `cotal.steer` row is the one plugin row this plane publishes.
+{
+  let n = 0;
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => `r-steer-${(n += 1)}`, now: () => 0 });
+  const note = (plugin: string, name: string, data: unknown): ClaudeEntry => ({
+    type: "attachment", uuid: "note-1", timestamp: "2026-08-14T21:00:02.000Z", attachment: { type: "plugin_note" }, pluginRow: { plugin, name, data },
+  });
+  const words = note("cotal", "cotal.steer", { text: "use tabs" });
+  c("steer:with-no-run-open-no-turn-is-named-and-the-owner's-note-maps-to-nothing", m.openTurn() === undefined && m.map(words) === null);
+  unitOf(m.map(OPENER));
+  c("steer:a-run-whose-prompt-record-has-no-id-names-no-turn", openRunOf(m) === "r-steer-1" && m.openTurn() === undefined);
+  unitOf(m.map({ ...OPENER, uuid: "opener-2", promptId: "prompt-2" }));
+  c("steer:the-open-run-names-the-prompt-that-opened-it", JSON.stringify(m.openTurn()) === JSON.stringify({ runId: "r-steer-2", promptId: "prompt-2" }), m.openTurn());
+  const unit = unitOf(m.map(words));
+  const shown = (unit?.events ?? []) as unknown as { type: string; role?: string; delta?: string }[];
+  c("steer:the-owner's-note-is-one-user-message-of-the-open-run,-with-the-words-alone",
+    unit?.runId === "r-steer-2" && shown.map((e) => e.type).join() === "TEXT_MESSAGE_START,TEXT_MESSAGE_CONTENT,TEXT_MESSAGE_END" &&
+    shown[0]?.role === "user" && shown[1]?.delta === "use tabs", shown);
+  c("steer:this-plugin's-other-rows,-another-plugin's-and-a-row-with-no-words-stay-unpublished",
+    m.map(note("cotal", "cotal.message", { text: "from a peer" })) === null && m.map(note("other", "cotal.steer", { text: "x" })) === null &&
+    m.map(note("cotal", "cotal.steer", {})) === null && m.map({ ...words, attachment: { type: "prompt_snapshot" } }) === null);
+  const feedback = m.map({ type: "user", uuid: "hook-1", timestamp: "2026-08-14T21:00:03.000Z", rowSource: "hook", promptId: "prompt-2", message: { content: "Stop hook feedback:\nCotal: your owner sent you a message." } });
+  c("steer:a-hook's-output-begins-no-turn-and-the-run-stays-open", feedback === null && m.openTurn()?.runId === "r-steer-2", feedback);
+  m.forgetOpenRun("r-steer-2");
+  c("steer:a-run-the-emitter-closed-names-no-turn", m.openTurn() === undefined);
+  const resumed = createClaudeMapper({ threadId: THREAD, mintRunId: mint, resumeRunId: "r-held", now: () => 0 });
+  c("steer:a-run-the-log-held-open-names-no-turn", openRunOf(resumed) === "r-held" && resumed.openTurn() === undefined);
+}
+
 // On records alone the session's last run stays open: no record follows it. The `Stop` hook closes
 // it through the emitter holder, which `smoke:claude-run-error` drives against a real broker.
 c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
@@ -1206,13 +1313,39 @@ c("real:the-mapper-ALONE-leaves-the-LAST-run-open-at-EOF", (() => {
   return openRunOf(m) !== null;
 })());
 
+// TOOL VIEWS (SPEC 13.19). A view is built from the call's own input, rides its ARGS event only,
+// and a tool whose reading needs its result gets none.
+{
+  const m = createClaudeMapper({ threadId: THREAD, mintRunId: () => "r-view", now: () => 1 });
+  unitOf(m.map(OPENER));
+  const unit = unitOf(m.map({
+    type: "assistant",
+    uuid: "view-calls",
+    timestamp: "2026-08-14T21:00:01.000Z",
+    message: { content: [
+      { type: "tool_use", id: "t-edit", name: "Edit", input: { file_path: "/w/a.ts", old_string: "one", new_string: "two" } },
+      { type: "tool_use", id: "t-bash", name: "Bash", input: { command: "npm test\n  --silent" } },
+      { type: "tool_use", id: "t-task", name: "TaskCreate", input: { subject: "ship it" } },
+      { type: "tool_use", id: "t-todo", name: "TodoWrite", input: { todos: [] } },
+      { type: "tool_use", id: "t-mcp", name: "mcp__cotal__cotal_send", input: { text: "hi" } },
+    ] },
+  }));
+  const events = (unit?.events ?? []) as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  const viewOf = (id: string) => events.find((e) => e.type === "TOOL_CALL_ARGS" && e.toolCallId === id)?.cotal?.view;
+  c("synthetic:an-Edit's-ARGS-carries-its-diff-as-a-view", JSON.stringify(viewOf("t-edit")) === JSON.stringify({
+    kind: "edit", title: "Edit /w/a.ts", locations: [{ path: "/w/a.ts" }], diffs: [{ path: "/w/a.ts", oldText: "one", newText: "two" }] }), viewOf("t-edit"));
+  c("synthetic:a-Bash-view-is-its-command-on-one-line", JSON.stringify(viewOf("t-bash")) === JSON.stringify({ kind: "execute", title: "npm test --silent" }), viewOf("t-bash"));
+  c("synthetic:TaskCreate,-TodoWrite-and-MCP-tools-get-no-view", ["t-task", "t-todo", "t-mcp"].every((id) => viewOf(id) === undefined));
+  c("synthetic:no-view-rides-any-event-but-ARGS", events.every((e) => e.type === "TOOL_CALL_ARGS" || e.cotal?.view === undefined));
+}
+
 // A COUNT, but only on the FIXTURE arm. Pointed at an operator's own session (`smoke:agui-map:real`)
 // the `real:` cells vary with what that session contains, so a flat total would be a false gate.
 // Pointed at the committed fixture, every cell is deterministic, and a regression that DELETES one
 // otherwise leaves the run green with a smaller number that nobody compares. The PR body leans on
 // this total, so the suite is what holds it.
 if (SESSION.endsWith("session-shape.jsonl")) {
-  const EXPECTED = 53;
+  const EXPECTED = 70;
   c(`fixture:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 }
 

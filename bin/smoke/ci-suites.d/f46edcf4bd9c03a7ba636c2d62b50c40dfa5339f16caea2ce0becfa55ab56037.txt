@@ -1,0 +1,5 @@
+# A Jcode seat serves its native controls: its saved sessions, its session's history and its loaded
+# skills as closed rows, and a rename of its own session, read back from Jcode before it counts. The
+# real-binary half (jcode-native-live) says SKIP and passes where no Jcode is installed, as on CI, so
+# there this proves the fake-client half only.
+smoke:jcode-native-controls

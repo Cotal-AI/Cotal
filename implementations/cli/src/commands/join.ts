@@ -19,7 +19,6 @@ import {
   openAclRegistry,
   openMembersRegistry,
   principalKey,
-  partsToText,
   peerLabel,
   isConsumerNotFound,
   DmDurableMissingError,
@@ -47,6 +46,7 @@ import { withControlConnection } from "@cotal-ai/workspace/control";
 import { credentialEnded } from "../lib/connect.js";
 import { grantOption, shellWord } from "../lib/endpoint-errors.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
+import { joinMessageLine } from "../lib/join-message.js";
 import { withProvisioner } from "../lib/provisioner.js";
 import { resolveSpace } from "../lib/status.js";
 import { activityDetail, c, presenceDetail, statusBadge, stderrLine } from "../ui.js";
@@ -469,12 +469,7 @@ async function joinSpace(args: ParsedArgs): Promise<void> {
       d.ack(); // the other path's copy of a message already printed
       return;
     }
-    const text = partsToText(m.parts);
-    if (m.to === me)
-      print(`${c.magenta("(DM)")} ${who(m.from)} ${c.dim("→ you:")} ${text}`);
-    else if (m.toService)
-      print(`${c.yellow("(@" + m.toService + ")")} ${who(m.from)}: ${text}`);
-    else print(`${c.cyan("#" + (m.channel ?? "?"))} ${who(m.from)}: ${text}`);
+    print(joinMessageLine(m, me, who(m.from)));
     d.ack(); // printed = surfaced
   });
 

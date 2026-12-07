@@ -33,7 +33,7 @@ import {
 } from "@nats-io/jwt";
 import { createAccount, createCurve, fromCurveSeed, fromPublic, fromSeed, NKeysError, NKeysErrorCode } from "@nats-io/nkeys";
 import nacl from "tweetnacl";
-import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
+import { assertUserInboxConnId, calloutReaderId, decodeNatsJwt, MANAGER_START_PAYLOAD_FLOOR, nativeNkeySigner, newIdentity, principalKey, principalTags, token } from "@cotal-ai/core";
 import type { JWTVerifyGetKey, CryptoKey } from "jose";
 import { expiredBearerPrincipal, validateUserToken, type ValidatedUserToken } from "./token.js";
 import { ConnectLimiter, ConnectRateLimited } from "./connect-limit.js";
@@ -101,18 +101,30 @@ export interface AuthCalloutLimits {
   maxInFlight?: number;
   /** A callout that takes longer than this, in milliseconds, logs its line at warn. Default 500. */
   slowMs?: number;
+  /** The largest sealed authorization response the callout releases, in bytes: the smallest
+   *  `max_payload` asserted for the cluster (SPEC 13.9, 13.12). The callout also never releases more
+   *  than its own connection's live `max_payload`, so on a broker with a smaller limit the bound is
+   *  that limit. A minted response over the bound gets a signed denial instead, since the broker would
+   *  drop it and the client time out. Default {@link CALLOUT_RESPONSE_MAX_BYTES}. */
+  maxResponseBytes?: number;
 }
+
+/** The default bound on a sealed callout response: 263,168 bytes, the smallest `max_payload` a
+ *  managed space asserts (SPEC 13.12, `MANAGER_START_PAYLOAD_FLOOR`). */
+export const CALLOUT_RESPONSE_MAX_BYTES = MANAGER_START_PAYLOAD_FLOOR;
 
 /** Resolve limits against their defaults. Throws on a value out of range. */
 export function calloutLimits(limits: AuthCalloutLimits = {}): Required<AuthCalloutLimits> {
-  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500 } = limits;
+  const { authTimeoutMs = 2000, maxInFlight = 32, slowMs = 500, maxResponseBytes = CALLOUT_RESPONSE_MAX_BYTES } = limits;
   if (!Number.isSafeInteger(authTimeoutMs) || authTimeoutMs < 2 * DEADLINE_MARGIN_MS)
     throw new Error(`auth callout: authTimeoutMs must be a whole number of milliseconds of at least ${2 * DEADLINE_MARGIN_MS}, got ${authTimeoutMs}`);
   if (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1)
     throw new Error(`auth callout: maxInFlight must be a positive whole number, got ${maxInFlight}`);
   if (!Number.isSafeInteger(slowMs) || slowMs < 1)
     throw new Error(`auth callout: slowMs must be a positive whole number of milliseconds, got ${slowMs}`);
-  return { authTimeoutMs, maxInFlight, slowMs };
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1)
+    throw new Error(`auth callout: maxResponseBytes must be a positive whole number, got ${maxResponseBytes}`);
+  return { authTimeoutMs, maxInFlight, slowMs, maxResponseBytes };
 }
 
 // The auth account is a quarantine: no JetStream, unlimited conns (every callout-mode connect
@@ -202,7 +214,10 @@ export async function createCalloutAuth(input: CalloutProvisionInput): Promise<C
 /** The minimal connection surface the callout needs — structurally satisfied by a nats.js
  *  `NatsConnection` without this package depending on a transport. */
 export interface CalloutConnection {
-  subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg>;
+  subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg> & { drain?(): Promise<void> };
+  /** The broker's INFO for this connection. Its `max_payload` is the largest message the broker
+   *  carries here, so the callout never releases a response larger than it (SPEC 13.9). */
+  readonly info?: { readonly max_payload?: number };
 }
 export interface CalloutMsg {
   data: Uint8Array;
@@ -303,7 +318,7 @@ const field = (s: string) => (/^[\w.:@|-]+$/.test(s) ? s : JSON.stringify(s));
  *  broker's auth timeout less 250 ms after it arrived. A request still unanswered then gets a signed
  *  timeout denial, and its work stops at its next step. While the oldest request still waiting for a
  *  slot has waited more than half that budget, a new request gets the same denial at once. */
-export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOpts): { done: Promise<void> } {
+export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOpts): { done: Promise<void>; drain(): Promise<void> } {
   if (!opts.xkeySeed) throw new Error("auth callout: xkey seed is required - refusing to start a callout that would receive bearer tokens unsealed");
   const xkp = fromCurveSeed(new TextEncoder().encode(opts.xkeySeed)); // throws on non-curve seeds
   const { secret: xkeySecret, decode: decodeServerXkey } = curveSecret(xkp);
@@ -335,6 +350,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   const sub = nc.subscribe(AUTH_CALLOUT_SUBJECT, { queue: "cotal-auth-callout" });
   const queue: Callout[] = []; // admitted and not started, oldest first
   const running = new Set<Promise<void>>();
+  const refusing = new Set<Promise<void>>();
   let stopped = false;
   let workerFailed = false;
   let workerError: unknown;
@@ -352,7 +368,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       ` verify_ms=${ms(c.ms.verify)} ledger_ms=${ms(c.ms.ledger)} policy_ms=${ms(c.ms.policy)} sign_ms=${ms(c.ms.sign)} total_ms=${ms(total)}${extra}`);
   };
 
-  /** Sign and seal a response to one request. */
+  /** Sign and seal a response to one request. A minted response larger than the bound throws, so
+   *  the request gets the signed denial instead of a response the broker would drop. The bound is
+   *  the configured one or this connection's live `max_payload`, whichever is smaller. */
   const seal = async (c: Callout, data: { jwt?: string; error?: string }): Promise<Uint8Array> => {
     const resp = await encodeAuthorizationResponse(
       fromPublic(c.req.user_nkey),
@@ -361,7 +379,11 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       { ...data, issuer_account: opts.authAccount.pub },
       { algorithm: Algorithms.v2 },
     );
-    return sealXkv1(enc(resp), c.sharedKey);
+    const sealed = sealXkv1(enc(resp), c.sharedKey);
+    const bound = responseBound(limits.maxResponseBytes, nc.info?.max_payload);
+    if (data.jwt !== undefined && sealed.byteLength > bound)
+      throw new Error(`the authorization response is ${sealed.byteLength} bytes, over the ${bound} the broker's max_payload carries`);
+    return sealed;
   };
 
   /** Release a sealed response unless the request is already answered. `beforeSend` runs only
@@ -374,20 +396,21 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
     try {
       c.msg.respond(sealed);
     } catch (e) {
-      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`);
+      const why = e instanceof Error ? e.message : String(e);
+      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${why}`);
+      if (outcome === "minted") {
+        denyUnsent(c.msg, why, (error) => seal(c, { error }), (m) => log(`auth callout: failed to send deny response to ${c.id}: ${m}`));
+        journal(c, "denied", ` reason=${JSON.stringify(`response not sent: ${why}`)}`);
+        return true;
+      }
     }
     journal(c, outcome, extra);
     return true;
   };
 
   /** Answer the signed timeout denial: at the deadline, or at once when admission sheds. */
-  const refuse = async (c: Callout, outcome: "timeout" | "shed", extra: string) => {
-    if (c.answered) return;
-    try {
-      send(c, await seal(c, { error: CALLOUT_TIMEOUT_REASON }), outcome, extra);
-    } catch (e) {
-      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`);
-    }
+  const refuse = (c: Callout, outcome: "timeout" | "shed", extra: string) => {
+    sendTimeoutDenial(c, outcome, extra, seal, send, log, refusing);
   };
 
   /** One timed step of a callout's work. Stops the work once something else answered it. */
@@ -490,6 +513,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
+      // Parsing a linked bearer is reader compatibility. No authority can verify its current link yet.
+      if (validated.act.agentUid !== undefined)
+        throw new Error("callout: permanent agent link verification is unavailable");
       // Both arms accept legacy names and validate principal-bound names against the bearer before
       // issuance. The broker's connection nkey is not known to the client when it chooses its inbox.
       const connId = assertUserInboxConnId(req.connect_opts?.name ?? "", validated.owner, validated.act.actor);
@@ -622,12 +648,33 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   })();
   // Requests admitted before the input ended are still answered: each finish starts the next queued.
   const done = Promise.race([pump, workerFailure]).finally(async () => {
-    while (running.size) await Promise.all(running);
+    while (running.size || refusing.size) await Promise.all([...running, ...refusing]);
     stopped = true;
     if (workerFailed) throw workerError;
   });
 
-  return { done };
+  return { done, drain: () => drainCalloutSubscription(sub, done) };
+}
+
+async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: Promise<void>): Promise<void> {
+  // Drain only this subscription. The full connection must still be able to send replies.
+  if (!sub.drain) throw new Error("auth callout: this subscription does not support draining");
+  await sub.drain();
+  await done;
+}
+
+function sendTimeoutDenial(
+  c: Callout, outcome: "timeout" | "shed", extra: string,
+  seal: (c: Callout, data: { error: string }) => Promise<Uint8Array>,
+  send: (c: Callout, sealed: Uint8Array, outcome: CalloutOutcome, extra: string) => boolean,
+  log: (line: string) => void, refusing: Set<Promise<void>>,
+): void {
+  if (c.answered) return;
+  const task = seal(c, { error: CALLOUT_TIMEOUT_REASON })
+    .then((sealed) => { send(c, sealed, outcome, extra); })
+    .catch((e: unknown) => { log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`); })
+    .finally(() => { refusing.delete(task); });
+  refusing.add(task);
 }
 
 /** The `iat` `encodeUser` stamped into a JWT this process just signed, read from its claims: the
@@ -636,6 +683,20 @@ function signedIat(jwt: string): number {
   const { iat } = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { iat?: unknown };
   if (typeof iat !== "number") throw new Error("callout: the minted user JWT carries no iat");
   return iat;
+}
+
+/** The largest sealed response to release: the configured bound, or the connection's live
+ *  `max_payload` when that is smaller (SPEC 13.9). */
+function responseBound(configured: number, live: number | undefined): number {
+  return typeof live === "number" && live > 0 ? Math.min(configured, live) : configured;
+}
+
+/** Answer a request whose minted response the broker would not carry with the signed denial, small
+ *  enough to go, so the client is refused at once instead of waiting out its connect timeout. */
+function denyUnsent(msg: CalloutMsg, why: string, sealDenial: (error: string) => Promise<Uint8Array>, warn: (m: string) => void): void {
+  void sealDenial(asciiFold(`the authorization response could not be sent: ${why}`))
+    .then((denial) => msg.respond(denial))
+    .catch((e) => warn(e instanceof Error ? e.message : String(e)));
 }
 
 /** Fold a string to ASCII so the Latin1-limited auth-response encoder can always send it (a denied

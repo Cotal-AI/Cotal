@@ -2,6 +2,23 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } fr
 import { dirname, isAbsolute, join } from "node:path";
 import { assertLifecycleToken, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
+import { remoteManagerClient } from "@cotal-ai/manager";
+import { daemonManagerRoot } from "./manager-root.js";
+import type { StaleCleanup } from "./manager-stale-cleanup.js";
+
+export const STALE_MANAGER_CLEANUP = "Manager cleanup identity differs from its recorded instance";
+export class StaleManagerAuthorityRefusal extends Error {
+  constructor(cause: unknown) { super("Could not verify the old registration's authority.", { cause }); }
+}
+
+export function readStaleManagerCleanup(home: string, space: string): (StaleCleanup & { current: string }) | undefined {
+  const recorded = readManagerCleanup(home, space)?.instanceId;
+  if (!recorded) return undefined;
+  let current: string | undefined;
+  try { current = remoteManagerClient.loadRemoteManagerInstanceId(daemonManagerRoot(space, home), space); }
+  catch { return undefined; }
+  return current && current !== recorded ? { space, recorded, current } : undefined;
+}
 
 interface ManagerCleanupRecord {
   version: 1;

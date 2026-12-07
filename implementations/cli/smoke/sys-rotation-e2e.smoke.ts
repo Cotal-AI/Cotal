@@ -343,7 +343,7 @@ try {
   const backupAdvice = /\*\*It invalidates earlier full backups\.\*\*[^\n]*(?:\n {2}[^\n]*)*/.exec(startup)?.[0] ?? "";
   const backupCommand = /`cotal (backup create \.\/space-backup)`/.exec(backupAdvice)?.[1];
   check("the startup reference links to the offline backup sequence and names its create command",
-    backupAdvice.includes("(backup-a-mesh.mdx)") && backupCommand !== undefined, backupAdvice);
+    backupAdvice.includes("(operate-and-upgrade.mdx#offline-backups)") && backupCommand !== undefined, backupAdvice);
   const down3 = cotal(["down", "--preserve-state"]);
   check("`cotal down --preserve-state` stops and preserves the rotated mesh", down3.code === 0, down3.out.slice(-400));
   if (down3.code === 0 && backupCommand !== undefined) {

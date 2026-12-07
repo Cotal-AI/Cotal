@@ -16,7 +16,7 @@ const definitions = schema.definitions ?? {};
 const message = definitions.CotalMessage;
 const part = definitions.Part;
 const extensionPartKind = definitions.ExtensionPartKind;
-for (const type of ["Presence", "AgentCard"]) {
+for (const type of ["Presence", "AgentCard", "ToolView"]) {
   const extra = generate(type).definitions ?? {};
   for (const [name, definition] of Object.entries(extra)) definitions[name] ??= definition;
 }
@@ -62,18 +62,56 @@ if (!extensionPartKind) {
 }
 extensionPartKind.pattern = "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$";
 
-// SPEC §6: the presence `prompts` counts are non-negative integers, which TypeScript cannot say.
-const presencePrompts = definitions.PresencePrompts;
-if (!presencePrompts?.properties?.open || !presencePrompts.properties.seq) throw new Error("expected PresencePrompts with open and seq");
-for (const field of ["open", "seq"]) {
-  presencePrompts.properties[field].type = "integer";
-  presencePrompts.properties[field].minimum = 0;
+// SPEC §6: the presence `prompts` and `sent` counts are non-negative integers, which TypeScript
+// cannot say.
+for (const [name, fields] of [["PresencePrompts", ["open", "seq"]], ["PresenceSent", ["waiting", "seq"]]]) {
+  const def = definitions[name];
+  if (!fields.every((field) => def?.properties?.[field])) throw new Error(`expected ${name} with ${fields.join(" and ")}`);
+  for (const field of fields) {
+    def.properties[field].type = "integer";
+    def.properties[field].minimum = 0;
+  }
 }
+
+// SPEC §6: the presence `options.seq` settings counter is a non-negative integer too.
+const presenceOptions = definitions.PresenceOptions;
+if (!presenceOptions?.properties?.seq) throw new Error("expected PresenceOptions with seq");
+presenceOptions.properties.seq.type = "integer";
+presenceOptions.properties.seq.minimum = 0;
+
+// SPEC §6: the presence `nativeControls.seq` native controls counter is a non-negative integer too.
+const presenceNative = definitions.PresenceNativeControls;
+if (!presenceNative?.properties?.seq) throw new Error("expected PresenceNativeControls with seq");
+presenceNative.properties.seq.type = "integer";
+presenceNative.properties.seq.minimum = 0;
+// The counter is a hint and carries nothing else: no row, state or link may ride beside `seq`.
+presenceNative.additionalProperties = false;
 
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");
 sleepAt.type = "integer";
 sleepAt.minimum = 0;
 sleepAt.maximum = 8_640_000_000_000_000;
+
+// SPEC 13.19: a tool call view is closed at every level, and its bounds are the ones
+// `packages/core/src/tool-view.ts` enforces. JSON Schema counts string length in code points, as
+// that validator does. The 1 MiB bound on the whole view has no JSON Schema keyword.
+const toolView = definitions.ToolView;
+const toolViewLocation = definitions.ToolViewLocation;
+const toolViewDiff = definitions.ToolViewDiff;
+if (!toolView?.properties?.title || !toolView.properties.locations || !toolView.properties.diffs) throw new Error("expected ToolView with title, locations and diffs");
+if (!toolViewLocation?.properties?.path || !toolViewLocation.properties.line) throw new Error("expected ToolViewLocation with path and line");
+if (!toolViewDiff?.properties?.path) throw new Error("expected ToolViewDiff with path");
+for (const definition of [toolView, toolViewLocation, toolViewDiff]) definition.additionalProperties = false;
+toolView.properties.title.minLength = 1;
+toolView.properties.title.maxLength = 256;
+toolView.properties.locations.maxItems = 64;
+toolView.properties.diffs.maxItems = 64;
+for (const definition of [toolViewLocation, toolViewDiff]) {
+  definition.properties.path.minLength = 1;
+  definition.properties.path.maxLength = 4096;
+}
+toolViewLocation.properties.line.type = "integer";
+toolViewLocation.properties.line.minimum = 1;
 
 writeFileSync("spec/cotal.schema.json", `${JSON.stringify(schema, null, 2)}\n`);

@@ -148,34 +148,7 @@ export function kvWatchConsumer(iter: Awaited<ReturnType<KV["watch"]>>): PushCon
   return consumer;
 }
 
-/** True ONLY for a denial on a **publish** — the single case that proves the message was never
- *  ACCEPTED or stored. (Not "never reached the server": the server necessarily received enough of
- *  it to reject it. The distinction matters precisely here, because this helper exists to separate
- *  provably-not-stored from possibly-stored, and the looser phrasing overstates the very thing
- *  being measured.) {@link isPermissionDenied} deliberately does not look at the operation: it exists to
- *  separate "denied" from "service down", and that answer is the same either way. The operation
- *  matters enormously to a caller that reports *delivery*, because a JetStream publish is
- *  request/PubAck and the subscription half is the reply inbox — a denial THERE rejects
- *  `js.publish()` while the stream may already hold the message. Verified against a live broker: a
- *  user allowed to publish but denied its `_INBOX` subscription got
- *  `Permissions Violation for Subscription to "_INBOX.….*"` back from `js.publish()`, and an
- *  unrestricted observer then read `messages: 1` off the stream.
- *
- *  Note what is deliberately NOT accepted: the untyped text fallback above. A permission-shaped
- *  message string carries no operation, so it cannot prove non-delivery, and guessing "publish"
- *  from wording would reintroduce exactly the false certainty this exists to prevent. Anything not
- *  provably a publish denial is unknown, and a caller reporting delivery must fail toward
- *  "I could not confirm" rather than toward "it did not happen" — the costly mistake is telling
- *  someone to re-send a message that was in fact stored. */
-export function isPublishPermissionDenied(e: unknown): boolean {
-  const typed =
-    e instanceof PermissionViolationError
-      ? e
-      : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
-        ? ((e as { cause: PermissionViolationError }).cause)
-        : undefined;
-  return typed?.operation === "publish";
-}
+export { isPublishPermissionDenied } from "./endpoint-publish-denial.js";
 
 /** Whether a server list dials over websocket: the FIRST entry's scheme decides (one list, one
  *  transport — a mixed tcp+ws list would race two transports over one identity). */
@@ -257,10 +230,11 @@ function hostPort(server: string): { host: string; port: number } {
   const raw = (server.split(",")[0] ?? "").trim();
   const scheme = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1]?.toLowerCase();
   const first = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, ""); // strip scheme
-  const u = new URL(`http://${first}`); // http:// so .hostname/.port resolve (incl. bracketed IPv6)
+  const u = new URL(`http://${first}`); // Normalize the host independently of the broker port.
   // A websocket broker rides the web's ports, not NATS's: `wss://host/path` reaches TCP 443.
   const fallback = scheme === "wss" ? 443 : scheme === "ws" ? 80 : 4222;
-  return { host: u.hostname, port: u.port ? Number(u.port) : fallback };
+  const port = u.port || URL.parse(`nats://${first}`)?.port;
+  return { host: u.hostname.replace(/^\[|\]$/g, ""), port: port ? Number(port) : fallback };
 }
 
 /** Silent credless liveness probe. Opens a plain TCP connection and confirms a NATS server is there

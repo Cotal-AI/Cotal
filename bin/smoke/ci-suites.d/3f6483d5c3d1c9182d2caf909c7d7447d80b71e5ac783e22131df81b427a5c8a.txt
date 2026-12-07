@@ -1,0 +1,3 @@
+# Codex ties an owner's turn to the run its event plane shows it in, through the real lane, store, driver and
+# mapper over the fake app-server: sent lists the run, and a mesh turn ties nothing. No broker.
+smoke:codex-sent-run

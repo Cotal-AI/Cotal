@@ -10,6 +10,12 @@ Var CotalSetupMutex
 Var CotalFresh
 Var CotalPhase
 Var CotalUpdateMode
+Var CotalPassiveMode
+Var CotalSilenced
+Var CotalCopyAttempt
+Var CotalCopyRetry
+Var CotalSkipped
+Var CotalLastCheck
 
 Function CotalSetupMessage
   ClearErrors
@@ -24,6 +30,7 @@ FunctionEnd
 Function CotalClearPhaseResult
   Delete "$LOCALAPPDATA\CotalSetup\result.json"
   Delete "$LOCALAPPDATA\CotalSetup\message.txt"
+  Delete "$LOCALAPPDATA\CotalSetup\stopped-partway.txt"
 FunctionEnd
 
 Function CotalHelperExit
@@ -32,6 +39,8 @@ Function CotalHelperExit
   ${AndIf} $CotalCode != "21"
   ${AndIf} $CotalCode != "22"
   ${AndIf} $CotalCode != "23"
+  ${AndIf} $CotalCode != "24"
+  ${AndIf} $CotalCode != "25"
     CreateDirectory "$LOCALAPPDATA\CotalSetup"
     FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
     FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":21,$\"message$\":$\"Setup helper did not complete. No success was confirmed. Run the installer again.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"helperExit$\":$\"$CotalCode$\",$\"phase$\":$\"$CotalPhase$\"}'
@@ -83,9 +92,117 @@ Function .onInstFailed
   Call CotalSetupAbort
 FunctionEnd
 
+; Runs after the running-app check ended the app and before any file is replaced: everything that
+; runs from this installation must be gone first, or the copy meets a file it cannot write.
+Function CotalDrain
+  ${If} $CotalPrepared = 1
+    Call CotalClearPhaseResult
+    StrCpy $CotalPhase "drain"
+    DetailPrint "Waiting for Cotal to close before replacing its files."
+    ; Drain's own worst case is 45 s of waiting and a census, then a rollback that can take as long as
+    ; abort's, so it gets abort's bound: the helper is never killed in the middle of a rollback.
+    nsExec::ExecToLog /TIMEOUT=360000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" drain "$INSTDIR" "$CotalVersion"'
+    Pop $CotalCode
+    Call CotalHelperExit
+    ${If} $CotalCode != "0"
+      ; drain restored the previous service when this run prepared it, or left the handover open after
+      ; a recovery, so nothing is left for abort to do here.
+      StrCpy $CotalPrepared 0
+      Call CotalSetupRefused
+    ${EndIf}
+  ${EndIf}
+  ; A file the copy cannot write must never wait on a dialog in passive or update mode. Silent mode
+  ; answers the copy's error box itself: it skips the file and sets the error flag, which
+  ; CotalCopied turns into a retry or a refusal, so a skipped file never counts as installed. Silence
+  ; covers every pass of the copy, the app executable included, and ends only when all of it is written.
+  StrCpy $CotalSilenced 0
+  ${If} $CotalPassiveMode = 1
+  ${OrIf} $CotalUpdateMode = 1
+    ${IfNot} ${Silent}
+      StrCpy $CotalSilenced 1
+      SetSilent silent
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+; Before each pass of the copy: end this installation's app windows the person opened again since the
+; running-app check (Start menu, a link, sign-in start). They hold the app executable, which is written
+; last. The background service's launcher is never ended; neither is anything else.
+Function CotalCloseReopenedApp
+  ${If} $CotalPrepared = 1
+    nsExec::ExecToLog /TIMEOUT=60000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" close-app "$INSTDIR" "$CotalVersion"'
+    Pop $0
+  ${EndIf}
+  ClearErrors
+FunctionEnd
+
+; After the runtime pass and after the app executable: a file was skipped, or none was. A skipped file
+; is retried by copying everything again, a few times with a pause, which covers a file another
+; program holds for a moment. If one is still skipped, setup stops with code 25 and does not start the
+; service on a mix of old and new files: the handover stays open, and the app, which is still the
+; previous version because its executable is copied last, offers the same update again.
+; $CotalLastCheck is 1 only after the app executable, the copy's last file, which is when silence ends.
+Function CotalCopied
+  Pop $CotalLastCheck
+  ; Testing the error flag clears it, so it is read once.
+  StrCpy $CotalCopyRetry 0
+  StrCpy $CotalSkipped 0
+  ${If} ${Errors}
+    StrCpy $CotalSkipped 1
+  ${EndIf}
+  ${If} $CotalSkipped = 1
+  ${AndIf} $CotalCopyAttempt < 5
+    IntOp $CotalCopyAttempt $CotalCopyAttempt + 1
+    DetailPrint "A file could not be replaced yet. Trying again ($CotalCopyAttempt of 5)."
+    Sleep 3000
+    StrCpy $CotalCopyRetry 1
+    Return
+  ${EndIf}
+  ${If} $CotalSkipped = 1
+    StrCpy $CotalPrepared 0
+    CreateDirectory "$LOCALAPPDATA\CotalSetup"
+    FileOpen $0 "$LOCALAPPDATA\CotalSetup\result.json" w
+    FileWrite $0 '{$\"schema$\":1,$\"outcome$\":$\"refused$\",$\"code$\":25,$\"message$\":$\"Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.$\",$\"activeAgents$\":0,$\"fromVersion$\":null,$\"toVersion$\":$\"$CotalVersion$\",$\"phase$\":$\"copy$\"}'
+    FileClose $0
+    FileOpen $0 "$LOCALAPPDATA\CotalSetup\message.txt" w
+    FileWrite $0 "Setup could not replace a file and stopped partway. Cotal opens so you can finish the update.$\r$\n"
+    FileClose $0
+    StrCpy $CotalCode "25"
+    ; Which files are still held, and by what, for this stop only: a plain record beside setup's result.
+    nsExec::ExecToLog /TIMEOUT=60000 '"$PLUGINSDIR\node.exe" "$PLUGINSDIR\service-update.mjs" held "$INSTDIR" "$CotalVersion"'
+    Pop $0
+    Call CotalStoppedPartway
+  ${EndIf}
+  ${If} $CotalLastCheck = 1
+  ${AndIf} $CotalSilenced = 1
+    SetSilent normal
+    StrCpy $CotalSilenced 0
+  ${EndIf}
+FunctionEnd
+
+; Code 25 leaves the background service off until the update is finished, so the app always opens to
+; say so, even after an automatic update, which otherwise relaunches it hidden. A manual run that is
+; not silent also says why the window closes.
+Function CotalStoppedPartway
+  Call CotalSetupMessage
+  DetailPrint "$CotalMessage"
+  SetErrorLevel 25
+  ${If} ${FileExists} "$INSTDIR\cotal-desktop.exe"
+    nsis_tauri_utils::RunAsUser "$INSTDIR\cotal-desktop.exe" ""
+  ${EndIf}
+  ${If} $CotalUpdateMode <> 1
+  ${AndIf} $CotalSilenced <> 1
+  ${AndIfNot} ${Silent}
+    MessageBox MB_ICONSTOP|MB_OK "$CotalMessage"
+  ${EndIf}
+  Quit
+FunctionEnd
+
 !macro NSIS_HOOK_PREINSTALL
   InitPluginsDir
   StrCpy $CotalUpdateMode $UpdateMode
+  StrCpy $CotalPassiveMode $PassiveMode
   StrCpy $CotalVersion "${VERSION}"
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\CotalDesktopSetup") p .r0 ?e'
   StrCpy $CotalSetupMutex $0
@@ -201,6 +318,24 @@ FunctionEnd
 ; Uninstalling removes the background service this installation registered, through the packaged
 ; runtime's own uninstall, before the program files go. An update (/UPDATE) keeps the service.
 ; A refusal stops the uninstall, so no task is left running a deleted program.
+; Each refusal writes the step that refused and the one line its command printed to
+; uninstall-message.txt, so a silent uninstall's code 21 says which step it was. A later uninstall
+; that gets past all three steps removes the file, so it never outlives its cause.
+; Takes the step name on the stack; $1 holds the command's line.
+Function un.CotalUninstallRefused
+  Exch $2
+  Push $3
+  CreateDirectory "$LOCALAPPDATA\CotalSetup"
+  ClearErrors
+  FileOpen $3 "$LOCALAPPDATA\CotalSetup\uninstall-message.txt" w
+  ${IfNot} ${Errors}
+    FileWrite $3 "$2: $1$\r$\n"
+    FileClose $3
+  ${EndIf}
+  Pop $3
+  Pop $2
+FunctionEnd
+
 !macro NSIS_HOOK_PREUNINSTALL
   ${If} $UpdateMode <> 1
   ${AndIf} ${FileExists} "$INSTDIR\cotal-desktop.exe"
@@ -209,6 +344,8 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "remove-service"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal could not remove its background service, so nothing was uninstalled.$\r$\n$\r$\n$1"
       ${EndIf}
@@ -222,6 +359,8 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "close-app"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal removed its background service but could not close its running programs, so its files were not removed.$\r$\n$\r$\n$1"
       ${EndIf}
@@ -234,11 +373,14 @@ FunctionEnd
     Pop $1
     ${If} $0 != "0"
       DetailPrint "$1"
+      Push "remove-command-line"
+      Call un.CotalUninstallRefused
       ${IfNot} ${Silent}
         MessageBox MB_ICONSTOP|MB_OK "Cotal could not take its cotal command off your PATH, so its files were not removed.$\r$\n$\r$\n$1"
       ${EndIf}
       SetErrorLevel 21
       Quit
     ${EndIf}
+    Delete "$LOCALAPPDATA\CotalSetup\uninstall-message.txt"
   ${EndIf}
 !macroend

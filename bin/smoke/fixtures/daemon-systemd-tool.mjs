@@ -1,5 +1,5 @@
 // Subprocess fixture only: never invokes systemd or changes linger. Records operation names, not argv.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, appendFileSync, writeFileSync, chmodSync, existsSync } from "node:fs";
 import { basename } from "node:path";
 const context = JSON.parse(readFileSync(process.env.DAEMON_UNIT_FIXTURE, "utf8"));
@@ -29,6 +29,13 @@ if (basename(process.argv[1]) === "loginctl") {
     changeDuringLinger("enable");
     process.exit(0);
   } else process.exit(88);
+} else if (basename(process.argv[1]) === "busctl" && context.mainPid && context.execStart) {
+  if (args.slice(-3).join(" ") !== "ExecStartEx ExecStopEx ExecStopPostEx") process.exit(89);
+  const property = data => JSON.stringify({ type: "a(sasasttttuii)", data });
+  console.log(property([[context.execStart[0], context.execStart, [], "0", "0", "0", "0", context.execPid ?? context.mainPid, 0, 0]]));
+  console.log(property([]));
+  console.log(property([]));
+  process.exit(0);
 } else if (args.includes("show-environment")) {
   if (context.failShowEnvironment) process.exit(1);
   operation = "directory-read";
@@ -50,14 +57,21 @@ if (basename(process.argv[1]) === "loginctl") {
   }
   operation = "unit-read";
   if (!context.units.includes(unit)) process.exit(89);
+  if (context.changeSourceDuringUnitRead && args.includes("--property=FragmentPath")) {
+    context.recoveryUnitReads = (context.recoveryUnitReads ?? 0) + 1;
+    writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
+    if (context.recoveryUnitReads === 2) appendFileSync(context.changeSourceDuringUnitRead, "\n# changed during recovery verification\n");
+  }
   const fields = {
     Id: unit,
-    LoadState: "loaded",
+    LoadState: context.observeMissingUnit && !existsSync(`${context.config}/systemd/user/${unit}`) ? "not-found" : "loaded",
     FragmentPath: `${context.config}/systemd/user/${unit}`,
     DropInPaths: context.dropInPaths ?? "",
     NeedDaemonReload: context.needDaemonReload ?? "no",
     OOMPolicy: context.oomPolicy ?? "stop",
     UnitFileState: context.unitFileState ?? (context.denyLinger ? "disabled" : "enabled"),
+    ActiveState: context.slowRestart === true || (typeof context.activatingUntil === "number" && Date.now() < context.activatingUntil) ? "activating" : "active",
+    ...(context.mainPid ? { Transient: "no", MainPID: context.mainPid, ControlPID: "0", SubState: "running", InvocationID: "1".repeat(32), WorkingDirectory: context.workingDirectory ?? "", Job: "0" } : {}),
   };
   const requested = args.filter((arg) => arg.startsWith("--property=")).map((arg) => arg.slice(11));
   if (args.includes("--value") && requested.length === 1 && requested[0] === "UnitFileState") operation = "autostart-read";
@@ -65,29 +79,55 @@ if (basename(process.argv[1]) === "loginctl") {
   else if (requested.length) { for (const key of requested) if (key in fields) console.log(`${key}=${fields[key]}`); }
   else console.log(`Id=${unit}\nLoadState=loaded\nFragmentPath=${fields.FragmentPath}\nDropInPaths=${fields.DropInPaths}\nNeedDaemonReload=${fields.NeedDaemonReload}`);
 } else {
-  operation = ["daemon-reload", "enable", "disable", "start", "stop"].find((op) => args.includes(op));
+  operation = ["daemon-reload", "enable", "disable", "start", "stop", "restart"].find((op) => args.includes(op));
   if (!operation || (operation !== "daemon-reload" && !context.units.includes(args.at(-1)))) process.exit(89);
   if (operation === "daemon-reload" && context.failDaemonReload) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
+  }
+  if (operation === "enable" && context.failEnable) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    process.exit(1);
+  }
+  if (operation === "restart" && (context.failRestart || context.killOnRestart)) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    if (context.killOnRestart) { try { process.kill(process.ppid, "SIGKILL"); } catch { /* the caller is already gone */ } }
+    process.exit(context.failRestart ? 1 : 0);
+  }
+  if (operation === "restart" && context.slowRestart) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    const settle = Number(context.settleMs) > 0 ? Number(context.settleMs) : 8_000;
+    context.activatingUntil = Date.now() + settle;
+    writeFileSync(process.env.DAEMON_UNIT_FIXTURE, `${JSON.stringify(context)}\n`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200_000);
+    process.exit(1);
+  }
+  if (operation === "restart" && Number(context.restartDelayMs) > 0) {
+    appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(context.restartDelayMs));
+    process.exit(0);
   }
   if (operation === "enable" || operation === "disable") rememberFileState(operation === "enable" ? "enabled" : "disabled");
   if (operation === "stop" && context.failStop) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
-  if (operation === "stop" && context.changeSourceDuringStop) appendFileSync(context.changeSourceDuringStop, "\n# changed during stop\n");
   if (operation === "start" && context.failStart) {
     appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");
     process.exit(1);
   }
   if (operation === "start" && context.nativeEntry) {
-    spawnSync(process.execPath, [context.nativeEntry, "daemon", "serve"], {
+    const args = [context.nativeEntry, "daemon", "serve"];
+    const options = {
       cwd: context.home,
-      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1" },
+      env: { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: context.home, COTAL_HOME: context.cotalHome, XDG_CONFIG_HOME: context.config, XDG_RUNTIME_DIR: context.rt, DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off" },
       stdio: "ignore",
-      timeout: 10_000,
-    });
+    };
+    if (context.startedPidFile) {
+      const daemon = spawn(process.execPath, args, { ...options, detached: true });
+      writeFileSync(context.startedPidFile, String(daemon.pid), { mode: 0o600 });
+      daemon.unref();
+    } else spawnSync(process.execPath, args, { ...options, timeout: 10_000 });
   }
 }
 appendFileSync(context.calls, JSON.stringify({ operation }) + "\n");

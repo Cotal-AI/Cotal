@@ -16,10 +16,11 @@ export { frontmatter };
 /** @typedef {import('mdast-util-mdx').MdxJsxFlowElement | import('mdast-util-mdx').MdxJsxTextElement} Element */
 /** @typedef {Record<string, string | number | boolean | string[]>} Attributes */
 
-/** @type {Record<string, { module: string; attributes: string[] }>} */
+/** @type {Record<string, { module: string; attributes: string[]; global?: boolean }>} */
 const components = {
   AgentSetupCard: { module: '@/components/agent-setup', attributes: [] },
   AgentPrompt: { module: '@/components/agent-setup', attributes: [] },
+  ScreenshotPlaceholder: { module: '@/components/screenshot-placeholder', attributes: ['title', 'description', 'screen'], global: true },
   Card: { module: 'fumadocs-ui/components/card', attributes: ['title', 'href'] },
   Cards: { module: 'fumadocs-ui/components/card', attributes: [] },
   Step: { module: 'fumadocs-ui/components/steps', attributes: [] },
@@ -112,9 +113,15 @@ function semanticComponents(path) {
         if (node.type === 'mdxFlowExpression' || node.type === 'mdxTextExpression') fail(path, node, 'body expressions cannot be exported');
         if (node.type === 'mdxJsxFlowElement' || node.type === 'mdxJsxTextElement') {
           if (!node.name || !Object.hasOwn(components, node.name)) fail(path, node, `unsupported component ${node.name ?? 'fragment'}`);
-          if (!imported.has(node.name)) fail(path, node, `component ${node.name} needs its native import`);
+          if (!components[node.name].global && !imported.has(node.name)) fail(path, node, `component ${node.name} needs its native import`);
           const attrs = attributes(node, path);
-          if (node.name === 'AgentSetupCard' || node.name === 'AgentPrompt') {
+          if (node.name === 'ScreenshotPlaceholder') {
+            if (node.children.length) fail(path, node, `${node.name} does not accept children`);
+            requiredText(attrs, 'title', node, path);
+            requiredText(attrs, 'description', node, path);
+            // Exported Markdown leaves the slot out until its screenshot exists, as the site does.
+            replaceSource(file, node, () => '');
+          } else if (node.name === 'AgentSetupCard' || node.name === 'AgentPrompt') {
             if (node.children.length) fail(path, node, `${node.name} does not accept children`);
             const heading = node.name === 'AgentSetupCard' ? '## Set up with your agent\n\n' : '';
             replaceSource(file, node, () => `${heading}\`\`\`text wrap\n${AGENT_PROMPT}\n\`\`\`\n\n`);

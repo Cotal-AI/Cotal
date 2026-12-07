@@ -96,10 +96,12 @@ export class EndpointAnycast {
    *  and shares nothing with any other take but the row's CAS. The reply is bound to the caller's own
    *  request subtree, as `serveControl`'s `boundReply` binds it. */
   private serveTakes(authority: AnycastRequestAuthority): import("@nats-io/transport-node").Subscription {
-    const sub = this.conn.nc!.subscribe(takeServeFilter(this.identity.space), { queue: TAKE_ROUTE });
+    const nc = this.conn.nc!;
+    const sub = nc.subscribe(takeServeFilter(this.identity.space), { queue: TAKE_ROUTE });
     this.delivery.subs.push(sub);
     void (async () => {
       for await (const m of sub) {
+        if (this.conn.nc !== nc) break;
         if (!m.reply || !m.reply.startsWith(`${m.subject}.reply.`)) {
           this.emitRecoverable(new Error(`rejected take on ${m.subject}: reply target "${m.reply ?? "(none)"}" is not under the sender's own reply subtree`));
           continue;

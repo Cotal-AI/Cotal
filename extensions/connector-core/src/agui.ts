@@ -59,7 +59,7 @@ import type {
 // the envelope and all validation stay in this file — only the identity is in core. See
 // `packages/core/src/agui-kind.ts`.
 export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
-import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
+import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
 
 /**
  * The AG-UI events this plane emits — the MAPPED SUBSET, not the whole protocol.
@@ -160,6 +160,14 @@ export interface CotalMeta {
   turnSource?: "human" | "channel" | "notification" | "sdk" | "auto-continuation" | "unknown";
   /** What was cut to fit the wire, and how big it was. Set only by the sizing path. */
   truncated?: { field: string; originalBytes: number };
+  /**
+   * How this tool call reads to a person (SPEC 13.19), on its `TOOL_CALL_ARGS` event only, built by
+   * the connector's mapper from that call's own arguments. It travels on the payload rail with the
+   * arguments and nowhere else: the emitter drops it from every other event, from a call whose
+   * arguments are cut or withheld, from Cotal's own tools, and when it fails core's
+   * `toolViewDefect`.
+   */
+  view?: ToolView;
 }
 
 /** An event carrying Cotal metadata. Kept structural so it composes with any member of the union. */
@@ -1251,6 +1259,9 @@ export function extraPropertyPath(part: Record<string, unknown>): string | undef
     for (const key of Object.keys(e)) {
       if (!allowed.has(key)) return `events[${i}].${key}`;
     }
+    // A tool call view rides the payload rail only. The write path drops it from every event bound
+    // for the event channel, so one frozen there was written by something else.
+    if (typeof e.cotal === "object" && e.cotal !== null && "view" in e.cotal) return `events[${i}].cotal.view`;
     if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === TOOL_RESULT_EVENT) {
       // The marker is closed on its own terms: `rawEvent` is a schema key everywhere else, and an
       // extra property here. A frozen pre-fix frame carrying one halts rather than republishing.
@@ -1309,13 +1320,35 @@ function egressToolResultMarker(e: WithCotal<CustomEvent>): WithCotal<CustomEven
 }
 
 /**
- * Drop forbidden kinds from a mapped unit, rebuild every `RUN_ERROR` as {@link egressRunError} and
- * strip `rawEvent` from the tool result marker. Sibling lifecycle and text events stay.
+ * Drop forbidden kinds from a mapped unit, drop every `cotal.view`, rebuild every `RUN_ERROR` as
+ * {@link egressRunError} and strip `rawEvent` from the tool result marker. Sibling lifecycle and
+ * text events stay.
  */
 export function applyAguiEgressPolicy(events: readonly AguiEvent[]): AguiEvent[] {
   return events
     .filter((e) => !isForbiddenEgressEventType((e as { type?: unknown }).type))
+    .map(withoutToolView)
     .map((e) => (e.type === AGUI_EVENT_TYPE.RUN_ERROR ? egressRunError(e as WithCotal<RunErrorEvent>) : isToolResultMarker(e) ? egressToolResultMarker(e) : e));
+}
+
+/** An event with no `cotal.view`, and with no `cotal` at all when the view was all it held. */
+export function withoutToolView(e: AguiEvent): AguiEvent {
+  const cotal = (e as WithCotal<AguiEvent>).cotal;
+  if (cotal === undefined || !("view" in cotal)) return e;
+  const { view: _view, ...meta } = cotal;
+  const { cotal: _cotal, ...event } = e as WithCotal<AguiEvent>;
+  return (Object.keys(meta).length > 0 ? { ...event, cotal: meta } : event) as AguiEvent;
+}
+
+/**
+ * A tool payload event as the payload rail carries it (SPEC 13.19): a `cotal.view` stays only on a
+ * `TOOL_CALL_ARGS` event and only when core's `toolViewDefect` finds nothing wrong with it. Any
+ * other view is dropped and the event is kept.
+ */
+export function payloadToolView(e: AguiEvent): AguiEvent {
+  const view = (e as WithCotal<AguiEvent>).cotal?.view;
+  if (view === undefined) return e;
+  return e.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS && toolViewDefect(view) === undefined ? e : withoutToolView(e);
 }
 
 /** What a frozen body is, as far as the egress policy can tell. */

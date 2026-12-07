@@ -8,11 +8,13 @@
     "linux": {
       "deb": {
         "postInstallScript": "installers/command-line/linux-postinst",
-        "postRemoveScript": "installers/command-line/linux-postrm"
+        "postRemoveScript": "installers/command-line/linux-postrm",
+        "files": { "/usr/lib/Cotal/package-format": "installers/package-format/deb" }
       },
       "rpm": {
         "postInstallScript": "installers/command-line/linux-postinst",
-        "postRemoveScript": "installers/command-line/linux-postrm"
+        "postRemoveScript": "installers/command-line/linux-postrm",
+        "files": { "/usr/lib/Cotal/package-format": "installers/package-format/rpm" }
       }
     }
   }

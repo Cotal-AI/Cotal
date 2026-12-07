@@ -43,11 +43,11 @@ function pipe(args: string[]) {
 try {
   const json = pipe(["docs", "cli", "--json"]);
   const result = JSON.parse(json.stdout).result as { slug: string; body: string };
-  const daemon = "cli-processes.mdx#daemon";
-  const markdownLink = `[Command reference](${daemon})`;
+  const selection = "cli-selection.mdx#target-resolution";
+  const markdownLink = `[CLI spaces](${selection})`;
   check("JSON preserves the hub's Markdown links", json.status === 0 && result.slug === "cli" && result.body.includes(markdownLink));
   const targets = [...result.body.matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]!);
-  check("the hub supplies page links and the daemon section reference", targets.includes("cli-selection.mdx") && targets.includes("getting-started.mdx") && targets.includes(daemon));
+  check("the hub supplies page links and the target-resolution section reference", targets.includes("cli-startup.mdx") && targets.includes("cli-messaging.mdx") && targets.includes(selection));
 
   for (const cols of [40, 80, 120]) {
     const page = await terminal(["docs", "cli"], cols);
@@ -60,19 +60,19 @@ try {
   const plain = pipe(["docs", "cli", "--plain"]);
   check("piped and plain pages retain Markdown without presentation changes", piped.status === 0 && plain.status === 0 && piped.stdout === plain.stdout && piped.stdout.includes(markdownLink));
   const plainTty = await terminal(["docs", "cli", "--plain"], 80);
-  check("--plain on a terminal retains Markdown links", plainTty.exitCode === 0 && plainTty.text.includes(markdownLink));
+  // Plain output wraps at the terminal width, so a link can break across lines; compare with whitespace collapsed.
+  check("--plain on a terminal retains Markdown links", plainTty.exitCode === 0 && plainTty.text.replace(/\s+/g, " ").includes(markdownLink));
 
-  const followed = pipe(["docs", daemon, "--json"]);
+  const followed = pipe(["docs", selection, "--json"]);
   const destination = JSON.parse(followed.stdout).result as { slug: string; body: string };
-  check("the displayed page and anchor reference opens through the CLI", followed.status === 0 && destination.slug === "cli-processes" && destination.body.length > 0);
+  check("the displayed page and anchor reference opens through the CLI", followed.status === 0 && destination.slug === "cli-selection" && destination.body.length > 0);
 
   const index = readFileSync(join(import.meta.dirname, "..", "..", "docs", "README.md"), "utf8");
-  const setupRow = index.split("\n").find((line) => line.startsWith("| Install + start a local mesh, non-interactive |"));
-  check("the docs index labels the chained command as Bash and links Windows readers to setup", Boolean(setupRow
-    && setupRow.includes("**Bash:** `npx cotal-ai setup")
-    && setupRow.includes("**Windows PowerShell or Command Prompt:**")
-    && setupRow.includes("[Configure a space](setup.mdx)")), setupRow);
-  const setup = pipe(["docs", "setup.mdx", "--plain"]);
+  const setupRow = index.split("\n").find((line) => line.startsWith("| [Run a self-hosted mesh](self-hosted-mesh.mdx) |"));
+  check("the docs index links Bash and Windows readers to scripted setup", Boolean(setupRow
+    && setupRow.includes("scripted setup for Bash")
+    && setupRow.includes("Windows PowerShell or Command Prompt")), setupRow);
+  const setup = pipe(["docs", "self-hosted-mesh.mdx", "--plain"]);
   check("the linked setup guide gives Windows two npm shim commands and gates startup on setup success", setup.status === 0
     && /```powershell\r?\nnpx\.cmd -y cotal-ai setup [^\r\n&]+\r?\nnpx\.cmd -y cotal-ai up [^\r\n&]+\r?\n```/.test(setup.stdout)
     && setup.stdout.includes("Run the second command only after setup succeeds."));

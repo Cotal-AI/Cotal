@@ -1,0 +1,40 @@
+{
+  "name": "@cotal-ai/owner-session",
+  "description": "Cotal owner session reader: decodes and pairs an agent's AG-UI frames, applies the agent endpoint's prompt reader rules, follows what the owner sent, and composes them into one session over a host transport. Pure and browser-safe.",
+  "version": "0.198.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cotal-AI/Cotal.git",
+    "directory": "packages/owner-session"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "sideEffects": false,
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx smoke/reader.smoke.ts && tsx smoke/session.smoke.ts && tsx smoke/steer-options.smoke.ts && tsx smoke/prompt-rules.smoke.ts && tsx smoke/transcript.smoke.ts && tsx smoke/bounds.smoke.ts && tsx smoke/presence-reads.smoke.ts && tsx smoke/list-reads.smoke.ts && tsx smoke/prompt-races.smoke.ts && tsx smoke/fresh-replies.smoke.ts && tsx smoke/native-controls.smoke.ts && tsx smoke/browser-bundle.smoke.ts",
+    "prepublishOnly": "pnpm run build"
+  },
+  "dependencies": {
+    "@cotal-ai/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@cotal-ai/smoke-kit": "workspace:*",
+    "esbuild": "^0.28.1"
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

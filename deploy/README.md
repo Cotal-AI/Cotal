@@ -119,7 +119,7 @@ For opencode, the env var is **per provider**, not fixed: each agent's `model:` 
 `OPENCODE_API_KEY` (opencode's own hosted models, `opencode-go/…`), `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` and `NOUS_API_KEY` without any config. Any other
 provider variable reaches the agent only when the cotal config lists it under
-[`spawn.env`](../docs/config.mdx#environment-variables). A mixed team sets one var per provider it
+[`spawn.env`](../docs/config-reference.mdx#environment-variables). A mixed team sets one var per provider it
 uses; each opencode process picks up only the keys its model needs.
 
 ### Using your Claude subscription

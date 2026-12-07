@@ -17,6 +17,7 @@ import { otherCotalPath } from "./one-path.js";
 import { connectionOwner } from "./connection-owner.js";
 import { observePersonalHook } from "./native-binding.js";
 import { holdAnswer } from "./sdk-hold.js";
+import { pluginUpdateNotice } from "./plugin-update-notice.js";
 
 /** The event the relay holds until the connector answers it. */
 const isPermissionRequest = (event: unknown): boolean =>
@@ -31,5 +32,5 @@ const owner = connectionOwner(process.env.CLAUDE_PLUGIN_DATA);
 void runHookRelay(
   (event, session) => windowsPermission(event, session) ?? otherCotalPath(event, session) ?? owner(event, session) ?? holdAnswer(event, session),
   async (event, session) => { if (!session.managed) await observePersonalHook(event); },
-  { holds: isPermissionRequest },
+  { holds: isPermissionRequest, decorate: pluginUpdateNotice },
 ).catch(() => process.exit(0));

@@ -16,6 +16,12 @@
  *    manifest keeps the live lanes, and re-adding the space opens its lane again;
  *  - a lane whose lease another daemon takes stops alone, is retried, and reopens once the lease is
  *    free, with the other lanes serving throughout;
+ *  - a version 2 manifest gives each lane its own `serve`: a lane asked for artifacts binds it, a
+ *    changed `serve` reopens that lane alone, an unknown endpoint name refuses that lane alone, a lane
+ *    whose store refuses at its stage keeps serving delivery while another lane puts and fetches, a lane
+ *    on a store installed with `cotal ext add` (the reference direct store, a test double) resolves it
+ *    from the extension manifest and binds on it, and its stage refusal leaves that lane delivering and
+ *    its sibling serving; and a rewrite back to version 1 serves no endpoint;
  *  - SIGTERM releases every lane's lease before the process exits;
  *  - a space provisioned with no connection evictor evicts a live principal through the host's one
  *    kick authority, minted from the system-account signing seed another space on the root retained,
@@ -41,21 +47,25 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, loadavg, tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { isAbsolute, join } from "node:path";
+import tls from "node:tls";
 import { parseArgs } from "node:util";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, NoRespondersError, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import {
-  CotalEndpoint, CONTROL_DELIVERY, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, CONTROL_DELIVERY, artifactBucket, confirmAttach, fetchArtifact, objectStoreStream, provisionAgentDurables, putArtifact, DEV_OWNER, MEMBERSHIP_INBOX_PREFIX, composeSpaceAuth, controlServiceSubject, createBrokerAuth,
   createSpaceAccountAuth, deliveryLeaseHolderFor, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid,
-  membershipBucket, mintMembershipObserverCreds, newIdentity, principalKey, provisionAgent, reconcileSpaceMemoryBuckets,
-  serverConfig, setupSpaceStreams, type CotalMessage, type SpaceAuth,
+  membershipBucket, mintMembershipObserverCreds, newIdentity, observePrincipalLivenessWithCreds, principalKey, probeServedCert, provisionAgent, reconcileSpaceMemoryBuckets,
+  serverConfig, setupSpaceStreams, startMembershipFeed, type CotalMessage, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
-  membershipObserverCredsKey, membershipRwCredsKey, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
+  ARTIFACT_STORE_BINDING_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, daemonEndpointKey,
+  directMaterialFingerprint, renewDaemonEndpoint, writeArtifactStoreBound, canonicalLocalProcessPath, connectionEvictorCredsKey, deliveryCredsKey,
+  membershipObserverCredsKey, membershipRwCredsKey, recordMesh, remintDaemonCreds, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
 } from "@cotal-ai/workspace";
 import { hostKickAuthority } from "../src/kick-authority.js";
+import { REFERENCE_DIRECT_STORE, REFERENCE_MATERIAL_KIND, referenceConfigId, referenceMaterial } from "@cotal-ai/reference-direct-store";
 import { SMOKE_BROKER_TOKEN, killAndAwaitExit, procMem, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 import { deliveryCoverage } from "./_delivery-coverage.js";
@@ -72,6 +82,8 @@ const SHAPE = values["measure-shape"];
 const SUBLIST_CACHE = values["sublist-cache"];
 const VERIFY_DELIVERY = values["verify-delivery"] === true;
 const CPU_PROFILE_DIR = values["cpu-profile-dir"];
+if (!MEASURE && (typeof tls.getCACertificates !== "function" || typeof tls.setDefaultCACertificates !== "function"))
+  throw new Error(`The delivery TLS smoke needs Node 22.19+ on the 22.x line, or Node 24.5+, for the fixture CA APIs. Found ${process.version}.`);
 if (!["all", "host16", "single16"].includes(SHAPE)) throw new Error("--measure-shape must be all, host16 or single16");
 if (SUBLIST_CACHE !== "on" && SUBLIST_CACHE !== "off") throw new Error("--sublist-cache must be on or off");
 if (!MEASURE && (SHAPE !== "all" || VERIFY_DELIVERY)) throw new Error("--measure-shape and --verify-delivery require --measure");
@@ -105,7 +117,10 @@ const cotalJs = join(repoRoot, "bin", "dist", "cotal.js");
 const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 const root = join(dir, "root");
 mkdirSync(join(root, ".cotal", "auth"), { recursive: true, mode: 0o700 });
-const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
+const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, LANG: "C.UTF-8", NO_COLOR: "1", COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", COTAL_TELEMETRY: "off", npm_config_cache: join(dir, "npm-cache") };
+// No run of this suite reports usage: not the CLI it spawns, nor the endpoints it runs in this process.
+process.env.COTAL_TELEMETRY = "off";
+process.env.DO_NOT_TRACK = "1";
 for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "COTAL_HOME", "TMPDIR"]) {
   env[key] = join(dir, key.toLowerCase());
   mkdirSync(env[key]!, { recursive: true, mode: 0o700 });
@@ -141,9 +156,9 @@ const endpoints: CotalEndpoint[] = [];
 /** Provision space `i` into the root store as `cotal up` leaves it: the space signer, the scoped
  *  delivery and membership credentials, and the account's `$SYS` observer and evictor. With
  *  `evictor` false the space is left as one created before live eviction: observer, no evictor. */
-async function provision(i: number, deliveryExpiresInSeconds = 3600, evictor = true): Promise<void> {
+async function provision(i: number, deliveryExpiresInSeconds = 3600, evictor = true, address = servers): Promise<void> {
   const space = names[i]!, auth = auths[i]!;
-  await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
+  await setupSpaceStreams({ servers: address, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   saveSpaceAuth(authDir(root), auth);
   observers[i] = await mintMembershipObserverCreds(auth, newIdentity());
   await store.put(deliveryCredsKey(space, composition), await mintCreds(auth, deliveryIds[i]!, "delivery", { expiresInSeconds: deliveryExpiresInSeconds }));
@@ -165,9 +180,9 @@ const manifestOf = (spaces: string[]) => JSON.stringify({ version: 1, spaces });
 /** A running `cotal` child with its combined output. */
 type Run = { label: string; child: ChildProcess; out: string[]; text(): string; exited: Promise<number | null> };
 const runs: Run[] = [];
-function start(args: string[]): Run {
+function start(args: string[], preload: string[] = [], extraEnv: NodeJS.ProcessEnv = {}): Run {
   const profileArgs = CPU_PROFILE_DIR ? ["--cpu-prof", `--cpu-prof-dir=${CPU_PROFILE_DIR}`, "--cpu-prof-name=delivery.cpuprofile"] : [];
-  const child = spawn(process.execPath, [...profileArgs, cotalJs, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [...profileArgs, ...preload, cotalJs, ...args], { cwd: root, env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
   children.push(child);
   const out: string[] = [];
   child.stdout!.on("data", (d: Buffer) => out.push(d.toString()));
@@ -251,9 +266,138 @@ function jwtExpiry(jwt: string): number | undefined {
   return payload.exp;
 }
 
-function cotalSync(args: string[]): { status: number | null; text: string } {
-  const r = spawnSync(process.execPath, [cotalJs, ...args], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+function cotalSync(args: string[], timeoutMs = 60_000): { status: number | null; text: string } {
+  const r = spawnSync(process.execPath, [cotalJs, ...args], { cwd: root, env, encoding: "utf8", timeout: timeoutMs });
   return { status: r.status, text: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+}
+
+/** Record policy at the native connect seam, then delegate to the real broker. */
+function dialTracePreload(): string[] {
+  const source = `
+    import { registerHooks } from "node:module";
+    const url = ${JSON.stringify(import.meta.resolve("@nats-io/transport-node"))};
+    const shim = "data:text/javascript," + encodeURIComponent(\`
+      import { connect as nativeConnect } from \${JSON.stringify(url)};
+      export * from \${JSON.stringify(url)};
+      export function connect(opts) {
+        const { name, inboxPrefix, tls } = opts ?? {};
+        console.log("delivery dial:", JSON.stringify({ name, inboxPrefix, tls }));
+        return nativeConnect(opts);
+      }
+    \`);
+    registerHooks({ resolve(specifier, context, next) {
+      return specifier === "@nats-io/transport-node" ? { url: shim, shortCircuit: true } : next(specifier, context);
+    } });
+  `;
+  return ["--import", `data:text/javascript,${encodeURIComponent(source)}`];
+}
+
+type DeliveryDial = { name?: string; inboxPrefix?: string; tls?: object };
+function tracedDials(text: string): DeliveryDial[] {
+  return text.split("\n").filter((line) => line.startsWith("delivery dial: ")).map((line) => JSON.parse(line.slice("delivery dial: ".length)) as DeliveryDial);
+}
+
+async function checkDeliveryDials(address: string, certFile: string, mode: "plain" | "recorded" | "flag" | "url" | "host"): Promise<void> {
+  const space = names[0]!, auth = auths[0]!;
+  const required = mode !== "plain";
+  const recorded = mode === "recorded" || mode === "host";
+  recordMesh({ space, server: address, root, mode: "auth", origin: "manual", ts: new Date().toISOString(), ...(recorded ? { tlsRequired: true } : {}) });
+  const preload = dialTracePreload();
+  const trust = required ? { NODE_EXTRA_CA_CERTS: certFile } : {};
+  const args = mode === "host" ? ["--spaces", manifest, "--server", address] : ["--space", space];
+  const daemon = start(["deliver", ...args, "--root", root, ...(mode === "flag" ? ["--tls"] : [])], preload, trust);
+  const dialUsesPolicy = (dial: DeliveryDial) => (dial.tls !== undefined) === required;
+  let supervisor: CotalEndpoint | undefined;
+  let holder: NatsConnection | undefined;
+  try {
+    const ready = () => daemon.text().includes("membership feed up") && daemon.text().includes("timer writer up");
+    await until(() => ready() || daemon.child.exitCode !== null, 15_000);
+    if (!ready()) throw new Error(`${mode}: delivery startup did not complete: ${daemon.text().slice(-2000)}`);
+    const membership = tracedDials(daemon.text()).filter(({ name }) => name?.startsWith("cotal-membership-"));
+    check(`${mode}: both membership connections use the TLS policy`, membership.length === 2 && membership.every(dialUsesPolicy), membership);
+    supervisor = new CotalEndpoint({ space, servers: address, tls: required, creds: await mintCreds(auth, newIdentity(), "supervisor"),
+      channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "tls-inspector", kind: "endpoint" } });
+    await supervisor.start();
+    const principal = principalKey(DEV_OWNER, "tlsfixture").key;
+    const identity = newIdentity();
+    const creds = await mintCreds(auth, identity, "operator", { principal: { owner: DEV_OWNER, actor: "tlsfixture" } });
+    holder = await connect({ servers: address, ...(required ? { tls: { caFile: certFile } } : {}), authenticator: credsAuthenticator(new TextEncoder().encode(creds)), reconnect: false });
+    const tuple = { serverId: holder.info!.server_id, cid: holder.info!.client_id, userNkey: identity.id };
+    const operations = [
+      ["principalLiveness", { principal }, 1],
+      ["planeConnLiveness", { query: { ledger: tuple, records: tuple } }, 1],
+      ["evictPrincipal", { principal }, mode === "host" ? 3 : 2],
+    ] as const;
+    for (const [op, payload, expected] of operations) {
+      const mark = daemon.text().length;
+      const reply = await supervisor.requestDeliveryAdmin(op, payload, 10_000);
+      const dials = tracedDials(daemon.text().slice(mark));
+      check(`${mode}: ${op} completes and all its dials use the TLS policy`, reply.ok && dials.length === expected && dials.every(dialUsesPolicy), { reply, dials });
+    }
+    check(`${mode}: eviction reaches the fixture connection`, await until(() => holder!.isClosed(), 5000));
+  } finally {
+    await holder?.close();
+    await supervisor?.stop();
+    await killAndAwaitExit(daemon.child, "SIGTERM");
+  }
+  if (mode === "flag" || mode === "host") return;
+  const adminFile = join(root, "pending-admin.creds");
+  writeFileSync(adminFile, await mintCreds(auth, newIdentity(), "admin"), { mode: 0o600 });
+  const pending = start(["deliver", "pending", "absent", "--space", space, "--creds", adminFile], preload, trust);
+  const exited = await until(() => pending.child.exitCode !== null, 15_000);
+  const presence = tracedDials(pending.text()).filter(({ name }) => name?.endsWith(":deliver-pending") || name?.endsWith("/deliver-pending"));
+  check(`${mode}: plain pending by name applies the TLS policy to its presence watch`,
+    exited && pending.child.exitCode === 1 && pending.text().includes("not-found") && presence.length === 1 && presence.every(dialUsesPolicy), pending.text().slice(-1200));
+}
+
+async function checkPlaintextRefusal(): Promise<void> {
+  const auth = auths[0]!;
+  const opts = { servers, tls: true, accountId: auth.account.pub, observerCreds: observers[0]! };
+  const rwCreds = await mintCreds(auth, newIdentity(), "membership-rw");
+  const attempts = [
+    ["liveness observer", () => observePrincipalLivenessWithCreds({ ...opts, principal: principalKey(DEV_OWNER, "tlsfixture").key })],
+    ["membership feed", () => startMembershipFeed({ ...opts, space: auth.space, rwCreds }).then((feed) => feed.stop())],
+  ] as const;
+  for (const [label, connect] of attempts) {
+    const refusal = await connect().then(() => "connected", (error: Error) => error.message);
+    check(`${label} refuses a plaintext broker when TLS is required`, refusal.includes("server does not support 'tls'"), refusal);
+  }
+}
+
+async function checkTransportPolicy(): Promise<void> {
+  const ca = tls.getCACertificates("default");
+  const certFile = join(dir, "delivery-cert.pem"), keyFile = join(dir, "delivery-key.pem");
+  const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+  if (cert.status !== 0) throw new Error(`openssl could not mint a temporary certificate: ${cert.stderr}`);
+  const tlsPort = await pickFreePort();
+  const tlsAddress = `tls://127.0.0.1:${tlsPort}`;
+  const tlsConfig = join(dir, "tls.conf");
+  writeFileSync(tlsConfig, serverConfig(brokerAuth, accounts, { port: tlsPort, storeDir: join(dir, "tls-js"), transport: { kind: "tls-required", certFile, keyFile } }));
+  const tlsBroker = spawn("nats-server", ["-c", tlsConfig], { stdio: "ignore" });
+  const release = teardownOnSignal(tlsBroker, dir);
+  const oldHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = env.COTAL_HOME;
+  tls.setDefaultCACertificates([...ca, readFileSync(certFile, "utf8")]);
+  try {
+    if (!await until(() => probeServedCert({ host: "127.0.0.1", port: tlsPort, timeoutMs: 200 }).then(() => true, () => false), 15_000)) throw new Error("TLS fixture broker did not start");
+    await provision(0);
+    await provision(0, 3600, true, tlsAddress);
+    await retainSystemSigningSeed(store, auths[0]!);
+    writeManifest(manifestOf([names[0]!]));
+    await checkDeliveryDials(servers, certFile, "plain");
+    await checkPlaintextRefusal();
+    const natsAddress = tlsAddress.replace("tls:", "nats:");
+    await checkDeliveryDials(natsAddress, certFile, "recorded");
+    await checkDeliveryDials(natsAddress, certFile, "flag");
+    await checkDeliveryDials(tlsAddress, certFile, "url");
+    await checkDeliveryDials(natsAddress, certFile, "host");
+  } finally {
+    tls.setDefaultCACertificates(ca);
+    if (oldHome === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = oldHome;
+    await killAndAwaitExit(tlsBroker);
+    release();
+  }
 }
 
 async function suite(): Promise<void> {
@@ -277,6 +421,7 @@ async function suite(): Promise<void> {
   refused(["--spaces", manifest, "--server", servers, "--creds", join(root, "x.creds")], "--creds belongs to a single-space daemon", "--creds with --spaces refuses");
   refused(["--spaces", manifest, "--server", servers, "--dev-mint"], "--dev-mint belongs to a single-space daemon", "--dev-mint with --spaces refuses");
   refused(["--spaces", manifest, "--server", servers, "--shards", "2"], "--shards belongs to a single-space daemon", "--shards with --spaces refuses");
+  refused(["--spaces", manifest, "--server", servers, "--serve", "artifacts"], "a lane serves the endpoints its manifest entry names in \"serve\"", "--serve with --spaces refuses and names the manifest's serve field");
   refused(["pending", "scout", "--spaces", manifest, "--server", servers], "takes no \"pending\"", "deliver pending with --spaces refuses");
   const warned = cotalSync(["deliver", "--spaces", manifest]);
   check("the deprecation warning keeps cotal deliver for --spaces instead of naming the preset", warned.text.includes("`cotal service start delivery` has no --spaces yet, so keep `cotal deliver` for this run until it does."), warned.text);
@@ -377,16 +522,16 @@ async function suite(): Promise<void> {
     const authority = hostKickAuthority({ root, server: servers });
     const target = { serverId: victimA.info!.server_id, cid: victimA.info!.client_id };
     const refusal = (p: Promise<void>) => p.then(() => "resolved", (e: Error) => e.message);
-    const foreign = await refusal(authority.kick({ accountId: accounts[3]!.account.pub, observerCreds: observers[3]!, target }));
+    const foreign = await refusal(authority.kick({ tls: false, accountId: accounts[3]!.account.pub, observerCreds: observers[3]!, target }));
     check("the authority refuses a connection the asked account's census does not list, and the connection stays",
       /is not in account/.test(foreign) && !victimA.isClosed(), foreign);
-    const mismatched = await refusal(authority.kick({ accountId: accounts[3]!.account.pub, observerCreds: observers[0]!, target }));
+    const mismatched = await refusal(authority.kick({ tls: false, accountId: accounts[3]!.account.pub, observerCreds: observers[0]!, target }));
     check("the authority refuses an observer scoped to another account than the one asked about", /is scoped to/.test(mismatched), mismatched);
     const bare = join(dir, "bare-root");
     mkdirSync(join(bare, ".cotal", "auth"), { recursive: true, mode: 0o700 });
-    const unretained = await refusal(hostKickAuthority({ root: bare, server: servers }).kick({ accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
+    const unretained = await refusal(hostKickAuthority({ root: bare, server: servers }).kick({ tls: false, accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
     check("a root that retained no system-account signing seed holds no kick authority", /holds no kick authority/.test(unretained) && !victimA.isClosed(), unretained);
-    const control = await refusal(authority.kick({ accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
+    const control = await refusal(authority.kick({ tls: false, accountId: accounts[0]!.account.pub, observerCreds: observers[0]!, target }));
     check("CONTROL: the authority kicks a connection the asked account's census lists", control === "resolved" && await until(() => victimA.isClosed(), 5000), control);
   }
 
@@ -453,12 +598,162 @@ async function suite(): Promise<void> {
   check("D's connections were untouched by A's renewal and B's churn", JSON.stringify(dAfter) === JSON.stringify(dBefore), { dBefore, dAfter });
   check("D logged nothing while A renewed and B churned", dLines.length === 0, dLines);
 
+  // ---- per-lane serve, through a version 2 manifest --------------------------------------------
+  {
+    const laneLines = (space: string) => host.text().split("\n").filter((line) => line.startsWith(`[${space}] `));
+    const opensOf = (space: string) => laneLines(space).filter((line) => line.includes("✓ delivery lane up")).length;
+    const serveState = async (i: number): Promise<{ ok: boolean; bound?: boolean; error?: string }> => {
+      const id = newIdentity();
+      const ep = new CotalEndpoint({ space: names[i]!, servers, creds: await mintCreds(auths[i]!, id, "endpoint-evictor", { expiresInSeconds: 120 }),
+        card: { id: id.id, name: "serve-probe", kind: "endpoint" }, channels: [], consume: false, watchChannels: false, watchPresence: false, registerPresence: false });
+      ep.on("error", () => {});
+      try {
+        await ep.start();
+        const r = await ep.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000);
+        return r.ok ? { ok: true, bound: (r.data as { bound?: boolean }).bound } : { ok: false, error: r.error };
+      } catch (e) { return { ok: false, error: (e as Error).message }; } finally { await ep.stop().catch(() => {}); }
+    };
+    /** An agent of space `i` that may use artifacts on channel `work.serve`. */
+    const artifactAgent = async (i: number, actor: string) => {
+      const channel = "work.serve";
+      const uid = mintLifecycleUid();
+      const prov = new CotalEndpoint({ space: names[i]!, servers, creds: await mintCreds(auths[i]!, newIdentity(), "provisioner"), channels: [], consume: false, watchPresence: false, registerPresence: false, watchChannels: false, card: { name: "serve-prov", kind: "endpoint" } });
+      prov.on("error", () => {}); await prov.start(); endpoints.push(prov);
+      await provisionAgentDurables(prov, { owner: DEV_OWNER, actor, lifecycleUid: uid }, { subscribe: [], allowSubscribe: [channel] });
+      const id = newIdentity();
+      const creds = await mintCreds(auths[i]!, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
+      const ep = new CotalEndpoint({ space: names[i]!, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false, card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
+      ep.on("error", () => {}); await ep.start(); endpoints.push(ep);
+      return ep;
+    };
+    const before = { a: opensOf(A), b: opensOf(B), d: opensOf(D) };
+    // A serves artifacts; B is the same as under version 1; D names an endpoint nobody serves.
+    writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B }, { space: D, serve: ["nope"] }] }));
+    const aReopened = await until(() => opensOf(A) === before.a + 1, 60_000);
+    const dRefused = await until(() => host.text().includes(`delivery host: space "${D}" could not be served (`) && host.text().includes('serve "nope": this daemon serves only artifacts'), 60_000);
+    check("a version 2 manifest that changes only A's serve reopens A alone, and B, whose settings are the version 1 default, keeps its lane",
+      aReopened && opensOf(B) === before.b, { before, after: { a: opensOf(A), b: opensOf(B) } });
+    check("an unknown endpoint name refuses that lane alone, by name, at its open", dRefused, host.text().slice(-1500));
+    // A delimiter inside one name is still one name: D's entry ["artifacts,"] reaches D's lane unsplit and
+    // is refused there, while the manifest stays valid, so the healthy sibling's change still applies.
+    {
+      const bOpensBefore = opensOf(B);
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: [] }, { space: D, serve: ["artifacts,"] }] }));
+      const dSmuggled = await until(() => host.text().includes('serve "artifacts,": this daemon serves only artifacts'), 60_000);
+      const stillValid = !host.text().slice(-4000).includes("is invalid:");
+      check("a name holding a delimiter refuses only that lane, unsplit, at its open; the manifest stays valid and the other lanes keep serving",
+        dSmuggled && stillValid && opensOf(B) === bOpensBefore && await askA() && await askB(), { dSmuggled, stillValid, tail: host.text().slice(-1200) });
+    }
+    // The host registers nothing itself: the lane opens with artifacts unbound until the root's signer
+    // holder registers the endpoint and asks the lane to adopt its credential, as `cotal up` does for a
+    // single-space daemon. This suite plays the signer holder.
+    const unboundAtOpen = await serveState(0);
+    await bootstrapDaemonEndpoint({ auth: auths[0]!, servers, space: A, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+    const [stateA, stateB] = await Promise.all([serveState(0), serveState(1)]);
+    check("the lane asked to serve artifacts opens with it unbound, and binds it once the signer holder registers it; the other lane serves no artifacts",
+      unboundAtOpen.ok && unboundAtOpen.bound === false && stateA.ok && stateA.bound === true && !(stateB.ok && stateB.bound === true), { unboundAtOpen, stateA, stateB });
+    check("the lanes not changed keep serving their control rails", await askB() && await askA());
+
+    // A store that refuses at its stage: B serves artifacts on jetstream, but its object stream is gone,
+    // so its lane opens and serves delivery while the artifacts stage refuses when the signer registers
+    // it. A keeps artifacts bound and does a real put and fetch meanwhile.
+    {
+      const teardownId = newIdentity();
+      const td = await connect({ servers, authenticator: credsAuthenticator(new TextEncoder().encode(await mintCreds(auths[1]!, teardownId, "teardown", { lifecycleUid: mintLifecycleUid() }))), inboxPrefix: `_INBOX_${teardownId.id}` });
+      const objectStream = objectStoreStream(artifactBucket(B));
+      const deleted = await (await jetstreamManager(td)).streams.delete(objectStream).catch((e: Error) => `!${e.message}`);
+      await td.close();
+      const bOpens = opensOf(B);
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: ["artifacts"] }, { space: D }] }));
+      const bOpened = await until(() => opensOf(B) === bOpens + 1, 60_000);
+      const bStage = await bootstrapDaemonEndpoint({ auth: auths[1]!, servers, space: B, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!())
+        .then(() => "bound", (e: Error) => e.message);
+      const stateB = await serveState(1);
+      check("a lane whose artifact store refuses at its stage opens and serves delivery; the signer's registration is refused naming the store's proof, and serveState reports artifacts unbound",
+        deleted === true && bOpened && await askB() && !/^bound$/.test(bStage) && /do not prove|object stream|stream not found/i.test(bStage) && stateB.ok && stateB.bound === false,
+        { deleted, bOpened, bStage, stateB });
+      const channel = "work.serve";
+      const [alice, bob] = [await artifactAgent(0, "alice"), await artifactAgent(0, "bob")];
+      const bytes = new TextEncoder().encode(`per-lane serve ${randomUUID()}`.repeat(200));
+      const put = await putArtifact(alice, bytes, { name: "f.bin", mediaType: "application/octet-stream" });
+      const post = await alice.multicastWithAck("f", { channel, parts: [{ kind: "artifact", name: "f.bin", mediaType: "application/octet-stream", digest: put.digest, size: put.size }] });
+      await confirmAttach(alice, { digest: put.digest, channel, seq: post.seq });
+      const got = await fetchArtifact(bob, put.digest, channel).then((r) => Buffer.from(r.bytes).equals(Buffer.from(bytes)), (e: Error) => e.message);
+      check("meanwhile A's lane serves artifacts for real: an agent puts, another fetches the same bytes", got === true, got);
+    }
+
+    // A lane on a store installed as an extension: the reference direct store (a test double), added with
+    // `cotal ext add` into the host's own config, so B's lane resolves it from the extension manifest.
+    // B's lane serves on it; then its object server stops and the next registration's stage refuses on
+    // it, while B keeps delivering and A keeps putting and fetching on jetstream.
+    {
+      // The package's dist is built by the suite's script before this file loads (it imports it), and
+      // `cotal ext add` installs it with npm, so it gets the time npm needs under load.
+      const added = cotalSync(["ext", "add", join(repoRoot, "packages", "reference-direct-store")], 300_000);
+      check("the reference store is installed into the host's config with cotal ext add, providing artifact-store reference-direct",
+        added.status === 0 && /artifact-store:reference-direct/.test(added.text), added.text.slice(-600));
+      const objects = join(dir, "ref-objects");
+      mkdirSync(objects, { recursive: true, mode: 0o700 });
+      const refSettings = { root: objects, port: await pickFreePort() };
+      const kinds = [REFERENCE_MATERIAL_KIND];
+      const entries = { [REFERENCE_MATERIAL_KIND]: referenceMaterial(refSettings) };
+      await writeArtifactStoreBound(store, B, { store: REFERENCE_DIRECT_STORE, entries,
+        proof: { at: new Date().toISOString(), store: REFERENCE_DIRECT_STORE, configId: referenceConfigId(refSettings), kinds, fingerprint: directMaterialFingerprint({ kinds, entries })!, level: "bind", outcome: "passed" } });
+      const bOpens = opensOf(B);
+      // A lane resolves its store when it opens, so B's lane is closed (B dropped from the manifest) and
+      // opened again: it then resolves the bound store from the extension manifest.
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: D }] }));
+      const leftAt = host.text().split(`space "${B}" left the manifest - closed its lane`).length;
+      await until(() => host.text().split(`space "${B}" left the manifest - closed its lane`).length > leftAt, 30_000);
+      writeManifest(JSON.stringify({ version: 2, spaces: [{ space: A, serve: ["artifacts"] }, { space: B, serve: ["artifacts"] }, { space: D }] }));
+      await until(() => opensOf(B) > bOpens, 60_000);
+      const resolved = await until(() => laneLines(B).some((l) => l.includes(`artifact store "${REFERENCE_DIRECT_STORE}" (bound for this space)`)), 60_000);
+      const bBound = await bootstrapDaemonEndpoint({ auth: auths[1]!, servers, space: B, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!())
+        .then(() => "bound", (e: Error) => e.message);
+      check("B's lane resolves the installed store from the extension manifest and binds artifacts on it once the signer registers it",
+        resolved && bBound === "bound" && (await serveState(1)).bound === true, { resolved, bBound, lines: laneLines(B).slice(-6) });
+
+      // The store's object server runs inside the host's process. B's material is rebound to a location
+      // whose port the host cannot listen on (held here), so the next renewal's stage proves a store
+      // that cannot start: the stage refuses, B's delivery and its last-good artifacts set continue.
+      const blocker = createServer();
+      const deadPort = await pickFreePort();
+      await new Promise<void>((r) => blocker.listen(deadPort, "127.0.0.1", () => r()));
+      const deadSettings = { root: objects, port: deadPort };
+      const deadEntries = { [REFERENCE_MATERIAL_KIND]: referenceMaterial(deadSettings) };
+      await writeArtifactStoreBound(store, B, { store: REFERENCE_DIRECT_STORE, entries: deadEntries,
+        proof: { at: new Date().toISOString(), store: REFERENCE_DIRECT_STORE, configId: referenceConfigId(deadSettings), kinds, fingerprint: directMaterialFingerprint({ kinds, entries: deadEntries })!, level: "bind", outcome: "passed" } });
+      const refused = await renewDaemonEndpoint({ auth: auths[1]!, servers, space: B, store, log: () => {} }, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!())
+        .then(() => "bound", (e: Error) => e.message);
+      blocker.close();
+      check("a stage on the installed store that refuses is refused while B's lane keeps delivering and its last-good artifacts set keeps serving",
+        refused !== "bound" && /do not prove|EADDRINUSE|listen/i.test(refused) && await askB() && (await serveState(1)).bound === true, { refused: refused.slice(0, 300) });
+      const [alice2, bob2] = [await artifactAgent(0, "alice2"), await artifactAgent(0, "bob2")];
+      const bytes2 = new TextEncoder().encode(`sibling ${randomUUID()}`.repeat(100));
+      const put2 = await putArtifact(alice2, bytes2, { name: "g.bin", mediaType: "application/octet-stream" });
+      const post2 = await alice2.multicastWithAck("g", { channel: "work.serve", parts: [{ kind: "artifact", name: "g.bin", mediaType: "application/octet-stream", digest: put2.digest, size: put2.size }] });
+      await confirmAttach(alice2, { digest: put2.digest, channel: "work.serve", seq: post2.seq });
+      const got2 = await fetchArtifact(bob2, put2.digest, "work.serve").then((r) => Buffer.from(r.bytes).equals(Buffer.from(bytes2)), (e: Error) => e.message);
+      check("meanwhile A keeps serving artifacts on jetstream: a fresh put and fetch between two agents", got2 === true, got2);
+      await store.delete(daemonEndpointKey(B, ARTIFACTS_ENDPOINT, ARTIFACT_STORE_BINDING_KIND));
+    }
+
+    // Back to version 1: no lane serves an endpoint, and every lane is up again.
+    const aOpens = opensOf(A);
+    writeManifest(manifestOf([A, B, D]));
+    const allBack = await until(async () => opensOf(A) === aOpens + 1 && await askB() && await askD(), 90_000);
+    const stateAfter = await serveState(0);
+    check("rewriting the manifest back to version 1 removes A's serve, reopening A alone without artifacts, and every lane serves again",
+      allBack && !(stateAfter.ok && stateAfter.bound === true), { stateAfter, tail: host.text().slice(-800) });
+  }
+
   // ---- SIGTERM releases every lease --------------------------------------------------------------
   host.child.kill("SIGTERM");
   const code = await Promise.race([host.exited, wait(30_000).then(() => "timeout" as const)]);
   check("SIGTERM ends the host with exit 0, naming the signal", code === 0 && host.text().includes("• delivery host: received SIGTERM, closing every lane"), { code, tail: host.text().slice(-400) });
   const rows = await Promise.all([lease(inspectA), lease(inspectB), lease(inspectD)]);
   check("every lane released its lease before the process exited", rows.every((r) => r === undefined), rows);
+  await checkTransportPolicy();
 }
 
 /** One sample of a process's RSS and its cumulative CPU seconds. */

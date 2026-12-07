@@ -110,7 +110,7 @@ Keep the source and its options, including any `--space`, `--json` or `--plain` 
 
 In a new project, prepare the space first, then pass `--space` to save the definition there. A
 prepared project folder does not override the current space selection. Neither command starts a
-broker or the service.
+broker or the service. The suggested `svc show` and `svc start` commands name the space where the definition was saved, even when you omitted `--space`.
 
 ```bash
 cotal space create reviews-dev --root .
@@ -207,6 +207,8 @@ points, every folder above that, and the folder a link is in must be writable on
 `add` checks this before it saves, and `start`, `restart` and an installed unit check it again
 before anything launches or stops. An unsafe path refuses `PERMISSION_DENIED` (exit 2), and the
 refusal names each unsafe path and one remedy such as `chmod g-w <paths>`.
+
+If `add` cannot find a declared path, correct the program in `--exec` or the directory in `--cwd`. For `--file`, edit `launch.executable` or `launch.cwd` in the input file.
 
 `add` looks a bare executable name up on its own `PATH` once and saves the absolute path it finds,
 which its receipt shows as `Executable` and `--json` as `result.executable`. Every later `start`
@@ -325,7 +327,7 @@ step, position and whether an instance record still exists. They mark the invent
 a submitted or unknown step may have changed the original unit even if its instance record
 is absent. A legacy PID record is not adopted into the new instance controller. When `manager start` or `manager status` checks that record, an empty or malformed PID does not establish a running Manager. If the PID identifies a different live program, the command refuses instead of reporting that program as the Manager. Leave the record and process in place until you establish ownership.
 A saved Manager service also refuses to launch if its PID record cannot be checked. It reports `PERMISSION_DENIED` when the account cannot read the record, and `SCHEMA_INVALID` when a directory occupies the PID file location. No child is launched in either case.
-Unreadable component records make the inventory partial. Reads do not start, repair or install a service.
+Unreadable component records make the inventory partial. Reads do not start, repair or install a service. The inventory's suggested commands name the space you inspected, even if you selected it without `--space`.
 
 `service add <name> --file <definition.json>` imports the version-1 service object described under
 [Adding a service](#adding-a-service). A declared preset uses
@@ -350,6 +352,8 @@ adapter option values and credential contents. Missing launch paths do not preve
 saved declaration. Records live under the workstation store's case-safe per-space service path.
 If no definition has that name, `show` and `remove` refuse with `TARGET_NOT_FOUND` (exit 2) and suggest
 an inventory command for the same space. You can run the terminal suggestion from another folder even if `cotal` is not on PATH. The command keeps the requested output format.
+
+If the space itself is unknown, the suggested command lists local spaces in the requested output format. It runs from another folder without a global CLI installation and does not change any service.
 
 Adding a definition with an existing name refuses to overwrite it. The suggested removal command keeps the space and the requested output format.
 `service remove <name> --yes` removes the unchanged definition and its stopped instances' records
@@ -478,13 +482,13 @@ A component needing the invoking caller must supply its supported native handoff
 operator identity. In particular, the web service does not receive the invoking caller's
 authority.
 
-The manager service also receives the [`spawn.env`](config.mdx#launcher-variables) names that are
+The manager service also receives the [`spawn.env`](config-reference.mdx#launcher-variables) names that are
 set where it starts, read from the config the manager reads. No value is printed. A manager gives
 its seats their provider keys and `spawn.env` names from its own environment. So when
 `cotal manager start`, `cotal acp` or a controller stack's `cotal up` starts the manager, its seats
 get a provider key or harness folder from the environment only when `spawn.env` lists it. A name
 added to `spawn.env` later reaches seats once the manager starts again. A manager that `cotal up`
-starts on the [legacy launcher](cli-startup.mdx#controller-startup) inherits the whole environment
+starts on the [legacy launcher](cli-startup-reference.mdx#controller-startup) inherits the whole environment
 of `up`.
 
 
@@ -555,7 +559,7 @@ capability-gated local exchange and JWKS, and, when `--exchange-public-port` is 
 exchange/discovery face forwarded by an HTTPS reverse proxy. `--exchange-public-url` is the proxy URL
 advertised to clients; `--exchange-trusted-proxy` opts into last-hop `X-Forwarded-For` attribution.
 `--advertised-server` and `--agent-provisioning-url` set the broker address and agent-provisioning
-endpoint the public bundle advertises, as on [`up`](cli-startup.mdx#up). `--auth-timeout` is the broker's
+endpoint the public bundle advertises, as on [`up`](cli-startup-reference.mdx#up). `--auth-timeout` is the broker's
 `authorization { timeout }` in whole seconds, which the callout answers inside; give it the value the
 broker config renders, which `cotal up` passes from `--auth-timeout`.
 `cotal up --user-auth` starts and supervises the service for you, so you run it directly only to
@@ -567,7 +571,7 @@ them. It never writes `auth-service.json`, and
 it exits non-zero when it loses a store connection or the broker. Give it the same `--auth-timeout`
 as the full service, the value the broker config renders. The replica continues evicting ended
 terminal connections through delivery when the full service is down.
-See [callout replicas](identity-and-auth.mdx#per-user-authentication).
+See [callout replicas](identity-user-auth.mdx).
 
 `--callout-only --spaces` serves several spaces from one callout process, one lane each, and stands
 in for `--space`. The two are alternatives: naming both refuses. The manifest is a JSON file holding
@@ -594,7 +598,7 @@ and lists the ones it answers and the ones it retries, in manifest order:
 A refused space gets no lane in this process, so its connects are answered by its other members
 only. Open service-endpoint admission does not close, so keep such a space off this host's manifest:
 `admitsServiceEndpoints` from `@cotal-ai/auth` answers the check the lane makes
-([embedding](embedding.mdx#native-service-custody-guards)).
+([embedding](embedding-reference.mdx#native-service-custody-guards)).
 
 The host rereads the manifest when it changes on disk, on `SIGHUP`, and on a slow backstop interval,
 and opens or closes the difference. Write a replacement and rename it into place: a manifest that
@@ -677,7 +681,7 @@ authority. It is auth-mode-only and single-instance (`--shard`/`--shards` accept
 daemon serves. `--creds` can start a daemon that already looks healthy, but production renewal is
 not that file alone: the manager and the daemon must address one credential store. On a stock split host with two project roots, a
 direct `deliver` is not an independent repair; keep the daemon under `cotal up` on the broker
-host, or inject the same store into both processes ([embedding](embedding.mdx#supervisor-signing-authority)).
+host, or inject the same store into both processes ([embedding](embedding-reference.mdx#supervisor-signing-authority)).
 Typed by hand on the workstation, `deliver` dials the broker recorded for `--space` in the mesh
 registry (a mismatching `--server` is refused before any dial, and a record for a different
 workspace root is refused outright); with no record for the space it falls back to the local mesh.
@@ -688,10 +692,19 @@ See the [delivery daemon](delivery-daemon.mdx).
 
 `deliver --spaces` serves several spaces from one delivery process, one lane each, and stands in for
 `--space`. It reads the same manifest file `auth-service --callout-only --spaces` reads, with the
-same refusals. Naming both `--space` and `--spaces` refuses, and so does `--spaces` without
-`--server`, because every lane dials that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`
-and `deliver pending` refuse with `--spaces`: each lane reads its own space's credential from the
-root, at the location `cotal up` writes it, and runs one shard. The root is `--root <dir>`, or the
+same refusals, and also its version 2 form: one object per space, `{"space": "<s>", "serve":
+["artifacts"]}`, where `serve` is that lane's `--serve`. A version 1 manifest serves no endpoint on any
+lane. Both are read by one parser, so a running host can be moved from one version to the other by
+rewriting the file. A version 2 entry in a version 1 file is refused by name. A lane whose `serve`
+changes is reopened alone; a `serve` that names an endpoint the daemon does not serve refuses that lane
+alone, at its open, as does an artifact store that refuses. A lane that serves `artifacts` resolves its
+store at its open and starts with the endpoint unbound. The host registers nothing itself: the
+endpoint binds once the space's signer holder registers it and asks the lane to adopt its credential,
+and renewals reach the lane the same way, as for `deliver --space --serve artifacts`. Naming both
+`--space` and `--spaces` refuses, and so does `--spaces` without `--server`, because every lane dials
+that one broker. `--creds`, `--dev-mint`, `--shard`, `--shards`, `--serve` and `deliver pending`
+refuse with `--spaces`: each lane reads its own space's credential from the root, at the location
+`cotal up` writes it, runs one shard, and serves what its manifest entry names. The root is `--root <dir>`, or the
 nearest `.cotal/` above the working directory, chosen once at start for every lane.
 
 A lane is the daemon `deliver --space` runs, with the same refusals, credential renewal, lease,
@@ -761,7 +774,7 @@ The label is the sender's claim and can name another agent; control characters a
 print as spaces. A name that is only whitespace is left out. When that card still has a role, the
 label uses the subject principal in its place. A card with neither a name nor a role adds no label.
 
-With `--json`, this spelling uses the [`cotal pending`](cli-messaging.mdx#pending) reader and
+With `--json`, this spelling uses the [`cotal pending`](cli-messaging-reference.mdx#pending) reader and
 returns one versioned receipt, with facts and candidate IDs in `result`. No plain candidate
 heading or lines follow it. A missing name or lifecycle durable returns a `refused` receipt with
 `TARGET_NOT_FOUND` (exit 2). The reader accepts `--limit` from 1 to 100 and a lifecycle-keyed
@@ -784,3 +797,49 @@ presence watch on `<name>` entirely, so `<name>` is required but only echoed in 
 ### Delivery process records [#delivery-process-records]
 
 See the [current command contract](cli-services.mdx#server-daemons) for this behavior.
+
+## artifacts store [#artifacts-store]
+
+```bash
+cotal artifacts store [show] [--space <name>] [--json|--plain]
+cotal artifacts store unbind [--space <name>] [-y|--yes] [--json|--plain]
+```
+
+Show where a space's [artifacts](artifacts.mdx#where-the-bytes-are-stored) are stored, or move the
+space back to the default store. Run it from the space's root on the broker host: it reads and writes
+the entries the delivery daemon reads there. A direct store is bound by whatever provisions the space,
+which writes its material and a record of the store's bind proof; this command writes no store
+material. A space that was prepared and never started has no artifacts yet, so `unbind` works there
+before its first `up`. An open space runs no delivery daemon and is refused `UNSUPPORTED`.
+
+| Subcommand | Description |
+|---|---|
+| `show` (default) | The binding (or `jetstream`, the default). For a direct store installed here, its settings as the store reads them, without a key. The last bind proof, its material kinds and whether the stored material is still the one it proved. A store's material kept from an earlier binding, an old generation left to remove, and what the delivery daemon reports when the mesh runs. Writes nothing. |
+| `unbind` | Remove the binding, so the space is on `jetstream` again. The direct store's material stays stored, unused, and `show` names whose it is. |
+
+No output, error or log carries a key, a key id, or any part of a store's material.
+
+`unbind` asks the delivery daemon what the space's artifact index holds, before the confirmation and
+again after it, and refuses while the store being left holds anything live (`CONFLICT`, exit 2). Only a
+daemon serving `artifacts` can answer: with the mesh down, or the daemon not serving it, `unbind`
+refuses `LIFECYCLE_BLOCKED` (exit 2), except for a space that never started. An unanswered question
+is never taken as an empty index. It asks in a terminal and needs `--yes` otherwise. It holds the
+root's operation lock only while it writes.
+
+Nothing is restarted. `unbind` prints the command that applies the change: for a
+controller stack, `cotal service stop stack-delivery --space <space> --yes`, then
+`cotal up --root <root> --space <space>`; for an older single-folder root, `cotal down --yes`, then
+`cotal up --serve artifacts`; for a stopped space, the next `cotal up`.
+
+| Refusal | Code | Exit |
+|---|---|---|
+| No trust material at the root (a space registered from elsewhere) | `PERMISSION_DENIED` | 2 |
+| An open space | `UNSUPPORTED` | 2 |
+| The space's root does not exist | `TARGET_NOT_FOUND` | 2 |
+| A bad flag or subcommand | `USAGE_INVALID` | 1 |
+| The store being left holds live artifacts, or the index holds rows of two stores | `CONFLICT` | 2 |
+| The delivery daemon cannot say what the index holds | `LIFECYCLE_BLOCKED` | 2 |
+| Another operation holds the root | `LIFECYCLE_BLOCKED` | 2 |
+| No terminal to ask in and no `--yes` | `USAGE_INVALID` | 1 |
+
+`unbind` with no binding reports `outcome: "no-op"`.

@@ -12,8 +12,11 @@ Add a changeset with each package change. These packages are 0.x, so a breaking 
 minor bump. Write its first sentence as a headline a user can understand on its own. The GitHub
 Release and Discord announcement lead with that sentence; put the mechanism after it.
 
-Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow opens
-or updates the version PR and packs its head with all native binaries. That pack is the release.
+Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow selects
+or builds the native binaries, opens or updates the version PR, and packs its head. That pack is the
+release. The version PR includes both verified Windows bindings in the Claude Code Git marketplace
+tree. Version PR writes are serialized. A run whose commit is no longer the head of `main` leaves
+the version PR alone and packs nothing.
 
 Unchanged native inputs can reuse a complete, unexpired artifact set from a successful `main` push
 of this repository's Changesets workflow. Source files, SDK pins, build scripts, install inputs and
@@ -111,6 +114,11 @@ minor changes before patches. Full summaries follow in a collapsed block, then t
 requests. The summaries cover versions since the previous Release, including versions that never
 received a Release, and are deduplicated across packages. Both layers keep whole changes within
 the remaining release-body byte budget and name any omissions.
+
+The GitHub Release is public as soon as the notes are ready. GitHub Latest still points to the
+previous release until the desktop workflow verifies that all six installers and the app update
+manifest are attached. If an installer build or upload fails, that run does not change GitHub
+Latest. npm publishing and its `latest` tag are independent of installer publication.
 
 The job installs the Markdown parser from the workspace lockfile. If that installation fails, a
 version has no changelog section or summaries, or the detail script fails otherwise, the job keeps

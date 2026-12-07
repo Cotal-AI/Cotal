@@ -113,6 +113,29 @@ See the [connector interface](../packages/core/src/connector.ts) for every optio
 Implement `waitsForOperator(launchOptions)` when a launch option opens an operator screen before the session can join.
 Return its screen name. The manager then reports readiness once the process runs, so the operator can attach and answer.
 
+Implement `seatModes()` when the connector runs its harness in more than one way, chosen by `launchOptions["seat-mode"]`.
+Return `{ id, label }` rows, the default first, with ids of `[a-z0-9-]`.
+The manager refuses a value the list does not hold before anything is provisioned, and any value but the first on a runtime other than the local `pty` child.
+`buildLaunch` receives the value unchanged, consumes it and must refuse one it does not take.
+
+Implement `sessions.list({ cwd, resolvedBinaries, envAllow })` when the connector sets `supportsResume` or `supportsSnapshotFork` and its harness keeps saved sessions a launch can fork.
+Without it, `harness-sessions` cannot list the connector's saved store.
+Return `{ supported: true, store, sessions }` with only the sessions saved for that directory, newest first, as `{ id, title, updatedAt?, revision, state }`, or `{ supported: false, reason }`.
+`store` names the native store the listing read: the same string each time the same store is read, and a different one for another profile, home or configuration directory.
+`revision` changes on any write to that saved record.
+Neither leaves the Manager's host.
+A title is shown to callers, so it must not carry the session id, a path or transcript text; the manager replaces one that shows the id, the directory, the store or the home directory.
+A rejection's text and the `reason` go to the manager's log, never to a caller.
+Start no model and change no saved state.
+The manager hands callers an opaque handle for each `id` and calls `list` again before it forks one, so another store, a changed `revision` or a changed `updatedAt` refuses the launch.
+For a redeemed handle, `buildLaunch` receives the native session ID as `resume`, the host-only flag `resumeFromHandle: true`, and the approved `resumeSource` with `cwd`, `store` and `revision`.
+If `buildLaunch` cannot read the store itself, also implement `sessions.capture({ cwd, id, store, revision })`. It returns the listed session's bytes at that store and revision, up to 2 MiB, and rejects when either changed. The manager calls it when it redeems the handle and passes the bytes to `buildLaunch` as `resumeSource.snapshot`. The launch checks them against `revision` and stages them as it stages a live source. After it does, the seat's record keeps no source ID.
+Use the flag to reject options that would change the selected session or store or avoid forking. Use `resumeSource` to check the source in the read that copies the transcript when the harness supports that check.
+Do not accept the flag or source from a caller or persist them in launch state. If the connector declares `supportsLaunchValidation`, the manager checks launch options with `validateOnly` before provisioning the seat.
+A connector that can recover its own fork can return an opaque `resumeRecordSource`. The fork record uses that reference as its `source`. The Manager shows and preserves the reference in place of the original session ID. When it passes the reference back as `resume`, open only the retained copy and refuse if it is gone.
+For a live source, declare `supportsSnapshotFork` and serve `fork-source` on the per-launch authenticated local control socket. Report the exact runtime and native session with the export digest. Return bytes only for a matching digest, and never expose the digest or bytes on the mesh. The destination must check the snapshot and fork it independently. Keep `supportsResume` unset if the connector still refuses raw-ID resumes. Such a connector can still declare `sessions`: the Manager then lists its saved rows, and a launch receives a listed row only through its handle.
+See [saved sessions before launch](control-discovery.mdx#harness-sessions).
+
 ## Keep launch files private [#private-launch-files]
 
 Put persona text and MCP configuration in private files when the child should not receive their contents through command arguments.
@@ -345,7 +368,7 @@ cotal ext remove @you/cotal-connector-myagent
 
 To choose it by default, set `COTAL_DEFAULT_AGENT=myagent`.
 An explicit launch option or persona pin still takes precedence.
-See [connector selection](connectors.mdx#choose-the-connector-for-a-launch) for caller and manager defaults.
+See [connector selection](connector-runtime-reference.mdx) for caller and manager defaults.
 Custom connectors use the same lazy materialization path as first-party connectors in CLI and manager launches.
 
 For a runtime that hosts processes, such as tmux, implement the separate `Runtime` contract.

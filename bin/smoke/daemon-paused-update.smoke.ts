@@ -42,12 +42,17 @@ const check = (value: unknown, label: string) => counted.assert.ok(value, label)
 let running: ReturnType<typeof serve> | undefined;
 try {
   const bytes = JSON.stringify(record("replacing"));
+  const attemptPath = join(env.COTAL_HOME, "update-attempt.json");
+  const attemptBytes = JSON.stringify({ version: "99.0.0", failures: 2, result: "failed twice", next: Date.now() + 3_600_000 });
+  writeFileSync(attemptPath, attemptBytes, { mode: 0o600 });
   writeFileSync(journal, bytes, { mode: 0o600 });
   running = serve();
   check(await running.ready === true, `an unusable dead-owner record retires and the daemon serves: ${running.output().slice(-400)}`);
   check(!existsSync(journal), "retirement removes the active recovery record");
   const retained = readdirSync(env.COTAL_HOME).filter(name => name.startsWith("update-recovery-retained-"));
   check(retained.length === 1 && readFileSync(join(env.COTAL_HOME, retained[0]!, "update-recovery.json"), "utf8") === bytes, "retirement retains the original recovery bytes");
+  check(readFileSync(join(env.COTAL_HOME, retained[0]!, "update-attempt.json"), "utf8") === attemptBytes, "retirement archives the exact attempt record");
+  check(JSON.parse(readFileSync(attemptPath, "utf8")).failures === 2, "startup retirement preserves the live failure count");
   check(running.output().includes("Retained unusable interrupted-update records in"), "startup reports the retained folder");
   running.child.kill("SIGTERM"); await running.exited;
 

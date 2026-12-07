@@ -6,6 +6,9 @@ on:
       - packages/workspace/src/local-stop.ts
       - implementations/cli/src/lib/local-process-stop.ts
       - packages/workspace/src/win32-process.ts
+      - packages/workspace/src/windows-writer-gap.ts
+      - packages/workspace/src/windows-writer-check.ts
+      - packages/workspace/smoke/win32-writer-native.smoke.ts
       - packages/workspace/native/**
       - packages/workspace/scripts/**
       - packages/workspace/package.json
@@ -61,6 +64,8 @@ jobs:
       - run: node scripts/release-cold-environment.smoke.mjs
       - name: Read native identity from the first empty profile
         run: node --import tsx packages/workspace/smoke/win32-creation-native.smoke.ts
+      - name: Read owners and access lists for the writer check
+        run: node --import tsx packages/workspace/smoke/win32-writer-native.smoke.ts
       - name: Prove the native cold read and its named reversion
         env:
           PROOF_CONFIG: ${{ runner.temp }}/windows-creation-proof.json

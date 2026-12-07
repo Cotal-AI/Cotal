@@ -20,6 +20,7 @@ import { readdirSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 import { emitSentinel, parseSentinel } from "./sentinel.js";
+import { smokeTelemetryEnv } from "./telemetry-env.mjs";
 
 export interface RunFilesOptions {
   /** Working directory of every child, and the base of `dir`. */
@@ -110,7 +111,7 @@ function grade(file: string, code: number | null, signal: NodeJS.Signals | null,
 }
 
 export async function runFiles(opts: RunFilesOptions): Promise<{ ok: boolean; results: FileResult[] }> {
-  const env = opts.env ?? process.env;
+  const env = smokeTelemetryEnv(opts.env);
   const jobs = positiveInt("COTAL_TEST_JOBS", env.COTAL_TEST_JOBS, defaultJobs(), 64);
   const timeoutMs = positiveInt("COTAL_TEST_TIMEOUT_MS", env.COTAL_TEST_TIMEOUT_MS, 120_000, 3_600_000);
   checkSelection(opts);

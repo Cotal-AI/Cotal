@@ -5,7 +5,7 @@
  */
 import { RequestError } from "@agentclientprotocol/sdk";
 import { AGENT_CMD_SET_MODEL, type SetModelInput, type SetModelOutput } from "@cotal-ai/core";
-import { AgentCallFailed, type Mesh, type SeatRef } from "./mesh.js";
+import { AgentCallFailed, type Mesh, type SeatRef } from "@cotal-ai/workspace/owner-session";
 import { applyOption, DEFAULT_VARIANT, parseModel, REASONING, type Offer, type Selection } from "./options.js";
 
 /** Why the seat cannot switch: its connector cannot now, for `cause` when the seat gave one, or it

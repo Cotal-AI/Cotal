@@ -11,9 +11,8 @@
  * - The lock is a kernel-held `flock(2)`: the kernel releases it when the holder dies, SIGKILL
  *   included, so the next start learns its predecessor is gone without judging a recorded pid.
  * - A second serve for the same daemon refuses CONFLICT / LOCK_HELD naming the live holder.
- * - Holding the lock, a start removes the socket at the public path only when the lock record names
- *   that exact `(dev, ino)` and a connect to it is refused. Any other socket, one a process answers
- *   on, and any socket after a clean stop, is refused ALREADY_RUNNING and left in place.
+ * - An endpoint lock serializes starts across homes. A start reclaims only an unchanged socket
+ *   that this user owns and that refuses a connect. Answering listeners stay in place.
  * - `install` writes one systemd user unit with `Restart=always` and `WantedBy=default.target`,
  *   and refuses a second install. `uninstall` refuses with no recorded unit.
  * - `serve` prints one ready line, `daemon ready at <socket>`, on stdout and none on stderr.
@@ -33,18 +32,16 @@
  *  L3b a refused runtime-directory preflight preserves the predecessor's record across retries;
  *     after the mode is corrected, the same dead socket is recovered and clean close clears it.
  *  L3c a logging failure after the old socket is removed never restores that consumed record.
- *  L4 a socket the record does not name is refused: after SIGKILL the operator replaces the stale
+ *  L4 a live listener the record does not name is refused: after SIGKILL the operator replaces the stale
  *     socket with a different same-uid listener's, bound while the dead inode is pinned so its number
  *     differs. The next serve refuses CONFLICT / ALREADY_RUNNING, removes 0 files, the listener's
- *     inode is unchanged and it received 0 bytes. Its Next names the same daemon home and portable
- *     endpoint inspection in plain and --json;
+ *     inode is unchanged and it received 0 bytes. Its Next names the socket in plain and --json;
  *  L4b a live socket with the recorded numbers is refused: after SIGKILL a same-uid listener replaces
  *     the stale socket and the record names its device and inode numbers, as a filesystem that reuses
  *     a freed inode number leaves it. The next serve refuses CONFLICT / ALREADY_RUNNING because a
  *     connect to it was answered, removes 0 files, and the listener received 0 bytes. It says another
  *     process is listening at that path and serve does not start until that process releases it, and
- *     its Next names `ss -xlp` and `fuser <path>`, in plain and --json. That refusal cleared the record,
- *     so the same serve run again says the record names no socket and that a refused socket check clears it.
+ *     its Next names `ss -xlp` and `fuser <path>`, in plain and --json.
  *     `status` refuses PEER_NOT_LOCK_OWNER, and with the socket at 0700 SOCKET_WRONG_MODE, each with a
  *     Next naming the portable ownership or protection check, in plain and --json;
  *  L5 a clean stop leaves no generation to recover: after `close()` the record names no socket and
@@ -87,6 +84,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { skipSuite } from "@cotal-ai/smoke-kit";
 import { flockExclusiveNb, peerCredentials } from "@cotal-ai/seat";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
 
@@ -263,9 +261,21 @@ try {
     const rec = lockRecord();
     check("L1 its record names the live holder", rec?.v === 1 && rec?.pid === first.pid, rec);
     const socketIno = ino(paths.socket);
-    const second = await cli("serve", "--json");
+    const intake = await openTelemetryIntake();
+    const second = await shippedCli({ HOME: root, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, "serve", "--json")
+      .finally(async () => {
+        await intake.waitForCommand();
+        intake.server.close();
+      });
     check("L1 a second serve refuses CONFLICT / LOCK_HELD, exit 2", second.status === 2 && second.doc.error?.code === "CONFLICT" && second.doc.error?.cause?.code === "LOCK_HELD", { status: second.status, out: second.out.slice(0, 300) });
     check("L1 the refusal names the live holder's pid", String(second.doc.error?.message ?? "").includes(`pid ${first.pid}`), second.doc.error?.message);
+    const events = intake.received.filter(event => event.event === "command"), [event] = events;
+    const payload = JSON.stringify(event ?? {});
+    const holderFree = !payload.includes(`pid ${first.pid}`) && typeof rec?.startedAt === "string" && !payload.includes(rec.startedAt);
+    check("L1 lock refusal telemetry keeps the holder identity local", events.length === 1 && event?.command === "daemon" && event.subcommand === "serve" &&
+      event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "CONFLICT" &&
+      event.errorMessage === "the selected daemon lifetime lock was held" && event.errorStack === null && holderFree,
+    { events: events.length, code: event?.errorCode, holderFree });
     const secondPlain = await cli("serve", "--plain");
     check("L1 its Next names `cotal daemon status` in backticks, in plain and --json alike", String(second.doc.error?.remedy).endsWith("run `cotal daemon status`") && secondPlain.status === 2 && sameText(second, secondPlain), { remedy: second.doc.error?.remedy, plain: secondPlain.out + secondPlain.err });
     check("L1 the first daemon's socket keeps its inode, so 0 replacements", ino(paths.socket) === socketIno);
@@ -393,7 +403,95 @@ try {
     await kill(next.proc, "SIGTERM");
   });
 
-  await cell("L4 a socket the record does not name is refused, never removed", async () => {
+  await cell("L3e a dead socket is recovered after its daemon home is recreated", async () => {
+    const daemonHome = join(root, "recreated-home");
+    mkdirSync(daemonHome, { mode: 0o700 });
+    const env = { COTAL_HOME: daemonHome };
+    const original = await serveChild(undefined, env);
+    await kill(original.proc, "SIGKILL");
+    const pin = join(paths.dir, "recreated-pin");
+    linkSync(paths.socket, pin);
+    try {
+      rmSync(daemonHome, { recursive: true });
+      mkdirSync(daemonHome, { mode: 0o700 });
+      const next = await serveChild(undefined, env);
+      const status = await cliEnv(env, "status", "--json");
+      check("L3e new home recovers the unrecorded socket and answers", status.status === 0 && status.doc.result?.pid === next.pid);
+      check("L3e the old socket's public link is gone", lstatSync(pin).nlink === 1 && ino(pin) !== ino(paths.socket));
+      check("L3e startup explains the recovery", next.err().includes("it belonged to this user and no process was listening"), next.err());
+      await kill(next.proc, "SIGTERM");
+    } finally { rmSync(pin, { force: true }); }
+  });
+
+  await cell("L3h a second SIGKILL before claiming the socket preserves the first record", async () => {
+    const first = await serveChild();
+    await kill(first.proc, "SIGKILL");
+    const record = readFileSync(paths.lock, "utf8");
+    const inode = ino(paths.socket);
+    const preload = join(root, "stop-before-socket.mjs");
+    const marker = join(root, "startup-paused");
+    writeFileSync(preload, `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const lstat = fs.lstatSync;
+      fs.lstatSync = function (path, ...args) {
+        if (path === ${JSON.stringify(paths.socket)}) {
+          fs.writeFileSync(${JSON.stringify(marker)}, "ready");
+          process.kill(process.pid, "SIGSTOP");
+        }
+        return lstat.call(this, path, ...args);
+      };
+      syncBuiltinESMExports();
+    `);
+    const second = child(["serve"], { env: { NODE_OPTIONS: `--import=${preload}` } });
+    const deadline = Date.now() + 30_000;
+    while (!existsSync(marker) && second.exitCode === null && Date.now() < deadline) await sleep(50);
+    check("L3h the second start reached the socket check without removing it", existsSync(marker) && ino(paths.socket) === inode);
+    await kill(second, "SIGKILL");
+    check("L3h the untouched lifetime file still names the first daemon's socket", readFileSync(paths.lock, "utf8") === record);
+    const next = await serveChild();
+    check("L3h the third start recovers and answers", (await cli("status", "--json")).doc.result?.pid === next.pid);
+    await kill(next.proc, "SIGTERM");
+  });
+
+  await cell("L3f different homes race for the same dead default endpoint", async () => {
+    const original = await serveChild();
+    await kill(original.proc, "SIGKILL");
+    const homes = [join(root, "race-a"), join(root, "race-b")];
+    for (const home of homes) mkdirSync(home, { mode: 0o700 });
+    const contenders = homes.map(home => {
+      const proc = child(["serve", "--json"], { env: { COTAL_HOME: home } });
+      const result = { home, proc, out: "", err: "" };
+      proc.stdout!.on("data", bytes => { result.out += String(bytes); });
+      proc.stderr!.on("data", bytes => { result.err += String(bytes); });
+      return result;
+    });
+    const deadline = Date.now() + 60_000;
+    while (Date.now() < deadline && !contenders.every(c => c.proc.exitCode !== null || c.out.includes("daemon ready at"))) await sleep(50);
+    const winners = contenders.filter(c => c.out.includes("daemon ready at"));
+    const losers = contenders.filter(c => c.proc.exitCode === 2);
+    check("L3f precisely one starter wins and one reports a conflict", winners.length === 1 && losers.length === 1,
+      contenders.map(c => ({ exit: c.proc.exitCode, out: c.out, err: c.err })));
+    if (winners.length !== 1 || losers.length !== 1) return;
+    const winner = winners[0]!;
+    const loser = JSON.parse(losers[0]!.out);
+    check("L3f the loser names the endpoint and the competing daemon", loser.error?.cause?.code === "ALREADY_RUNNING" && loser.error.message.includes(paths.socket) && loser.error.message.includes("another daemon"), loser);
+    const status = await cliEnv({ COTAL_HOME: winner.home }, "status", "--json");
+    check("L3f the winning daemon still answers on the public socket", status.status === 0 && status.doc.result?.pid === winner.proc.pid);
+    await kill(winner.proc, "SIGTERM");
+  });
+
+  await cell("L3g a regular file at the socket path stays in place", async () => {
+    writeFileSync(paths.socket, "not a socket", { mode: 0o600, flag: "wx" });
+    const inode = ino(paths.socket);
+    try {
+      const result = await cli("serve", "--json");
+      check("L3g startup refuses a non-socket path", result.status === 2 && result.doc.error?.cause?.code === "SOCKET_NOT_SOCKET", result.doc);
+      check("L3g the original file and bytes were kept", ino(paths.socket) === inode && readFileSync(paths.socket, "utf8") === "not a socket");
+    } finally { rmSync(paths.socket, { force: true }); }
+  });
+
+  await cell("L4 a live socket the record does not name is refused, never removed", async () => {
     const d = await serveChild();
     const published = ino(paths.socket);
     await kill(d.proc, "SIGKILL");
@@ -410,14 +508,11 @@ try {
     rmSync(pin);
     check("L4 instrument: a different same-uid process now holds the path with another inode", foreign !== published);
     const before = readdirSync(paths.dir).length;
-    const rec = lockRecord();
     const r = await cli("serve", "--json");
     check("L4 serve refuses CONFLICT / ALREADY_RUNNING, exit 2", r.status === 2 && r.doc.error?.code === "CONFLICT" && r.doc.error?.cause?.code === "ALREADY_RUNNING", { status: r.status, out: r.out.slice(0, 300) });
-    check("L4 the refusal says it is not the socket this home published", String(r.doc.error?.message ?? "").includes("is not the socket this daemon home's last daemon published"), r.doc.error?.message);
-    // The refused serve cleared the record, as a clean stop does, so the plain run gets it back.
-    writeFileSync(paths.lock, `${JSON.stringify(rec)}\n`);
+    check("L4 the refusal says another process answers", String(r.doc.error?.message ?? "").includes("a connect to it was answered"), r.doc.error?.message);
     const plain = await cli("serve", "--plain");
-    check("L4 its Next names the same daemon home and portable endpoint inspection, in plain and --json alike", r.doc.error?.remedy === "run `cotal daemon status` for the same daemon home; inspect the conflicting endpoint with your operating system before changing it. No foreign endpoint was removed" && plain.status === 2 && sameText(r, plain), { remedy: r.doc.error?.remedy, plain: plain.out + plain.err });
+    check("L4 its Next names the conflicting path in both presentations", String(r.doc.error?.remedy).includes(paths.socket) && plain.status === 2 && sameText(r, plain), { remedy: r.doc.error?.remedy, plain: plain.out + plain.err });
     check("L4 that socket keeps its inode and 0 entries were removed", ino(paths.socket) === foreign && readdirSync(paths.dir).length === before);
     check("L4 the other process received 0 bytes", !other.gotBytes());
     await kill(other.proc, "SIGTERM");
@@ -440,19 +535,14 @@ try {
     const before = readdirSync(paths.dir).length;
     const r = await cli("serve", "--json");
     check("L4b serve refuses CONFLICT / ALREADY_RUNNING, exit 2", r.status === 2 && r.doc.error?.code === "CONFLICT" && r.doc.error?.cause?.code === "ALREADY_RUNNING", { status: r.status, out: r.out.slice(0, 300) });
-    check("L4b the refusal says a connect to that socket was answered", String(r.doc.error?.message ?? "").includes("but a connect to it was answered"), r.doc.error?.message);
+    check("L4b the refusal says a connect to that socket was answered", String(r.doc.error?.message ?? "").includes("a connect to it was answered"), r.doc.error?.message);
     check("L4b it says another process is listening at that path, and serve does not start until that process releases it", String(r.doc.error?.message ?? "").includes("another process is listening at that path, and serve does not start until that process releases it"), r.doc.error?.message);
     const cleared = lockRecord();
-    // The refused serve cleared the record, as a clean stop does, so the plain run gets it back.
-    writeFileSync(paths.lock, `${JSON.stringify(rec)}\n`);
     const plain = await cli("serve", "--plain");
     const remedy = String(r.doc.error?.remedy);
     check("L4b its Next finds that process with `ss -xlp` or `fuser <path>` and names `cotal daemon serve`, in plain and --json alike",
       remedy.startsWith("find that process with `ss -xlp` or `fuser ") && remedy.includes(paths.socket) && remedy.endsWith("and stop it; then run `cotal daemon serve` again") && plain.status === 2 && sameText(r, plain), { remedy, plain: plain.out + plain.err });
-    check("L4b the refused serve cleared the record", cleared === undefined && lockRecord() === undefined, { cleared, now: lockRecord() });
-    const again = await cli("serve", "--json");
-    check("L4b the same serve run again says the record names no socket, and that a refused socket check clears it",
-      again.status === 2 && again.doc.error?.cause?.code === "ALREADY_RUNNING" && String(again.doc.error?.message ?? "").includes("this daemon home's lock record names no socket to compare it with: a clean stop or a refused socket check clears that record"), { status: again.status, message: again.doc.error?.message });
+    check("L4b a refusal keeps the predecessor record while leaving the listener alone", cleared?.socket?.ino === live.ino && lockRecord()?.socket?.ino === live.ino, { cleared, now: lockRecord() });
     const stepsFor = (code: string, expectedRemedy: string, json: Awaited<ReturnType<typeof cli>>, text: Awaited<ReturnType<typeof cli>>) =>
       json.status === 2 && json.doc.error?.code === "PERMISSION_DENIED" && json.doc.error?.cause?.code === code && text.status === 2 && sameText(json, text)
         && json.doc.error?.remedy === expectedRemedy;

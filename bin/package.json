@@ -1,6 +1,6 @@
 {
   "name": "cotal-ai",
-  "version": "0.186.0",
+  "version": "0.198.0",
   "description": "Cotal — lateral agent coordination over NATS. Run `npx cotal-ai` for the CLI.",
   "license": "Apache-2.0",
   "keywords": [
@@ -38,6 +38,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
     "build": "tsc -p tsconfig.json && node scripts/write-seeded-installers.mjs",
     "seeded-connectors": "node scripts/copy-seeded-connectors.mjs",
+    "preinstall": "node scripts/desktop-command.cjs",
     "postinstall": "node scripts/pin-npm-node.cjs",
     "prepack": "node scripts/copy-seeded-connectors.mjs",
     "prepublishOnly": "pnpm run build"
@@ -49,10 +50,12 @@
     "@cotal-ai/core": "workspace:*",
     "@cotal-ai/delivery": "workspace:*",
     "@cotal-ai/manager": "workspace:*",
+    "@cotal-ai/owner-session": "workspace:*",
     "@cotal-ai/registry": "workspace:*",
     "@cotal-ai/runtime": "workspace:*",
     "@cotal-ai/seat": "workspace:*",
     "@cotal-ai/workspace": "workspace:*",
+    "@lydell/node-pty": "1.2.0-beta.12",
     "jose": "^6.2.3"
   },
   "devDependencies": {
@@ -73,6 +76,7 @@
   },
   "files": [
     "dist",
+    "scripts/desktop-command.cjs",
     "scripts/pin-npm-node.cjs",
     "seeded-connectors",
     "README.md",

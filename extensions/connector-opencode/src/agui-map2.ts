@@ -51,6 +51,7 @@ import {
 } from "@cotal-ai/connector-core";
 import type { OpenCode2Element, OpenCode2Record } from "./agui-source2.js";
 import { streamKey2 } from "./stream2.js";
+import { openCodeViewMeta } from "./tool-views.js";
 
 export interface OpenCode2MapperOptions {
   /** The native session id: the `threadId` on every event. */
@@ -157,7 +158,7 @@ export function createOpenCode2Mapper(opts: OpenCode2MapperOptions): OpenCode2Ma
     } else if (element.type === "tool" && record.call) {
       events.push(
         toolCallStart({ toolCallId: element.id, toolCallName: element.name, timestamp: ts, parentMessageId: messageId, cotal }),
-        toolCallArgs({ toolCallId: element.id, delta: JSON.stringify(element.state.input ?? null), timestamp: ts }),
+        toolCallArgs({ toolCallId: element.id, delta: JSON.stringify(element.state.input ?? null), timestamp: ts, ...openCodeViewMeta(element.name, element.state.input) }),
         toolCallEnd({ toolCallId: element.id, timestamp: ts }),
       );
     } else if (element.type === "tool") {

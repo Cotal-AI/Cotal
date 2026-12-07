@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { SERVICE_AUTHORITY_MAX_BYTES, SERVICE_CALLER_PAYLOAD_FLOOR, type ParsedArgs } from "@cotal-ai/core";
 import {
   parseSeatCapFlag,
+  parseManagerMaxAgentsFlag, inspectManagerMaxAgents, DEFAULT_MANAGER_MAX_AGENTS,
   CommandFailure,
   codeSpan,
   assertSingleSpaceBroker,
@@ -30,6 +31,8 @@ import {
   rootNamesNoSpace,
   SPACE_NAME_MAX,
   spaceNameTooLong,
+  DAEMON_ENDPOINT_BOOTSTRAPS,
+  parseServeEndpoints,
 } from "@cotal-ai/workspace";
 import { localDiagnostic } from "../telemetry.js";
 import { FlagValueRefusal } from "../lib/flag-value-refusal.js";
@@ -57,12 +60,30 @@ import { assertStoreDirArgument, startupStoreProblem } from "../lib/store-dir.js
 import { parseMaxFileStore, parseAuthTimeout, parseMaxPayload, assertManagerPayload, parseAccountResolver, tlsAddress } from "./up-transport.js";
 import { tlsDialName, WILDCARD_HOSTS } from "./up-host.js";
 
+export function resolveUpMaxAgents(raw: string | undefined, root: string, space: string, noManager: boolean) {
+  if (noManager) return undefined;
+  const maxAgents = parseManagerMaxAgentsFlag(raw);
+  const { recorded, warning } = inspectManagerMaxAgents({ root, space });
+  if (maxAgents === undefined && warning) console.error(`! ${warning}`);
+  if (maxAgents !== undefined && (warning !== undefined || (recorded ?? DEFAULT_MANAGER_MAX_AGENTS) !== maxAgents) && managerRecordState(space, root).state === "alive")
+    throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the running Manager did not apply the requested startup slot limit", { target: { root, space }, remedy: "use `cotal manager set --max-agents <n>` on an authenticated space, or pass `--max-agents` the next time this Manager starts" });
+  return maxAgents;
+}
+
 /** `--recreate-issued-stores <backup-dir>` names a directory the step creates, so it must not exist
  *  and its parent must. Checked before anything starts; the step checks again when it creates it. */
 function assertIssuedBackupDirArgument(raw: string): void {
   const dir = resolve(raw);
   const problem = !raw.trim() ? "is empty" : existsSync(dir) ? `${dir} already exists` : !existsSync(dirname(dir)) ? `${dirname(dir)} does not exist` : undefined;
   if (problem) throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-issued-stores names a new backup directory, and ${problem}; nothing was started`, { target: { backupDir: dir }, remedy: "name a directory that does not exist yet, inside one that does" });
+}
+
+function assertTlsPathArguments(values: ParsedArgs["values"]): void {
+  for (const [flag, file] of [["tls-cert", "a PEM certificate file"], ["tls-key", "a PEM private key file"]] as const) {
+    const value = values[flag];
+    if (typeof value === "string" && !value.trim())
+      throw new CommandFailure("refused", "USAGE_INVALID", `--${flag} is empty; name ${file}`);
+  }
 }
 
 /** Launch intent is checked by the kernel before seed or effect preparation. A recovery
@@ -73,6 +94,7 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
     throw new CommandFailure("refused", "USAGE_INVALID", "--file is empty, so it names no manifest; nothing was started or written", { remedy: "name a manifest with --file <cotal.yaml>, or omit --file to start the folder's stack" });
   if (args.values.restore === "")
     throw new CommandFailure("refused", "USAGE_INVALID", "--restore is empty, so it names no backup folder; nothing was started or written", { remedy: "pass the backup folder as --restore <dir>, or omit --restore to start without restoring", selfContained: true });
+  assertTlsPathArguments(args.values);
   // A `.cotal` that is a link, or leads nowhere, is refused before anything reads through it.
   const linked = args.values.root === undefined ? linkedCotalRefusal("up") : undefined;
   if (linked) throw linked;
@@ -136,6 +158,8 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   // its own checks for maintenance re-entries, which do not pass through this validation.
   parsePositiveIntegerFlag("--max-sessions", args.values["max-sessions"] as string | undefined);
   parseSeatCapFlag("--seat-cap", args.values["seat-cap"] as string | undefined);
+  if (parseManagerMaxAgentsFlag(args.values["max-agents"] as string | undefined) !== undefined && (args.values.restore || args.values.file || args.values["no-manager"]))
+    throw new CommandFailure("refused", "USAGE_INVALID", "--max-agents sets the slot limit for the Manager a plain `cotal up` starts; it cannot be combined with --restore, --file or --no-manager");
   parseMaxFileStore(args.values["max-file-store"] as string | undefined);
   const logFile = args.values["log-file"] as string | undefined;
   if (logFile !== undefined && (!logFile.trim() || /[\u0000-\u001f\u007f]/u.test(logFile)))
@@ -185,18 +209,23 @@ export function validateUpArguments(args: ParsedArgs, beforeRestore = false): vo
   }
   if (args.values["recreate-membership-store"] === true && (args.values.file !== undefined || args.values.restore !== undefined))
     throw new CommandFailure("refused", "USAGE_INVALID", `--recreate-membership-store cannot be combined with ${args.values.file !== undefined ? "--file/-f" : "--restore"}; nothing was started`, { remedy: "run `cotal up --space <space> --recreate-membership-store` on its own first" });
+  validateUpRootAndStore(args, presentation, beforeRestore);
+}
+
+function validateUpRootAndStore(args: ParsedArgs, presentation: ReturnType<typeof presentationOf>, beforeRestore: boolean): void {
   if (args.values.root !== undefined) preparedUpRoot(String(args.values.root));
   else if (!(args.values.file && args.values["dry-run"] === true)) {
+    const omitFormat = args.values.file && presentation !== "rich" ? `, but omit --${presentation}` : "";
     const inheritedRoot = inheritedMachineHomeRoot();
     if (inheritedRoot) {
       if (!freshFolderRoot(args.values)) {
-        const retry = args.values.file ? `repeat your manifest command from this folder${presentation === "rich" ? "" : `, but omit --${presentation}`}` : "run `cotal up` again from this folder";
+        const retry = args.values.file ? `repeat your manifest command from this folder${omitFormat}` : "repeat your restore command from this folder";
         throw new CommandFailure("refused", "CONFLICT", "this folder inherits the machine's home .cotal; up did not start a stack in that home root", { target: { root: process.cwd(), inheritedRoot }, remedy: `prepare this folder with \`cotal space create <space> --root .\`, then ${retry}` });
       }
     } else {
       const home = machineHomeRoot();
       if (home && !homeHoldsStack(home))
-        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: "prepare a project folder with `cotal space create <space> --root <dir>`, then run `cotal up` there, or pass --root <dir> from here" });
+        throw new CommandFailure("refused", "CONFLICT", `${home} is your home folder, whose .cotal holds this machine's own records, so up started no stack there`, { target: { root: home }, remedy: `prepare a project folder with \`cotal space create <space> --root <dir>\`, then repeat your original startup command from here with \`--root <dir>\`${omitFormat}` });
     }
   }
   if (args.values.restore !== undefined) refuseControllerCut(args.values.root !== undefined ? preparedUpRoot(String(args.values.root)) : cotalRoot(), "up --restore");
@@ -495,4 +524,18 @@ export function assertSelectionNotMoved(root: string, space: string): void {
     target: { root, space: current, preparedRoot: prepared.root },
     remedy: `${recover}, then repeat your startup command in that folder; to start "${space}" here instead, add \`--space ${space}\` to your original command`,
   }));
+}
+
+/** `--serve`: the endpoints the delivery daemon also serves, or `undefined` when not given. Parsed
+ *  before anything starts, so an unknown name is refused without touching a broker. An open mesh runs
+ *  no delivery daemon and a manifest launch renders no daemon flags, so either combination is refused,
+ *  never dropped. */
+export function parseUpServe(values: { serve?: string; open?: boolean; file?: string }): string[] | undefined {
+  if (values.serve === undefined) return undefined;
+  let serve: string[];
+  try { serve = parseServeEndpoints(values.serve); }
+  catch (e) { throw new FlagValueRefusal(`${(e as Error).message}, so nothing was started`, `name ${Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS).join(" or ")}`); }
+  if (values.open) throw new FlagValueRefusal("--serve needs the delivery daemon, and an open mesh (--open) runs none, so nothing was started", "drop --serve, or drop --open to start an auth mesh");
+  if (values.file) throw new FlagValueRefusal("--serve cannot be combined with --file/-f: a manifest launch does not take it, so nothing was started", "drop --serve, or start the mesh without -f");
+  return serve;
 }

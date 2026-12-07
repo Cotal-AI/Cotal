@@ -2,10 +2,18 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
-import { pinnedPath } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
+
+/** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
+ *  whichever directory the unit happens to start in, so it refuses instead. */
+export function pinnedPath(value = process.env.PATH ?? "", grammar: Pick<typeof posix, "delimiter" | "isAbsolute"> = { delimiter, isAbsolute }): string {
+  const entries = value.split(grammar.delimiter).filter((entry) => entry !== "");
+  if (!entries.length || entries.some((entry) => !grammar.isAbsolute(entry))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
+  return entries.join(grammar.delimiter);
+}
 
 /** The last few lines a failed PATH read printed to stderr, bounded and with tokens and control characters removed.
  *  Its own quote marks become ’ so the caller's quotes hold the whole tail: telemetry masks quoted values. */
@@ -18,20 +26,31 @@ function lastErrorOutput(stderr: string): string {
 
 /** Say what the PATH reader did when it failed, so the person can fix that exact startup step. */
 interface ReadError { readonly code?: number | string; readonly signal?: NodeJS.Signals | null }
-function readFailure(error: ReadError, stderr: string, reader: string): string {
-  const what = error.code === "MAXBUFFER" ? `${reader} printed more than 64 KiB while starting`
-    : typeof error.code === "number" ? `${reader} exited with status ${error.code}`
-    : error.signal ? `${reader} was stopped by ${error.signal}`
-    : `${reader} could not be started${error.code ? ` (${error.code})` : ""}`;
+export class ApplicationPathProbeError extends CommandFailure {
+  constructor(readonly kind: "timeout" | "empty" | "failed", message: string, remedy?: string, readonly probeDetail?: string) {
+    super("refused", "DEPENDENCY_UNAVAILABLE", message, { remedy });
+  }
+}
+
+function requireAbsoluteAccountEntries(raw: string, grammar: typeof posix | typeof win32): void {
+  if (!raw.split(grammar.delimiter).some(entry => grammar.isAbsolute(entry)))
+    throw new ApplicationPathProbeError("empty", "the account returned no absolute application PATH entries; no service was changed");
+}
+
+function readFailure(error: ReadError, stderr: string, reader: string, remedy: string): ApplicationPathProbeError {
+  const detail = error.code === "MAXBUFFER" ? "printed more than 64 KiB while starting"
+    : typeof error.code === "number" ? `exited with status ${error.code}`
+    : error.signal ? `was stopped by ${error.signal}` : "could not be started";
+  const code = typeof error.code === "string" && error.code !== "MAXBUFFER" ? ` (${error.code})` : "";
   const output = lastErrorOutput(stderr);
-  return `the account's application PATH could not be read: ${what}${output ? `; its last error output was "${output}"` : ""}; no service was changed`;
+  return new ApplicationPathProbeError("failed", `the account's application PATH could not be read: ${reader} ${detail}${code}${output ? `; its last error output was "${output}"` : ""}; no service was changed`, remedy, detail);
 }
 
 /** Run a PATH reader with no terminal. Its input is empty (or `input`), so a startup file that waits for a key reads end of file.
  *  On POSIX it leads its own process group. When the reader exits, the group is killed, so a job its startup files left
- *  behind neither holds the output open nor outlives the read. The 30 seconds are a hard limit: a timeout settles at once,
+ *  behind neither holds the output open nor outlives the read. The deadline is a hard limit: a timeout settles at once,
  *  even while something outside the group still holds the output. */
-const run = (command: string, args: string[], reader: string, remedy: string, timeoutRemedy = remedy, input?: string) => new Promise<string>((resolve, reject) => {
+const run = (command: string, args: string[], reader: string, remedy: string, timeoutRemedy = remedy, input?: string, timeoutMs = 30_000) => new Promise<string>((resolve, reject) => {
   const posixGroup = process.platform !== "win32";
   const child = spawn(command, args, { stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"], detached: posixGroup, windowsHide: true });
   let stdout = "", stderr = "", bytes = 0, settled = false;
@@ -42,12 +61,12 @@ const run = (command: string, args: string[], reader: string, remedy: string, ti
     settled = true;
     clearTimeout(timer); clearTimeout(drain);
     child.stdout!.destroy(); child.stderr!.destroy();
-    if (stopped === "timeout") reject(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "reading the account's application PATH timed out after 30 seconds; no service was changed", { remedy: timeoutRemedy }));
-    else if (stopped || exit?.code !== 0) reject(new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader), { remedy }));
+    if (stopped === "timeout") reject(new ApplicationPathProbeError("timeout", `reading the account's application PATH timed out after ${timeoutMs / 1000} seconds; no service was changed`, timeoutRemedy));
+    else if (stopped || exit?.code !== 0) reject(readFailure(stopped ? { code: stopped } : exit ?? {}, stderr, reader, remedy));
     else resolve(stdout);
   };
   const stop = (why: "timeout" | "MAXBUFFER") => { stopped ??= why; killGroup(); settle(); };
-  const timer = setTimeout(() => stop("timeout"), 30_000);
+  const timer = setTimeout(() => stop("timeout"), timeoutMs);
   const collect = (into: "out" | "err") => (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > 64 * 1024) return stop("MAXBUFFER");
@@ -91,17 +110,18 @@ export function filterDesktopApplicationPath(raw: string, nodeDir: string): Disc
 }
 
 /** Windows tasks do not pin PATH. Read the current machine and user values on each native start. */
-export async function windowsApplicationPath(): Promise<string> {
+export async function windowsApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<string> {
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   if (!root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no application PATH was guessed");
-  const script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
-  const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again");
+  const script = windowsPowerShellModules() + "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
+  const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again", undefined, timeoutMs);
+  if (requireAccountEntries) requireAbsoluteAccountEntries(value, win32);
   return pinnedPath(`${value};${dirname(process.execPath)}`, win32);
 }
 
 /** Discover the desktop application PATH and any relative entries left out of it. No renderer-supplied executable, argument, shell or environment is accepted. */
-export async function discoverDesktopApplicationPath(): Promise<DiscoveredApplicationPath> {
-  if (process.platform === "win32") return { path: await windowsApplicationPath(), omittedRelativeEntries: [] };
+export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false, interactive = true): Promise<DiscoveredApplicationPath> {
+  if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs, requireAccountEntries), omittedRelativeEntries: [] };
   if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "this OS has no desktop application discovery");
   const shell = userInfo().shell;
   if (!shell || !posix.isAbsolute(shell)) throw new CommandFailure("refused", "UNSUPPORTED", "the account has no absolute login shell; no application PATH was guessed");
@@ -112,8 +132,10 @@ export async function discoverDesktopApplicationPath(): Promise<DiscoveredApplic
   // Elsewhere `-l` comes first because PowerShell honours it only there, and the flags stay separate because
   // nushell before 0.111 refuses `-ilc` as "flag missing string argument".
   const csh = ["tcsh", "csh"].includes(basename(shell));
-  const output = await run(shell, csh ? ["-l"] : ["-l", "-i", "-c", print], `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined);
+  const args = csh ? ["-l"] : ["-l", ...(interactive ? ["-i"] : []), "-c", print];
+  const output = await run(shell, args, `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined, timeoutMs);
   const parts = output.split(marker);
   if (parts.length !== 3) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the login shell returned no bounded application PATH; no service was changed");
+  if (requireAccountEntries) requireAbsoluteAccountEntries(parts[1]!, posix);
   return filterDesktopApplicationPath(parts[1]!, dirname(process.execPath));
 }

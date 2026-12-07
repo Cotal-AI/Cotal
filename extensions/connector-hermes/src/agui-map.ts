@@ -20,6 +20,7 @@ import {
   type StreamDelta,
   type StreamSeed,
 } from "@cotal-ai/connector-core";
+import { hermesViewMeta } from "./tool-views.js";
 
 /** One line of the turn journal the plugin writes (plugin/cotal/journal.py). */
 export interface HermesJournalRecord {
@@ -129,7 +130,7 @@ export function createHermesMapper(opts: {
       tools.add(call.id);
       events.push(
         toolCallStart({ toolCallId: call.id, toolCallName: call.name, timestamp: ts }),
-        toolCallArgs({ toolCallId: call.id, delta: call.arguments, timestamp: ts }),
+        toolCallArgs({ toolCallId: call.id, delta: call.arguments, timestamp: ts, ...hermesViewMeta(call.name, call.arguments) }),
       );
     }
     return events;

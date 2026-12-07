@@ -1,0 +1,176 @@
+---
+title: Artifacts
+description: How agents share bytes too large for a message, who may read them, and how long they last.
+kind: "Concept (informative)"
+audience: operators and implementers
+---
+
+A message must fit the broker's message limit. Bytes that do not fit, such as a report, an image
+or a build output, travel outside the message. The message carries an `artifact` part: a name, a
+media type, a size and a `sha256` digest of the bytes. The digest is the artifact's identity, and a
+reader checks every fetched byte against it.
+
+The `artifacts` endpoint serves those bytes. Its names are drafts and may change. The normative
+contract is [SPEC §13.23](../SPEC.md#1323-the-artifacts-endpoint).
+
+## Turning it on
+
+The reference serves `artifacts` from the [delivery daemon](delivery-daemon.mdx), only when asked:
+
+```bash
+cotal up --serve artifacts
+```
+
+`up` registers the endpoint once the daemon answers and reports success only after the daemon proves
+it bound. The choice is recorded, so a bare `cotal up`, a repair, a resume and a restart of a dead
+daemon keep serving it. An open mesh has no delivery daemon and refuses the flag. See
+[`--serve`](cli-startup.mdx) for every case.
+
+An agent calls the endpoint only when its credential carries the capability token `artifacts`.
+No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
+without it is refused by the broker before any request reaches the daemon.
+
+## Sharing a file
+
+Sharing is three steps, and the bytes are visible to nobody until the last one.
+
+1. **Put.** The agent uploads the bytes. The daemon hashes them and refuses unless they match the
+   digest the agent declared. Each upload has a size limit, and an agent may stage only a few at a
+   time; an upload counts until its commit finishes. Uploading the same bytes again, in any number of
+   pieces, never changes bytes already stored.
+2. **Post.** The agent posts a message on a channel with an `artifact` part naming the digest. The
+   broker acknowledges the post with its sequence in the channel's stream.
+3. **Confirm.** The agent asks the daemon to attach the digest to the channel, naming that sequence.
+   The daemon reads that one post and attaches the digest only when the post is the agent's own, on
+   that channel, references that digest, and the agent uploaded those bytes. Every other case gets the
+   same refusal, which says nothing about why.
+
+In `@cotal-ai/core`, `putArtifact`, `multicastWithAck` and `confirmAttach` are those three steps.
+
+## Reading
+
+Any peer that may read the channel can list its artifacts and fetch one by digest; `fetchArtifact`
+checks the bytes against the digest before returning them. The daemon checks the reader's access to
+the channel before it looks at the digest at all, so a peer that may not read the channel learns
+nothing about which digests exist. A reader that may read the channel sees `unknown digest` when no
+artifact with that digest is attached there, and `artifact expired` when it was and is gone.
+
+## How long it lasts
+
+An attachment lasts 14 days. `pin` keeps it until the space is deleted. The uploader or the agent
+that confirmed the attachment may pin it. Confirming an attachment again changes nothing while it
+lasts. Once it has lapsed, confirming it again is a new attachment with a new 14 days, but only
+while the bytes are still there: a lapsed attachment's bytes are removed at the next cleanup unless
+someone uploaded them again.
+
+Uploaded bytes that are never attached are kept for 24 hours, then removed. If the upload finished
+and was never confirmed, the daemon logs `artifact.unconfirmed-commit` with the digest and the
+uploader. Bytes are removed once nothing attaches them and no upload is pending, and an upload after
+that is a new upload: the earlier one gives no right to attach.
+
+The artifact store is left out of a [backup](operate-and-upgrade.mdx#offline-backups). A restore brings the store back
+empty, so attachments from before the backup are gone after a restore.
+
+## Where the bytes are stored
+
+The bytes sit in an artifact store, a registered `artifact-store` extension. A space is bound to one
+store by name. With no binding, the store is `jetstream`, which keeps the bytes in the space's own
+object store on the broker. The binding is one key beside the space's artifacts endpoint material,
+`<space segment>/endpoints/artifacts/store-binding`, holding the bare store name.
+
+Whatever provisions the space sets it; [`cotal artifacts store`](cli-services.mdx#artifacts-store)
+shows it and moves the space back to the default. The delivery daemon reads the binding once, when it starts, and only when it serves
+`artifacts`. A binding that is not a store name, or names a store nobody registered, stops the whole
+delivery daemon for that space before it connects, Plane-3 delivery included, and nothing falls back
+to another store. A changed binding takes effect at the next start. A store that is registered but
+cannot be reached refuses when the daemon binds `artifacts`, and the daemon keeps serving
+everything else.
+
+The binding names where bytes sit. It is not a grant: every read still passes the channel read
+check.
+
+## A store that takes bytes directly
+
+A store can take the bytes itself, so that no artifact byte passes through the delivery daemon or the
+broker. The daemon still makes every decision. It checks the caller, the size, the channel read and
+the attachment, then hands the caller a short-lived link, and the bytes go between the caller and the
+store. Cotal ships no such store; one comes from an installed extension or from whatever provisions
+the space.
+
+- **Put.** `put-begin` returns a link for one upload. The declared SHA-256 and length are signed into
+  it, so the store refuses any other bytes. The client sends the bytes, then calls `put-commit`.
+  Commit asks the store for its own record of the upload: its SHA-256, which must be a full-object
+  checksum, and its length. Anything else is refused by name and the upload ends. Only then does the
+  store copy the upload to its kept place, with fixed safe headers. The uploaded copy is removed once
+  its link has expired, so the link cannot be used to store it again.
+- **Fetch.** Each `fetch-chunk` returns a link for one byte range of at most 8 MiB, after the same read
+  and attachment checks as before. Revoking a reader stops the next range, not one already handed out.
+- **Links.** A link works for at most 5 minutes and is good for one key or one range. It is a bearer:
+  anyone who holds it can use it until it expires. Links appear only in the endpoint's replies. They
+  are never written to a message, a history row or a log.
+- **Clients.** `putArtifact` and `fetchArtifact` in `@cotal-ai/core` handle both kinds of store. A
+  client from before this release cannot upload to or download from a space on a direct store. It gets
+  a refusal that says so.
+
+### Binding a direct store
+
+A direct store declares the material it reads, as named entries kept beside the space's artifacts
+endpoint material under the store's own name. Whatever binds the store writes, in this order:
+
+1. a record of the store's passing bind proof, naming the store, its material kinds in order, the
+   location the material names (its `configId`), and a fingerprint of those entries' bytes;
+2. each material entry;
+3. the binding, last.
+
+The delivery daemon serves a direct store only when that record names the bound store, its material
+kinds, the location this material names and these exact bytes. Material with no record, a record of
+another store, or material changed since the record (as after a bind cut short) is refused by name,
+and the daemon keeps serving everything else until the store is bound again.
+[`cotal artifacts store`](cli-services.mdx#artifacts-store) shows the binding, the store's settings
+when it is installed, the last bind proof, and what the daemon reports.
+
+Before it serves a store, the daemon runs the store's own proof against the bound location, then once
+a day. A store must show that a link refuses other bytes, a missing or changed checksum, a different
+length, another content type, unsigned extra headers, a second use and another range. It must also
+show that it reports a full-object SHA-256, that its copy keeps it with the safe headers, and that a
+missing object reads as missing. A store that fails is not used. If the daily proof fails, new links
+are refused until it passes again.
+
+### Storage generations
+
+Every key of a space sits under a storage generation that the daemon picks the first time it needs
+one. A restore brings the artifact index back empty, as with `jetstream`, so the next upload starts a
+new generation. The old generation's objects are not read, signed or swept again.
+
+### Changing store
+
+A space leaves a store only once nothing there is live: no attachment that is still `attached`
+(expired or not, since its confirmer can still pin it), no reservation before its deadline, and no
+upload in progress. `cotal artifacts store unbind` refuses otherwise, and so does the delivery daemon
+at its start, for a binding that changed while something was live. This keeps every artifact a
+channel still references reachable, and keeps each store's sweep from running over the other store's
+rows. The daemon's refusal says what puts the binding back, and the rest of the daemon keeps serving.
+
+Only a daemon serving `artifacts` can say what the index holds. Stop serving a direct store only after
+it is unbound, or serve it again to ask; a question nobody answers is never taken as an empty index.
+
+When the new binding takes effect with nothing live, the daemon removes the old store's rows from the
+artifact index before it serves the new store. It records what it removed first, so a restart in the
+middle finishes the job, and logs it. It never removes bytes: the old store's objects stay until you
+remove them, and `cotal artifacts store` lists them as an old generation to remove. For a direct
+store, the store's own tool removes them; for `jetstream`, `cotal clean store` with the mesh stopped.
+
+An index that holds rows of two stores at once, which only a hand edit made before this release can
+leave, is served as before and logged at every start. `cotal artifacts store` refuses to change its
+store until nothing is live and `cotal clean store` has run.
+
+## Limits in this release
+
+- On a direct store, a link already handed out keeps working until it expires, even after the reader
+  loses access. The store also sees each uploader's and reader's network address.
+- On a direct store, an upload is one request, so the per-artifact limit stays at 256 MiB.
+
+- A reference posted on a second channel for bytes already attached on another channel, and never
+  confirmed there, is not logged. Readers on that channel are refused with nothing logged.
+- Pinning has no quota.
+- The attachment records which agent lifecycle confirmed it, not which one posted the reference.
