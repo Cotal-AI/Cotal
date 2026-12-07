@@ -106,8 +106,15 @@ const call = async (...args) => {
   return { ...envelope, ok: envelope.outcome === 'ok' };
 };
 let observeRefusalRow = false;
+let lastUpdatePress;
+let retriedDrainTimeout = false;
 const ui = async (operation, targetId = '') => {
-  if (operation === 'click') stopOnDrainTimeout();
+  if (operation === 'click') {
+    const retried = await checkDrainTimeout();
+    if (retried?.targetId === targetId) return retried.result;
+  }
+  const updatePress = operation === 'click' && ['restart-update', 'applied-update-retry', 'update-restart'].includes(targetId);
+  if (updatePress) lastUpdatePress = targetId;
   const args = ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', driver, '-AppPath', appExe, '-Operation', operation];
   if (targetId) args.push('-TargetId', targetId);
   if (observeRefusalRow) args.push('-ObserveUpdateRow');
@@ -123,7 +130,7 @@ const ui = async (operation, targetId = '') => {
   if (operation === 'click' || operation === 'settings' || operation === 'close' || (operation === 'text' && result?.mainScreenWait?.waitedMs > 0)) {
     record(`ui ${[operation, targetId].filter(Boolean).join(' ')}`, result);
   }
-  if (operation === 'click') stopOnDrainTimeout();
+  if (operation === 'click') await checkDrainTimeout();
   return operation === 'text' ? result.text : result;
 };
 function readInFlightOperations() {
@@ -133,9 +140,16 @@ function readInFlightOperations() {
   } catch { /* No readable drain-timeout record. */ }
   return null;
 }
-function stopOnDrainTimeout() {
+async function checkDrainTimeout() {
   const names = readInFlightOperations();
   if (names === null) return;
+  if (!retriedDrainTimeout && lastUpdatePress) {
+    retriedDrainTimeout = true;
+    record('inflight record', names);
+    rmSync(inflightRecord);
+    const targetId = lastUpdatePress;
+    return { targetId, result: await ui('click', targetId) };
+  }
   const message = names.length === 0
     ? 'Restart to update was turned away, nothing in flight at the snapshot.'
     : 'Restart to update was turned away while app requests were still in flight.';
@@ -145,11 +159,11 @@ async function until(name, observe, accept, timeout = 240_000) {
   const deadline = Date.now() + timeout;
   let last, lastGood;
   do {
-    stopOnDrainTimeout();
+    await checkDrainTimeout();
     let accepted = false;
     try { last = await observe(); lastGood = last; accepted = accept(last); }
     catch (error) { last = { error: error.message }; }
-    stopOnDrainTimeout();
+    await checkDrainTimeout();
     if (accepted) { record(name, last); return last; }
     await delay(500);
   } while (Date.now() < deadline);
