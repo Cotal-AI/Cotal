@@ -32,11 +32,13 @@ const failure = cell === 'executor-death-idle' || cell === 'executor-death-occup
 const expectExecutor = process.argv.includes('--expect-executor');
 const nativeContinuity = process.argv.includes('--native-continuity');
 const startupClosure = process.argv.includes('--startup-closure');
+const stockSuccessor = process.argv.includes('--stock-successor');
 const watchListings = nativeContinuity || process.argv.includes('--watch-listings');
 assert(occupied || cell === 'idle' || gap || failure);
 assert(!watchListings || cell === 'occupied', '--watch-listings requires the occupied update cell');
 assert(!nativeContinuity || expectExecutor, '--native-continuity requires --expect-executor');
 assert(!startupClosure || (cell === 'idle' && expectExecutor), '--startup-closure requires idle and --expect-executor');
+assert(!stockSuccessor || startupClosure, '--stock-successor requires --startup-closure');
 const A = '0.151.2', B = '0.151.3';
 const home = userInfo().homedir, cotalHome = join(home, '.cotal'), project = join(work, 'project');
 const prefix = join(work, 'prefix'), connector = join(work, 'connector');
@@ -491,8 +493,11 @@ async function observeStartupClosure(before) {
 
 async function watchStartupAttempts(trace, signal) {
   const file = join(work, 'manager-startup-attempts.log');
-  const record = join(daemonManagerRoot(space, cotalHome), '..', 'manager-unit.json.pid.exit');
+  const root = daemonManagerRoot(space, cotalHome);
+  const record = join(root, '..', 'manager-unit.json.pid.exit');
+  const log = join(root, 'manager.log');
   let prior;
+  let logState = {offset: 0, pending: '', launches: new Map()};
   while (!signal.aborted) {
     try {
       const journal = trace();
@@ -500,13 +505,21 @@ async function watchStartupAttempts(trace, signal) {
       const pid = current?.pid;
       const birth = pid ? processBirth(pid) : undefined;
       if (birth) observedPids.set(pid, birth);
+      logState = readStartupLog(log, logState);
       let nativeExit;
       try {
         const {pid, birth, code, stderr} = read(record);
         nativeExit = {pid, birth, code, reason: wakeReason(stderr)};
       } catch (error) { nativeExit = error.code === 'ENOENT' ? 'missing' : 'unreadable'; }
-      const row = {state: current?.state, pid, birth, restarts: current?.restarts,
+      const executor = logState.launches.get(pid);
+      if (executor && !executor.birth) executor.birth = processBirth(executor.pid);
+      if (executor?.birth) observedPids.set(executor.pid, executor.birth);
+      const row = {state: current?.state, pid, birth, restarts: current?.restarts, managerVersion: current?.managerVersion, executor,
+        closureWaitObservedAt: logState.closureWaitObservedAt,
         startupPhase: current?.startupPhase?.kind, startupProgress: current?.startup?.progress,
+        lastLine: startupLineClass(current?.startup?.lastLine),
+        refusalCode: current?.state === 'refused' ? current.startupFailure : undefined,
+        refusalReason: current?.state === 'refused' ? refusalReasonClass(current.lastRefusal ?? current.reason) : undefined,
         lastExit: exitReasonClass(current?.lastExit), nativeExit, ownerPid: journal?.owner?.pid,
         closureLive: Boolean(journal && liveUpdateClosureOwner(journal))};
       const snapshot = JSON.stringify(row);
@@ -517,6 +530,53 @@ async function watchStartupAttempts(trace, signal) {
     } catch { /* A daemon status gap is observable on the next successful sample. */ }
     await delay(500, undefined, {signal}).catch(error => { if (!signal.aborted) throw error; });
   }
+}
+
+function readStartupLog(path, state) {
+  let log;
+  try { log = readFileSync(path, 'utf8'); } catch { return state; }
+  const text = log.length < state.offset ? log : state.pending + log.slice(state.offset);
+  const lines = text.split('\n');
+  state.pending = lines.pop();
+  state.offset = log.length;
+  for (const line of lines) {
+    if (/^waiting for a Cotal update to finish\s*$/.test(line)) state.closureWaitObservedAt = Date.now();
+    const execution = /manager execution: front pid (\d+) version ([\d.]+); executor pid (\d+) version ([\d.]+)/.exec(line);
+    if (execution) {
+      const [, front, frontVersion, executor, version] = execution;
+      state.launches.set(Number(front), {pid: Number(executor), version, frontVersion, at: Date.now()});
+    }
+  }
+  return state;
+}
+
+function startupLineClass(line) {
+  if (!line) return undefined;
+  const known = [
+    [/^manager startup: requesting remote authority/, 'authority-prepare'],
+    [/^manager startup: activating registered instance/, 'authority-activate'],
+    [/^manager registration: verifying/, 'artifact-verify-start'],
+    [/^manager registration: verified \d+ of \d+ contract artifacts/, 'artifact-verify-progress'],
+    [/^manager registration: contract artifacts verified/, 'registration-acquire'],
+    [/^manager registration: revoked/, 'registration-revoke'],
+    [/^manager registration: verified eviction/, 'registration-evict'],
+    [/^manager startup: connecting the supervisor endpoint/, 'supervisor-connect'],
+    [/^manager startup: acquiring the instance liveness lease/, 'lease-acquire'],
+    [/^manager startup: binding the service endpoint/, 'endpoint-bind'],
+    [/^manager startup: reconciling predecessor goals/, 'predecessor-reconcile'],
+    [/^manager startup: examined/, 'predecessor-reconcile-progress'],
+  ];
+  return known.find(([pattern]) => pattern.test(line))?.[1] ?? 'other';
+}
+
+function refusalReasonClass(reason) {
+  if (!reason) return undefined;
+  if (/cleanup identity|cleanup.*registration/i.test(reason)) return 'cleanup-authority';
+  if (/generation|another release/i.test(reason)) return 'generation';
+  if (/sign.in|session|logged/i.test(reason)) return 'session';
+  if (/permission|forbidden|403/i.test(reason)) return 'permission';
+  if (/broker|space unavailable/i.test(reason)) return 'broker-or-space';
+  return wakeReason(reason);
 }
 
 function exitReasonClass(reason) {
@@ -545,7 +605,7 @@ async function witnessStartupClosure(before, trace, updateFinished) {
   const replacement = after.managers.find(mgr => mgr.space === space);
   identity(replacement.pid);
   assert.equal(replacement.managerVersion, B);
-  await proveExecutor(replacement);
+  if (!stockSuccessor) await proveExecutor(replacement);
   let outcome;
   try {
     outcome = await until(() => ({wake: existsSync(marker), closure: liveUpdateClosureOwner(updater)}), ({wake, closure}) => {

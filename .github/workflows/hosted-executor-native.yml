@@ -6,6 +6,10 @@ on:
         description: Immutable source commit
         required: true
         type: string
+      stock_target_sha:
+        description: Optional unchanged base commit for the startup-closure target release
+        required: false
+        type: string
       cell:
         description: Native fixture cell
         required: true
@@ -41,11 +45,34 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/fixture"
           COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/fixture/releases" --workspace-source
           find "$RUNNER_TEMP/fixture/releases" -mindepth 1 -maxdepth 1 -type d \( -name 'hoisted-fix2-*' -o -name 'scoped-*' \) -exec rm -r -- {} +
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: inputs.stock_target_sha != ''
+        with:
+          ref: ${{ inputs.stock_target_sha }}
+          path: stock-target
+          persist-credentials: false
+      - name: Build unchanged stock target for the startup control
+        if: inputs.stock_target_sha != ''
+        working-directory: stock-target
+        env:
+          STOCK_TARGET_SHA: ${{ inputs.stock_target_sha }}
+          CELL: ${{ inputs.cell }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$CELL" = startup-closure
+          test "$(git rev-parse HEAD)" = "$STOCK_TARGET_SHA"
+          pnpm install --frozen-lockfile
+          pnpm --filter cotal-ai... --workspace-concurrency 4 build
+          COTAL_TEST_UPGRADE_FIXTURE_SCOPE=true node bin/smoke/build-daemon-upgrade-fixture.mjs "$RUNNER_TEMP/stock-releases" --workspace-source
+          cp -- "$RUNNER_TEMP"/stock-releases/*-0.151.3.tgz "$RUNNER_TEMP/fixture/releases/"
+          rm -r -- "$RUNNER_TEMP/stock-releases"
       - name: Run cell under real user systemd
         env:
           CELL: ${{ inputs.cell }}
           HOSTED_EXECUTOR_LOCK_OWNER: hosted-executor-native
           HOSTED_EXECUTOR_KEEP_CELL: '1'
+          STOCK_TARGET_SHA: ${{ inputs.stock_target_sha }}
         run: |
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
@@ -69,12 +96,13 @@ jobs:
           args=("$CELL" --real-systemd --expect-executor)
           if [[ "$CELL" == continuity ]]; then args=(occupied --real-systemd --expect-executor --native-continuity); fi
           if [[ "$CELL" == startup-closure ]]; then args=(idle --real-systemd --expect-executor --startup-closure); fi
+          if [[ -n "$STOCK_TARGET_SHA" ]]; then args+=(--stock-successor); fi
           scratch="$RUNNER_TEMP/native-cell-scratch"
           evidence="$RUNNER_TEMP/native-cell"
           mkdir -m 700 "$evidence"
           result=0
           node --import tsx bin/smoke/hosted-executor-linux-baseline.mjs "$RUNNER_TEMP/fixture/releases" "$scratch" "${args[@]}" || result=$?
-          printf 'source: %s\ncell: %s\nexit: %s\n' "$(git rev-parse HEAD)" "$CELL" "$result" > "$evidence/result.txt"
+          printf 'source: %s\nstock target: %s\ncell: %s\nexit: %s\n' "$(git rev-parse HEAD)" "$STOCK_TARGET_SHA" "$CELL" "$result" > "$evidence/result.txt"
           # Only fixture observations belong in the artifact. The scratch tree also holds auth material.
           for file in startup-closure.log manager-startup-attempts.log seat-events.log claude-calls.log claude-wake.json claude-wake-evidence.json hosted_update_worker.json hosted_update_new.json hosted_update_successor.json; do
             if [[ -f "$scratch/$file" && ! -L "$scratch/$file" ]]; then cp -- "$scratch/$file" "$evidence/$file"; fi
