@@ -495,12 +495,20 @@ process.exitCode=2;`, {mode: 0o700, flag: 'wx'});
 function proveOrdinaryClaude(before) {
   const calls = readFileSync(join(work, 'claude-calls.log'), 'utf8').trim().split('\n').map(JSON.parse);
   const writes = calls.filter(call => call.family === 'mcp' && call.group === 'add');
-  assert.equal(writes[0]?.parent, before.manager.pid, 'boot Claude wake registration runs from the front');
   if (refuseClaude) {
-    // The daemon makes internal status probes too, so CLI status counts cannot bound these retries.
-    for (const retry of writes.slice(1)) assert.equal(retry.parent, before.manager.executor.pid, 'late Claude wake retries run in the executor');
+    // Setup can restart the first idle Manager after a failed wake; it returns the second pair.
+    const firstParent = writes[0]?.parent;
+    assert.equal(writes.filter(call => call.parent === firstParent).length, 1, 'the first boot parent attempts Claude wake registration once');
+    const capturedBoot = writes.findIndex(call => call.parent === before.manager.pid);
+    assert(capturedBoot > 0, 'the captured front attempts wake registration after the first boot');
+    assert.equal(writes.filter(call => call.parent === before.manager.pid).length, 1, 'the captured front attempts Claude wake registration once');
+    const priorRetries = new Set(writes.slice(1, capturedBoot).map(call => call.parent));
+    assert(priorRetries.size <= 1 && !priorRetries.has(before.manager.executor.pid), 'earlier retries belong to one other process');
+    // Internal daemon probes can trigger any number of serial retries for a failed wake.
+    for (const retry of writes.slice(capturedBoot + 1)) assert.equal(retry.parent, before.manager.executor.pid, 'late Claude wake retries run in the captured executor after its front');
   } else {
     // Successful wake registration makes Claude available before late retries are eligible.
+    assert.equal(writes[0]?.parent, before.manager.pid, 'boot Claude wake registration runs from the front');
     assert.equal(writes.length, 1, 'boot attempts Claude wake registration once');
   }
   assert.equal(existsSync(join(work, 'claude-wake.json')), !refuseClaude);
