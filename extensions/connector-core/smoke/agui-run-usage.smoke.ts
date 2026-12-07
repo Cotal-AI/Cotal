@@ -333,6 +333,30 @@ async function closeWith(kind: Kind) {
   const closing = frames.find((f) => f.events.some((e) => e.type === AGUI_EVENT_TYPE.RUN_FINISHED || e.type === AGUI_EVENT_TYPE.RUN_ERROR) && f.runId === "run-a")!;
   return { event: closing.events[0] as AguiEvent & { cotal?: Record<string, unknown> }, frames, asked, errors };
 }
+/** Freeze a body holding `cotal` on one event in the WAL, reopen it, and start the emitter on it: the halt it raises, or none. */
+async function haltFor(cotal: unknown, type: "RUN_FINISHED" | "RUN_ERROR" | "RUN_STARTED" = "RUN_FINISHED"): Promise<{ reason?: string; message?: string }> {
+  const d = mkdtempSync(join(tmpdir(), "agui-usage-halt-"));
+  try {
+    const walPath = join(d, "wal.json");
+    const src = join(d, "session.jsonl");
+    writeFileSync(src, "");
+    const sf = memorySubjectFrontier();
+    const wal = await EventWal.open(walPath, { space: "main", threadId: "t1", principal: "local.aaa", subjectMayExist: false });
+    await wal.bindSubjectFrontier(sf);
+    const event = type === "RUN_ERROR" ? { type, message: "run failed", cotal } : type === "RUN_STARTED" ? { type, threadId: "t1", runId: "r", timestamp: 1, cotal } : { type, threadId: "t1", runId: "r", timestamp: 1, cotal };
+    const body = [{ kind: "ag-ui.frame", protocol: AGUI_PROTOCOL, threadId: "t1", runId: "r", epoch: wal.epoch, seq: 0, events: [event] }] as unknown as Part[];
+    await wal.beginSend({ id: "frozen-1", E: 0, seq: 1, sourceCursor: "1:2:0:0000000000000000", body, brackets: { run: "r", text: [], reasoning: [], tools: [] } });
+    const reopened = await EventWal.open(walPath, { space: "main", threadId: "t1", principal: "local.aaa", subjectMayExist: true });
+    try {
+      await AguiEmitter.start({ endpoint: new FakeEndpoint() as never, wal: reopened, subjectFrontier: sf, source: new JsonlFileSource<{ open: string }>(src), map: () => null });
+      return {};
+    } catch (e) {
+      return { reason: (e as { reason?: string }).reason, message: (e as Error).message };
+    }
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+}
 try {
   const done = await closeWith("app-ended finish");
   check("wire: a RUN_FINISHED the app ended carries the block, model included, unchanged", done.event.type === AGUI_EVENT_TYPE.RUN_FINISHED && same(done.event.cotal, { usage: FULL }) && done.errors.length === 0, done.event);
@@ -349,6 +373,20 @@ try {
   check("wire: the epoch goes on after it: the next run opens and closes", unfit.frames.some((f) => f.runId === "run-b" && f.events.some((e) => e.type === AGUI_EVENT_TYPE.RUN_FINISHED)), unfit.frames.map((f) => f.runId));
   const only = await closeWith("unfit only");
   check("wire: a block whose only member was an unfit model is no block, and the emitter does not halt", !("cotal" in only.event) && only.errors.length === 0, [only.event, only.errors]);
+  const why = {
+    mark: await haltFor({ appEnded: true }),
+    model: await haltFor({ usage: { inputTokens: 1, model: "acme-private-deploy" } }),
+    count: await haltFor({ usage: { inputTokens: "5" } }),
+    empty: await haltFor({ usage: {} }),
+    onError: await haltFor({ usage: { inputTokens: 1 } }, "RUN_ERROR"),
+    onStart: await haltFor({ usage: { inputTokens: 1 } }, "RUN_STARTED"),
+  };
+  check("halt: every cause is refused on recovery as egress-usage-model", Object.values(why).every((h) => h.reason === "egress-usage-model"), why);
+  check("halt: the message for a model the rule does not emit names the model rule and not a count", /model/.test(why.model.message ?? "") && /closed|public model famil/.test(why.model.message ?? "") && !/12 digits/.test(why.model.message ?? ""), why.model.message);
+  check("halt: the message for an appEnded mark says the mark is never published", /appEnded/.test(why.mark.message ?? "") && /never published/.test(why.mark.message ?? ""), why.mark.message);
+  check("halt: the message for usage on a RUN_ERROR or any event that is not a RUN_FINISHED says so", /RUN_FINISHED/.test(why.onError.message ?? "") && /RUN_FINISHED/.test(why.onStart.message ?? ""), [why.onError.message, why.onStart.message]);
+  check("halt: the message for a count that is not a finite non-negative number, and for an empty block, names the counts", /\bcounts?\b/.test(why.count.message ?? "") && /\bcounts?\b/.test(why.empty.message ?? ""), [why.count.message, why.empty.message]);
+  check("halt: the causes are told apart: the messages for a mark, a model, a count and usage off a RUN_FINISHED are four different texts", new Set([why.mark.message, why.model.message, why.count.message, why.onError.message]).size === 4, why);
 }
 finally {
   rmSync(dir, { recursive: true, force: true });
