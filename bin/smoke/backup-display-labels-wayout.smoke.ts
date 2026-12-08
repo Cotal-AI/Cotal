@@ -297,7 +297,7 @@ async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); }
   finally { releaseMaintenanceLock(held); }
   assert.equal(result.status, 0, `a dry run answers while another process holds the maintenance lock\n${output(result)}`);
-  assert.match(output(result).replace(/\s+/g, " "), new RegExp(`removes ${name} only if it is not the sealed empty display label stream\\. Nothing was changed`));
+  assert.match(output(result).replace(/\s+/g, " "), new RegExp(`removes ${name} only if it is not the sealed empty display label stream; if it is that stream, apply refuses, removes nothing and the next step is \`cotal up\`\\. Nothing was changed`));
   assert.doesNotMatch(output(result), /\brows?\b/i, "a dry run prints no row count");
   assert.equal(spawns(trace), 0, "the dry run started no broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by hash");

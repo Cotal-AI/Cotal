@@ -28,7 +28,7 @@ export async function recoverLabelStep(args: ParsedArgs, root: string, recorded:
   if (args.values["dry-run"]) {
     writeResult(presentation, { command: "backup recover", target, result: { kind: "backup-maintenance-preview", operation: "recover", ...target, state: recorded.state, restoreTarget: recorded.restore.targetPath, labelStream: stream, effectAttempted: false } }, (data): Report => ({ sections: [{ title: "Maintenance operation plan", blocks: [
       { kind: "fields", rows: [["Operation", data.operation], ["Root", data.root], ["Space", data.space], ["Restore attempt", data.attemptId], ["Journal revision", String(data.revision)], ["Recorded state", data.state], ["Restore target", data.restoreTarget], ["Label stream", data.labelStream]] },
-      { kind: "lines", lines: [`Apply opens the stopped target privately and removes ${data.labelStream} only if it is not the sealed empty display label stream. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`] },
+      { kind: "lines", lines: [`Apply opens the stopped target privately and removes ${data.labelStream} only if it is not the sealed empty display label stream; if it is that stream, apply refuses, removes nothing and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`] },
     ] }] }));
     return true;
   }
