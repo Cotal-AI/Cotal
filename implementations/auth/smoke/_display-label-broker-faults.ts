@@ -280,7 +280,7 @@ Socket.prototype.write = function (chunk, ...rest) {
   const afterFailure = await row();
   const card = await f.show();
   f.check("CLI history removal that is not confirmed after the label clear exits 4 with the partial lines and leaves history and metadata", failed.code === 4 &&
-    failed.out.includes("Display labels: cleared. History removal was not confirmed. Channel metadata was not removed.") &&
+    failed.out.includes("Display labels: cleared before the removal; the clearing after it did not run. History removal was not confirmed. Channel metadata was not removed.") &&
     afterFailure?.version === f.previous + 1 && afterFailure.generation === afterFailure.version && afterFailure.labels.length === 0 &&
     await f.retained() === 1 && card.code === 0 && card.out.includes("Purge ordering fixture"), { failed, afterFailure, card });
   const again = await f.purge({});

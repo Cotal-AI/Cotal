@@ -1069,6 +1069,11 @@ async function purgePluginHistoryFilter(jsm: JetStreamManager, space: string, fi
   return reply.purged;
 }
 
+/** Which display label clearing of a user-auth purge ran before a removal failed. Only the clearing
+ *  before the removals can have run when a removal fails: the one after them follows both. */
+export type LabelClearingRan = "before-removal";
+const LABELS_CLEARED_BEFORE = "Display labels: cleared before the removal; the clearing after it did not run.";
+
 /** {@link clearChannel} purged the channel's history but did not remove its registry entry: the
  *  registry read or delete was refused or failed, so the channel may still be listed. `purged` is
  *  the count the purge already removed, and `cause` is the registry step's error. When the labels were
@@ -1076,8 +1081,8 @@ async function purgePluginHistoryFilter(jsm: JetStreamManager, space: string, fi
 export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
-  constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared = false) {
-    super(labelsCleared ? `Display labels: cleared. History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
+  constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared?: LabelClearingRan) {
+    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
       : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.channel = channel;
     this.purged = purged;
@@ -1085,8 +1090,9 @@ export class ChannelRegistryRemovalFailed extends Error {
 }
 
 export class ChannelHistoryRemovalFailed extends Error {
+  readonly labelsCleared: LabelClearingRan = "before-removal";
   constructor(cause: unknown) {
-    super("Display labels: cleared. History removal was not confirmed. Channel metadata was not removed.", { cause });
+    super(`${LABELS_CLEARED_BEFORE} History removal was not confirmed. Channel metadata was not removed.`, { cause });
   }
 }
 
@@ -1201,7 +1207,7 @@ export async function clearChannel(opts: {
     } catch (e) {
       // Only a missing registry bucket is a no-op; a refused or failed read or delete leaves the
       // channel listed, so it must not read as a removal that found nothing to remove.
-      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared");
+      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared" ? "before-removal" : undefined);
     }
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
     // An edit admitted between the first fence and the deletions can still commit. Nothing was there to

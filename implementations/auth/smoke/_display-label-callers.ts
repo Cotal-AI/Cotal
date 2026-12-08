@@ -21,7 +21,7 @@ function hold() {
 }
 
 const KINDS = ["console", "web", "cli"] as const;
-const SHARED_PARTIAL = "Display labels: cleared. History: 1 retained messages purged. Channel metadata removal was not confirmed.";
+const SHARED_PARTIAL = "Display labels: cleared before the removal; the clearing after it did not run. History: 1 retained messages purged. Channel metadata removal was not confirmed.";
 const receipts = (count: number) => `Confirmed changes\n  ${count} change receipt(s) retained. Choose structured output before the operation to retain their data; do not repeat a mutation merely to view its receipt.\n`;
 /** The command line's whole output for each outcome, as it printed before the web and the console shared its text. */
 const GOLDEN: Record<string, (name: string, space: string) => string> = {
