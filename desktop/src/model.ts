@@ -107,11 +107,11 @@ function computerServiceRefusal(reason: string | undefined): { text: string; rec
     return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
   }
   if (reason === "computer-assertion-mismatch") {
-    const text = "This computer’s registration does not match the space.";
+    const text = "This computer's registration does not match the space.";
     return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
   }
   if (reason && ["computer-assertion-unknown-key", "computer-assertion-bad-signature", "computer-assertion-expired", "computer-assertion-unsupported", "computer-assertion-invalid"].includes(reason)) {
-    const text = reason === "computer-assertion-expired" ? "This computer’s status update expired." : "This space could not verify the computer’s status update.";
+    const text = reason === "computer-assertion-expired" ? "This computer's status update expired." : "This space could not verify the computer's status update.";
     return { text, recovery: { text, action: "check-computer", label: "Check again" } };
   }
 }

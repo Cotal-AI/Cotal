@@ -3043,7 +3043,7 @@ export const scenarios = [
     });
     const check = row.getByRole("button", { name: "Check again for Acme team" });
     await check.waitFor();
-    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not verify the computer’s status update.*Connected/);
+    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not verify the computer's status update.*Connected/);
     const previous = await page.evaluate(() => window.__renderState.catalogRefreshes ?? 0);
     await check.click();
     await page.waitForFunction(count => window.__renderState.catalogRefreshes > count, previous);
