@@ -631,12 +631,13 @@ export async function ensureIssuedStores(jsm: JetStreamManager, kvm: Kvm, space:
   // never read as that generation's row.
   for (const { bucket, createOptions, hardenAfterCreate: shape } of issuedStoreDefinitions(space)) {
     const stream = `KV_${bucket}`;
-    if (await jsm.streams.info(stream).catch(() => undefined) === undefined) {
+    const found = await jsm.streams.info(stream).catch(() => undefined);
+    if (found === undefined) {
       await kvm.create(bucket, createOptions);
       const created = (await jsm.streams.info(stream)).config;
       await jsm.streams.update(stream, { ...created, ...shape });
     }
-    const cfg = (await jsm.streams.info(stream)).config;
+    const cfg = (found ?? await jsm.streams.info(stream)).config;
     assertIssuedStoreConfig(cfg, space, bucket);
   }
 }

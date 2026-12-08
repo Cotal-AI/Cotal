@@ -273,13 +273,24 @@ export async function createSpaceStreams(
   space: string,
   pluginChannels = false,
 ): Promise<void> {
+  await createSpaceStreamsReading(jsm, space, pluginChannels);
+}
+
+/** {@link createSpaceStreams}, answering the config of each stream it found already there. A stream
+ *  it added is absent from the answer, so a caller that wants its config reads it. */
+async function createSpaceStreamsReading(
+  jsm: JetStreamManager,
+  space: string,
+  pluginChannels: boolean,
+): Promise<Map<string, StreamConfig>> {
+  const found = new Map<string, StreamConfig>();
   for (const definition of spaceMessageStreamConfigs(space, pluginChannels)) {
     // The history limit of CHAT, INBOX, DLV and DM is the operator's (`cotal history limit`), so an
     // existing one of them is left as it is: an add over a different limit would refuse, and this
     // also runs on every open-mode connect. `setupSpaceStreams` checks their other settings.
     if (historyLimitStreamOf(space, definition.name) || definition.name === eventPayloadStream(space)) {
       try {
-        await jsm.streams.info(definition.name);
+        found.set(definition.name, (await jsm.streams.info(definition.name)).config);
         continue;
       } catch (e) {
         if (!isStreamNotFound(e)) throw e;
@@ -287,6 +298,7 @@ export async function createSpaceStreams(
     }
     await jsm.streams.add(definition);
   }
+  return found;
 }
 
 /** A history limit change the broker acknowledged and reported back. */
@@ -327,10 +339,11 @@ export function formatChatAge(ms: number): string {
 }
 
 /** The config of `space`'s `stream`, refused unless every field but the history limit is canonical
- *  and the limit is one the stream may hold. */
-async function readHistoryStreamConfig(jsm: JetStreamManager, space: string, stream: StoredHistoryLimitStream): Promise<StreamConfig> {
+ *  and the limit is one the stream may hold. `read` is a config the caller has just read from the
+ *  broker; without it the stream is read here. */
+async function readHistoryStreamConfig(jsm: JetStreamManager, space: string, stream: StoredHistoryLimitStream, read?: StreamConfig): Promise<StreamConfig> {
   const name = historyLimitStreamName(space, stream);
-  const { config } = await jsm.streams.info(name);
+  const config = read ?? (await jsm.streams.info(name)).config;
   validateCanonicalBackupStreamConfig(space, name, config as unknown as Record<string, unknown>);
   return config;
 }
@@ -851,8 +864,11 @@ export async function ensureArtifactStore(nc: NatsConnection, space: string): Pr
   const definition = artifactStoreDefinition(space);
   const bucket = definition.bucket;
   const stream = objectStoreStream(bucket);
-  const jsm = await jetstreamManager(nc);
-  await new Objm(jetstream(nc)).create(bucket, definition.createOptions);
+  // `checkAPI: false`: the account check is the caller's. `setupSpaceStreams` and the restore in
+  // `implementations/cli/src/lib/restore-streams.ts` each run `jetstreamManager(nc)` on this same
+  // connection before they reach here, so a repeat here only adds a request to a call that answers it.
+  const jsm = await jetstreamManager(nc, { checkAPI: false });
+  await new Objm(jetstream(nc, { checkAPI: false })).create(bucket, definition.createOptions);
   let { config } = await jsm.streams.info(stream);
   // LEGACY RECONCILE, and only the legacy value. A store created by the code that set a 4 GiB cap is
   // still holding 4 GiB of the broker's `max_file_store` reserved against it, so leaving it alone
@@ -963,19 +979,23 @@ export async function setupSpaceStreams(opts: {
     requireBrokerFloor(nc);
     const jsm = await jetstreamManager(nc);
     if (opts.pluginChannels && !opts.creds) throw new Error("plugin channel storage requires an authenticated space");
-    await createSpaceStreams(jsm, opts.space, opts.pluginChannels);
+    // The account check above is the one this call makes. The KV and object clients below would each
+    // repeat it before their first request, so they are built from a client that does not.
+    const js = jetstream(nc, { checkAPI: false });
+    const found = await createSpaceStreamsReading(jsm, opts.space, opts.pluginChannels ?? false);
     // An existing CHAT, INBOX, DLV or DM stream keeps the history limit it holds, so the create above
     // skips it. Every other setting of it must still be canonical (SPEC §8), or setup refuses.
-    for (const stream of ["chat", "inbox", "dlv", "dm"] as const) await readHistoryStreamConfig(jsm, opts.space, stream);
+    for (const stream of ["chat", "inbox", "dlv", "dm"] as const)
+      await readHistoryStreamConfig(jsm, opts.space, stream, found.get(historyLimitStreamName(opts.space, stream)));
     if (opts.pluginChannels) for (const stream of spacePluginStreams(opts.space)) {
-      const { config } = await jsm.streams.info(stream);
+      const config = found.get(stream) ?? (await jsm.streams.info(stream)).config;
       validateCanonicalBackupStreamConfig(opts.space, stream, config as unknown as Record<string, unknown>);
     }
     // KV buckets are streams too — pre-create them so agents (denied KV stream-create) can open
     // them. Idempotent. The TTL'd ones come from `ttlBuckets` and ONLY from there, so a new one
     // cannot be created on this path without also being reconciled on the upgrade path; the
     // channel/members/acl registries below are durable config and carry no TTL.
-    const kvm = new Kvm(nc);
+    const kvm = new Kvm(js);
     for (const [bucket, ttl, storage] of ttlBuckets(opts.space)) await kvm.create(bucket, { ttl, storage });
     // The channel, durable-membership and read-ACL registries are privileged-write durable
     // config without TTL. Agents cannot create them; delivery re-auths against the read-ACL rows.
@@ -999,7 +1019,6 @@ export async function setupSpaceStreams(opts: {
     // stale leases. Reconcile the three TTL'd buckets' `max_age` here (STREAM.UPDATE), idempotently.
     // Same list as `reconcileSpaceTtls`, from one source: two copies would let a fourth TTL'd bucket
     // be added to the create path and silently miss the upgrade path, which is this defect exactly.
-    const js = jetstream(nc);
     await Promise.all(
       ttlBuckets(opts.space).map(([bucket, ttl]) => reconcileBucketTtl(jsm, js, `KV_${bucket}`, bucket, ttl)),
     );

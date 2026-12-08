@@ -233,6 +233,7 @@
   "packages/core/smoke/readonly-watch-cleanup.smoke.ts": 1,
   "packages/core/smoke/request-safe-reconnect.smoke.ts": 1,
   "packages/core/smoke/seat-idle-load.smoke.ts": 1,
+  "packages/core/smoke/space-setup-existing.smoke.ts": 1,
   "packages/core/src/artifact-index-stores.ts": 1,
   "packages/core/src/channels.ts": 1,
   "packages/core/src/deprovision.ts": 2,

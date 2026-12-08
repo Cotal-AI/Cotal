@@ -45,6 +45,10 @@ const deliveryCreds = await mintCreds(auth, newIdentity(), "delivery");
 await store.put(deliveryCredsKey(space, { injected: true }), deliveryCreds);
 ```
 
+Run again on a space that already exists, `setupSpaceStreams` checks every stream and bucket against
+its definition and changes nothing that is already right. It sends 45 JetStream requests for such a
+space, so a host that sets up many spaces before it listens pays that once per space.
+
 `setupSpaceStreams` creates the derived `cotal_membership_<space>` bucket in Memory. It refuses an
 existing File-backed membership bucket because changing storage requires deletion. Stop every
 membership writer and reader, mint the exact one-shot recreation credential, and opt in:
