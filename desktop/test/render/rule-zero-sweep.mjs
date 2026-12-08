@@ -3,7 +3,7 @@
 // action, and nothing a person reads may be terminal text, a web address or a file path. Status-field
 // states also assert the shared word in the pill and the approved title.
 //
-// Run: pnpm --dir desktop build && node --import tsx desktop/test/render/rule-zero-sweep.mjs
+// Run after building the desktop: pnpm --dir desktop test:render:rule-zero
 // Narrow it with CASES=rule0-disk-full,rule0-code-CONFLICT (names below).
 import assert from "node:assert/strict";
 import { scenarios } from "./fixtures.mjs";

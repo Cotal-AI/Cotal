@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsx --test test/*.test.ts",
     "test:render": "pnpm build && node test/render/run.mjs",
+    "test:render:rule-zero": "node --import tsx test/render/rule-zero-sweep.mjs",
     "test:control-feedback": "node test/render/control-feedback.mjs",
     "tauri": "tauri",
     "prepare:runtime": "node scripts/prepare-runtime.mjs",
