@@ -9,8 +9,9 @@ import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 
 /** `supported: false`: the harness's seats run no commands or skills on this install, for `reason`.
- *  A harness that runs them and failed to list them is an `unavailable` error, never an empty list. */
-export type HarnessCommandsOutput = { agent: string; cwd: string } & ({ supported: true; commands: CommandEntry[] } | { supported: false; reason: string });
+ *  A harness that runs them and failed to list them is an `unavailable` error, never an empty list.
+ *  `omitted` says why the list leaves out entries the harness would offer in this directory. */
+export type HarnessCommandsOutput = { agent: string; cwd: string } & ({ supported: true; commands: CommandEntry[]; omitted?: string } | { supported: false; reason: string });
 
 export async function listHarnessCommands(
   args: Record<string, unknown>,
@@ -43,5 +44,6 @@ export async function listHarnessCommands(
     throw new EpEnvelopeError("unavailable", `${agent} did not list its commands: ${rejectionText(e)}`, undefined, "not-executed");
   }
   if (!catalog.supported) return { agent, cwd, ...catalog };
-  return { agent, cwd, supported: true, commands: fitCommandEntries(catalog.commands, new Set(connector.commands.targets)) };
+  const commands = fitCommandEntries(catalog.commands, new Set(connector.commands.targets));
+  return { agent, cwd, supported: true, commands, ...(catalog.omitted === undefined ? {} : { omitted: catalog.omitted }) };
 }

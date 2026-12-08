@@ -38,6 +38,11 @@ function catalogAnswer({ id, type, provider, modelId }) {
   return answer({ success: false, error: `Unknown command: ${type}` });
 }
 
+// FAKE_PI_STATUS: an extension status this pi reports as it starts, before it reads a command, as
+// pi does for one an extension sets in session_start.
+if (process.env.FAKE_PI_STATUS)
+  process.stdout.write(JSON.stringify({ type: "extension_ui_request", id: "status-1", method: "setStatus", statusKey: process.env.FAKE_PI_STATUS, statusText: "untrusted" }) + "\n");
+
 let buf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (d) => {

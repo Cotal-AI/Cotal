@@ -75,6 +75,9 @@ const probeCommands = { targets: ["command"] as const, list: async ({ cwd }: { c
 ] }) };
 registry.register({ kind: "connector", name: "launch-probe", requires: ["node"], listModels: () => ({ models: [{ id: "probe-model" }] }), commands: probeCommands, supportsPrompt: true,
   buildLaunch: () => { throw new Error("launch-reads: nothing is launched"); } } as import("@cotal-ai/core").Connector);
+// A connector whose harness left entries out of its list, and says why.
+registry.register({ kind: "connector", name: "launch-partial", requires: ["node"], commands: { targets: ["command"], list: async () => ({ supported: true, commands: [], omitted: "the directory is not trusted" }) },
+  buildLaunch: () => { throw new Error("launch-reads: nothing is launched"); } } as import("@cotal-ai/core").Connector);
 // A connector whose seats run no commands: it declares no `commands`.
 registry.register({ kind: "connector", name: "launch-plain", requires: ["node"],
   buildLaunch: () => { throw new Error("launch-reads: nothing is launched"); } } as import("@cotal-ai/core").Connector);
@@ -277,6 +280,9 @@ try {
   const plain = await call(launcher, "harness-commands", { agent: "launch-plain", cwd: root });
   cell("harness-commands: a harness whose seats run no commands answers supported: false with the reason",
     plain.kind === "answered" && JSON.stringify(plain.data) === JSON.stringify({ agent: "launch-plain", cwd, supported: false, reason: "launch-plain seats run no commands or skills" }), plain);
+  const partial = await call(launcher, "harness-commands", { agent: "launch-partial", cwd: root });
+  cell("harness-commands: a list the harness left entries out of carries its `omitted` reason",
+    partial.kind === "answered" && JSON.stringify(partial.data) === JSON.stringify({ agent: "launch-partial", cwd, supported: true, commands: [], omitted: "the directory is not trusted" }), partial);
   const projectConfig = join(root, ".cotal", "config.json");
   const operatorConfig = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = join(fx.dir, "launch-reads-operator-config");

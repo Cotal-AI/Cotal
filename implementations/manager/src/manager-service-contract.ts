@@ -479,7 +479,8 @@ const RESOLVE_AGENT_OUTPUT_SCHEMA = {
 } as const;
 
 /** `harness-commands`: the commands and skills a harness would offer a seat started in `cwd` on this
- *  manager's host, read before any seat exists. `supported: false` says why it offers none. */
+ *  manager's host, read before any seat exists. `supported: false` says why it offers none, and
+ *  `omitted` why the list leaves some out. */
 const HARNESS_COMMANDS_INPUT_SCHEMA = {
   type: "object", additionalProperties: false, required: ["agent", "cwd"],
   properties: { agent: { type: "string", minLength: 1 }, cwd: { type: "string", minLength: 1 } },
@@ -491,6 +492,7 @@ const HARNESS_COMMANDS_OUTPUT_SCHEMA = {
       properties: {
         agent: { type: "string" }, cwd: { type: "string" }, supported: { const: true },
         commands: { type: "array", maxItems: AGENT_COMMAND_LIST_MAX, items: AGENT_COMMAND_ENTRY_SCHEMA },
+        omitted: { type: "string", minLength: 1 },
       },
     },
     {
@@ -1155,9 +1157,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = `harness-commands` adds the optional `omitted`, why the list leaves out entries the harness
+ *  would offer in that directory. Its output schema is closed, so an earlier contract rejects it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

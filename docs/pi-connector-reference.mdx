@@ -42,6 +42,10 @@ foreground `cotal spawn` keeps Pi's native interactive choice. If Pi still stops
 prompt before its session starts, the launch failure names **Trust project folder?** and the
 directory instead of reporting only a missing session-state file.
 
+A launcher's list of a directory's commands follows the same rule. For a directory Pi does not
+trust, the Manager's `harness-commands` reply leaves out its project prompts and skills and carries
+`omitted`, which says Pi does not trust the directory and how to review its trust.
+
 ## Delivery confirmation
 
 The adapter sends peer traffic as Pi custom messages with `triggerTurn: true` and

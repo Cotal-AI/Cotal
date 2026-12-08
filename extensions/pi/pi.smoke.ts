@@ -3,6 +3,7 @@ import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, type PresenceCondition } from 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -13,6 +14,8 @@ import cotalMesh, { persistSessionId, supervisedProjectTrust } from "./src/exten
 import { InboxTurn } from "./src/inbox-turn.js";
 import { piConnector } from "./src/connector.js";
 import { wrapped } from "./src/wrap.js";
+import { askPi } from "./src/rpc-once.js";
+import { UNTRUSTED_STATUS } from "./src/trust.js";
 import { createPiMapper, type PiSessionEntry } from "./src/agui-map.js";
 /** The unit a record mapped to, or `null`: a turn the mapper opens no run for maps to none. */
 const unitOf = <U extends { runId: string }>(r: U | { turn: true } | null): U | null => (r !== null && "runId" in r ? r : null);
@@ -1301,6 +1304,47 @@ for (const assistant of [
     else process.env.PI_CODING_AGENT_DIR = previousDir;
     if (previousState === undefined) delete process.env.COTAL_PI_SESSION_STATE;
     else process.env.COTAL_PI_SESSION_STATE = previousState;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// The pi that lists commands before launch loads dist/trust-entry.js, which reports a project it did
+// not trust as an extension status. A real pi in RPC mode, with a private agent dir, writes that status
+// exactly when it left out the project's prompt: with no saved decision and with a saved denial, never
+// with saved trust.
+if (process.platform !== "win32") {
+  const root = mkdtempSync(join(tmpdir(), "cotal-pi-list-trust-"));
+  const agentDir = join(root, "pi-agent");
+  const project = join(root, "project");
+  mkdirSync(join(project, ".pi", "prompts"), { recursive: true });
+  writeFileSync(join(project, ".pi", "prompts", "qa-ping.md"), "---\ndescription: a project prompt\n---\nSay qa pong.\n");
+  const list = async (): Promise<{ statuses: string[]; names: string[] }> => {
+    const statuses: string[] = [];
+    const answer = await askPi({
+      bin: fileURLToPath(new URL("./node_modules/.bin/pi", import.meta.url)),
+      args: ["--no-session", "--offline", "--extension", fileURLToPath(new URL("./dist/trust-entry.js", import.meta.url))],
+      cwd: project,
+      env: { PATH: process.env.PATH ?? "", HOME: root, PI_CODING_AGENT_DIR: agentDir },
+      boundMs: 30_000,
+      onStatus: (key, text) => statuses.push(`${key}=${text}`),
+    }, (ask) => ask({ type: "get_commands" }));
+    assert.ok(!("failed" in answer), JSON.stringify(answer));
+    return { statuses, names: (answer.reply.data?.commands as { name: string }[]).map((c) => c.name) };
+  };
+  // An ancestor of the temp directory may hold project resources of its own, so the cells read only
+  // the project's prompt.
+  const skipped = (r: { statuses: string[]; names: string[] }): boolean => JSON.stringify(r.statuses) === JSON.stringify([`${UNTRUSTED_STATUS}=untrusted`]) && !r.names.includes("qa-ping");
+  try {
+    const undecided = await list();
+    ok(skipped(undecided), `with no saved decision pi leaves out the project's prompt and reports it: ${JSON.stringify(undecided)}`);
+    const trustStore = new ProjectTrustStore(agentDir);
+    trustStore.set(project, true);
+    const trusted = await list();
+    ok(trusted.statuses.length === 0 && trusted.names.includes("qa-ping"), `with saved trust pi lists the project's prompt and reports nothing: ${JSON.stringify(trusted)}`);
+    trustStore.set(project, false);
+    const denied = await list();
+    ok(skipped(denied), `with a saved denial pi leaves out the project's prompt and reports it: ${JSON.stringify(denied)}`);
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }

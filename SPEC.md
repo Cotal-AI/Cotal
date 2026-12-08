@@ -1299,6 +1299,8 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
+Revision 63 adds the optional `omitted` to a supported `harness-commands` reply (§13.22). The
+closed output schema of revision 62 rejects it.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -7815,15 +7817,17 @@ placement grants. Its closed input is `{ agent: string, cwd: string }`: the harn
 `resolve-cwd` does. Its closed output is one of:
 
 ```ts
-{ agent: string; cwd: string; supported: true; commands: CommandEntry[] }  // at most 512 entries
+{ agent: string; cwd: string; supported: true; commands: CommandEntry[]; omitted?: string }  // at most 512 entries
 { agent: string; cwd: string; supported: false; reason: string }
 ```
 
 `cwd` is the canonical directory. `commands` holds what the harness lists for that directory, under
 the names a seat's `command` takes, cut and filtered as a `commands` reply is. A seat can list more
 once it runs, such as prompts its MCP servers add. `supported: false` means that harness's seats run
-no commands on this install, and `reason` says why. The Manager asks the harness, and starts no seat,
-joins no mesh and keeps nothing. A harness that loads a directory's configuration or code when it
+no commands on this install, and `reason` says why. `omitted`, a non-empty sentence, says why the list
+leaves out entries the harness would offer in that directory, such as a project's own prompts and
+skills when the harness does not trust it. A client shows it beside the list. The Manager asks the
+harness, and starts no seat, joins no mesh and keeps nothing. A harness that loads a directory's configuration or code when it
 starts does so when asked, as it would for a spawn there, so the read needs the authority a spawn
 needs. A harness that runs commands and did not list them is `unavailable`, `not-executed`, never an
 empty list. An unknown harness is `not-found`, and a harness the Manager cannot start is
@@ -9281,6 +9285,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-08 | **A command list says why it leaves entries out (§13.22), additive.** The Manager cluster advances to revision 63. A supported `harness-commands` reply MAY carry `omitted`, a non-empty sentence saying why the list leaves out entries the harness would offer in that directory, such as a project's own prompts and skills when the harness does not trust it. A connector's command catalog states it, and the Manager passes it on. The pi connector states it for a directory pi does not trust. The closed output schema of revision 62 rejects the field. No subject changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |

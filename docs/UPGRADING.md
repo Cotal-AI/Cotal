@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## Why a command list leaves entries out
+
+The Manager cluster advances to revision 63. A supported `harness-commands` reply may now carry
+`omitted`, and the closed output schema of revision 62 rejects the field, so update Managers and
+their callers together. A pi list for a directory Pi does not trust carries it.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms
