@@ -318,25 +318,22 @@ async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRe
 /** The label storage of a recovered restore, checked after the startup's own liveness checks showed that
  *  nothing else holds the store and before any listener starts: the sealed stream this release recorded is
  *  reopened cold; an earlier release's is sealed empty. */
-export async function completeRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: MaintenanceLock): Promise<void> {
-  try { await checkRestoreLabelRecovery(prepared, heldLock); }
+export async function completeRestoreLabelRecovery(prepared: PreparedRestore, lock: MaintenanceLock): Promise<void> {
+  try { await checkRestoreLabelRecovery(prepared, lock); }
   catch (error) { throw new LabelRecoveryRefusal((error as Error).message, { cause: error }); }
 }
 
 /** A refusal of the label storage check: the attempt is left as it was, not marked degraded. */
 export class LabelRecoveryRefusal extends Error {}
 
-async function checkRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: MaintenanceLock): Promise<void> {
+async function checkRestoreLabelRecovery(prepared: PreparedRestore, lock: MaintenanceLock): Promise<void> {
   if (!prepared.labelRecovery) return;
   const journal = readMaintenanceJournal(prepared.root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
     throw new Error(`restore attempt ${prepared.attemptId}: its journal changed before its display label storage was checked; nothing was started`);
-  const lock = heldLock ?? acquireMaintenanceLock(prepared.root);
-  try {
-    assertNoMaintenanceBroker(prepared.root, journal, lock);
-    if (journal.launch.displayLabelCut !== undefined) await recordedSealCheck(prepared.root, journal);
-    else await recoverEarlierReleaseRestore(prepared.root, journal, lock);
-  } finally { if (!heldLock) releaseMaintenanceLock(lock); }
+  assertNoMaintenanceBroker(prepared.root, journal, lock);
+  if (journal.launch.displayLabelCut !== undefined) await recordedSealCheck(prepared.root, journal);
+  else await recoverEarlierReleaseRestore(prepared.root, journal, lock);
 }
 
 /** An adopted listener keeps serving; a store of an earlier release that owes its seal records the debt. */
