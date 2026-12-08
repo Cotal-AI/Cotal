@@ -8215,8 +8215,11 @@ The channel-purger credential has no label-store permission. The credentials-fil
 for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
 audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
 label set before any removal; an empty or absent set can proceed without a label write. The success
-reply member `result` is `cleared` or `restored-empty`. A space without Auth checks the
-native store before either deletion and follows the same restored rules. If label clearing is
+reply member `result` is `cleared` or `restored-empty`. A space without Auth runs a read-only preflight of
+the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
+the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
+version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static
+space has no label service and static credentials hold no label request rows. If label clearing is
 unconfirmed before the removal, a user-auth purge MUST leave history and registry alone and report the uncertainty. If the final clearing is unconfirmed, the purge reports that history and registry were removed.
 Neither operation modifies access assignments.
 Deleting a space removes its display label store, including its purge fences.

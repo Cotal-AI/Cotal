@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
-import { chatStream, chatSubject, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
+import { chatStream, chatSubject, composeSpaceAuth, createSpaceAccountAuth, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
   mintCreds, mintLifecycleUid, newIdentity, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, writeDisplayLabels, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
 import { putSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -46,9 +46,10 @@ async function purger(auth: SpaceAuth, withLabelInfo: boolean): Promise<string> 
 }
 
 const auth = await createSpaceAuth(space);
+const otherAccount = await createSpaceAccountAuth(auth, `${space}-other`);
 const port = await freePort(), server = `nats://127.0.0.1:${port}`;
 const config = join(temp, `${SMOKE_BROKER_TOKEN}.conf`);
-writeFileSync(config, serverConfig(auth, [auth], { port, host: "127.0.0.1", storeDir: join(temp, SMOKE_BROKER_TOKEN), transport: { kind: "plaintext" } }), { mode: 0o600 });
+writeFileSync(config, serverConfig(auth, [auth, otherAccount], { port, host: "127.0.0.1", storeDir: join(temp, SMOKE_BROKER_TOKEN), transport: { kind: "plaintext" } }), { mode: 0o600 });
 const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
 const release = teardownOnSignal(broker);
 try {
@@ -140,7 +141,7 @@ try {
   const heldBefore = (await state()).retained;
   const withMaterial = await purge(await purger(auth, true));
   const afterMaterial = await state();
-  suite.check("an explicit file with the space's signing material here clears the labels, then the history and the metadata", withMaterial.code === 0 &&
+  suite.check("an explicit file with the space's signing material here preflights the label store, purges the history, removes the metadata, then clears the labels once", withMaterial.code === 0 &&
     withMaterial.out.includes("Display labels: cleared.") && new RegExp(`History:\\s+${heldBefore} retained messages purged`).test(withMaterial.out) && heldBefore > 0 && /Metadata:\s+removed/.test(withMaterial.out) &&
     cleared(labelled, await row()) && afterMaterial.retained === 0 && !afterMaterial.saved, { withMaterial, labelled, row: await row(), afterMaterial });
 
@@ -218,8 +219,33 @@ try {
   const afterConsoleStore = await state();
   suite.check("the console's channel delete with explicit creds and no signing material refuses a space with a label store by name and removes nothing", consoleStore.ok === false &&
     consoleStore.error === storeExists && JSON.stringify(afterConsoleStore) === JSON.stringify(beforeConsoleStore) && afterConsoleStore.saved && beforeConsoleStore.store !== undefined, { consoleStore, beforeConsoleStore, afterConsoleStore });
+
+  await seed();
+  const labelledOther = await label();
+  const beforeOther = await state();
+  const strangerFile = await purge(await mintCreds(composeSpaceAuth(auth, otherAccount), newIdentity(), "channel-purger"));
+  const afterOther = await state();
+  suite.check("with the signing material here, a credentials file from another account is not given that material: the file cannot check the store, the purge refuses by name and the labels and history stay as they were", strangerFile.code === 2 && strangerFile.out.includes(cannotCheck) &&
+    JSON.stringify(await row()) === JSON.stringify(labelledOther) && labelledOther?.labels.length === 1 && JSON.stringify(afterOther) === JSON.stringify(beforeOther) &&
+    afterOther.saved && beforeOther.retained >= 1 && beforeOther.store !== undefined, { strangerFile, labelledOther, row: await row(), beforeOther, afterOther });
+
+  await seed();
+  const store = await openDisplayLabelBucket(inspector, space, false);
+  const current = await row();
+  const stored = current && await jsm.streams.getMessage(labelStream, { last_by_subj: labelKey });
+  await writeDisplayLabels(store, { kind: "channel-display-labels", v: 1, space, channel, version: Number.MAX_SAFE_INTEGER, ...(current ? { generation: current.generation } : {}),
+    labels: ["team:ops"], audit: { operation: "add", tag: "team:ops", principal: { kind: "person", owner, actor: "cli", uid: mintLifecycleUid() } } }, stored?.seq ?? 0);
+  const stuck = await row();
+  const beforeStuck = await state();
+  const refusedStuck = await purge(await purger(auth, true));
+  const afterStuck = await state();
+  suite.check("a label row whose version cannot advance is refused before anything is removed, with history, metadata and the row intact", stuck?.version === Number.MAX_SAFE_INTEGER &&
+    refusedStuck.code !== 0 && refusedStuck.out.includes(`The display label version for #${channel} cannot advance. Nothing was removed.`) &&
+    beforeStuck.retained >= 1 && beforeStuck.saved && JSON.stringify(afterStuck) === JSON.stringify(beforeStuck) && JSON.stringify(await row()) === JSON.stringify(stuck),
+    { refusedStuck, beforeStuck, afterStuck, stuck });
+
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 11);
+  assert.equal(suite.passed() + suite.failed(), 13);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });

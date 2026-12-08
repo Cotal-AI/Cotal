@@ -113,7 +113,11 @@ export async function preflightDisplayLabelPurge(nc: NatsConnection, space: stri
     if (state.restore) throw readFailure();
     throw new EpEnvelopeError("failed-precondition", `The display label record for #${channel} could not be read.`, undefined, "not-executed");
   }
-  if (!state.restore) return "writable";
+  if (!state.restore) {
+    if (row.version === Number.MAX_SAFE_INTEGER)
+      throw new EpEnvelopeError("failed-precondition", `The display label version for #${channel} cannot advance.`, undefined, "not-executed");
+    return "writable";
+  }
   if (row.labels.length !== 0)
     throw new EpEnvelopeError("failed-precondition", DISPLAY_LABEL_RESTORED_READ_ONLY, undefined, "not-executed");
   return "restored-empty";
