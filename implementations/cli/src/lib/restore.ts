@@ -364,7 +364,11 @@ export async function assertActiveRestoreLabels(root: string, journal: RestoreAc
   }
   assertNoMaintenanceBroker(root, journal, lock);
   if (!owed) return recordedSealCheck(root, journal);
-  await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
+  try { await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
+  catch (error) {
+    if (!(error instanceof DriftedDisplayLabels)) throw error;
+    throw new Error(`${error.message}; this release has no command that clears it`, { cause: error });
+  }
   await coldLabelSealCheck(root, journal, null, undefined);
   recordOwedLabelSealDone(lock, { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path });
 }

@@ -9,7 +9,7 @@ import { join, relative, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable, isStreamNotFound } from "@cotal-ai/core";
 import { acquireMaintenanceLock, markRestoreDegraded, readMaintenanceJournal, releaseMaintenanceLock } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { jetstreamManager, type StreamConfig } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type StreamConfig } from "@nats-io/jetstream";
 import { connect } from "@nats-io/transport-node";
 import { startIsolatedBroker } from "../../implementations/cli/src/lib/isolated-broker.js";
 
@@ -71,14 +71,17 @@ function absentArtifact(): string {
 }
 
 /** The label stream directory as an unsealed empty source store holds it, with `drift` set on its config. */
-async function unsealedStream(saved: string, drift: Partial<StreamConfig> = {}): Promise<void> {
+async function unsealedStream(saved: string, drift: Partial<StreamConfig> = {}, rows = 0): Promise<void> {
   must("up", "--detach");
-  await broker(async (manager) => {
+  const nc = await connect({ servers: server, reconnect: false });
+  try {
+    const manager = await jetstreamManager(nc);
     await manager.streams.add({ ...displayLabelStreamConfig(space), ...drift } as StreamConfig);
+    for (let row = 0; row < rows; row++) await jetstream(nc).publish(`$KV.cotal_display_labels_${space}.channel.team.ops`, Buffer.from(`{"version":1,"labels":["row${row}"]}`));
     const { config, state } = await manager.streams.info(name);
     assert.equal(config.sealed, false, "the fixture stream is not sealed");
-    assert.deepEqual([state.messages, state.last_seq, state.consumer_count], [0, 0, 0], "the fixture stream is empty and has no consumers");
-  });
+    assert.deepEqual([state.messages, state.last_seq, state.consumer_count], [rows, rows, 0], "the fixture stream holds the rows it was given and no consumers");
+  } finally { await nc.close(); }
   stop();
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
@@ -304,6 +307,44 @@ async function adoptedOwesSeal(): Promise<void> {
   assert.equal(launchOf(sealed)!.displayLabelSealOwed, undefined);
   await assertSealedEmptyAndRecorded();
   pass("the next cold start of that store seals it empty, proves it, records it, and refuses a store that is not exactly absent or sealed empty");
+}
+
+const NO_COMMAND = "this release has no command that clears it";
+
+/** An earlier release's live listener was adopted and the seal is owed; its stopped store then holds one row in
+ *  the label stream. A cold `cotal up` refuses by the stream's name and says that no command clears it, once, after
+ *  "nothing was started"; the journal and the target are as they were. */
+async function owedOverRows(): Promise<void> {
+  const artifact = absentArtifact();
+  const rows = join(root, "label-stream-rows.saved");
+  await unsealedStream(rows, {}, 1);
+  const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  const adopted = invoke(["up"]);
+  assert.equal(adopted.status, 0, output(adopted));
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active" && launchOf(active)!.displayLabelSealOwed === true, "the seal is owed");
+  must("down", "--yes");
+  const labelDir = labelDirOf(active);
+  rmSync(labelDir, { recursive: true });
+  cpSync(rows, labelDir, { recursive: true });
+  const journalBefore = createHash("sha256").update(readFileSync(journalPath)).digest("hex");
+  const targetBefore = treeHash(active.restore.target.path);
+  const refused = invoke(["up", "--detach"]);
+  console.log(`$ cotal up --detach\n  exit ${refused.status}\n${output(refused).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  const text = flat(output(refused));
+  assert.equal(refused.status, 3, output(refused));
+  const sentence = new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream \\(([^;]+)\\); nothing was started; ${NO_COMMAND}(?!\\S)`);
+  const found = sentence.exec(text);
+  assert.ok(found, `the sentence ends with nothing was started and the dead end\n${text}`);
+  console.log(`reason: ${found[1]}`);
+  assert.equal(text.split("nothing was started").length - 1, 1, "nothing was started is said once");
+  assert.equal(text.split(NO_COMMAND).length - 1, 1, "the dead end is said once");
+  assert.equal(await isReachable(server), false, "no listener opened");
+  assert.equal(createHash("sha256").update(readFileSync(journalPath)).digest("hex"), journalBefore, "the journal bytes are identical");
+  assert.equal(treeHash(active.restore.target.path), targetBefore, "the target is identical by hash");
+  pass("an adopted listener's owed seal over a stream that holds a row: cold up refuses by name, says no command clears it, and changes nothing");
 }
 
 /** An earlier release's attempt left a live bound listener whose store holds the canonical unsealed empty
@@ -1000,6 +1041,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--adoption-receipt-only": [adoptionReceipt, 1],
   "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
   "--adopted-unsealed-empty-only": [adoptedUnsealedEmpty, 2],
+  "--owed-rows-only": [owedOverRows, 1],
   "--degraded-cleanup-only": [degradedCleanup, 1],
   "--owed-cleanup-only": [owedCleanup, 1],
   "--degraded-replaced-only": [degradedReplaced, 1],
