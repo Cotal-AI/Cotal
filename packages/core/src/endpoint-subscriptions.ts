@@ -61,6 +61,7 @@ export type MembershipFeedWatch = {
   streamCreated?: string;
   retired?: { stream: string; name: string }[];
   dirty?: boolean;
+  retiredEpoch?: object;
   running?: boolean;
   wake?: AbortController;
   reportedClass?: string;
@@ -512,7 +513,7 @@ export class EndpointSubscriptions {
   private async armMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
     if (watch.stopped) return;
     const kv = await this.membershipFeedRegistry();
-    await this.deleteRetainedMembershipConsumer(watch);
+    await this.cleanUpBeforeArm(watch);
     if (!(kv instanceof Bucket)) throw new Error("membership watch needs the @nats-io/kv Bucket implementation");
     const { streamInfo: { created } } = await kv.status();
     const cc = kv._buildCC(">", KvWatchInclude.LastValue, { headers_only: false });
@@ -558,6 +559,13 @@ export class EndpointSubscriptions {
       this.emit("error", err);
     }).catch(() => {});
     void this.followMembershipConsumer(watch, kv, created, consumer, iter).catch(() => {});
+  }
+
+  /** Delete what earlier passes retired, then arm. A failed delete never stops an arm: the undeleted identity stays in
+   *  the retired list, where a later pass tries it again, and the arm goes on. */
+  private async cleanUpBeforeArm(watch: MembershipFeedWatch): Promise<void> {
+    try { await this.deleteRetainedMembershipConsumer(watch); } catch { /* kept for a later pass */ }
+    this.keepRetiredIdentity(watch, watch);
   }
 
   private async followMembershipConsumer(watch: MembershipFeedWatch, kv: Bucket, created: string, consumer: PushConsumer, iter: Awaited<ReturnType<PushConsumer["consume"]>>): Promise<void> {
@@ -661,13 +669,15 @@ export class EndpointSubscriptions {
       // point the queue is the completing cleanup promise; append fresh-epoch cleanup first.
       watch.arm = watch.arm.catch(() => {}).then(async () => {
         await this.disarmMembershipWatch(watch);
-        await this.deleteRetainedMembershipConsumer(watch);
+        await this.cleanUpBeforeArm(watch);
         if (!watch.stopped) await this.armMembershipWatch(watch);
       });
       try {
         await watch.arm;
         this.finishMembershipWatchStop(watch);
         watch.reportedClass = undefined;
+        // A consumer that could not be deleted before the arm is tried again by the loop, paced by its pause.
+        if (watch.retired?.length) this.requestMembershipWatchPass(watch);
       } catch (err) {
         // The retry is armed before anything is reported: an emit with no listener throws, and it must not be
         // able to stop the watch from being re-armed or fail the rebuild.
@@ -708,8 +718,8 @@ export class EndpointSubscriptions {
     let failures = 0;
     try {
       for (;;) {
-        if (!watch.dirty || watch.stopped || this.lifecycle.stopped || !this.conn.nc || this.conn.nc.isClosed()) {
-          // Without a connection the rebuild that is about to replace it re-arms the watch itself.
+        if (!watch.dirty || watch.stopped || this.lifecycle.stopped || !this.conn.nc || this.conn.nc.isClosed() || this.conn.nc === watch.retiredEpoch) {
+          // Without a usable connection, or on one a rebuild is tearing down, the rebuild re-arms the watch itself.
           watch.running = false;
           return;
         }
@@ -755,7 +765,7 @@ export class EndpointSubscriptions {
    *  next pass deletes it. A consumer is never deleted twice in one pass. */
   private reviveMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
     watch.arm = watch.arm.catch(() => {}).then(async () => {
-      if (watch.stopped) return;
+      if (watch.stopped || (this.conn.nc && this.conn.nc === watch.retiredEpoch)) return;
       let leftover: unknown;
       if (watch.retired?.length) {
         try { await this.deleteRetiredMembershipConsumers(watch); } catch (err) { leftover = err; }

@@ -797,6 +797,7 @@ export class EndpointConnection {
     this.channelRegistry.channelReadGeneration++;
     this.channelRegistry.channelReadApplied = this.channelRegistry.channelReadGeneration;
     for (const watch of this.conn.membershipFeedWatches) {
+      watch.retiredEpoch = this.conn.nc;
       watch.wake?.abort();
       watch.arm = watch.arm.catch(() => {}).then(() => this.parts.subscriptions.disarmMembershipWatch(watch)).catch((err) => { this.emit("error", err as Error); });
     }
