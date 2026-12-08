@@ -21,6 +21,7 @@ import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs, credsClaims } from "./identity.js";
 import { type IssuedSubjectPermission, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
+import { EndpointBrokerDiagnostics } from "./endpoint-broker-diagnostics.js";
 import { type NativeConnectionBinding, nativeBindingAfter, nativeConnectionBinding } from "./native-connection.js";
 import { nextHeartbeat } from "./presence-heartbeat.js";
 import { PRESENCE_STORAGE } from "./streams.js";
@@ -61,6 +62,7 @@ export interface EndpointConnectionDeps {
  *  records and writes the shared {@link ConnectionState}, and `CotalEndpoint` keeps the other shared
  *  fields and forwards to it. */
 export class EndpointConnection {
+  readonly brokerDiagnostics = new EndpointBrokerDiagnostics();
   /** Whether the expired-bearer refusal has been surfaced for this outage. */
   private bearerRefusalSurfaced = false;
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -585,12 +587,16 @@ export class EndpointConnection {
         // from that old epoch says nothing about the replacement and must not flip its liveness.
         if (this.conn.nc !== nc) continue;
         // A requested reconnect is reported before the socket closes and `disconnect` follows.
-        if (nativeBindingAfter(s.type) === false) this.conn.nativeBound = false;
+        if (nativeBindingAfter(s.type) === false) {
+          this.conn.nativeBound = false;
+          this.brokerDiagnostics.disconnect();
+        }
         if (s.type === "disconnect") {
           this.emit("transport", { connected: false, server: s.server } satisfies TransportState);
           continue;
         }
         if (s.type === "reconnect") {
+          this.brokerDiagnostics.bind(nc, this.identity.doRegister);
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
           if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
           // A broker that restarted takes its consumers with it, and the client notices only after
@@ -638,6 +644,7 @@ export class EndpointConnection {
     // dial is still pending has this seed fire on an endpoint that is already stopped. Measured
     // through a real pending dial, a stopped endpoint announced a live transport it never had.
     if (this.lifecycle.stopped) return;
+    this.brokerDiagnostics.bind(nc, this.identity.doRegister);
     this.emit("transport", { connected: true, server: nc.getServer() } satisfies TransportState);
   }
 
@@ -672,6 +679,7 @@ export class EndpointConnection {
         return Promise.reject(new RequestError("permissions violation", { cause: violation }));
       }
       const reply = request(subject, payload, opts);
+      if (this.identity.doRegister) this.brokerDiagnostics.observeRequest(subject, reply);
       reply.catch(({ cause }: Error) => {
         if (cause instanceof PermissionViolationError && cause.operation === "publish") handed.add(cause);
       });

@@ -9,6 +9,7 @@ import type { Presence, PresenceAgentEndpoint, PresenceStatus, PresenceCondition
 import { processRuntime } from "./process-runtime.js";
 import { lastKvEntries } from "./kv-scan.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
+import type { BrokerDiagnostics } from "./endpoint-broker-diagnostics.js";
 import { TTL_RECONCILE_CANARY_KEY } from "./streams.js";
 import { presenceBucket, isPresenceRow, assertPresenceRow, unknownPresenceStatus } from "./subjects.js";
 import { validSleepAt } from "./presence-text.js";
@@ -48,9 +49,10 @@ export class PresenceWriteStuckError extends Error {
     readonly consecutiveFailures: number,
     readonly ttlMs: number,
     readonly lastError?: string,
+    readonly broker?: BrokerDiagnostics,
   ) {
     super(
-      `presence writes to bucket ${JSON.stringify(bucket)} have failed ${consecutiveFailures} consecutive times for at least one TTL (${ttlMs}ms); the presence view is not live until a write succeeds or the broker store is repaired${lastError ? ` (last refusal: ${lastError})` : ""}`,
+      `presence writes to bucket ${JSON.stringify(bucket)} have failed ${consecutiveFailures} consecutive times for at least one TTL (${ttlMs}ms); the presence view is not live until a write succeeds or the broker store is repaired${lastError ? ` (last refusal: ${lastError})` : ""}${broker ? `; broker=${JSON.stringify(broker)}` : ""}`,
     );
     this.name = "PresenceWriteStuckError";
   }
@@ -504,6 +506,7 @@ export class EndpointPresence {
         this.presenceWriteFailingSince ??= Date.now();
         this.lastPresenceWriteError = (e as Error)?.message ?? String(e);
         this.presenceWriteFailures++;
+        if (this.presenceWriteFailures === 1 && this.conn.nc) this.parts.connection.brokerDiagnostics.measureRtt(this.conn.nc);
         this.escalatePresenceWriteFailureIfStuck();
       }
       if (retryMissing && this.presenceRecoveryAfter !== undefined && generation > this.presenceRecoveryAfter &&
@@ -591,6 +594,7 @@ export class EndpointPresence {
       this.presenceWriteFailures,
       this.identity.ttlMs,
       this.lastPresenceWriteError,
+      this.parts.connection.brokerDiagnostics.snapshot,
     ));
   }
 

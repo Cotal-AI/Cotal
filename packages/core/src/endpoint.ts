@@ -1996,4 +1996,9 @@ export class CotalEndpoint extends EventEmitter {
   } | undefined {
     return this.presence.presenceWriteFailure();
   }
+
+  /** Last sampled broker facts for connection diagnostics. Does not perform I/O. */
+  brokerDiagnostics() {
+    return this.connection.brokerDiagnostics.snapshot;
+  }
 }

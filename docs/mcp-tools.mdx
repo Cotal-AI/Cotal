@@ -75,6 +75,7 @@ Report this session's mesh connection as one of six states, plus the raw facts i
 * **Side-effect:** read-only.
 * **Available:** always.
 * Reads this session's MeshAgent directly. `lastDrainedAt` is omitted until a non-empty inbox drain has successfully committed.
+* A degraded session can include `broker`: the last connected hostname, the server name and ID from NATS INFO, the cluster name if advertised, the last measured NATS round trip in milliseconds, and the time of the last successful JetStream API request reply. Unobserved values are omitted. These are local observations from the last transport binding. They are also logged when presence writes stay stuck and are not attached automatically to feedback.
 
 No arguments.
 
