@@ -686,7 +686,8 @@ export function issuedCallerFor(triple: EpCaller, opts: MintOpts): EpCaller {
 /** The rows a listing generation adds to a legacy-rail credential (SPEC 13.15, "Listing
  *  issuance"): the registry's `endpoints` request publish and its reply subscribe on `ep.v1`, and
  *  the per-key read of the generation's accepted row. Exactly these: one caller value emits one
- *  rail, so these are the only `ep.v1` rows such a credential holds. */
+ *  rail, so these are the baseline `ep.v1` rows such a credential holds; a user-auth credential
+ *  with `tags` also holds the display label request rows (SPEC 13.15). */
 export function listingGrantRows(space: string, caller: EpCaller, listing: ListingBinding): { pub: string[]; sub: string[] } {
   if (isIssuedCaller(caller)) throw new Error("listingGrantRows: an issued caller lists under its own generation");
   assertGeneration(listing.acceptedToken, "acceptedToken");
