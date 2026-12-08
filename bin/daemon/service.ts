@@ -42,7 +42,7 @@ import {
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { closeLostServiceRegistration, closedProposalReason, computerRegistrationRefusal, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
+import { closeLostServiceRegistration, closedProposalReason, computerRegistrationRefusal, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState, type UnconfirmedAssertedRegistrations } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
@@ -275,6 +275,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   const retries = new Map<string, ReturnType<typeof setTimeout>>();
   const disconnecting = new Set<string>();
   const registering = new Map<string, AbortController>();
+  const unconfirmedAssertions: UnconfirmedAssertedRegistrations = new Map();
   const repairUnconfirmed = new Set<string>();
   let closed = false;
 
@@ -327,7 +328,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     if (stored !== "disconnected") { l.state = stored; return result(space); }
     const entry = findMesh(space);
     if (!entry || entry.mode !== "user" || !entry.userAuth) { l.state = entry ? "unsupported" : "not-registered"; return result(space); }
-    const w = await daemonWitness(space, home, signal, observe);
+    const w = await daemonWitness(space, home, signal, observe, unconfirmedAssertions);
     signal.throwIfAborted();
     if ("outcome" in w) {
       l.state = fromRegister(w); l.remedy = "remedy" in w ? w.remedy : undefined;
@@ -468,12 +469,13 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           if (JSON.stringify(serviceIdentityRepairState(space, home)) !== JSON.stringify(repairState)) return { outcome: "refused", space, message: "The registration changed while Repair was running." };
           cancelRetry(space);
           removeServiceRecords(home, space);
+          unconfirmedAssertions.delete(space);
           live.delete(space);
           repairUnconfirmed.delete(space);
         }
         const prior = live.get(space);
-        const fresh = again && prior?.state === "refused" && closedProposalReason(prior.reason);
-        const r = await registerDaemon(space, home, abort.signal, observe, fresh, again || repair === true);
+        const fresh = again && !unconfirmedAssertions.has(space) && prior?.state === "refused" && closedProposalReason(prior.reason);
+        const r = await registerDaemon(space, home, abort.signal, observe, fresh, again || repair === true, unconfirmedAssertions);
         if (fresh && r.outcome !== "approval-required") return r;
         const current = live.get(space);
         // Registration alone cannot replace a live transport's state or revive ended authority.
@@ -515,6 +517,7 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           try {
             forgetMachineAssertion(home, space);
             removedRecords = removeServiceRecords(home, space, l?.asserted);
+            if (storedServiceState(space, home) === "not-requested") unconfirmedAssertions.delete(space);
             repairUnconfirmed.delete(space);
           }
           catch (error) {
