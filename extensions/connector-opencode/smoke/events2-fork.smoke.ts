@@ -289,6 +289,11 @@ try {
   check("fork13:the four inherited turns and the two live turns each open and close a run of their own, and every text message ends",
     longStarted.length === 6 && new Set(longStarted).size === 6 && JSON.stringify(closes(forkedLong)) === JSON.stringify(longStarted) && longOpen.size === 0,
     { started: longStarted.length, closed: closes(forkedLong).length, unended: longOpen.size });
+  const answers = (list: Ev[]) => list.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta);
+  check("text-once:each answer of a fork made on this code is published once, inherited or live, whether it streamed as deltas first or was saved whole: 3 turns and 6 turns",
+    JSON.stringify(answers(forked)) === JSON.stringify(["[text 1]", "[text 2]", "[text 3]"])
+      && JSON.stringify(answers(forkedLong)) === JSON.stringify(["[text 1]", "[text 2]", "[text 3]", "[text 4]", "[text 5]", "[text 6]"]),
+    { forked: answers(forked), long: answers(forkedLong) });
   check("fork13:the long fork publishes the event order of its four inherited turns and then of the two live turns",
     JSON.stringify(types(forkedLong)) === JSON.stringify(LONG), types(forkedLong));
 } finally {
@@ -304,7 +309,7 @@ try {
   process.exit = exit;
 }
 
-const EXPECTED = 12;
+const EXPECTED = 13;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
 process.exit();
