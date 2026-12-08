@@ -47,6 +47,15 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   assert.equal(workflow.on.workflow_dispatch.inputs.updater_apply.default, false);
   assert.equal(workflow.jobs['updater-arm'].with.runner, 'macos-15');
   assert.equal(workflow.jobs['updater-followup'].needs, 'updater-arm');
+  assert.equal(workflow.on.workflow_dispatch.inputs.updater_closed_window.default, false);
+  assert.equal(workflow.jobs['updater-closed-window'].with.mode, 'closed-window');
+  const closed = workflow.jobs['updater-closed-window'];
+  assert.equal(closed.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window");
+  assert.equal(closed.needs, undefined);
+  for (const name of ['render', 'native-build']) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window/);
+  assert.match(workflow.jobs.release.if, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
+  assert.deepEqual(workflow.jobs['promote-release'].needs, ['native-build', 'release']);
+  assert.ok(Object.entries(workflow.jobs).every(([name, job]) => name === 'updater-closed-window' || !JSON.stringify((job as { needs?: unknown }).needs ?? []).includes('updater-closed-window')));
   assert.equal(workflow.jobs['updater-windows']['runs-on'], 'windows-2022');
   assert.equal(proof.on.workflow_call.inputs.fixture_head.required, true);
   assert.ok(proof.jobs.native.steps.some((step: { run?: string }) => step.run?.includes('git fetch origin "$FIXTURE_HEAD"')));

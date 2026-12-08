@@ -38,6 +38,10 @@ on:
         description: 'Verify the Windows automatic update retries after the last agent ends'
         type: boolean
         default: false
+      updater_closed_window:
+        description: 'Run the Mac case where the update is published after the window has been closed for 11 minutes (about 45 minutes, dispatch only)'
+        type: boolean
+        default: false
       updater_fixture_head:
         description: 'Immutable reviewed source head containing the shared real-seat fixture'
         type: string
@@ -97,7 +101,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   render:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     # The render suite takes 10 to 25 minutes on a hosted runner, depending on the runner, and grows with
     # every case. At 25 the job was cancelled with every case so far passing.
@@ -143,7 +147,7 @@ jobs:
       - run: pnpm --dir desktop build
       - run: pnpm --dir desktop test:control-feedback
   native-build:
-    if: '!inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.updater_closed_window && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     strategy:
       fail-fast: false
       matrix:
@@ -958,6 +962,13 @@ jobs:
     with:
       runner: ${{ matrix.runner }}
       mode: ${{ matrix.mode }}
+      fixture_head: ${{ inputs.updater_fixture_head }}
+  updater-closed-window:
+    if: github.event_name == 'workflow_dispatch' && inputs.updater_closed_window
+    uses: ./.github/workflows/desktop-mac-updater.yml
+    with:
+      runner: macos-15
+      mode: closed-window
       fixture_head: ${{ inputs.updater_fixture_head }}
   updater-windows:
     if: inputs.updater_apply || inputs.updater_windows_resume_service || inputs.updater_windows_idle_manager || inputs.updater_windows_automatic_agent_retry || inputs.updater_windows_install_again == 'automatic' || inputs.updater_windows_install_again == 'manual'
