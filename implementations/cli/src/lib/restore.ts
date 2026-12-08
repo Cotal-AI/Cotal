@@ -238,7 +238,7 @@ async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord
  *  250 ms, then 3 s before it is killed), and a start waits at most 15 s for its broker. 30 s leaves margin. */
 const INTERRUPTED_START_AGE_MS = 30_000;
 
-interface BrokerRecord { path: string; shape: "names" | "young" | "leftover" | "evidence" | "other" }
+interface BrokerRecord { path: string; shape: "names" | "young" | "leftover" | "evidence" | "other" | "folder" }
 
 const isPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
 const pidGone = (pid: number): boolean => {
@@ -259,7 +259,7 @@ function brokerLogWritten(record: string): boolean {
 function blockingBrokerRecords(root: string): BrokerRecord[] {
   const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
   let names: string[];
-  try { names = readdirSync(attempts); } catch { return [{ path: attempts, shape: "other" }]; }
+  try { names = readdirSync(attempts); } catch { return [{ path: attempts, shape: "folder" }]; }
   const blocking: BrokerRecord[] = [];
   for (const name of names.filter((entry) => entry.endsWith(".pids"))) {
     const path = join(attempts, name);
@@ -296,6 +296,7 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
   }
   const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
   const unreadable = blocking.find((record) => record.shape !== "names");
+  if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
   if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; ${unreadable.shape === "young" ? "this release has no command that clears it" : "remove that file once no broker of this root runs"}`);
   throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
