@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { encodeUser, fmtCreds } from "@nats-io/jwt";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { fromPublic, fromSeed } from "@nats-io/nkeys";
-import { chatStream, chatSubject, composeSpaceAuth, createSpaceAccountAuth, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
+import { chatStream, chatSubject, ChannelLabelStoreRefused, clearChannel, composeSpaceAuth, createSpaceAccountAuth, createSpaceAuth, dialerFor, displayLabelBucket, displayLabelStream, isPublishPermissionDenied, isReachable,
   mintCreds, mintLifecycleUid, newIdentity, openDisplayLabelBucket, permissionsFor, readChannelRegistry, seedChannelRegistry, serverConfig, setupSpaceStreams,
   standaloneConnectOpts, writeDisplayLabels, DEV_OWNER, type SpaceAuth } from "@cotal-ai/core";
 import { putSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
@@ -99,6 +99,14 @@ try {
     afterPlain.retained === 0 && !afterPlain.saved && afterPlain.store === undefined, { plain, afterPlain });
 
   await seed();
+  const embedderBefore = await state();
+  const embedderPlain = await clearChannel({ servers: server, space, channel, creds: await mintCreds(auth, newIdentity(), "channel-purger", { expiresInSeconds: 300 }) });
+  const embedderAfter = await state();
+  suite.check("an embedder's minted channel-purger credential alone deletes a channel in a space with no label store and answers not-present", embedderBefore.retained === 1 && embedderBefore.saved &&
+    embedderBefore.store === undefined && embedderPlain.displayLabels === "not-present" && embedderPlain.purged === 1 && embedderPlain.removed === true &&
+    embedderAfter.retained === 0 && !embedderAfter.saved && embedderAfter.store === undefined, { embedderBefore, embedderPlain, embedderAfter });
+
+  await seed();
   await openDisplayLabelBucket(inspector, space, true);
   const before = await state();
   const refused = await purge(await purger(auth, true));
@@ -135,6 +143,18 @@ try {
   const cleared = (before: Row | undefined, after: Row | undefined) => !!before && before.labels.length === 1 && !!after && after.labels.length === 0 &&
     after.version === before.version + 1 && after.generation === after.version;
   await putSpaceAuth(workspaceSecretStore(project), auth);
+
+  await seed();
+  const embedderLabelled = await label();
+  const embedderStoreBefore = await state();
+  const embedderRefused = await clearChannel({ servers: server, space, channel, creds: await mintCreds(auth, newIdentity(), "channel-purger", { expiresInSeconds: 300 }) })
+    .then(() => undefined, (error: unknown) => error);
+  const embedderStoreAfter = await state();
+  suite.check("an embedder's minted channel-purger credential alone is refused by name in a space with a label store, with history, metadata and the label row left as they were",
+    embedderRefused instanceof ChannelLabelStoreRefused && embedderRefused.reason === "store-exists" && embedderRefused.message === storeExists &&
+    embedderLabelled?.labels.length === 1 && JSON.stringify(await row()) === JSON.stringify(embedderLabelled) &&
+    embedderStoreBefore.retained >= 1 && embedderStoreBefore.saved && embedderStoreBefore.store !== undefined && JSON.stringify(embedderStoreAfter) === JSON.stringify(embedderStoreBefore),
+    { embedderRefused: String(embedderRefused), embedderLabelled, row: await row(), embedderStoreBefore, embedderStoreAfter });
 
   await seed();
   const labelled = await label();
@@ -245,7 +265,7 @@ try {
     { refusedStuck, beforeStuck, afterStuck, stuck });
 
   await inspector.close();
-  assert.equal(suite.passed() + suite.failed(), 13);
+  assert.equal(suite.passed() + suite.failed(), 15);
 } finally {
   await killAndAwaitExit(broker); release();
   rmSync(temp, { recursive: true, force: true });
