@@ -225,7 +225,7 @@ export async function onTargetBroker(root: string, journal: RecoverableRestoreRe
 
 const LABEL_STORAGE_MISSING = "the restored display label storage is missing from this root's store, and this release has no command that repairs it. The other restored data and the backup archive are untouched";
 
-const withoutStreamName = (message: string, stream: string): string => message.startsWith(`${stream}: `) ? message.slice(stream.length + 2) : message;
+export const withoutStreamName = (message: string, stream: string): string => message.startsWith(`${stream}: `) ? message.slice(stream.length + 2) : message;
 
 async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
   await onTargetBroker(root, journal, "started", async (broker, labelFiles) => {

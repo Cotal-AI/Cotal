@@ -714,6 +714,32 @@ async function unlistableStore(): Promise<void> {
   pass("backup recover over a target whose jetstream folder is a file refuses with LIFECYCLE_BLOCKED, the stream's name and 'nothing was removed', in all four forms, and changes nothing");
 }
 
+/** An earlier release's commit intent whose target holds a file where the account's `streams` folder belongs: the strict
+ *  read inside the account folder fails, and the refusal names the stream once, with the cause of that read. */
+async function unlistableAccountFolder(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const { attemptId } = fixture;
+  const target = fixture.journal.restore.targetPath;
+  const streams = join(target, "jetstream", "$G", "streams");
+  rmSync(streams, { recursive: true });
+  writeFileSync(streams, "not a folder\n");
+  const before = treeHash(root);
+  let checked = 0;
+  for (const form of [["--dry-run"], ["--dry-run", "--json"], ["--yes"], ["--yes", "--json"]] as const) {
+    const result = transcript(["backup", "recover", attemptId, ...form]);
+    assert.equal(result.status, 2, `${form.join(" ")}: a refusal\n${output(result)}`);
+    const message = (form as readonly string[]).includes("--json") ? (JSON.parse(result.stdout) as { error: { message: string } }).error.message : output(result);
+    const found = new RegExp(`${name}: the display label files of the stopped target .*? could not be listed: .*?; nothing was removed`).exec(message.replace(/\s+/g, " "));
+    assert.ok(found, `${form.join(" ")}: the sentence was found\n${message}`);
+    assert.equal(found[0].split(`${name}:`).length - 1, 1, `${form.join(" ")}: the stream is named once\n${found[0]}`);
+    assert.ok(found[0].includes("display label store could not be read"), `${form.join(" ")}: the inner cause is the one that is shown\n${found[0]}`);
+    assert.equal(treeHash(root), before, `${form.join(" ")}: the root's tree is identical`);
+    checked++;
+  }
+  assert.equal(checked, 4, "four forms were checked");
+  pass("backup recover over a target whose streams folder is a file names the stream once, with the cause from inside the account folder, ends with 'nothing was removed' in all four forms, and changes nothing");
+}
+
 const BASE_PERMISSIONS = '{"one":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"update":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.CREATE.b","$JS.API.STREAM.INFO.b","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"dup":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"emptyUpdate":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.x","$JS.API.STREAM.INFO.x"]},"sub":{"allow":["_INBOX_C1.>"]}}}';
 
 const stateArg = (): State => {
@@ -739,6 +765,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
   "--unlistable-only": [unlistableStore, 1],
   "--unlisted-only": [unlistedFolder, 1],
+  "--unlistable-account-only": [unlistableAccountFolder, 1],
 };
 
 try {
