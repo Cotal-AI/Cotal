@@ -142,6 +142,28 @@ test("every space state the daemon can report has a decided label", () => {
   assert.equal(spaceStateKnown("a state added later"), false);
 });
 
+test("the headline leaves a starting space out and counts the refused ones (#12689)", () => {
+  const connected = (space: string) => ({ space, desired: true, observed: "connected" });
+  const refused = (space: string) => ({ space, desired: true, observed: "connected", lastRefusal: "The connector could not start." });
+  // What the service reports while an agent host has not answered yet: the list words this row "Starting this space".
+  const starting = { space: "slow", desired: true, observed: "approval-pending", lastRefusal: "Manager is not answering" };
+  assert.equal(spaceRowRefusal(starting).text, "Starting this space. Cotal keeps trying by itself.");
+  const headline = (rows: Parameters<typeof surfaceState>[0]["rows"]) => {
+    const state = surfaceState(surfaceInputs({ account: { spaces: [...rows] } }, rows, true));
+    return [state.word, state.dot, state.title, state.description];
+  };
+  assert.deepEqual(headline([connected("one"), connected("two"), starting]),
+    ["Starting", "waiting", "This computer is starting", "It connects by itself once the spaces are ready."], "a space that is only starting is not Can't connect");
+  assert.deepEqual(headline([connected("one"), refused("two")]),
+    ["Can't connect", "problem", "Can't connect to one of your spaces", "Each space below shows what happened."], "one refused beside a connected space");
+  assert.deepEqual(headline([connected("one"), refused("two"), refused("three"), starting]),
+    ["Can't connect", "problem", "Can't connect to 2 of your spaces", "Each space below shows what happened."], "a starting space is not counted as refused");
+  assert.deepEqual(headline([refused("one"), refused("two")]),
+    ["Can't connect", "problem", "Can't connect to your spaces", "Each space below shows what happened."], "nothing connected keeps today's headline");
+  assert.deepEqual(headline([starting]),
+    ["Starting", "waiting", "This computer is starting", "It connects by itself once the spaces are ready."], "a lone starting space is Starting");
+});
+
 test("one state feeds the window, the pill, the dot and the tray", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   const words: SurfaceWord[] = ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"];

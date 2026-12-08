@@ -126,6 +126,7 @@ export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean 
   return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
 }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
+const STARTING_SPACE = `Starting this space. ${KEEPS_TRYING}`;
 const REMOVAL_COPY = {
   running: "Removing this space…",
   failed: { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" },
@@ -150,7 +151,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") return check(`Starting this space. ${KEEPS_TRYING}`);
+  if (saved === "Manager is not answering") return check(STARTING_SPACE);
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return check(`Can't reach this space. ${KEEPS_TRYING}`);
   if (saved.startsWith("disconnect refused")) return check(`Couldn't remove this space from this computer. ${KEEPS_TRYING}`);
   if (saved.startsWith("local removal could not stop")) return check("Couldn't remove this space from this computer.");
@@ -216,10 +217,17 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.service === "stopped") return { word: "Service stopped", dot: "problem", title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again." };
   if (input.service === "not-set-up") return { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   if (input.updating) return { word: "Updating", dot: "waiting", title: "Cotal is updating", description: "It finishes by itself. Agents keep running." };
-  const refused = (row: ComputerSpace) => spaceConnectionRefused(row) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed);
-  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Each space below shows what happened." };
+  // A row the list words as starting is starting here too, so the headline and the row cannot disagree.
+  const starting = (row: ComputerSpace) => spaceConnectionRefused(row) && spaceRowRefusal(row).text === STARTING_SPACE;
+  const refused = desired.filter(row => (spaceConnectionRefused(row) && !starting(row)) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed));
+  if (refused.length || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) {
+    // With a space connected, the headline says how many are not; "your spaces" would deny the rows under it.
+    const working = refused.length > 0 && desired.some(row => row.observed === "connected" && !spaceConnectionRefused(row));
+    const title = !working ? "Can't connect to your spaces" : refused.length === 1 ? "Can't connect to one of your spaces" : `Can't connect to ${refused.length} of your spaces`;
+    return { word: "Can't connect", dot: "problem", title, description: "Each space below shows what happened." };
+  }
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
-  if (desired.some(row => row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
+  if (desired.some(row => starting(row) || row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
   if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
   if (input.signedOut && !input.verified) return { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." };
   // No account and no verified Manager. A Manager that is starting stays Starting. Anything else was never set up.
