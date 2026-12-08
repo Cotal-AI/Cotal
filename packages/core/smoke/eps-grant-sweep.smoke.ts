@@ -29,11 +29,14 @@
  * Run: pnpm smoke:eps-grant-sweep   (broker-free; part of smoke:ci).
  */
 import {
-  permissionsFor, epServeGrantRows, epsSubject, CREDENTIAL_LIFETIMES, DEV_OWNER,
+  permissionsFor, epsSubject, CREDENTIAL_LIFETIMES,
   acceptedReadGrant, epCallerReplyFilter, epRequestGrantRows, mintGeneration, DISPLAY_LABEL_PURGE,
   artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames,
   type Profile,
 } from "@cotal-ai/core";
+import {
+  PROFILE_MINTS, SWEEP_ENDPOINT, SWEEP_EPOCH, SWEEP_FOREIGN, SWEEP_MINE, SWEEP_PRINCIPAL, SWEEP_SPACE, SWEEP_UID,
+} from "./_profile-permissions.js";
 import { readFileSync, writeSync } from "node:fs";
 
 const recording = process.argv.includes("--record-off-channel-permissions");
@@ -51,16 +54,7 @@ function wholeRows(name: string, permissions: object): string[] {
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; console.log(`  ✓ ${n}`); } else { fail++; console.log("  ✗ FAIL:", n, extra !== undefined ? JSON.stringify(extra) : ""); } };
 
-const SPACE = "epssweep";
-const EP = "manager";
-const EPOCH = 7;
-const MINE = "s".repeat(26);    // the one session a per-session credential is minted for
-const FOREIGN = "f".repeat(26); // a DIFFERENT live session on the same endpoint + epoch
-const UID = "u".repeat(26);
-const IID = "i".repeat(26);
-// The holder's incarnation uid rides the MINT PRINCIPAL (not the opts): the agent baseline and the
-// operator instruments carry lifecycle-keyed ep caller rows, and their mint refuses without it.
-const pr = { owner: DEV_OWNER, actor: "sweep", connId: "conn0123456789abcdef", lifecycleUid: UID };
+const SPACE = SWEEP_SPACE, EP = SWEEP_ENDPOINT, EPOCH = SWEEP_EPOCH, MINE = SWEEP_MINE, FOREIGN = SWEEP_FOREIGN, UID = SWEEP_UID, pr = SWEEP_PRINCIPAL;
 
 /** NATS subject matching: `*` matches exactly one token, `>` matches one-or-more trailing tokens. */
 function subjectMatches(pattern: string, subject: string): boolean {
@@ -86,84 +80,16 @@ const rowsOf = (perm: unknown): string[] => {
   const p = perm as { pub?: { allow?: string[] }; sub?: { allow?: string[] } };
   return [...(p.pub?.allow ?? []), ...(p.sub?.allow ?? [])];
 };
-const via = (profile: Profile, opts: Record<string, unknown> = {}) => (): string[] =>
-  wholeRows(profile, permissionsFor(profile, SPACE, pr, { ...opts, pluginChannelsEnabled: false }));
-const viaEnvironment = (profile: Profile, actor: string) => (): string[] => {
-  const owner = `u_${"a".repeat(26)}`;
-  return wholeRows(profile, permissionsFor(profile, SPACE, { ...pr, owner, actor }, {
-    pluginChannelsEnabled: false,
-    environmentManager: { owner, instanceId: IID, lifecycleUid: UID,
-      authorityEndpoint: "test.example.environment", authorityInstanceId: IID,
-      expiresAt: Math.floor(Date.now() / 1000) + 240 },
-  }));
-};
-
 /**
- * How each profile's rows are produced. Keyed `Record<Profile, …>` so the profile union drives it.
- * Every entry is a REPRESENTATIVE mint: the per-session profiles are pinned to `MINE`, so a row
- * that reaches `FOREIGN` is a genuine cross-session leak and not an artifact of the fixture.
+ * How each profile's rows are produced: the shared table of permission objects (`_profile-permissions.ts`,
+ * keyed `Record<Profile, …>` so the profile union drives it). Every entry is a REPRESENTATIVE mint: the
+ * per-session profiles are pinned to `MINE`, so a row that reaches `FOREIGN` is a genuine cross-session
+ * leak and not an artifact of the fixture.
  */
-const PRODUCERS: Record<Profile, () => string[]> = {
-  agent: via("agent", { allowSubscribe: ["general", "ops.>", ["ext", "linear", "inbox"].join(".")], allowPublish: ["general", ["ext", "linear", "inbox"].join(".")] }),
-  observer: via("observer"),
-  admin: via("admin"),
-  supervisor: via("supervisor"),
-  "manager-caller": via("manager-caller", { managerInstanceId: IID, capabilities: ["spawn", "run", "admin"] }),
-  "remote-manager": () => [`manager_${IID}`, `manager_exec_${IID}`].flatMap((actor) =>
-    wholeRows(actor, permissionsFor("remote-manager", SPACE,
-      { ...pr, actor }, { remoteManager: { instanceId: IID, owner: DEV_OWNER, actor }, pluginChannelsEnabled: false }))),
-  "environment-bootstrap": viaEnvironment("environment-bootstrap", `manager_bootstrap_${IID}`),
-  "environment-manager-supervisor": viaEnvironment("environment-manager-supervisor", `manager_${IID}`),
-  "environment-manager-executor": viaEnvironment("environment-manager-executor", `manager_exec_${IID}`),
-  "environment-manager-goal-writer": viaEnvironment("environment-manager-goal-writer", `manager_goal_${IID}`),
-  provisioner: via("provisioner"),
-  deprovisioner: via("deprovisioner", { deprovisionTarget: { principal: `${DEV_OWNER}.worker`, lifecycleUid: UID } }),
-  "retirement-requester": via("retirement-requester", { retirementRequester: { owner: DEV_OWNER, actor: "manager", uid: UID, target: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID } } }),
-  "presence-keeper": via("presence-keeper", { presenceKeeper: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID } }),
-  "lifecycle-executor": via("lifecycle-executor", { lifecycleExecutor: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID, alias: "worker" } }),
-  "endpoint-serve-executor": via("endpoint-serve-executor", { endpointServeExecutor: { endpoint: EP, instanceId: IID } }),
-  operator: via("operator"),
-  purger: via("purger"),
-  backup: via("backup", { backup: { operation: "inspect", selection: "full" } }),
-  restore: via("restore", { restore: { operation: "initiate", stream: `CHAT_${SPACE}` } }),
-  delivery: via("delivery"),
-  "membership-rw": via("membership-rw"),
-  "space-quiescence-reader": via("space-quiescence-reader"),
-  probe: via("probe"),
-  "channel-writer": via("channel-writer"),
-  "channel-purger": via("channel-purger"),
-  "static-label-purger": via("static-label-purger"),
-  teardown: via("teardown"),
-  "membership-store-recreate": via("membership-store-recreate"),
-  "issued-store-recreate": via("issued-store-recreate"),
-  "control-caller-privileged": via("control-caller-privileged"),
-  "control-caller-admin": via("control-caller-admin"),
-  deployer: via("deployer"),
-  "agent-caller": via("agent-caller"),
-  // `permissionsFor` refuses this one BY DESIGN (serve rows are emitted only by mintCreds behind
-  // the §13.1 fence), so it is covered through the row builder the mint itself calls — covered,
-  // never skipped.
-  "endpoint-serve": () => {
-    const g = epServeGrantRows(SPACE, { endpoint: EP, instanceId: IID, epoch: EPOCH, ephemeralCommands: ["ps", "attach"] });
-    return [...g.pub, ...g.sub];
-  },
-  "goal-writer": via("goal-writer", { goalWriter: { endpoint: EP } }),
-  "session-caller": via("session-caller", { sessionCaller: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
-  "dm-reader": via("dm-reader"),
-  "session-ledger": via("session-ledger"),
-  "session-serving": via("session-serving", { sessionServing: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
-  "run-driver": via("run-driver", { runDriver: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000001", instanceId: IID, epoch: EPOCH } }),
-  "run-mediator": via("run-mediator", { runMediator: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000003", instanceId: IID, epoch: EPOCH } }),
-  "run-operator": via("run-operator", { runOperator: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000002" } }),
-  "endpoint-evictor": via("endpoint-evictor"),
-  issuer: via("issuer"),
-  "registry-reader": via("registry-reader"),
-  "run-admitter": via("run-admitter", { runAdmitter: { endpoint: EP, runId: "run-sweep" } }),
-  "transfer-writer": via("transfer-writer", { transferWriter: { instanceId: IID, hex: "0".repeat(64) } }),
-  "transfer-reader": via("transfer-reader", { transferReader: { instanceId: IID } }),
-  "artifact-data": via("artifact-data"),
-  "artifact-sweeper": via("artifact-sweeper"),
-};
+const PRODUCERS = Object.fromEntries(Object.entries(PROFILE_MINTS).map(([profile, mint]) => [
+  profile,
+  () => mint().flatMap((m) => (m.recorded ? wholeRows(m.name, m.permissions) : rowsOf(m.permissions))),
+])) as Record<Profile, () => string[]>;
 
 // ── exhaustiveness: the table's key set IS the profile set, proven at runtime ──────────────────
 console.log("A. exhaustiveness: every mint profile is swept, none skipped");

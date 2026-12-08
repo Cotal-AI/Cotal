@@ -39,13 +39,13 @@ import {
   type HistoryLimit,
   type StoredHistoryLimitStream,
 } from "@cotal-ai/core";
-import { constants, fsyncSync, openSync, readFileSync, readSync, closeSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { constants, fsyncSync, openSync, readSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { jetstreamManager } from "@nats-io/jetstream";
+import { jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
-import { validateStoredLabelSubjects } from "./display-label-store.js";
+import { assertNoLostLabels, validateStoredLabelSubjects } from "./display-label-store.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -74,12 +74,13 @@ type RestorePass = "quarantine" | "target";
 /** Smoke hook: `COTAL_SMOKE_FAIL_RESTORE_STREAM=<stream>` fires on any pass; `<pass>:<stream>`
  *  fires only on that pass (so the target pass is reachable after quarantine succeeded), and
  *  `age:<stream>` fires while applying its recorded age. `inventory-<pass>:<stream>` makes that
- *  phase's membership check throw before it reads the broker. */
-function smokeFailRestoreStream(pass: RestorePass | "age" | "seal-metadata" | `inventory-${RestorePass}`, stream: string): boolean {
+ *  phase's membership check throw once it has read the broker and found the set exact, and `seal-update:<stream>` makes the
+ *  seal step throw after it created the stream and before it updated it. */
+function smokeFailRestoreStream(pass: RestorePass | "age" | "seal-update" | `inventory-${RestorePass}`, stream: string): boolean {
   const spec = process.env.COTAL_SMOKE_FAIL_RESTORE_STREAM;
   if (!spec) return false;
   const separator = spec.indexOf(":");
-  if (separator < 0) return pass !== "seal-metadata" && !pass.startsWith("inventory-") && spec === stream;
+  if (separator < 0) return pass !== "seal-update" && !pass.startsWith("inventory-") && spec === stream;
   return spec.slice(0, separator) === pass && spec.slice(separator + 1) === stream;
 }
 
@@ -346,15 +347,13 @@ export async function assertRestoredInventory(broker: Pick<IsolatedBroker, "serv
     const duplicate = actual.find((name, index) => index > 0 && name === actual[index - 1]);
     if (missing.length || unexpected.length || duplicate !== undefined)
       throw new Error(`${pass} inventory mismatch: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]${duplicate === undefined ? "" : `, duplicate ${duplicate}`}`);
+    const label = wanted.find((name) => name.startsWith("KV_cotal_display_labels_"));
+    if (label && smokeFailRestoreStream(`inventory-${pass}`, label))
+      throw new Error(`smoke-injected ${pass} inventory refusal after reading ${actual.length} streams: missing [${missing.join(", ")}], unexpected [${unexpected.join(", ")}]`);
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
-function smokeInventoryRefusal(space: string, pass: RestorePass): void {
-  if (smokeFailRestoreStream(`inventory-${pass}`, displayLabelStream(space))) throw new Error(`smoke-injected ${pass} inventory refusal`);
-}
-
 export async function assertPreactivationInventory(broker: Pick<IsolatedBroker, "server" | "addLogin">, space: string, restored: readonly string[]): Promise<void> {
-  smokeInventoryRefusal(space, "target");
   const pluginChannels = spacePluginStreams(space).some((stream) => restored.includes(stream));
   const inventory = spaceBackupInventory(space, pluginChannels, true);
   await assertRestoredInventory(broker, [...inventory.full, ...inventory.excluded.map(({ name }) => name)], "target");
@@ -383,6 +382,7 @@ export async function assertPersistedDisplayLabelSeal(broker: IsolatedBroker, sp
   const { config: wanted, expected } = displayLabelSeal(space, cut, restored);
   const nc = await connectIsolatedBroker(broker, broker.initialLogin);
   try {
+    await assertNoLostLabels(nc, space, RESTORE_TIMEOUT_MS);
     const manager = await jetstreamManager(nc, { checkAPI: false });
     const { config, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
@@ -393,24 +393,19 @@ export async function assertPersistedDisplayLabelSeal(broker: IsolatedBroker, sp
 }
 
 /** Seal on the isolated broker; the caller checks persistence after a cold reopen. */
-async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, cut: string | null, record: BackupManifest["streams"][number] | undefined, targetPath?: string): Promise<void> {
+async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, cut: string | null, record: BackupManifest["streams"][number] | undefined, create = record === undefined): Promise<void> {
   const name = displayLabelStream(space);
   const login = await broker.addLogin({ profile: "infrastructure", streams: [name], updateStreams: [name] });
   const nc = await connectIsolatedBroker(broker, login);
   try {
     const manager = await jetstreamManager(nc);
-    const config = displayLabelStreamConfig(space);
-    if (!record) await manager.streams.add(config);
+    if (create) await manager.streams.add(displayLabelStreamConfig(space));
     const before = (await manager.streams.info(name)).state;
     const { config: sealedConfig, expected } = displayLabelSeal(space, cut, record?.state);
     assertRestoredState(name, { ...expected }, { ...before });
-    // The broker supports one-way sealing; the client's update type omits the field. The smoke hook
-    // puts the unsealed metadata files back after the update succeeded, which only a cold reopen sees.
-    const blocked = targetPath && smokeFailRestoreStream("seal-metadata", name)
-      ? ["meta.inf", "meta.sum"].map((file) => join(targetPath, "jetstream", "$G", "streams", name, file)) : [];
-    const original = blocked.map((file) => [file, readFileSync(file)] as const);
+    if (smokeFailRestoreStream("seal-update", name)) throw new Error(`smoke-injected failure between creating and sealing ${name}`);
+    // The broker supports one-way sealing; the client's update type omits the field.
     await manager.streams.update(name, sealedConfig);
-    for (const [file, bytes] of original) writeFileSync(file, bytes);
     const { config: sealed, state } = await manager.streams.info(name);
     validateCanonicalBackupStreamConfig(space, name, { ...sealed }, { allowRestoredDisplayLabels: true });
     if (sealed.sealed !== true || sealed.description !== sealedConfig.description || state.consumer_count !== 0)
@@ -421,22 +416,77 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
-/** The stopped target of an interrupted restore that an earlier release began holds no label stream, or
- *  exactly the sealed empty one a crash left between the seal and the journal write. The first is sealed
- *  empty here; any other stream under that name is refused by name. */
-export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string): Promise<void> {
-  const name = displayLabelStream(space);
+/** The label stream of a stopped target is not exactly the sealed empty one. `rows` is what the broker
+ *  reported it holds. */
+export class DriftedDisplayLabels extends Error {
+  constructor(readonly stream: string, readonly rows: number, readonly reason: string, cause: unknown) {
+    super(`${stream}: the target holds a stream that is not exactly the sealed empty display label stream (${reason}); nothing was started`, { cause });
+  }
+}
+
+async function labelStreamInfo(broker: IsolatedBroker, name: string): Promise<StreamInfo | undefined> {
   const nc = await connectIsolatedBroker(broker, broker.initialLogin);
-  let present = true;
   try {
-    await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
+    return await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
   } catch (error) {
     if (!isStreamNotFound(error)) throw error;
-    present = false;
+    return undefined;
   } finally { await drainAndClose(nc).catch(() => {}); }
-  if (!present) return sealRestoredDisplayLabels(broker, space, null, undefined);
-  try { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); }
-  catch (error) { throw new Error(`${name}: the target holds a stream that is not exactly the sealed empty display label stream (${(error as Error).message}); nothing was started`, { cause: error }); }
+}
+
+/** Whether a stream under the label name is the sealed empty one or the unsealed empty one a crash left;
+ *  anything else throws {@link DriftedDisplayLabels}. */
+async function assertEmptyDisplayLabels(broker: IsolatedBroker, space: string, found: StreamInfo): Promise<"sealed" | "unsealed"> {
+  const name = displayLabelStream(space);
+  try {
+    if (found.config.sealed === true) { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); return "sealed"; }
+    validateCanonicalBackupStreamConfig(space, name, { ...found.config });
+    if (found.state.consumer_count !== 0) throw new Error(`the unsealed stream has ${found.state.consumer_count} consumers`);
+    assertRestoredState(name, { ...displayLabelSeal(space, null, undefined).expected }, { ...found.state });
+    return "unsealed";
+  } catch (error) { throw new DriftedDisplayLabels(name, found.state.messages, (error as Error).message, error); }
+}
+
+function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean): void {
+  if (!found && labelFiles)
+    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was started`);
+}
+
+/** The stopped target of an interrupted restore that an earlier release began holds no label stream,
+ *  the unsealed empty one this seal step created before a crash, or exactly the sealed empty one a crash
+ *  left between the seal and the journal write. The first is created and sealed empty here and the second
+ *  is sealed; any other stream under that name is refused by name. A stream the broker does not list
+ *  while its files are on disk (`labelFiles`, read before the broker opened) is never taken as absent.
+ *  The caller holds the stopped store. */
+export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<void> {
+  const name = displayLabelStream(space);
+  const found = await labelStreamInfo(broker, name);
+  assertLabelFilesListed(name, found, labelFiles);
+  if (!found) return sealRestoredDisplayLabels(broker, space, null, undefined);
+  if (await assertEmptyDisplayLabels(broker, space, found) === "sealed") return;
+  return sealRestoredDisplayLabels(broker, space, null, undefined, false);
+}
+
+/** The step `cotal backup recover` takes for such a target: a label stream that fails the sealed empty
+ *  check is deleted, announced first with its name and rows. A stream that is absent or passes the check
+ *  is left alone and the result is undefined. The caller holds the stopped store. */
+export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
+  const name = displayLabelStream(space);
+  const found = await labelStreamInfo(broker, name);
+  assertLabelFilesListed(name, found, labelFiles);
+  if (!found) return undefined;
+  try { await assertEmptyDisplayLabels(broker, space, found); return undefined; }
+  catch (error) { if (!(error instanceof DriftedDisplayLabels)) throw error; }
+  announce(name, found.state.messages);
+  const login = await broker.addLogin({ profile: "infrastructure", streams: [], removeStreams: [name] });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc, { checkAPI: false });
+    if (!(await manager.streams.delete(name))) throw new Error(`${name}: the broker did not confirm the deletion`);
+    if (await manager.streams.info(name).then(() => true, (error) => { if (!isStreamNotFound(error)) throw error; return false; }))
+      throw new Error(`${name}: the broker still lists the stream after its deletion`);
+  } finally { await drainAndClose(nc).catch(() => {}); }
+  return { stream: name, rows: found.state.messages };
 }
 
 export async function restoreAndValidate(
@@ -449,7 +499,6 @@ export async function restoreAndValidate(
   checkpoints: readonly PersistentConsumerCheckpoint[],
   completeInfrastructure: boolean,
   pluginChannels = false,
-  targetPath?: string,
 ): Promise<void> {
   const label = displayLabelStream(space);
   const wanted = onlyRegistry ? [...spaceBackupInventory(space).registry, ...(pass === "quarantine" && staged.manifest.displayLabels === "snapshot" ? [label] : [])] : declaredArtifactStreams(staged.manifest);
@@ -462,7 +511,6 @@ export async function restoreAndValidate(
   }
   for (const name of wanted)
     await validateRestoredStream(broker, space, staged.manifest.streams.find((entry) => entry.stream === name)!, 0);
-  if (pass === "quarantine") smokeInventoryRefusal(space, pass);
   await assertRestoredInventory(broker, wanted, pass);
   if (pass === "quarantine" && onlyRegistry && staged.manifest.displayLabels === "snapshot") {
     const record = staged.manifest.streams.find((entry) => entry.stream === label)!;
@@ -470,7 +518,7 @@ export async function restoreAndValidate(
   }
   if (completeInfrastructure) {
     const cut = artifactDisplayLabelCut(staged.manifest, onlyRegistry);
-    await sealRestoredDisplayLabels(broker, space, cut, wanted.includes(label) ? staged.manifest.streams.find((entry) => entry.stream === label) : undefined, targetPath);
+    await sealRestoredDisplayLabels(broker, space, cut, wanted.includes(label) ? staged.manifest.streams.find((entry) => entry.stream === label) : undefined);
     await createOmittedInfrastructure(broker, space, wanted, pluginChannels);
   }
   if (!onlyRegistry) for (const checkpoint of checkpoints)

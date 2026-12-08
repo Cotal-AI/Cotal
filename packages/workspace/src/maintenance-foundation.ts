@@ -31,6 +31,9 @@ import { recordOperationWarning } from "./output.js";
 
 /** Version 1 lives in `<project>/.cotal/maintenance/v1`; the lock is shared across versions. */
 export const MAINTENANCE_JOURNAL_VERSION = 1 as const;
+/** A journal whose only reason to keep the previous store is possible display label history carries this
+ *  version, so a release that knows no such reason refuses the journal instead of cleaning the store. */
+export const LABELS_ONLY_JOURNAL_VERSION = 2 as const;
 export const MAINTENANCE_RESUME_DOCUMENT_VERSION = 1 as const;
 export const WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION = 2 as const;
 type MaintenanceResumeVersion = typeof MAINTENANCE_RESUME_DOCUMENT_VERSION | typeof WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION;
@@ -126,7 +129,7 @@ export function isMaintenanceError(error: unknown): error is MaintenanceError {
 }
 
 interface JournalBase {
-  readonly version: typeof MAINTENANCE_JOURNAL_VERSION;
+  readonly version: typeof MAINTENANCE_JOURNAL_VERSION | typeof LABELS_ONLY_JOURNAL_VERSION;
   readonly revision: number;
   readonly updatedAt: string;
   readonly space: string;

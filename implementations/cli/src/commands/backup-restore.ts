@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import type { ParsedArgs } from "@cotal-ai/core";
-import { brokerAddressForDisplay, CommandFailure, isCommandFailure, presentationOf, writeResult, type Report } from "@cotal-ai/workspace";
+import { brokerAddressForDisplay, CommandFailure, isCommandFailure, presentationOf, restoreOnlyCopyClause, writeResult, type Report } from "@cotal-ai/workspace";
 import { cotalRoot } from "../lib/paths.js";
 import { heldRestoreAttempt, leftOutNotes, restoreComposition, restoreDisplayLabelReceipt, restoreHistory } from "../lib/restore.js";
 import { assertStoreDirArgument } from "../lib/store-dir.js";
@@ -42,6 +42,9 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
   const { onlyCopy, emptyNote, previousStore, warning: historyWarning } = restoreHistory(result.root, result.attemptId);
   const leftOutLines = leftOutNotes(result.attemptId, result.selection, onlyCopy);
   const { displayLabels, warning: displayLabelWarning } = restoreDisplayLabelReceipt(result.root, result.attemptId, result.selection);
+  const labelHistoryLeftOut = leftOutLines.length > 0 && onlyCopy?.parts.maybe === true;
+  // The code main picks for what the journal records the restore left out; none when only label history was.
+  const mainCode = registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.parts.sure?.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : onlyCopy?.parts.sure ? "OTHER_ACCOUNTS_NOT_RESTORED" : undefined;
   const composition = restoreComposition(result.space, result.restoredStreams, result.mode, displayLabels !== undefined);
   // The native activation throws on a degraded control plane or auth service before this point, so
   // a returned result is a healthy one. A static or open mesh has no auth service to report.
@@ -81,7 +84,8 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
       ...(displayLabelWarning ? [displayLabelWarning] : []),
       ...(historyWarning ? [historyWarning] : []),
       ...(data.seatResume === "requested" ? [{ code: "AGENT_READINESS_NOT_CHECKED", target: { space: result.space }, message: "Retained seats were offered to the manager's resume; whether each one joined is not checked." }] : []),
-      ...(leftOutLines.length ? [{ code: registryOnly ? "HISTORY_NOT_RESTORED" : onlyCopy?.newer ? "NEWER_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.includes("possible display label history") ? "DISPLAY_LABEL_HISTORY_NOT_RESTORED" : onlyCopy?.leftOut.startsWith("workflow runs") ? "RUNS_NOT_RESTORED" : "OTHER_ACCOUNTS_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
+      ...(leftOutLines.length ? [{ code: mainCode ?? "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, ...(previousStore ? { previousStore } : {}), ...(onlyCopy?.otherAccounts.length ? { otherAccounts: onlyCopy.otherAccounts } : {}), ...(onlyCopy?.rolledBack.runs.length ? { rolledBackRuns: onlyCopy.rolledBack.runs } : {}) }, message: leftOutLines.join(" ") }] : []),
+      ...(labelHistoryLeftOut && mainCode ? [{ code: "DISPLAY_LABEL_HISTORY_NOT_RESTORED", target: { space: result.space, previousStore }, message: `Display label history in the previous store at ${previousStore} was not restored; that store ${onlyCopy?.previousLabelsUnreadable ? "could not be inspected and " : ""}${onlyCopy?.parts.known ? "holds" : "may hold"} the only copy of it.` }] : []),
     ],
   }, (row): Report => ({ sections: [
     { title: "Backup restored", blocks: [
@@ -93,7 +97,7 @@ export async function backupRestore(args: ParsedArgs): Promise<void> {
     ] },
     { title: "Next", blocks: [{ kind: "commands", items: [
       { command: `cotal status --space ${row.space}`, description: "Check the restored stack" },
-      { command: `cotal backup cleanup-fallback ${row.attemptId}`, description: row.previousStore && onlyCopy ? `Retire the restore journal; the previous store holds the only copy of the ${onlyCopy.leftOut} this restore left out, so deleting it needs --discard-history` : "Retire the restore journal and any unchanged retained old store, after review" },
+      { command: `cotal backup cleanup-fallback ${row.attemptId}`, description: row.previousStore && onlyCopy ? `Retire the restore journal; the previous store ${restoreOnlyCopyClause(onlyCopy.parts, "hold", { tail: " this restore left out", unreadable: onlyCopy.previousLabelsUnreadable })}, so deleting it needs --discard-history` : "Retire the restore journal and any unchanged retained old store, after review" },
     ] }] },
   ] }));
 }

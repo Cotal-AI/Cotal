@@ -477,7 +477,7 @@ async function nativeInventoryFaults(withLabels: string): Promise<void> {
     const result = invoke(["backup", "restore", withLabels, "--store-dir", target, "--json"], `inventory-${phase}:${name}`);
     const report = result.stdout + result.stderr;
     assert.notEqual(result.status, 0, report);
-    assert.match(report, new RegExp(`smoke-injected ${phase} inventory refusal`));
+    assert.match(report, new RegExp(`smoke-injected ${phase} inventory refusal after reading ${spaceBackupInventory(space, false, true).full.length} streams: missing \\[\\], unexpected \\[\\]`));
     assert.equal(readMaintenanceJournal(root)?.state, "ready");
     assert.equal(existsSync(target), false);
     const after: BigIntStats = lstatSync(ready.source.path, { bigint: true });
@@ -609,7 +609,16 @@ async function missingSourceJson(path: string): Promise<void> {
 /** The default run starts each of these modes in a process of its own, with its own root and broker,
  *  and asserts the cells they print; a flag only selects one of them. */
 const RECOVERY_SMOKE = "backup-display-labels-recovery-live.smoke.ts";
+const FAULT_SMOKE = "backup-display-labels-faults.smoke.ts";
+const WORDING = "backup-display-labels-wording.smoke.ts";
+const WAYOUT = "backup-display-labels-wayout.smoke.ts";
 const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
+  [["--crash-only"], 3, FAULT_SMOKE],
+  [["--unlisted-only"], 1, FAULT_SMOKE],
+  [["--lost-cold-only"], 1, FAULT_SMOKE],
+  [["--unpersisted-seal-only"], 1, FAULT_SMOKE],
+  [["--capture-named-only"], 6, FAULT_SMOKE],
+  [["--teardown-named-only"], 3, FAULT_SMOKE],
   [["--earlier-release-only"], 3],
   [["--old-active-only"], 1],
   [["--resume-seal-only"], 1],
@@ -646,6 +655,58 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--named-failures-only"], 2, RECOVERY_SMOKE],
   [["--adoption-receipt-only"], 1, RECOVERY_SMOKE],
   [["--adopted-owes-seal-only"], 2, RECOVERY_SMOKE],
+  [["--degraded-cleanup-only"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-only"], 1, RECOVERY_SMOKE],
+  [["--degraded-replaced-only"], 1, RECOVERY_SMOKE],
+  [["--owed-replaced-only"], 1, RECOVERY_SMOKE],
+  [["--active-running-only"], 2, RECOVERY_SMOKE],
+  [["--owed-then-recovered-only"], 1, RECOVERY_SMOKE],
+  [["--orphan-handshake-only"], 2, RECOVERY_SMOKE],
+  [["--orphan-record-cleared-only"], 8, RECOVERY_SMOKE],
+  [["--state-without-cut-only"], 2, RECOVERY_SMOKE],
+  [["--only-copy-wording-only"], 1, WORDING],
+  [["--only-copy-wording-only", "--identical"], 1, WORDING],
+  [["--discard-wording-only"], 1, WORDING],
+  [["--discard-wording-only", "--registry"], 1, WORDING],
+  [["--earlier-cleanup-only"], 2, WORDING],
+  [["--seal-journal-only"], 1, WORDING],
+  [["--seal-journal-only", "--revision"], 1, WORDING],
+  [["--downgrade-only"], 6, WORDING],
+  [["--receipt-reader-only"], 1, WORDING],
+  [["--receipt-reader-only", "--dropped-stream"], 1, WORDING],
+  [["--receipt-reader-only", "--state-on-empty"], 1, WORDING],
+  [["--words-lists-only"], 1, WORDING],
+  [["--words-lists-only", "--earlier-release"], 1, WORDING],
+  [["--warning-codes-only", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--plain"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--json"], 1, WORDING],
+  [["--warning-codes-only", "--newer-cut", "--plain"], 1, WORDING],
+  [["--owed-cleanup-early-only"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--clean"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--stopped"], 1, RECOVERY_SMOKE],
+  [["--owed-cleanup-early-only", "--stopped", "--clean"], 1, RECOVERY_SMOKE],
+  [["--main-codes-only", "--no-runs"], 1, WORDING],
+  [["--main-codes-only", "--accounts"], 1, WORDING],
+  [["--main-codes-only", "--registry"], 1, WORDING],
+  [["--main-codes-only", "--newer-cut"], 1, WORDING],
+  [["--main-codes-only", "--labels-only"], 1, WORDING],
+  [["--main-codes-only", "--no-labels"], 1, WORDING],
+  [["--known-only", "--registry"], 1, WORDING],
+  [["--known-only", "--full"], 1, WORDING],
+  [["--adopted-unsealed-empty-only"], 2, RECOVERY_SMOKE],
+  [["--teardown-late-only"], 5, FAULT_SMOKE],
+  [["--earlier-refused-only"], 1, WAYOUT],
+  [["--active-dead-end-only"], 2, WAYOUT],
+  [["--dry-run-only"], 1, WAYOUT],
+  [["--dry-run-only", "--sealed"], 1, WAYOUT],
+  [["--removes-only"], 1, WAYOUT],
+  [["--removes-only", "--rows"], 1, WAYOUT],
+  [["--permissions-only"], 1, WAYOUT],
+  [["--same-as-base-only", "pre-commit"], 1, WAYOUT],
+  [["--same-as-base-only", "earlier-absent"], 1, WAYOUT],
+  [["--same-as-base-only", "earlier-sealed-empty"], 1, WAYOUT],
+  [["--same-as-base-only", "this-release-drifted"], 1, WAYOUT],
+  [["--same-as-base-only", "active"], 1, WAYOUT],
 ];
 
 function runFocusedModes(): void {
@@ -662,13 +723,7 @@ function runFocusedModes(): void {
 }
 
 try {
-  if (process.argv.includes("--seal-metadata-only")) {
-    must("up", "--detach", "--open", "--server", server, "--space", space);
-    await seed("full");
-    stop();
-    await sealMetadataFailure(backup("full"));
-    assert.equal(cells, 1);
-  } else if (process.argv.includes("--noncanonical-cut-only")) {
+  if (process.argv.includes("--noncanonical-cut-only")) {
     await noncanonicalCut();
     assert.equal(cells, 2);
   } else if (process.argv.includes("--label-consumer-only")) {
@@ -789,9 +844,9 @@ try {
     await trustDrift();
     assert.equal(cells, 63);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 36);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 64);
-    assert.equal(counted(), 63 + 64);
+    assert.equal(FOCUSED_MODES.length, 94);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 153);
+    assert.equal(counted(), 63 + 153);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -882,7 +937,7 @@ async function dottedSpaceScenario(): Promise<void> {
   if (invalid.status !== 0) {
     assert.equal(await isReachable(server), false);
     assert.equal(readMaintenanceJournal(root), undefined);
-    assert.match(startup, /space|label\.dot/i);
+    assert.match(startup, /a space name is 1 to 64 letters, digits, underscores or hyphens.*nothing was started or written/, "the refusal says why: the name is not a valid space");
     console.log(startup);
     pass("an explicit space with a dot is refused before a listener opens");
     return;
@@ -925,9 +980,8 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   const relative = join("jetstream", "$G", "streams", name, "meta.sum");
   const metadata = join(ready.source.path, relative);
   const invalid = readFileSync(metadata);
-  invalid[0] = invalid[0] === 48 ? 49 : 48;
-  writeFileSync(metadata, invalid);
   if (failClone) symlinkSync("meta.sum", join(ready.source.path, "jetstream", "$G", "streams", name, "unreadable-link"));
+  else { invalid[0] = invalid[0] === 48 ? 49 : 48; writeFileSync(metadata, invalid); }
   const report = JSON.parse(must("backup", "restore", path, "--store-dir", join(root, "restored"), "--json"));
   assert.equal(report.outcome, "ok");
   assert.equal(report.result.previousStore, ready.source.path);
@@ -937,7 +991,7 @@ async function damagedPreviousStore(absent: string, failClone: boolean): Promise
   const preview = must("backup", "cleanup-fallback", attempt, "--dry-run", "--json");
   const blocked = run("backup", "cleanup-fallback", attempt, "--yes", "--json");
   assert.notEqual(blocked.status, 0);
-  assert.match(blocked.stdout + blocked.stderr, /possible display label history/);
+  assert.match(blocked.stdout + blocked.stderr, /may hold the only copy of any display label history/);
   assert.deepEqual(readFileSync(metadata), invalid);
   assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
   assert.deepEqual(report.warnings.filter(({ message }: { message: string }) => /could not be inspected/.test(message)).map(({ code }: { code: string }) => code), ["DISPLAY_LABEL_HISTORY_NOT_RESTORED"]);
@@ -1048,7 +1102,7 @@ async function fallbackWithNewerLabels(): Promise<void> {
   assert.ok(before.some((block) => block.includes(extra)));
   const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the only newer label row without --discard-history`);
-  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.match(cleanup.stdout + cleanup.stderr, /may hold the only copy of any display label history/);
   assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
   assert.deepEqual(contents(), before);
   await assertSealed(bodies, cut);
@@ -1098,7 +1152,6 @@ async function openSpaceScenarios(): Promise<void> {
   const { full, registry, empty, absent } = await openSpaceArtifacts();
   must("up", "--detach");
   await postSealFailure();
-  await sealMetadataFailure(full);
   corruptions(full);
   await nativeInventoryFaults(full);
   const invalidPhase = { quarantine: empty, target: absent } as const;
@@ -1170,6 +1223,35 @@ async function interruptEarlierReleaseRestore(artifact: string, label: "pre-labe
   return { older, labelDir };
 }
 
+/** An earlier-release restore whose migration is killed after it sealed and cold-checked the label stream and
+ *  before it wrote its seal into the journal. */
+async function interruptMigrationAfterSeal(artifact: string): Promise<{ older: NonNullable<ReturnType<typeof readMaintenanceJournal>>; labelDir: string }> {
+  const journalPath = join(root, ".cotal", "maintenance", "v1", "journal.json");
+  const first = await interruptEarlierReleaseRestore(artifact, "pre-label");
+  const preload = join(root, "kill-before-seal-record.cjs");
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === ${JSON.stringify(journalPath)} && JSON.parse(fs.readFileSync(from, 'utf8')).launch.displayLabelCut === null) process.kill(process.pid, 'SIGKILL');
+      return rename(from, to);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  const killed = invoke(["up"], undefined, root, sandbox, preload);
+  assert.equal(killed.signal, "SIGKILL", killed.stdout + killed.stderr);
+  assert.deepEqual(readMaintenanceJournal(root), first.older, "the migration died before journaling its seal");
+  assert.equal(JSON.parse(readFileSync(join(first.labelDir, "meta.inf"), "utf8")).sealed, true, "the stopped target holds the sealed stream the migration made");
+  assert.equal(await isReachable(server), false);
+  return first;
+}
+
+/** What the label stream's files hold, by content, for a before and after comparison. */
+function labelFiles(dir: string): Record<string, string> {
+  const files = ["meta.inf", "meta.sum", ...(existsSync(join(dir, "msgs")) ? readdirSync(join(dir, "msgs")).filter((file) => file.endsWith(".blk")).map((file) => join("msgs", file)) : [])];
+  return Object.fromEntries(files.map((file) => [file, createHash("sha256").update(readFileSync(join(dir, file))).digest("hex")]));
+}
+
 async function assertRecoveredEarlierRelease(): Promise<void> {
   const journal = readMaintenanceJournal(root);
   assert.ok(journal?.state === "active");
@@ -1180,9 +1262,12 @@ async function assertRecoveredEarlierRelease(): Promise<void> {
 }
 
 /** Keep a copy of the label stream's directory as a source store holds it, for a target to be given. */
-async function savedLabelStream(variant: "empty" | "full", saved: string): Promise<void> {
+async function savedLabelStream(variant: "full" | "sealed-full", saved: string): Promise<void> {
   must("up", "--detach");
-  await seed(variant);
+  await seed("full");
+  if (variant === "sealed-full") await broker(async (_, manager) => {
+    await manager.streams.update(name, { ...displayLabelStreamConfig(space), sealed: true, description: "Cotal restored display labels; read-only; history started empty at restore" } as Parameters<typeof manager.streams.update>[1]);
+  });
   stop();
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
@@ -1191,10 +1276,10 @@ async function savedLabelStream(variant: "empty" | "full", saved: string): Promi
 
 async function recoverEarlierReleaseRestores(absent: string): Promise<void> {
   const artifact = legacyArtifact(absent, 3);
-  const unsealed = join(root, "label-stream-unsealed.saved");
   const withRows = join(root, "label-stream-rows.saved");
-  await savedLabelStream("empty", unsealed);
+  const sealedRows = join(root, "label-stream-sealed-rows.saved");
   await savedLabelStream("full", withRows);
+  await savedLabelStream("sealed-full", sealedRows);
   const finish = () => { retireRestore(); stop(); };
 
   const noStream = await interruptEarlierReleaseRestore(artifact, "pre-label");
@@ -1205,31 +1290,35 @@ async function recoverEarlierReleaseRestores(absent: string): Promise<void> {
   pass("an interrupted restore of an earlier release recovers with plain up, seals the label stream empty and records the seal");
   finish();
 
-  await interruptEarlierReleaseRestore(artifact, "sealed");
+  await interruptMigrationAfterSeal(artifact);
   const second = run("up");
   assert.equal(second.status, 0, second.stdout + second.stderr);
   await assertRecoveredEarlierRelease();
   pass("a crash between the label seal and the journal write recovers on the next plain up and records the seal");
   finish();
 
-  for (const [kind, copy] of [["unsealed empty", unsealed], ["non-empty", withRows]] as const) {
-    const { older, labelDir } = await interruptEarlierReleaseRestore(artifact, "sealed");
+  for (const [kind, copy] of [["unsealed with rows", withRows], ["sealed over rows", sealedRows]] as const) {
+    const { older, labelDir } = await interruptMigrationAfterSeal(artifact);
     const good = join(root, `label-stream-good-${kind.replace(" ", "-")}.saved`);
     cpSync(labelDir, good, { recursive: true });
     rmSync(labelDir, { recursive: true });
     cpSync(copy, labelDir, { recursive: true });
+    const stored = labelFiles(labelDir);
+    assert.ok(Object.keys(stored).length >= 2);
     const refused = run("up");
     assert.notEqual(refused.status, 0, `${kind}: ${refused.stdout}${refused.stderr}`);
     assert.match(refused.stdout + refused.stderr, new RegExp(`${name}: the target holds a stream that is not exactly the sealed empty display label stream`), kind);
     assert.equal(await isReachable(server), false, `${kind}: no listener opened`);
     assert.deepEqual(readMaintenanceJournal(root), older, `${kind}: the journal is unchanged`);
+    assert.deepEqual(labelFiles(labelDir), stored, `${kind}: the stored label stream is unchanged`);
+    assert.equal(JSON.parse(readFileSync(join(labelDir, "meta.inf"), "utf8")).sealed, kind === "sealed over rows", `${kind}: the fixture is ${kind === "sealed over rows" ? "sealed" : "unsealed"}`);
     rmSync(labelDir, { recursive: true });
     cpSync(good, labelDir, { recursive: true });
     must("up");
     await assertRecoveredEarlierRelease();
     finish();
   }
-  pass("a target whose label stream is unsealed or holds rows refuses by name, opens no listener and leaves the journal unchanged");
+  pass("a target whose label stream holds rows, sealed or not, refuses by name, opens no listener and leaves the journal and the stored stream unchanged");
 }
 
 async function recoverOldActiveRestore(absent: string): Promise<void> {
@@ -1248,7 +1337,14 @@ async function recoverOldActiveRestore(absent: string): Promise<void> {
   assert.equal(await isReachable(server), true);
   assert.equal(readMaintenanceJournal(root)?.state, "active");
   await assertSealed([], null, "empty");
-  pass("bare up starts a stopped active restore that an earlier release journaled, as it does on main");
+  must("down", "--yes");
+  const target = readMaintenanceJournal(root);
+  assert.ok(target?.state === "active");
+  rmSync(join(target.restore.target.path, "jetstream", "$G", "streams", name), { recursive: true });
+  must("up", "--detach");
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  await broker(async (_, manager) => { await assert.rejects(() => manager.streams.info(name), /stream not found/i); });
+  pass("bare up starts a stopped active restore that an earlier release journaled, sealed or with no label stream at all, as it does on main");
 }
 
 async function resumeSealCheck(absent: string): Promise<void> {
@@ -1356,7 +1452,7 @@ async function unreadableLabelStore(absent: string, captureOnly: boolean): Promi
   const candidate = active.restore.previousSource.identity.path;
   const cleanup = run("backup", "cleanup-fallback", active.restore.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0, `${name}: cleanup removed the unreadable previous label store without --discard-history`);
-  assert.match(cleanup.stdout + cleanup.stderr, /possible display label history/);
+  assert.match(cleanup.stdout + cleanup.stderr, /may hold the only copy of any display label history/);
   assert.deepEqual(readFileSync(join(candidate, relative)), invalid);
   pass("cleanup retains an unreadable label store without explicit consent");
   retireRestore();
@@ -1407,6 +1503,9 @@ async function labelStoreWithoutBlock(): Promise<void> {
   };
   console.log(`  plain INFO state: ${shown(plain)}`);
   console.log(`  detailed INFO state: ${shown(detailed)}`);
+  const lost = detailed.lost as { msgs?: number[] } | undefined;
+  assert.ok(lost?.msgs && lost.msgs.length > 0, "the broker reports the lost messages when asked for the deleted details");
+  assert.equal(plain.lost, undefined, "a plain STREAM.INFO does not report them");
 }
 
 async function lostLabelStore(absent: string, captureOnly: boolean): Promise<void> {
@@ -1423,9 +1522,13 @@ async function lostLabelStore(absent: string, captureOnly: boolean): Promise<voi
   const report = JSON.parse(must("backup", "restore", absent, "--json"));
   assert.equal(report.outcome, "ok");
   assert.match(JSON.stringify(report.warnings), /the previous store.*could not be inspected/i);
+  const previous = (readMaintenanceJournal(root) as { restore: { previousSource: { identity: { path: string } } } }).restore.previousSource.identity.path;
+  const rows = join(previous, "jetstream", "$G", "streams", name, "msgs");
+  const before = readdirSync(rows).sort().map((file) => `${file}:${createHash("sha256").update(readFileSync(join(rows, file))).digest("hex")}`);
   const cleanup = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
   assert.notEqual(cleanup.status, 0);
   assert.match(cleanup.stdout + cleanup.stderr, /--discard-history/);
+  assert.deepEqual(readdirSync(rows).sort().map((file) => `${file}:${createHash("sha256").update(readFileSync(join(rows, file))).digest("hex")}`), before, "the previous store's label rows are byte for byte what they were");
   pass("a previous label stream that reports lost messages is named as not inspectable and kept");
   retireRestore();
 }
@@ -1473,14 +1576,16 @@ async function journalReceipts(damage: "unreadable" | "missing" | "other"): Prom
     const gone = await restoreWithDamagedJournal(absent, "missing", ["--only", "registry"], "--json");
     await assertSealed([], null, "empty");
     const codes = gone.report.warnings.map(({ code }: { code: string }) => code);
-    assert.ok(codes.includes(unknown) || codes.includes("DISPLAY_LABEL_RECEIPT_UNAVAILABLE"), `a vanished journal after activation warned nothing: ${JSON.stringify(codes)}`);
+    assert.ok(codes.includes(unknown), `a vanished journal after activation did not warn that the previous label history is unknown: ${JSON.stringify(codes)}`);
+    assert.ok(codes.includes("DISPLAY_LABEL_RECEIPT_UNAVAILABLE"), `a vanished journal after activation did not make the label receipt unavailable: ${JSON.stringify(codes)}`);
     assert.match(JSON.stringify(gone.report.warnings), /Display label history starts empty\./);
     pass("a registry restore whose journal vanished after activation warns and keeps its empty label history notice");
   } else {
     const other = await restoreWithDamagedJournal(absent, "other", ["--only", "registry"], "--plain");
     await assertSealed([], null, "empty");
     const output = other.result.stdout + other.result.stderr;
-    assert.match(output, /display label history of the previous store is unknown|receipt could not be read/i, `a journal of another attempt warned nothing\n${output}`);
+    assert.match(output, /display label history of the previous store is unknown/i, `a journal of another attempt did not warn that the previous label history is unknown\n${output}`);
+    assert.match(output, /display label receipt could not be read/i, `a journal of another attempt did not make the label receipt unavailable\n${output}`);
     assert.match(output, /Display label history starts empty\./);
     pass("a registry restore whose journal belongs to another attempt warns and keeps its empty label history notice");
   }
@@ -1522,8 +1627,9 @@ async function uninspectableReasons(): Promise<void> {
     assert.ok(preview, "the cleanup preview warns about the retained store");
     for (const [where, text, reason] of [["receipt", receipt.message, variant.receipt], ["cleanup preview", preview.message, variant.preview]] as const) {
       assert.equal(text.split(previous).length - 1, 1, `${variant.label} ${where} names the store ${text.split(previous).length - 1} times: ${text}`);
-      assert.match(text, /may hold the only copy/, `${variant.label} ${where}: ${text}`);
-      assert.doesNotMatch(text, /holds the only copy/, `${variant.label} ${where}: ${text}`);
+      assert.match(text, /holds the only copy of /, `${variant.label} ${where} hedges what the journal records: ${text}`);
+      assert.match(text, /may hold the only copy of any display label history/, `${variant.label} ${where}: ${text}`);
+      assert.doesNotMatch(text, /(?:holds|held) the only copy of (?:the )?(?:possible )?display label history/, `${variant.label} ${where} states the labels as certain: ${text}`);
       assert.match(text, /could not be inspected for display label history/, `${variant.label} ${where}: ${text}`);
       assert.match(text, new RegExp(reason.source, "i"), `${variant.label} ${where} lost its other reason: ${text}`);
     }
@@ -1534,7 +1640,7 @@ async function uninspectableReasons(): Promise<void> {
 }
 
 /** The label connection of the previous-store inspection will not close: the restore, which can continue,
- *  continues, names the store as not inspectable and keeps it. */
+ *  continues with the answer the stream gave, which does not prove its history absent, and keeps the store. */
 async function previousInspectionFailure(absent: string): Promise<void> {
   must("up", "--detach");
   await seed("full");
@@ -1545,46 +1651,22 @@ async function previousInspectionFailure(absent: string): Promise<void> {
   manifest.createdAt = new Date(Date.parse(ready.cut.intentAt) + 1_000).toISOString();
   writeFileSync(join(absent, "manifest.json"), JSON.stringify(manifest));
   const metadata = join(ready.source.path, "jetstream", "$G", "streams", name, "meta.sum");
-  const invalid = readFileSync(metadata);
-  invalid[0] = invalid[0] === 48 ? 49 : 48;
-  writeFileSync(metadata, invalid);
+  const intact = readFileSync(metadata);
   const result = invoke(["backup", "restore", absent, "--store-dir", join(root, "inspection-target"), "--json"], undefined, root, sandbox, undefined, { COTAL_SMOKE_FAIL_PREVIOUS_INSPECTION: "close" });
   assert.equal(result.status, 0, `a failed close of the inspection connection stopped a restore that can continue\n${result.stdout}${result.stderr}`);
-  assert.match(JSON.stringify(JSON.parse(result.stdout).warnings), /the previous store.*could not be inspected/i);
+  const report = JSON.parse(result.stdout);
+  const warned = JSON.stringify(report.warnings);
+  assert.match(warned, /previous store.*may hold the only copy of any display label history/i, "the answer the label stream gave stands, and it does not prove the history absent");
+  assert.doesNotMatch(warned, /could not be inspected/i, "a failed close does not make a store with intact metadata uninspectable");
+  assert.deepEqual(readFileSync(metadata), intact, "the previous store's label metadata is the bytes it was");
+  assert.ok(existsSync(report.result.previousStore), "the previous store is kept");
+  const refused = run("backup", "cleanup-fallback", report.result.attemptId, "--yes", "--json");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stdout + refused.stderr, /--discard-history/);
+  assert.ok(existsSync(report.result.previousStore), "cleanup without consent kept the previous store");
   await assertSealed([], null, "empty");
-  pass("a failed close of the previous-store inspection connection leaves the restore running and the store kept");
+  pass("a failed close of the previous-store inspection connection leaves the restore running, the answer unchanged and the store kept");
   retireRestore();
-}
-
-async function sealMetadataFailure(full: string): Promise<void> {
-  const ready = readMaintenanceJournal(root);
-  assert.ok(ready?.state === "ready");
-  const target = join(root, "unwritable-seal-target");
-  const args = ["backup", "restore", full, "--store-dir", target, "--json"];
-  const result = invoke(args, `seal-metadata:${name}`);
-  if (result.status === 0) {
-    await broker(async (_, manager) => {
-      const { config, state } = await manager.streams.info(name);
-      assert.equal(state.messages, bodies.length);
-      await assertLabelRows(manager, bodies);
-      assert.equal(config.sealed, false, "expected the fault to leave the cold-opened stream unsealed");
-    });
-    assert.fail(`${name}: restore activated with the saved rows but without the seal after a metadata write failure`);
-  }
-  const report = result.stdout + result.stderr;
-  assert.match(report, new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
-  assert.equal(await isReachable(server), false);
-  assert.equal(existsSync(target), false);
-  const after = readMaintenanceJournal(root);
-  assert.ok(after?.state === "ready");
-  assert.deepEqual(after.source, ready.source);
-  must("up", "--detach");
-  await broker(async (_, manager) => {
-    assert.equal((await manager.streams.info(name)).state.messages, bodies.length);
-    await assertLabelRows(manager, bodies);
-  });
-  stop();
-  pass("a seal metadata write failure refuses restore before activation and preserves the source rows");
 }
 
 async function postSealFailure(): Promise<void> {
@@ -1624,14 +1706,14 @@ function assertLabelCleanupConsent(): void {
   assert.equal(active.launch.previousLabelsEmpty, false);
   const cleanup = ["backup", "cleanup-fallback", active.restore.attemptId];
   const preview = must(...cleanup, "--dry-run", "--plain");
-  assert.match(preview, /possible display label history/);
+  assert.match(preview, /may hold the only copy of any display label history/);
   const refused = run(...cleanup, "--yes", "--json");
   assert.equal(refused.status, 1, refused.stdout + refused.stderr);
   const { outcome, error } = JSON.parse(refused.stdout);
   assert.equal(outcome, "refused");
   assert.equal(error.code, "USAGE_INVALID");
   assert.match(error.message, /--discard-history/);
-  assert.match(error.message, /possible display label history/);
+  assert.match(error.message, /may hold the only copy of any display label history/);
   assert.deepEqual(readMaintenanceJournal(root), active);
   const after = lstatSync(previous, { bigint: true });
   assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);

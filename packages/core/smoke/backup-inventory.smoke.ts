@@ -257,6 +257,8 @@ async function verifyIncompleteLabelConfig(): Promise<void> {
     check("a sealed label observation must carry all eight probed native fields", true);
   } finally { await nc.close(); }
 }
+const EXPECTED_CHECKS = 22;
+if (ok + fail !== EXPECTED_CHECKS) { console.log(`  ✗ FAIL: ran ${ok + fail} checks, expected ${EXPECTED_CHECKS}`); fail++; }
 process.exit(fail === 0 ? 0 : 1);
 
 async function verifyDisplayLabelInventory(): Promise<void> {

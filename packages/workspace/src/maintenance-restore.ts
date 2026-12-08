@@ -376,9 +376,11 @@ export function writeRestoreCommitIntent(
         paths: [previous.path, record.restore.target.path],
       });
   }
+  const recorded = jsonObject(launch);
+  const { sure, maybe } = restoreLeftOutParts({ space: record.space, mode: record.mode, restore: record.restore, launch: recorded });
   return writeJournal(lock, record, {
     ...readyFrom(record), state: "commit-intent", restore: record.restore as RestoreContext & { target: StoreIdentity },
-    launch: jsonObject(launch),
+    launch: maybe && sure === undefined ? { ...recorded, labelsOnlyReason: true } : recorded,
   }) as CommitIntentRecord;
 }
 
@@ -988,16 +990,37 @@ export function restoreOtherAccounts(record: LeftOutRecord): string[] {
  *  Any restore left out the streams of the other accounts in that store ({@link restoreOtherAccounts}).
  *  Undefined when it left out nothing. */
 export function restoreLeftOut(record: LeftOutRecord): string | undefined {
+  const { sure, maybe, known } = restoreLeftOutParts(record);
+  return maybe ? [sure, known ? "display label history" : "possible display label history"].filter(Boolean).join(" and ") : sure;
+}
+
+/** {@link restoreLeftOut} in two parts: `sure` is what the journal records the restore left out, and
+ *  `maybe` says the previous store may also hold display label history that was not proved absent, and `known`
+ *  that an inspection found rows there while the restore brought no label history back. */
+export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | undefined; maybe: boolean; known: boolean } {
   const accounts = restoreOtherAccounts(record);
   const theirs = accounts.length ? `streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}` : undefined;
   const restored = record.launch?.restoredStreams;
   const runs = Array.isArray(restored) && restored.includes(wfjStreamName(record.space));
-  const labels = record.restore.previousSource && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true;
+  const maybe = Boolean(record.restore.previousSource) && record.launch?.displayLabelCut !== undefined && record.launch.previousLabelsEmpty !== true && record.launch.beganInEarlierRelease !== true;
+  const known = maybe && record.launch?.previousLabelsEmpty === false && record.launch.previousLabelsUnreadable !== true && !(Array.isArray(restored) && restored.includes(displayLabelStream(record.space)));
   const history = record.restore.selection === "registry" ? "chat and DM history and workflow runs"
     : restoreReplacedNewerCut(record) ? (runs ? "newer space state" : "workflow runs and newer space state")
     : runs ? undefined : "workflow runs";
-  const own = labels ? [history, "possible display label history"].filter(Boolean).join(" and ") : history;
-  return own && theirs ? `${own} and the ${theirs}` : own ?? theirs;
+  return { sure: history && theirs ? `${history} and the ${theirs}` : history ?? theirs, maybe, known };
+}
+
+/** What the store a restore set aside does with what the restore left out, as a clause that follows
+ *  "the previous store": it holds (or, for a deletion, removes) the only copy of what the journal records,
+ *  and only MAY hold the only copy of display label history, unless an inspection found rows there. `what` replaces
+ *  the recorded words when a sentence before has named them, `tail` follows them, and `unreadable` says the
+ *  labels could not be inspected. */
+export function restoreOnlyCopyClause(parts: { sure: string | undefined; maybe: boolean; known: boolean }, verb: "hold" | "remove", { what, tail = "", unreadable = false }: { what?: string; tail?: string; unreadable?: boolean } = {}): string {
+  return [
+    ...(parts.sure ? [`${verb === "hold" ? "holds" : "removes"} the only copy of ${what ?? `the ${parts.sure}`}${tail}`] : []),
+    ...(parts.known ? [`${verb === "hold" ? "holds" : "removes"} the only copy of the display label history`]
+      : parts.maybe ? [`${unreadable ? "could not be inspected for display label history and " : ""}may ${verb} the only copy of any display label history`] : []),
+  ].join(", and ");
 }
 
 /** A run a restore over a newer cut rolled back: its journal in the store the restore set aside goes
@@ -1030,15 +1053,19 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
   const accounts = restoreOtherAccounts(record).length ? ["held only one of the accounts in the store it replaced"] : [];
   if (record.restore.selection === "registry") return `this restore was registry-only${accounts.length ? ` and its artifact ${accounts[0]}` : ""}${uninspected ? " and the previous store could not be inspected for display label history" : ""}`;
   const why = [...(restoreReplacedNewerCut(record) ? ["was made before the state it replaced was preserved"] : []), ...(leftOut.startsWith("workflow runs") ? ["held no workflow runs"] : []), ...accounts];
-  if (leftOut.includes("possible display label history")) {
+  const parts = restoreLeftOutParts(record);
+  if (parts.maybe) {
     const restored = record.launch?.restoredStreams;
     const label = uninspected ? "the previous store could not be inspected for display label history" : "the previous store was not proved to have no additional display label history";
     if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
       return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), label].join(" and ");
-    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : "did not restore display labels and the previous store was not proved empty of them");
+    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : parts.known ? "did not restore display labels and the previous store holds display label rows" : "did not restore display labels and the previous store was not proved empty of them");
   }
   return `this restore's artifact ${why.join(" and ")}`;
 }
+
+/** Why cleanup waits while the journal records that the restore's display label store still owes its seal. */
+export const DISPLAY_LABEL_SEAL_OWED_REFUSAL = "the display label store of this restore is not sealed yet. Start this space once with `cotal up`; if it is running, stop it first with `cotal down`. Then run this cleanup again. Nothing was deleted.";
 
 /** Delete the old store a healthy active restore set aside, then retire its journal. When the
  *  restore left something out ({@link restoreLeftOut}), that store holds its only copy and is
@@ -1051,6 +1078,8 @@ export function cleanupRestoreFallback(lock: MaintenanceLock, attemptId: string,
       root: lock.root, attemptId,
       recourse: [{ action: "repair", description: "Recover the restore to healthy active state before cleanup." }],
     });
+  if (record.launch.displayLabelSealOwed === true)
+    maintenanceError("cleanup-forbidden", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { root: lock.root, attemptId });
   assertStoreIdentity(record.restore.target);
   const previous = record.restore.previousSource;
   // A disaster restore replaced a missing source, so it retains no old store: retiring its journal is
