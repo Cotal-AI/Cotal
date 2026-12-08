@@ -3,6 +3,7 @@
  * strict flags, shorts, positional gating, rawArgs passthrough — plus commandUsage
  * generation and the dispatcher's flag-name completion. Run: pnpm smoke:cli-kernel
  */
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

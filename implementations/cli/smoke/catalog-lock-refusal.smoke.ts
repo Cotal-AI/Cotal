@@ -3,6 +3,7 @@
  *  refusal with the next step for that kind. Through the built CLI, `cotal sync` and the other
  *  commands with a JSON output refuse at exit 2, a command without one keeps exit 1, `app-identity`
  *  keeps the lock's own text, and telemetry sent to a local sink records the code with fixed text. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";

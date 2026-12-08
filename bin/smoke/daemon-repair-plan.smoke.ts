@@ -1,5 +1,6 @@
 /** Repair's plan asks before anything that stops or starts what the person may be using, never
  *  downgrades the service, acts only on what the plan named, and reports a step that fails partway. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { dirname, join, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";

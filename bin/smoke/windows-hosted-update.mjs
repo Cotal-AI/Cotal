@@ -1,4 +1,5 @@
 /** Run only on a disposable Windows runner. The source and target are real npm installations. */
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
