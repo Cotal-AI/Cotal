@@ -97,9 +97,15 @@ export function spaceStateKnown(observed: string): boolean {
   return OWN_SPACE_STATE.includes(observed) || Boolean(networkState(observed)) || Object.hasOwn(PASSING_SPACE_STATE, observed) || Object.hasOwn(SETTLED_SPACE_STATE, observed);
 }
 /** Display machine-service issues separately from launch readiness. */
-export function computerServiceIssue(row: ComputerSpace): { text: string; recovery?: SpaceRowRefusal } | undefined {
-  if (row.machineService === "paused-offline") return { text: `Can't reach your account, so this space is not getting this computer's status. ${KEEPS_TRYING}` };
-  return computerServiceRefusal(row.lastRefusal);
+export function computerServiceIssue(row: ComputerSpace, stateText = ""): { text: string; recovery?: SpaceRowRefusal } | undefined {
+  const issue: { text: string; recovery?: SpaceRowRefusal } | undefined = row.machineService === "paused-offline"
+    ? { text: `Can't reach your account, so this space is not getting this computer's status. ${KEEPS_TRYING}` }
+    : computerServiceRefusal(row.lastRefusal);
+  if (!issue || !stateText.endsWith(KEEPS_TRYING)) return issue;
+  const suffix = ` ${KEEPS_TRYING}`;
+  if (!issue.text.endsWith(suffix)) return issue;
+  const text = issue.text.slice(0, -suffix.length);
+  return { text, ...(issue.recovery ? { recovery: { ...issue.recovery, text } } : {}) };
 }
 function computerServiceRefusal(reason: string | undefined): { text: string; recovery?: SpaceRowRefusal } | undefined {
   if (reason === "computer-assertion-mismatch") {

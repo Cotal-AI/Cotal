@@ -1084,7 +1084,6 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const kind = document.createElement("span"); kind.className = "space-kind"; kind.textContent = shownSpaceKind(accountSpaces.get(space)?.kind);
   copy.append(name, kind);
   const accountRow: ComputerSpace | undefined = incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
-  const machineIssue = accountRow && computerServiceIssue(accountRow);
   const detail = document.createElement("small"); detail.className = "space-state";
   const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
   dot.className = `dot ${spaceConnectionRefused(accountRow) ? "error" : state === "launch-ready" ? "connected" : ""}`;
@@ -1092,9 +1091,10 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
   const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.withdrawalNeeded && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
   const status = failedApproval?.text ?? (accountRow ? computerSpaceState(accountRow, state === "launch-ready") : state === "approval-pending" ? "Waiting for owner approval" : "Connected");
+  const stateText = `${status}${reason ? `: ${reason}` : ""}`;
+  const machineIssue = accountRow && computerServiceIssue(accountRow, stateText);
   if (accountRow?.removal?.state === "running") detail.setAttribute("role", "status"); else if (state === "approval-pending") detail.dataset.testid = "approval-pending";
-  detail.append(dot, `${status}${reason ? `: ${reason}` : ""}`);
-  if (machineIssue) { const extra = document.createElement("small"); extra.className = "space-state"; extra.textContent = machineIssue.text; copy.append(extra); }
+  detail.append(dot, stateText);
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
   const needsRepair = accountRow && (accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.withdrawalNeeded || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space));
@@ -1120,13 +1120,18 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
     row.setAttribute("aria-busy", "true");
   }
   row.append(copy, detail);
-  if (accountRow?.removal?.state === "running") return row;
-  const actions = document.createElement("div"); actions.className = "space-actions"; actions.append(button);
-  if (using && label !== REMOVE_SPACE_LABEL) {
-    const remove = document.createElement("button"); remove.type = "button"; remove.className = "text-button"; remove.textContent = REMOVE_SPACE_LABEL; remove.disabled = button.disabled; remove.setAttribute("aria-label", `${REMOVE_SPACE_LABEL} ${name.textContent}`);
-    remove.addEventListener("click", () => { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }); actions.append(remove);
+  if (accountRow?.removal?.state !== "running") {
+    const actions = document.createElement("div"); actions.className = "space-actions"; actions.append(button);
+    if (using && label !== REMOVE_SPACE_LABEL) {
+      const remove = document.createElement("button"); remove.type = "button"; remove.className = "text-button"; remove.textContent = REMOVE_SPACE_LABEL; remove.disabled = button.disabled; remove.setAttribute("aria-label", `${REMOVE_SPACE_LABEL} ${name.textContent}`);
+      remove.addEventListener("click", () => { if (window.confirm(`Remove ${name.textContent} from this computer? Agents from this space stop running here.`)) void rowAction(space, false); }); actions.append(remove);
+    }
+    row.append(actions);
   }
-  row.append(actions);
+  if (machineIssue) {
+    const note = document.createElement("small"); note.className = "computer-status-note"; note.textContent = machineIssue.text;
+    row.append(note);
+  }
   return row;
 }
 function listedConnections(): { using: [string, string][]; removed: [string, string][] } {

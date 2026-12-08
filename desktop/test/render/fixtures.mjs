@@ -3033,7 +3033,8 @@ export const scenarios = [
   ] } }, expect: async page => {
     const row = page.locator('[data-testid="connected-space-row"]');
     assert.deepEqual(await row.locator("strong").allTextContents(), ["Acme team"]);
-    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself.", "Connected"]);
+    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Connected"]);
+    assert.equal(await row.locator(".computer-status-note").textContent(), "Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself.");
     assert.deepEqual(await row.locator("button").allTextContents(), ["Remove"]);
     assert.equal(await page.locator('#other-spaces [data-testid="other-space-row"] button').textContent(), "Add");
     await page.evaluate(() => {
@@ -3044,7 +3045,8 @@ export const scenarios = [
     });
     const check = row.getByRole("button", { name: "Check again for Acme team" });
     await check.waitFor();
-    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not confirm this computer.*Connected/);
+    assert.match(await row.locator(".computer-status-note").textContent(), /could not confirm this computer/);
+    assert.equal(await row.locator(".space-state").textContent(), "Connected");
     const previous = await page.evaluate(() => window.__renderState.catalogRefreshes ?? 0);
     await check.click();
     await page.waitForFunction(count => window.__renderState.catalogRefreshes > count, previous);
@@ -3056,6 +3058,7 @@ export const scenarios = [
     });
     await row.getByRole("button", { name: "Remove Acme team" }).waitFor();
     assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Connected"]);
+    assert.equal(await row.locator(".computer-status-note").count(), 0);
   } },
   ...[
     { name: "repair", details: { serviceIdentityNeedsRepair: "lost" }, observed: "connected", buttons: ["Repair", "Remove"] },
@@ -3070,7 +3073,21 @@ export const scenarios = [
     expect: async page => {
       const row = page.locator('[data-testid="connected-space-row"][data-space="acme-team"]');
       assert.deepEqual(await row.locator("button").allTextContents(), buttons);
-      assert.ok((await row.locator(".space-state").allTextContents()).includes("This space could not confirm this computer, so it is not getting this computer's status. Cotal keeps trying by itself."));
+      const state = await row.locator(".space-state").textContent();
+      const retry = "Cotal keeps trying by itself.";
+      assert.equal(state.endsWith(retry), name === "keeps-stopping");
+      const note = row.locator(":scope > .computer-status-note:last-child");
+      const problem = "This space could not confirm this computer, so it is not getting this computer's status.";
+      assert.equal(await note.textContent(), name === "keeps-stopping" ? problem : `${problem} ${retry}`);
+      assert.equal(await note.locator(".dot").count(), 0);
+      const bounds = await note.evaluate(node => {
+        const row = node.parentElement;
+        const [name, state, actions] = row.children;
+        const noteBox = node.getBoundingClientRect();
+        return { below: noteBox.top >= Math.max(...[name, state, actions].map(part => part.getBoundingClientRect().bottom)),
+          spans: noteBox.left <= name.getBoundingClientRect().left && noteBox.right >= actions.getBoundingClientRect().right };
+      });
+      assert.deepEqual(bounds, { below: true, spans: true });
     },
   })),
   ...[

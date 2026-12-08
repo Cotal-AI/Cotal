@@ -42,6 +42,8 @@
 #other-spaces-list li { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 12px; }
 #other-spaces-list li > span { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
 #other-spaces-list li > .space-actions { margin-left: auto; }
+#other-spaces-list li:has(> .computer-status-note) { flex-wrap: wrap; }
+#other-spaces-list .computer-status-note { flex: 0 0 100%; }
 /* The space card keeps its distance from the action row, also when its heading is hidden. */
 #connected-actions + section .row-group { margin-top: 12px; }
 #connected-actions + section:has(#spaces-heading:not([hidden])) .row-group { margin-top: 0; }
@@ -60,7 +62,7 @@
 #connected-spaces { display: grid; grid-template-columns: minmax(0, max-content) minmax(min(14em, 40%), 1fr) auto; column-gap: 12px; }
 #connected-spaces li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
 #connected-spaces li > span { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
-#connected-spaces strong, .space-state { overflow-wrap: break-word; }
+#connected-spaces strong, .space-state, .computer-status-note { overflow-wrap: break-word; }
 .application-chip { color: var(--dim); font-size: 11px; }
 .space-kind { font-size: 12px; color: var(--dim); white-space: nowrap; }
 @container (max-width: 340px) {
@@ -70,6 +72,7 @@
   #connected-spaces li > .space-actions { grid-column: 2; grid-row: 2; }
 }
 .space-state { display: inline-flex; align-items: baseline; gap: 5px; min-width: 0; font-size: 12px; color: var(--dim); }
+.computer-status-note { grid-column: 1 / -1; min-width: 0; font-size: 12px; color: var(--dim); }
 .space-state:has(.connected) { color: var(--green); }
 .space-state:has(.error) { color: var(--red); }
 .space-state[data-testid=approval-pending] { color: var(--amber); }
