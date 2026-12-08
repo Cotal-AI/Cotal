@@ -1012,13 +1012,15 @@ export function restoreLeftOutParts(record: LeftOutRecord): { sure: string | und
 
 /** What the store a restore set aside does with what the restore left out, as a clause that follows
  *  "the previous store": it holds (or, for a deletion, removes) the only copy of what the journal records,
- *  and only MAY hold the only copy of display label history, unless an inspection found rows there. `what` replaces
+ *  and only MAY hold the only copy of display label history. When an inspection found the label stream written to
+ *  (`known`, which rests on a last sequence above 0 or a consumer, not on rows) the clause says what was seen:
+ *  the stream was written to and may hold the only copy. `what` replaces
  *  the recorded words when a sentence before has named them, `tail` follows them, and `unreadable` says the
  *  labels could not be inspected. */
 export function restoreOnlyCopyClause(parts: { sure: string | undefined; maybe: boolean; known: boolean }, verb: "hold" | "remove", { what, tail = "", unreadable = false }: { what?: string; tail?: string; unreadable?: boolean } = {}): string {
   return [
     ...(parts.sure ? [`${verb === "hold" ? "holds" : "removes"} the only copy of ${what ?? `the ${parts.sure}`}${tail}`] : []),
-    ...(parts.known ? [`${verb === "hold" ? "holds" : "removes"} the only copy of the display label history`]
+    ...(parts.known ? [`${verb === "hold" ? "has" : "removes"} a display label stream that was written to and may hold the only copy of its display label history`]
       : parts.maybe ? [`${unreadable ? "could not be inspected for display label history and " : ""}may ${verb} the only copy of any display label history`] : []),
   ].join(", and ");
 }

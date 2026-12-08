@@ -256,14 +256,16 @@ async function mainCodes(flag: string): Promise<void> {
 }
 
 /** A restore that brought no label history back over a store whose label stream was inspected and holds rows:
- *  the journal records that the rows are there, so every sentence says the store holds the only copy. */
+ *  the journal records that the stream was written to, so every sentence says that and that it may hold the only copy. */
 async function knownHolds(registry: boolean): Promise<void> {
   const restored = await restoreOver(registry ? "identical" : "rows", registry ? ["--only", "registry"] : [], "--json");
-  const known = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
+  const known = /(?:has|removes) a display label stream that was written to and may hold the only copy of its display label history|the previous store's display label stream, which was written to and may hold the only copy of its display label history/;
+  const overstated = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
   const failures: string[] = [];
   const say = (place: string, output: string) => {
     console.log(`  · ${place}: ${output.replace(/\s+/g, " ").slice(0, 900)}`);
-    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || !known.test(output.replace(/\s+/g, " "))) failures.push(place);
+    const flat = output.replace(/\s+/g, " ");
+    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || overstated.test(flat) || !known.test(flat)) failures.push(place);
   };
   const receipt = warningsOf(restored.output).find(({ target }) => target?.previousStore === restored.store);
   assert.ok(receipt, restored.output);
@@ -286,7 +288,7 @@ async function knownHolds(registry: boolean): Promise<void> {
   if (done.result.historyDiscarded !== true) failures.push("historyDiscarded is not true");
   if ((done.warnings ?? []).length) failures.push(`warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
   assert.deepEqual(failures, [], "these say may, or leave out what the journal records");
-  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the store holds the only copy in every sentence`);
+  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the label stream was written to and may hold the only copy in every sentence`);
   stop();
 }
 
