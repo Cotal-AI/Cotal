@@ -12,6 +12,7 @@
  * emits it on a faster-than-interval poll this client never sends; the handling is code-reviewed.
  * Loopback HTTP only; broker-free. Run: pnpm smoke:auth-login
  */
+import "@cotal-ai/smoke-kit";
 import { exec, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
