@@ -225,6 +225,7 @@
   "packages/core/smoke/liveness-peer.smoke.ts": 2,
   "packages/core/smoke/manager-lease-grant.smoke.ts": 5,
   "packages/core/smoke/membership-store-no-reserve.smoke.ts": 5,
+  "packages/core/smoke/membership-watch-broker-restart.smoke.ts": 1,
   "packages/core/smoke/native-creds-authenticator.smoke.ts": 2,
   "packages/core/smoke/presence-ttl-migration-auth.smoke.ts": 1,
   "packages/core/smoke/presence-ttl-refresh-cli.smoke.ts": 3,

@@ -593,6 +593,9 @@ export class EndpointConnection {
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
           if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
+          // A broker that restarted takes its consumers with it, and the client notices only after
+          // two missed idle heartbeats. Bind the membership watches again now.
+          this.parts.subscriptions.rearmMembershipWatchesAfterReconnect();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
@@ -793,8 +796,11 @@ export class EndpointConnection {
     this.channelRegistry.channelRead = undefined;
     this.channelRegistry.channelReadGeneration++;
     this.channelRegistry.channelReadApplied = this.channelRegistry.channelReadGeneration;
-    for (const watch of this.conn.membershipFeedWatches)
+    for (const watch of this.conn.membershipFeedWatches) {
+      watch.retiredEpoch = this.conn.nc;
+      watch.wake?.abort();
       watch.arm = watch.arm.catch(() => {}).then(() => this.parts.subscriptions.disarmMembershipWatch(watch)).catch((err) => { this.emit("error", err as Error); });
+    }
   }
 
   /** A transport can connect before a later JetStream/KV/subscription bind fails. The caller will
