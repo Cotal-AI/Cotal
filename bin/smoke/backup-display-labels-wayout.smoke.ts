@@ -276,17 +276,27 @@ const DEAD_END = "this release has no command that clears it";
  *  code and description, end with what they did not do and the dead end, send nobody to check processes, and leave
  *  the sealed empty stream and every file as they were. */
 async function errorAnswer(): Promise<void> {
-  const fixture = await stateFixture("earlier-sealed-empty");
+  await answeredWithAnError(await stateFixture("earlier-sealed-empty"), 2);
+  pass("a broker that answers the label stream read with an error is named with its code and description by up and by the removal step, with the dead end, and nothing changes");
+}
+
+/** The same JSON error answer on the FIRST read of the label stream, the one that lists it before anything is decided. */
+async function errorAnswerOnFirstRead(): Promise<void> {
+  await answeredWithAnError(await earlierReleaseFixture(), 1);
+  pass("a broker that answers the first read of the label stream with an error is named with its code and description by up and by the removal step, with the dead end, and nothing changes");
+}
+
+async function answeredWithAnError(fixture: Fixture, nth: 1 | 2): Promise<void> {
   const label = labelDirOf(fixture.journal);
   const before = storage(fixture.journal);
   const labelBefore = treeHash(label);
   const answer = JSON.stringify({ type: "io.nats.jetstream.api.v1.stream_info_response", error: BROKER_ERROR });
-  const cases = [[["up", "--detach"], "started", 2], [["backup", "recover", fixture.attemptId, "--yes"], "removed", 2]] as const;
-  for (const [args, ending, nth] of cases) {
+  const cases = [[["up", "--detach"], "started"], [["backup", "recover", fixture.attemptId, "--yes"], "removed"]] as const;
+  for (const [args, ending] of cases) {
     for (const form of args[0] === "up" ? [[]] as const : [[], ["--json"]] as const) {
       const result = invoke([...args, ...form], {}, unreadableSealReply(nth, answer));
       console.log(`$ cotal ${args[0] === "up" ? "up --detach" : "backup recover <attempt> --yes"} ${form.join(" ")}\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
-      assert.match(output(result), /label reply rewritten: answer/, "the fault reached the persisted-seal read");
+      assert.match(output(result), /label reply rewritten: answer/, `the fault reached read ${nth} of the label stream`);
       assert.notEqual(result.status, 0, output(result));
       const text = output(result).replace(/\s+/g, " ");
       assert.ok(text.includes(`${name}: the broker answered the read of the label stream with an error: ${BROKER_ERROR.description} (code ${BROKER_ERROR.code}, error code ${BROKER_ERROR.err_code})`), `the reason carries the broker's code and description\n${text}`);
@@ -297,7 +307,6 @@ async function errorAnswer(): Promise<void> {
       assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
     }
   }
-  pass("a broker that answers the label stream read with an error is named with its code and description by up and by the removal step, with the dead end, and nothing changes");
 }
 
 /** The first read of the label stream fails on the private broker: `cotal up` and the removal step each name the
@@ -322,6 +331,53 @@ async function firstReadFails(): Promise<void> {
     assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
   }
   pass("a first read of the label stream that fails is named by up as nothing started and by the removal step as nothing removed");
+}
+
+/** An earlier release's commit intent whose target holds the label stream's folder with damaged metadata, which the broker
+ *  does not list: the removal step refuses by name as nothing removed, and the folder, the journal and the target stay as they were. */
+async function unlistedFolder(): Promise<void> {
+  const fixture = await earlierReleaseFixture(0, {});
+  const label = labelDirOf(fixture.journal);
+  const metadata = join(label, "meta.sum");
+  const damaged = Buffer.from(readFileSync(metadata));
+  damaged[0] = damaged[0] === 48 ? 49 : 48;
+  writeFileSync(metadata, damaged);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const result = transcript(["backup", "recover", fixture.attemptId, "--yes"]);
+  assert.equal(result.status, 2, output(result));
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was removed`), `the whole sentence ends with nothing was removed\n${text}`);
+  assert.doesNotMatch(text, /nothing was started/, "a command that starts nothing does not say so");
+  assert.match(text, /Code:\s+LIFECYCLE_BLOCKED/);
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  pass("a label stream folder the broker does not list is refused by the removal step as nothing removed, and nothing changes");
+}
+
+/** An earlier release's commit intent with no label stream, and the seal step failing after it created the stream (the
+ *  smoke hook): `cotal up` refuses and ends the sentence with what it did not do, starts no listener, and the next `up`
+ *  accepts the unsealed empty stream the failure left. */
+async function sealFailsInUp(): Promise<void> {
+  const fixture = await stateFixture("earlier-absent");
+  const result = invoke(["up", "--detach"], { COTAL_SMOKE_FAIL_RESTORE_STREAM: `seal-update:${name}` });
+  console.log(`$ cotal up --detach\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.notEqual(result.status, 0, output(result));
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes(`${name}: could not establish read-only restore storage: smoke-injected failure between creating and sealing ${name}; nothing was started`), `the whole sentence ends with nothing was started\n${text}`);
+  assert.equal(text.split(`${name}:`).length - 1, 1, "the stream is named once");
+  assert.equal(await broker(async () => true).catch(() => false), false, "no listener was started");
+  assert.equal(readMaintenanceJournal(root)?.state, "commit-intent", "the journal is still the commit intent");
+  must("up", "--detach");
+  await broker(async (manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, true);
+    assert.equal(state.messages, 0);
+  });
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active" && journal.restore.attemptId === fixture.attemptId, "the next up continued the attempt");
+  pass("a failed seal in up ends with nothing was started, starts no listener, and the next up accepts the unsealed empty stream and goes on");
 }
 
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
@@ -691,6 +747,32 @@ async function unlistableStore(): Promise<void> {
   pass("backup recover over a target whose jetstream folder is a file refuses with LIFECYCLE_BLOCKED, the stream's name and 'nothing was removed', in all four forms, and changes nothing");
 }
 
+/** An earlier release's commit intent whose target holds a file where the account's `streams` folder belongs: the strict
+ *  read inside the account folder fails, and the refusal names the stream once, with the cause of that read. */
+async function unlistableAccountFolder(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const { attemptId } = fixture;
+  const target = fixture.journal.restore.targetPath;
+  const streams = join(target, "jetstream", "$G", "streams");
+  rmSync(streams, { recursive: true });
+  writeFileSync(streams, "not a folder\n");
+  const before = treeHash(root);
+  let checked = 0;
+  for (const form of [["--dry-run"], ["--dry-run", "--json"], ["--yes"], ["--yes", "--json"]] as const) {
+    const result = transcript(["backup", "recover", attemptId, ...form]);
+    assert.equal(result.status, 2, `${form.join(" ")}: a refusal\n${output(result)}`);
+    const message = (form as readonly string[]).includes("--json") ? (JSON.parse(result.stdout) as { error: { message: string } }).error.message : output(result);
+    const found = new RegExp(`${name}: the display label files of the stopped target .*? could not be listed: .*?; nothing was removed`).exec(message.replace(/\s+/g, " "));
+    assert.ok(found, `${form.join(" ")}: the sentence was found\n${message}`);
+    assert.equal(found[0].split(`${name}:`).length - 1, 1, `${form.join(" ")}: the stream is named once\n${found[0]}`);
+    assert.ok(found[0].includes("display label store could not be read"), `${form.join(" ")}: the inner cause is the one that is shown\n${found[0]}`);
+    assert.equal(treeHash(root), before, `${form.join(" ")}: the root's tree is identical`);
+    checked++;
+  }
+  assert.equal(checked, 4, "four forms were checked");
+  pass("backup recover over a target whose streams folder is a file names the stream once, with the cause from inside the account folder, ends with 'nothing was removed' in all four forms, and changes nothing");
+}
+
 const BASE_PERMISSIONS = '{"one":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"update":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.CREATE.b","$JS.API.STREAM.INFO.b","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"dup":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"emptyUpdate":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.x","$JS.API.STREAM.INFO.x"]},"sub":{"allow":["_INBOX_C1.>"]}}}';
 
 const stateArg = (): State => {
@@ -711,10 +793,14 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--seal-read-only": [unreadableSealIsNotDrift, 1],
   "--first-read-only": [firstReadFails, 1],
   "--error-answer-only": [errorAnswer, 1],
+  "--first-answer-only": [errorAnswerOnFirstRead, 1],
+  "--seal-fails-only": [sealFailsInUp, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
   "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
   "--unlistable-only": [unlistableStore, 1],
+  "--unlisted-only": [unlistedFolder, 1],
+  "--unlistable-account-only": [unlistableAccountFolder, 1],
 };
 
 try {

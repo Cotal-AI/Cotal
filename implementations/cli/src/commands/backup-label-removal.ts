@@ -8,6 +8,7 @@ import {
 import { BrokerAnsweredError, isEarlierReleaseIntent, labelFilesListed } from "../lib/display-label-store.js";
 import { ListenerRunning, removeLabelStreamOfStoppedTarget } from "../lib/label-stream-removal.js";
 import { displayCmd } from "../lib/self-exec.js";
+import { withoutStreamName } from "../lib/restore.js";
 import { acquireStackOperationLock } from "../lib/stack-journal.js";
 import { canPrompt } from "./meshes-wizard.js";
 
@@ -27,7 +28,7 @@ export async function recoverLabelStep(args: ParsedArgs, root: string, recorded:
   const target = { root, space: recorded.space, attemptId, revision: recorded.revision };
   let listed: boolean;
   try { listed = labelFilesListed(recorded.restore.targetPath, recorded.space); }
-  catch (error) { throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${stream}: the display label files of the stopped target ${recorded.restore.targetPath} could not be listed: ${(error as Error).message}; nothing was removed`, { target, cause: error }); }
+  catch (error) { throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${stream}: the display label files of the stopped target ${recorded.restore.targetPath} could not be listed: ${withoutStreamName((error as Error).message, stream)}; nothing was removed`, { target, cause: error }); }
   if (!listed) return false;
   if (args.values["dry-run"]) {
     writeResult(presentation, { command: "backup recover", target, result: { kind: "backup-maintenance-preview", operation: "recover", ...target, state: recorded.state, restoreTarget: recorded.restore.targetPath, labelStream: stream, effectAttempted: false } }, (data): Report => ({ sections: [{ title: "Maintenance operation plan", blocks: [

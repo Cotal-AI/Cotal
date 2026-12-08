@@ -1798,7 +1798,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     checkStartStore(values["store-dir"], values.space ?? folderSpace());
   }
   // Cold start of a store a restore left active: every check above showed that nothing else holds it.
-  const activeRestore = resumeAttempt || values.file ? undefined : readMaintenanceJournal(cotalRoot());
+  const activeRestore = resumeAttempt ? undefined : readMaintenanceJournal(cotalRoot());
   if (activeRestore?.state === "active") await assertActiveRestoreLabels(cotalRoot(), activeRestore, startupLock!);
   const restored = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
   const quietRestore = restored !== undefined && restoreSinks.has(restored.attemptId);

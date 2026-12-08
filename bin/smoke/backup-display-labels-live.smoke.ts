@@ -678,6 +678,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--orphan-record-edges-only"], 2, RECOVERY_SMOKE],
   [["--orphan-future-only"], 1, RECOVERY_SMOKE],
   [["--orphan-future-link-only"], 1, RECOVERY_SMOKE],
+  [["--orphan-young-recover-only"], 1, RECOVERY_SMOKE],
   [["--only-copy-wording-only"], 1, WORDING],
   [["--only-copy-wording-only", "--identical"], 1, WORDING],
   [["--discard-wording-only"], 1, WORDING],
@@ -718,6 +719,8 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--removes-only", "--rows"], 1, WAYOUT],
   [["--permissions-only"], 1, WAYOUT],
   [["--unlistable-only"], 1, WAYOUT],
+  [["--unlisted-only"], 1, WAYOUT],
+  [["--unlistable-account-only"], 1, WAYOUT],
   [["--same-as-base-only", "pre-commit"], 1, WAYOUT],
   [["--same-as-base-only", "earlier-absent"], 1, WAYOUT],
   [["--same-as-base-only", "earlier-sealed-empty"], 1, WAYOUT],
@@ -728,6 +731,8 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--seal-read-only"], 1, WAYOUT],
   [["--first-read-only"], 1, WAYOUT],
   [["--error-answer-only"], 1, WAYOUT],
+  [["--first-answer-only"], 1, WAYOUT],
+  [["--seal-fails-only"], 1, WAYOUT],
   [["--owner-alive-only"], 1, WAYOUT],
   [["--owner-unknown-only"], 1, WAYOUT],
   [["--owner-alive-sealed-only"], 1, WAYOUT],
@@ -868,9 +873,9 @@ try {
     await trustDrift();
     assert.equal(cells, 63);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 108);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 171);
-    assert.equal(counted(), 63 + 171);
+    assert.equal(FOCUSED_MODES.length, 113);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 176);
+    assert.equal(counted(), 63 + 176);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
@@ -1359,6 +1364,7 @@ async function recoverOldActiveRestore(absent: string): Promise<void> {
   assert.ok(active?.state === "active");
   const launch = { ...active.launch };
   delete launch.displayLabelCut;
+  delete launch.displayLabelState;
   delete launch.previousLabelsEmpty;
   writeFileSync(journalPath, JSON.stringify({ ...active, launch }));
   assert.equal(await isReachable(server), false);

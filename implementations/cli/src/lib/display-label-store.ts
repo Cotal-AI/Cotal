@@ -2,6 +2,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { assertValidChannel, displayLabelBucket, displayLabelStream, DISPLAY_LABEL_KEY_PREFIX, isConcreteChannel } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
+import { displayCmd } from "./self-exec.js";
 
 /** Read the stopped clone before the broker has a chance to skip or modify a damaged stream. */
 export function hasDisplayLabelFiles(store: string, account: string, stream: string): boolean {
@@ -31,6 +32,11 @@ export class BrokerAnsweredError extends Error {
   }
 }
 
+/** The refusal for the broker's own JSON error answer to the read of the label stream. */
+export function brokerErrorAnswer(name: string, failure: { code?: number; err_code?: number; description?: string }): BrokerAnsweredError {
+  return new BrokerAnsweredError(`${name}: the broker answered the read of the label stream with an error: ${failure.description} (code ${failure.code}, error code ${failure.err_code})`, failure.code, failure.err_code, failure.description);
+}
+
 /** Refuse a label stream whose broker reports lost messages. Only the INFO request that asks for deleted
  *  details carries the loss record; the plain one does not. */
 export async function assertNoLostLabels(nc: NatsConnection, space: string, timeout: number): Promise<void> {
@@ -38,7 +44,7 @@ export async function assertNoLostLabels(nc: NatsConnection, space: string, time
   const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ deleted_details: true }), { timeout });
   const info = JSON.parse(reply.string()) as { state?: { lost?: { msgs?: unknown[] | null } }; error?: { code?: number; err_code?: number; description?: string } };
   const failure = info.error;
-  if (failure) throw new BrokerAnsweredError(`${name}: the broker answered the read of the label stream with an error: ${failure.description} (code ${failure.code}, error code ${failure.err_code})`, failure.code, failure.err_code, failure.description);
+  if (failure) throw brokerErrorAnswer(name, failure);
   if (!info.state) throw new BrokerAnsweredError(`${name}: the broker answered the read of the label stream without a state`);
   if (info.state.lost !== undefined) throw new DisplayLabelVerdict(`${name}: the broker reports lost messages in the label stream, so its history cannot be read in full`);
 }
@@ -79,3 +85,10 @@ export function labelFilesListed(targetPath: string, space: string): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
   return accounts.some((account) => hasDisplayLabelFiles(targetPath, account, displayLabelStream(space)));
 }
+
+/** What the refusals of {@link assertNoMaintenanceBroker} say about their caller: what its command did not do, and how a
+ *  person runs it again. */
+export interface BrokerCheckCaller { ending: "started" | "removed"; again: string }
+
+/** `cotal up`'s words for that check. */
+export const startsStack = (): BrokerCheckCaller => ({ ending: "started", again: `\`${displayCmd()} up\`` });

@@ -41,11 +41,11 @@ import {
 } from "@cotal-ai/core";
 import { constants, fsyncSync, openSync, readSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
+import { JetStreamApiError, jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
-import { assertNoLostLabels, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
+import { assertNoLostLabels, brokerErrorAnswer, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -431,8 +431,9 @@ async function labelStreamInfo(broker: IsolatedBroker, name: string): Promise<St
   try {
     return await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
   } catch (error) {
-    if (!isStreamNotFound(error)) throw error;
-    return undefined;
+    if (isStreamNotFound(error)) return undefined;
+    if (error instanceof JetStreamApiError) throw brokerErrorAnswer(name, error.apiError());
+    throw error;
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
@@ -454,9 +455,9 @@ async function assertEmptyDisplayLabels(broker: IsolatedBroker, space: string, f
   } catch (error) { throw drifted(error); }
 }
 
-function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean): void {
+function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean, ending: "started" | "removed"): void {
   if (!found && labelFiles)
-    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was started`);
+    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was ${ending}`);
 }
 
 /** The stopped target of an interrupted restore that an earlier release began holds no label stream,
@@ -468,10 +469,16 @@ function assertLabelFilesListed(name: string, found: StreamInfo | undefined, lab
 export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<void> {
   const name = displayLabelStream(space);
   const found = await labelStreamInfo(broker, name);
-  assertLabelFilesListed(name, found, labelFiles);
-  if (!found) return sealRestoredDisplayLabels(broker, space, null, undefined);
+  assertLabelFilesListed(name, found, labelFiles, "started");
+  if (!found) return sealWithoutStarting(broker, space, undefined);
   if (await assertEmptyDisplayLabels(broker, space, found) === "sealed") return;
-  return sealRestoredDisplayLabels(broker, space, null, undefined, false);
+  return sealWithoutStarting(broker, space, false);
+}
+
+/** The seal step of `cotal up`: a failure of it ends with what that command did not do. */
+async function sealWithoutStarting(broker: IsolatedBroker, space: string, create: false | undefined): Promise<void> {
+  try { await sealRestoredDisplayLabels(broker, space, null, undefined, create); }
+  catch (error) { throw new Error(`${(error as Error).message}; nothing was started`, { cause: error }); }
 }
 
 /** The step `cotal backup recover` takes for such a target: a label stream that is not an empty one
@@ -480,7 +487,7 @@ export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, spa
 export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
   const name = displayLabelStream(space);
   const found = await labelStreamInfo(broker, name);
-  assertLabelFilesListed(name, found, labelFiles);
+  assertLabelFilesListed(name, found, labelFiles, "removed");
   if (!found) return undefined;
   try { await assertEmptyDisplayLabels(broker, space, found); return undefined; }
   catch (error) { if (!(error instanceof DriftedDisplayLabels)) throw error; }
