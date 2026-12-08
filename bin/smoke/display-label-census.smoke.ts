@@ -35,11 +35,13 @@ import { PROFILE_MINTS, SWEEP_PRINCIPAL, SWEEP_SPACE } from "../../packages/core
 import { mintCensusCells } from "./_mint-census-cells.js";
 
 /** The profiles the shared table covers. A profile added to the lifetime table fails the second cell until it is in the table. */
-const EXPECTED_PROFILES = 50;
+const EXPECTED_PROFILES = 51;
 /** One mint per profile, two for remote-manager (supervisor and executor), and the six scoped logins of this stream. */
-const EXPECTED_MINTS = 57;
+const EXPECTED_MINTS = 58;
+/** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
+const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 29;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
@@ -212,7 +214,11 @@ try {
 
   console.log("C. the census: no provisioned login may create, update or publish");
   const leaks = rows.flatMap((r) => FAILING.filter((v) => r.object[v] || r.broker?.[v]).map((v) => ({ login: r.name, verb: v, subject: SUBJECTS[v][0] })));
-  cell(`no login of ${rows.length} may create, update or publish to ${L} (${rows.length * FAILING.length} verdicts by the broker and by the permission object)`, leaks.length === 0, leaks);
+  const apart = leaks.filter((leak) => leak.login === STATIC_PURGER);
+  const failing = leaks.filter((leak) => leak.login !== STATIC_PURGER);
+  cell(`no login of ${rows.length} but the static label purger may create, update or publish to ${L} (${rows.length * FAILING.length} verdicts by the broker and by the permission object)`, failing.length === 0, failing);
+  cell("the static label purger, which clears labels on a space with no Auth service, is reported apart: it publishes label keys, by object and by broker, and neither creates nor updates the stream",
+    apart.length === 1 && apart[0]!.verb === "publish", apart);
   const disagree = rows.flatMap((r) => r.disagree.map((s) => ({ login: r.name, subject: s })));
   cell(`the permission object and the broker agree on all ${rows.length * (allSubjects.length - OBJECT_ONLY.size)} probed subjects`, disagree.length === 0, disagree);
 
