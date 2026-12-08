@@ -2100,6 +2100,10 @@ for (const [code, summary, deferred] of [
     return { status: 1, stdout: JSON.stringify({ error: { code, summary } }), stderr: "" };
   };
   assert.equal(await executeUpdate(true, fixture.rt), deferred ? 0 : 1, `${code}: ${summary}`);
+  assert.equal(
+    fixture.events.includes("out:cotal-ai@0.13.2 is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced."),
+    deferred,
+  );
   assert.equal(fixture.events.some(event => event.includes("release is still arriving")), deferred);
   assert.equal(fixture.events.some(event => event === "global:reconcile"), !deferred, "only a real install failure enters repair");
 }
