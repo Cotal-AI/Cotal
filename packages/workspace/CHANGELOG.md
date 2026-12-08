@@ -1,5 +1,15 @@
 # @cotal-ai/workspace
 
+## 0.199.5
+
+### Patch Changes
+
+- 57e13bb: Each agent sign-in no longer loads the whole core package. `cotal agent-bearer` reaches the Windows identity helper's private copy through the `@cotal-ai/core/secret-fs` subpath instead of the package root, so a seat's bearer refresh starts as fast as it was meant to.
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/owner-session@0.199.5
+
 ## 0.199.4
 
 ### Patch Changes
