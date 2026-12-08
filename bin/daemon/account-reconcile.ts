@@ -316,6 +316,33 @@ async function askForApprovalAgain(services: ServiceConnections, space: string, 
   return result;
 }
 
+function accountSpaceView(space: string, desired: boolean, { home, saved, managerOnly, managers, services, conflicts,
+  removing, refusals, heartbeatSlots, offline, desiredByOwner, recoveryFor }: {
+  home: string; saved: Saved; managerOnly: ReadonlySet<string>; managers: Managers; services: ServiceConnections;
+  conflicts: ReadonlyMap<string, unknown>; removing: ReadonlySet<string>; refusals: ReadonlyMap<string, string>;
+  heartbeatSlots: ReadonlyMap<string, { owner: string; expiresAt?: number }>; offline: ReadonlySet<string>;
+  desiredByOwner: ReadonlyMap<string, ReadonlySet<string>>;
+  recoveryFor: (space: string) => { holder: string; candidate: string } | undefined;
+}) {
+  const prior = saved.spaces[space];
+  const removed = locallyRemovedSpace(home, space, prior), managerOnlyHere = managerOnly.has(space);
+  const hosted = removed ? undefined : managers.status(space), service = services.status(space);
+  // An answering Manager lets the account launch here; one that lost its connection names why.
+  const statusScopeRefused = isManagerStatusScopeRefused(hosted);
+  const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service.state, managerOnlyHere);
+  const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
+  const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
+  const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;
+  const computerReason = !removed && computerRegistrationRefusal(service.reason) ? service.reason : undefined;
+  const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : statusScopeRefused ? hosted?.lastRefusal : refusals.get(space) ?? (deferred ? hosted.lastRefusal : computerReason);
+  const lease = heartbeatSlots.get(space);
+  const expired = lease && lease.owner === prior?.owner ? lease.expiresAt !== undefined && lease.expiresAt * 1000 <= Date.now() : machineAssertionExpired(home, space);
+  const paused = !removed && prior !== undefined && offline.has(prior.owner) && desiredByOwner.get(prior.owner)?.has(space) === true && expired;
+  const machineService = machineServiceState(service.state, managerOnlyHere, paused);
+  return { space, desired, observed, ...(machineService ? { machineService } : {}),
+    ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
+}
+
 export function createAccountReconciler(home: string, services: ServiceConnections, managers: Managers, observe?: ObserveWrite, notify = () => {}) {
   const file = join(home, "daemon", "account-spaces.json"), saved = readSavedSpaces(file);
   const persist = () => saveAccountSpaces(file, saved, observe);
@@ -435,25 +462,8 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       && signedIn.has(conflict.candidate) && desiredByOwner.get(conflict.candidate)?.has(space)
       ? { holder: conflict.holder, candidate: conflict.candidate } : undefined;
   };
-  const spaceView = (space: string, desired: boolean) => {
-    const prior = saved.spaces[space];
-    const removed = locallyRemovedSpace(home, space, prior), managerOnlyHere = managerOnly.has(space);
-    const hosted = removed ? undefined : managers.status(space), service = services.status(space);
-    // An answering Manager lets the account launch here; one that lost its connection names why.
-    const statusScopeRefused = isManagerStatusScopeRefused(hosted);
-    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service.state, managerOnlyHere);
-    const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
-    const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
-    const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;
-    const computerReason = !removed && computerRegistrationRefusal(service.reason) ? service.reason : undefined;
-    const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : statusScopeRefused ? hosted?.lastRefusal : refusals.get(space) ?? (deferred ? hosted.lastRefusal : computerReason);
-    const lease = heartbeatSlots.get(space);
-    const expired = lease && lease.owner === prior?.owner ? lease.expiresAt !== undefined && lease.expiresAt * 1000 <= Date.now() : machineAssertionExpired(home, space);
-    const paused = !removed && prior !== undefined && offline.has(prior.owner) && desiredByOwner.get(prior.owner)?.has(space) === true && expired;
-    const machineService = machineServiceState(service.state, managerOnlyHere, paused);
-    return { space, desired, observed, ...(machineService ? { machineService } : {}),
-      ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
-  };
+  const spaceView = (space: string, desired: boolean) => accountSpaceView(space, desired, { home, saved, managerOnly,
+    managers, services, conflicts, removing, refusals, heartbeatSlots, offline, desiredByOwner, recoveryFor });
   return { apply, localRemoval, localAddition, serial, repairRemoval,
     noteHeartbeatSlots(owner: string, slots: readonly { space: string; issuedAt?: number; expiresAt?: number }[]) {
       for (const [space, slot] of heartbeatSlots) if (slot.owner === owner) heartbeatSlots.delete(space);

@@ -550,6 +550,18 @@ function drainingCallout(
   };
 }
 
+// Stop admission, let accepted requests settle within the public request deadline, then cut
+// whatever is still open so a stuck client cannot hold this context's close forever.
+async function closeServer(srv: ReturnType<typeof createServer> | undefined): Promise<void> {
+  if (srv === undefined || !srv.listening) return;
+  const closed = new Promise<void>((r) => srv.close(() => r()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
+  clearTimeout(timer);
+  srv.closeAllConnections();
+  await closed;
+}
+
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
   const { space, server, dir, secrets, port } = o;
   const log = o.log ?? ((l: string) => console.error(l));
@@ -604,17 +616,6 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
   let publicHttp: ReturnType<typeof createServer> | undefined;
-  // Stop admission, let accepted requests settle within the public request deadline, then cut
-  // whatever is still open so a stuck client cannot hold this context's close forever.
-  const closeServer = async (srv: ReturnType<typeof createServer> | undefined): Promise<void> => {
-    if (srv === undefined || !srv.listening) return;
-    const closed = new Promise<void>((r) => srv.close(() => r()));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
-    clearTimeout(timer);
-    srv.closeAllConnections();
-    await closed;
-  };
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
