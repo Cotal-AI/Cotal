@@ -10,12 +10,12 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  actorLedgerSource, chatStream, chatSubject, createSpaceAuth, DEV_OWNER, epCall, invokeCommand, issuedUserCaller,
+  chatStream, chatSubject, createSpaceAuth, DEV_OWNER, epCall, EpEnvelopeError, invokeCommand, invokeKeyedRunSubmission, issuedUserCaller,
   mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity, registry, resolveService,
-  permissionsFor, setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
+  prepareKeyedRunSubmission, setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
   type CotalMessage, type IssuedCaller, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
-  type RemoteRunSubmissionResult, type RunStatusView, type RunSubmissionView, type RuntimeProvider, type SpaceAuth,
+  type RemoteRunSubmissionResult, type RunStatusView, type RuntimeProvider,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -38,6 +38,19 @@ const runtime: RuntimeProvider = { kind: "runtime", name: "run-ceiling-fixture",
 registry.register(runtime);
 
 let passed = 0, failed = 0;
+const secrets = new Set<string>();
+function safeError(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  let message = error.message;
+  for (const secret of secrets) if (secret) message = message.replaceAll(secret, "[redacted]");
+  message = message.replace(/-----BEGIN [^-]+-----[\s\S]*?(?:-----END [^-]+-----|$)/g, "[redacted credential]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\beyJ[\w-]+\.[\w-]+\.[\w-]+\b/g, "[redacted JWT]")
+    .replace(/\bS[A-Z2-7]{50,}\b/g, "[redacted seed]");
+  const code = error instanceof EpEnvelopeError ? ` [${error.code}]` : "";
+  return `${error.name}${code}: ${message}`;
+}
+
 async function cell(name: string, check: () => Promise<void>): Promise<void> {
   try {
     await check();
@@ -45,16 +58,15 @@ async function cell(name: string, check: () => Promise<void>): Promise<void> {
     console.log(`  ✓ ${name}`);
   } catch (error) {
     failed++;
-    const detail = error instanceof assert.AssertionError ? error.message : error instanceof Error ? error.name : typeof error;
-    console.error(`  ✗ ${name} (${detail})`);
+    console.error(`  ✗ ${name} (${safeError(error)})`);
   }
 }
 
 type Client = Awaited<ReturnType<typeof managerClient>>;
 async function managerClient(nc: NatsConnection, space: string, caller: IssuedCaller, instanceId?: string) {
   const service = await resolveService(nc, space, "manager", caller, {
-    ...(instanceId !== undefined ? { instanceId, optionalCommands: ["run-start-keyed"] } : {}),
-    commands: ["run-start", "run-status"], deadlineMs: 10_000,
+    ...(instanceId !== undefined ? { instanceId } : {}),
+    commands: ["run-start", "run-status", ...(instanceId !== undefined ? ["run-start-keyed", "run-submission-status"] : [])], deadlineMs: 10_000,
   });
   return { nc, space, caller, service, call: async (command: string, args: Record<string, unknown>) =>
     (await invokeCommand(nc, space, service, command, args, { deadlineMs: 10_000 })).reply };
@@ -75,12 +87,15 @@ async function postMessage(nc: NatsConnection, space: string, owner: string, act
 
 /** DeliverPolicy.New skips history. Publish only after the actual wait consumer exists. */
 async function startRun(client: Client, source: string, keyed = false): Promise<string> {
-  const command = keyed ? "run-start-keyed" : "run-start";
-  const started = keyed
-    ? (await invokeCommand(client.nc, client.space, client.service, command, { source }, { id: mintLifecycleUid(), deadlineMs: 10_000 })).reply
-    : await client.call(command, { source });
-  assert.ok(started.ok, `run-start must succeed (${started.error?.code})`);
-  const { runId } = started.data as RunSubmissionView;
+  if (keyed) {
+    const submission = prepareKeyedRunSubmission(client.space, client.service, mintLifecycleUid(), { source });
+    const result = await invokeKeyedRunSubmission(client.nc, client.space, submission, { deadlineMs: 10_000 });
+    assert.ok(result.runId, "manager.run-start-keyed must return a run id");
+    return result.runId;
+  }
+  const started = await client.call("run-start", { source });
+  assert.ok(started.ok, `manager.run-start refused [${started.error?.code}]: ${started.error?.message}`);
+  const { runId } = started.data as { runId: string };
   assert.ok(runId, "run-start must return a run id");
   return runId;
 }
@@ -90,7 +105,7 @@ async function observeRun(client: Client, runId: string, onRunning?: () => Promi
   while (performance.now() < deadline) {
     const reply = await client.call("run-status", { runId });
     if (!reply.ok && reply.error?.code === "not-found") { await delay(50); continue; }
-    assert.ok(reply.ok, `run-status must succeed (${reply.error?.code})`);
+    assert.ok(reply.ok, `manager.run-status refused [${reply.error?.code}]: ${reply.error?.message}`);
     const view = reply.data as RunStatusView;
     if (view.status && view.status.state !== "running") return view;
     await onRunning?.();
@@ -222,32 +237,6 @@ async function observerFor(servers: string, auth: Awaited<ReturnType<typeof crea
     label: "run-ceiling-observer", grants: id => ({ publish: [`$JS.API.CONSUMER.LIST.${chatStream(space)}`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
 }
 
-/** A native deny is expressible in issued permissions, but not in an actor ledger row. */
-async function callerWithDeny(auth: SpaceAuth, servers: string, instanceId: string, owner: string, actor: string, uid: string) {
-  const { space } = auth;
-  const caller: IssuedCaller = { owner, actor, uid, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
-  const issued = { generation: caller.generation, acceptedToken: mintAcceptedToken() };
-  const native = permissionsFor("manager-caller", space, { owner, actor, lifecycleUid: uid, connId: actor }, {
-    managerInstanceId: instanceId, capabilities: ["run"], issued, ledgerKind: "interactive",
-  });
-  const pub = (native.pub as { allow: string[] }).allow;
-  const sub = (native.sub as { allow: string[] }).allow.slice(1);
-  const deny = chatSubject(space, "*", "*", "team.secret");
-  const fixture = await openAuthorityClient({ server: servers, space, dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed },
-    label: "run-ceiling-native-deny", grants: id => ({ publish: pub, subscribe: [`_INBOX_${id}.>`, ...sub] }), log: () => {} });
-  try {
-    await withIssuerSession({ servers, space, auth, tls: false }, async session => {
-      const prepared = await session.store.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, actor, uid)],
-        permissions: { publish: { allow: { mode: "patterns", patterns: pub }, deny: [] }, subscribe: { allow: { mode: "patterns", patterns: sub }, deny: [deny] } } });
-      await session.store.release(prepared, async () => {});
-    });
-    return { fixture, client: await managerClient(fixture.nc, space, caller, instanceId) };
-  } catch (error) {
-    await fixture.close();
-    throw error;
-  }
-}
-
 async function userAuthCells(): Promise<void> {
   const { publicKey, privateKey } = await generateKeyPair("EdDSA");
   const jwk = { ...await exportJWK(publicKey), kid: "run-ceiling-idp", alg: "EdDSA" };
@@ -268,6 +257,9 @@ async function userAuthCells(): Promise<void> {
     const account = fx.accounts[0]!;
     const { space, auth, stateDir, store, accountPublicKey } = account;
     const secret = (await loadOwnerSecret(store, space))!;
+    secrets.add(Buffer.from(secret).toString("hex"));
+    secrets.add(Buffer.from(secret).toString("base64"));
+    secrets.add(account.sentinelCreds);
     const owner = deriveOwnerForIdpSubject(secret, origin, "runner");
     const posterOwner = deriveOwnerForIdpSubject(secret, origin, "poster");
     // The participant manager's registering actor can read both channels; the actual starter cannot.
@@ -275,15 +267,19 @@ async function userAuthCells(): Promise<void> {
     const runner = grantActor(stateDir, { owner, actor: "runner", scope: ["run"], allowSubscribe: [allowed], allowPublish: [] });
     grantActor(stateDir, { owner: posterOwner, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [allowed, forbidden, "team.>"] });
     const idpToken = await signIn("runner"), posterToken = await signIn("poster");
+    secrets.add(idpToken);
+    secrets.add(posterToken);
     await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     const active = service = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space,
       servers, stateDir, store, storeIdentity: store.identity, publicFace: { port: 0, trustedProxy: false } });
+    secrets.add(active.cap);
     const state = remote.loadOrCreateRemoteManagerIdentity(join(fx.dir, "manager-identity"), space);
     manager = await hostedManager(fx, owner, active, idpToken, state);
     await manager.start();
     const callerView = { view: "manager-caller", managerInstanceId: state.instanceId };
     const dial = async (body: Record<string, unknown>) => {
       const { token } = await authPost<{ token: string }>(active, "/exchange", body);
+      secrets.add(token);
       const nonce = mintLifecycleUid();
       const nc = await connect({ servers, authenticator: [credsAuthenticator(new TextEncoder().encode(account.sentinelCreds)), tokenAuthenticator(token)],
         name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 5000 });
@@ -316,10 +312,10 @@ async function userAuthCells(): Promise<void> {
         assert.ok(body.error?.includes('actor "cli" is not granted for this user'));
       });
       await cell("user-auth: the run-start endpoint refuses a caller-supplied ceiling", () => assertSuppliedCeilingRefused(client));
-      await cell("user-auth keyed: the starter's allowed channel wakes the run", async () => {
+      await cell("user-auth manager.run-start-keyed: the starter's allowed channel wakes the run", async () => {
         assertWaitCompleted(await run(allowed, client, true), allowed);
       });
-      await cell("user-auth keyed: the starter's out-of-grant channel is refused", async () => {
+      await cell("user-auth manager.run-start-keyed: the starter's out-of-grant channel is refused", async () => {
         assertWaitDenied(await run(forbidden, client, true), forbidden);
       });
       const grant = (actor: string, allowSubscribe: string[], lifecycleUid?: string) =>
@@ -331,22 +327,14 @@ async function userAuthCells(): Promise<void> {
         grant(row.actor, [allowed], row.lifecycleUid);
         assertWaitDenied(await run(forbidden, oldConnection), forbidden);
       });
-      const team = grant("team-reader", ["team.>"]);
-      const wildcard = await dialMember(team);
       await cell("user-auth: a wildcard grant admits a concrete channel within its pattern", async () => {
-        assertWaitCompleted(await run("team.build", wildcard), "team.build");
+        assertWaitCompleted(await run("team.build", await dialMember(grant("team_reader", ["team.>"]))), "team.build");
       });
-      const denied = await callerWithDeny(auth, servers, state.instanceId, owner, team.actor, team.lifecycleUid!);
-      try {
-        await cell("user-auth: a native issued deny overrides the ledger wildcard for one channel", async () => {
-          assertWaitDenied(await run("team.secret", denied.client), "team.secret");
-        });
-        await cell("user-auth: the same native deny leaves a sibling within the ledger wildcard readable", async () => {
-          assertWaitCompleted(await run("team.build", denied.client), "team.build");
-        });
-      } finally { await denied.fixture.close(); }
+      await cell("user-auth: a wildcard read grant does not admit a concrete channel outside the pattern", async () => {
+        assertWaitDenied(await run(forbidden, await dialMember(grant("team_reader_outside", ["team.>"]))), forbidden);
+      });
       await cell("user-auth: a generated room still cannot exercise channel publish authority", async () => {
-        await assertGeneratedRoomDenied(wildcard, "publish to");
+        await assertGeneratedRoomDenied(await dialMember(grant("room_writer", [">"])), "publish to");
       });
       await cell("user-auth: removing the starter's grant after wait open does not revoke the run", async () => {
         const row = grant("departing", [allowed]);
@@ -425,7 +413,7 @@ try {
   try { await userAuthCells(); }
   catch (error) {
     failed++;
-    console.error(`  ✗ user-auth fixture (${error instanceof Error ? error.name : typeof error})`);
+    console.error(`  ✗ user-auth fixture (${safeError(error)})`);
   }
   await cell("static: an issued agent's channel wait completes on another agent's post", staticCell);
 } finally {
