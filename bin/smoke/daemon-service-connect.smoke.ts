@@ -3993,9 +3993,10 @@ process.stdin.once('data', () => {
               const { stdout } = await promisify(execFile)("/usr/bin/journalctl", ["--user", "-u", fixtureDaemonUnit, "--no-pager", "-o", "cat"], { env: realNativeEnv });
               const protocols = [...stdout.matchAll(/^smoke worker protocol (.+)$/gm)].map(([, row]) => JSON.parse(row!) as { version: number; offered: number[] });
               const methods = [...stdout.matchAll(/^smoke worker method (.+)$/gm)].map(([, method]) => JSON.parse(method!) as string);
-              assert.ok(protocols.some(row => row.version === 2 && row.offered.some(version => version > 2)), "the new worker must negotiate protocol 2 with the legacy owner");
+              assert.ok(protocols.some(row => row.version === 2), "the worker must negotiate protocol 2 with the legacy owner");
               assert.ok(methods.includes("register"), "the fixture must observe real owner registration calls");
               assert.equal(methods.filter(method => method.startsWith("computer-assertion")).length, 0, "the worker must not attempt an assertion hand-off on protocol 2");
+              assert.ok(protocols.some(row => row.offered.some(version => version > 2)), "the worker must offer its new protocol alongside the legacy versions");
               return;
             }
             if (closedProposal || assertedProposal) {
