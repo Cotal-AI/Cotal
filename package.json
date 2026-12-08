@@ -1039,6 +1039,7 @@
     "smoke:callout-deny:auth": "tsx implementations/auth/smoke/callout-deny.smoke.ts",
     "smoke:callout-response-size:auth": "tsx implementations/auth/smoke/callout-response-size.smoke.ts",
     "smoke:connect-limit:auth": "tsx implementations/auth/smoke/connect-limit.smoke.ts",
+    "smoke:agent-bearer-retry:auth": "tsx implementations/auth/smoke/agent-bearer-retry.smoke.ts",
     "smoke:callout-multi-tenant:auth": "tsx implementations/auth/smoke/callout-multi-tenant.smoke.ts",
     "smoke:auth-service-multi-space:auth": "tsx implementations/auth/smoke/auth-service-multi-space.smoke.ts",
     "smoke:callout-shape": "tsx implementations/auth/smoke/callout-shape.smoke.ts",
