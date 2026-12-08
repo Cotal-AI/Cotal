@@ -64,6 +64,7 @@
  * --account-hosted. Uses power cuts, a held initial account reply, and offline/legacy controls.
  * Closed account proposal: --hosting-only --account-only --account-closed-proposal.
  * Account assertions: --hosting-only --account-only --account-asserted-proposal.
+ * Lost asserted registration reply: add --account-asserted-ask-again.
  * Hosted identity recovery: --hosting-only --account-only --account-hosted --manager-identity-recovery,
  * optionally with --manager-identity-repair or --manager-identity-first-crash.
  * Service identity loss after registration: --status-only --service-identity-recovery.
@@ -498,6 +499,12 @@ const accountTargets = new Map<string, string>();
 const declinedProposal = process.argv.includes("--account-declined-proposal");
 const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
 const assertedProposal = process.argv.includes("--account-asserted-proposal");
+const assertedAskAgain = process.argv.includes("--account-asserted-ask-again");
+if (assertedAskAgain) assert.ok(assertedProposal, "the Ask again cell requires account assertions");
+let assertedRegisterChallenged = false;
+let releaseHeldAssertedRegister: (() => void) | undefined;
+let heldAssertedRegister: Promise<void> | undefined;
+let assertedAskAgainReplay: { original: boolean; proof: boolean } | undefined;
 const proxyBackoff = process.argv.includes("--account-proxy-backoff");
 const removeRefusedAssertion = process.argv.includes("--account-remove-refused-assertion");
 const assertedBackoff = proxyBackoff || removeRefusedAssertion || process.argv.includes("--account-asserted-backoff");
@@ -757,7 +764,28 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (assertedProposal) for (const header of ["authorization", "dpop", "cotal-computer-assertion"]) {
       const value = req.headers[header]; if (typeof value === "string") headers[header] = value;
     }
-    const answer = await fetch(`${catalogTarget}${req.url.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}) });
+    const body = Buffer.concat(chunks);
+    const register = assertedAskAgain && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")
+      ? JSON.parse(body.toString()).request as { operation?: string; requestId?: string } : undefined;
+    const forward = () => fetch(`${catalogTarget}${req.url!.slice(`/space/${catalogSpace}`.length)}`, { method: req.method, headers, ...(body.length ? { body } : {}) });
+    if (register?.operation === "register" && assertedRegisterChallenged && headers.dpop && !heldAssertedRegister) {
+      const release = new Promise<void>(resolve => { releaseHeldAssertedRegister = resolve; });
+      heldAssertedRegister = release.then(async () => {
+        const answer = await forward();
+        await answer.body?.cancel();
+        assert.ok(answer.ok, "the held asserted registration must complete at the authority");
+      });
+      req.socket.destroy();
+      return;
+    }
+    if (register?.operation === "register" && heldAssertedRegister && !assertedAskAgainReplay) {
+      const original = accountRegisters.find(row => row.status === 202)?.requestId;
+      assertedAskAgainReplay = { original: register.requestId === original, proof: Boolean(headers.dpop) };
+      releaseHeldAssertedRegister?.();
+      await heldAssertedRegister;
+    }
+    const answer = await forward();
+    if (register?.operation === "register" && headers.dpop && answer.headers.has("dpop-nonce")) assertedRegisterChallenged = true;
     if ((closedProposal || assertedProposal) && req.method === "POST" && req.url.endsWith("/service-endpoint-authority")) {
       const { request } = JSON.parse(Buffer.concat(chunks).toString());
       if (request?.operation === "register") {
@@ -3979,6 +4007,21 @@ process.stdin.once('data', () => {
                 const proxyAuthority = `${idpOrigin}/space/${ON}/service-endpoint-authority`;
                 setComputerAssertionPin(pinState);
                 computerEnabled = true;
+                if (assertedAskAgain) {
+                  try {
+                    await waitAccount(s => Boolean(heldAssertedRegister) && accountRow(s)?.lastRefusal === "unconfirmed",
+                      "asserted registration has an unknown outcome while the authority request is held", detail);
+                    const replay = resultOf(await ask(paths.socket, { op: "register-again", space: ON }, 60_000));
+                    assert.deepEqual(assertedAskAgainReplay, { original: true, proof: true });
+                    assert.equal(replay.outcome, "registered");
+                    assert.ok(regRecord(ON)?.requestId === requestId, "Ask again must retain the original local registration request");
+                    assert.equal(resultOf(await ask(paths.socket, { op: "service-connect", space: ON }, 60_000)).state, "connected");
+                  } finally {
+                    releaseHeldAssertedRegister?.();
+                    await heldAssertedRegister;
+                  }
+                  return;
+                }
                 if (assertedBackoff) {
                   await waitAccount(s => accountRow(s)?.lastRefusal === lastingComputerRefusal, "live authority gives a lasting assertion refusal", detail);
                   if (removeRefusedAssertion) {
