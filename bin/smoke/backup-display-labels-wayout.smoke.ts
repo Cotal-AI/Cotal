@@ -178,6 +178,16 @@ async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
     const json = invoke(["backup", "recover", fixture.attemptId, "--yes", "--json"], {}, preload);
     assert.notEqual(json.status, 0, output(json));
     assert.match(output(json), /LIFECYCLE_BLOCKED/);
+    console.log(`$ cotal backup recover <attempt> --yes --json\n  exit ${json.status}\n${output(json).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    const general = "check the stopped target and the root's processes, then run the command again";
+    if (kind === "alive") {
+      assert.match(text, /Next run `(?:pnpm )?cotal up`(?: |$)/, "the remedy of the adopt refusal is cotal up");
+      assert.match(output(json), /"remedy": ?"run `(?:pnpm )?cotal up`"/, "and so is the remedy in the JSON");
+      assert.equal(`${text} ${output(json)}`.includes(general), false, "the general remedy contradicts the sentence before it");
+    } else {
+      assert.ok(text.includes(general), "an ownership that cannot be told keeps the general remedy");
+      assert.ok(output(json).includes(general), "also in the JSON");
+    }
     assert.equal(existsSync(label), true, "the stream's folder is still there");
     assert.equal(spawns(trace), 0, "no broker was started");
     assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
