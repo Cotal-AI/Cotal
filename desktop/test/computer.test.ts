@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { computerSpaces, withExitsInARow, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
+import { computerSpaces, withExitsInARow, withRepairFlag, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
 
 test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {
   const space = { space: "team", desired: true, observed: "not-requested" };
@@ -273,4 +273,35 @@ test("a space row takes the count of exits in a row from its own agent host and 
   assert.equal(withExitsInARow(row, [{ space: "slow", exitsInARow: "3" }]), row, "only a number counts");
   assert.equal(withExitsInARow(row, []), row);
   assert.equal(computerSpaceState(withExitsInARow({ ...row, lastRefusal: "Manager is not answering" }, [{ space: "slow", exitsInARow: 2 }])), "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.");
+});
+
+test("a launch-ready space that asks for a registration repair keeps the headline Connected and points the description at the row", () => {
+  const ready = (space: string, more: object = {}) => ({ space, desired: true, observed: "connected", ...more });
+  const needsRepair = (space: string) => ready(space, { serviceIdentityNeedsRepair: "lost" as const });
+  const shown = (rows: Parameters<typeof surfaceState>[0]["rows"]) => {
+    const state = surfaceState({ ...surfaceInputs({ account: { spaces: [...rows] } }, rows, true), readySpaces: new Set(rows.map(row => row.space)) });
+    return [state.word, state.dot, state.title, state.description];
+  };
+  const CONNECTED = ["Connected", "ok", "This computer is connected"];
+  assert.deepEqual(shown([ready("a"), needsRepair("b")]), [...CONNECTED, "One space below needs a repair."], "one row");
+  assert.deepEqual(shown([needsRepair("a")]), [...CONNECTED, "One space below needs a repair."], "alone");
+  assert.deepEqual(shown([ready("a"), needsRepair("b"), needsRepair("c")]), [...CONNECTED, "2 spaces below need a repair."], "two rows");
+  assert.deepEqual(shown([needsRepair("a"), needsRepair("b"), needsRepair("c"), needsRepair("d")]), [...CONNECTED, "4 spaces below need a repair."], "four rows");
+  assert.deepEqual(shown([ready("a"), ready("b")]), [...CONNECTED, "Your spaces can use the agent applications on this computer."], "no row asks for a repair");
+  // The count is the launch-ready rows that ask for the repair and have no saved refusal, and nothing else.
+  assert.deepEqual(shown([ready("a"), { ...needsRepair("b"), lastRefusal: "space connection refused; inspect daemon status" }]),
+    ["Can't connect", "problem", "Can't connect to one of your spaces", "Each space below shows what happened."], "a saved refusal keeps the existing path");
+  assert.deepEqual(shown([ready("a"), needsRepair("b"), { ...needsRepair("c"), lastRefusal: "space connection refused; inspect daemon status" }]),
+    ["Can't connect", "problem", "Can't connect to one of your spaces", "Each space below shows what happened."], "a refused row beside a repair row keeps the existing path");
+  assert.equal(shown([ready("a"), { ...needsRepair("b"), desired: false }])[3], "Your spaces can use the agent applications on this computer.", "a space not wanted here is not counted");
+  assert.equal(shown([ready("a"), { ...needsRepair("b"), observed: "removed on this computer" }])[3], "Your spaces can use the agent applications on this computer.", "a removed space is not counted");
+});
+
+test("the headline's rows take only the registration repair from the rows the window enriched", () => {
+  const raw = { space: "slow", desired: true, observed: "connected" };
+  const shown = (row: object) => new Map([["slow", { ...raw, ...row }]]);
+  assert.deepEqual(withRepairFlag(raw, shown({ serviceIdentityNeedsRepair: "lost" as const })), { ...raw, serviceIdentityNeedsRepair: "lost" });
+  assert.deepEqual(withRepairFlag(raw, shown({ serviceIdentityNeedsRepair: "damaged" as const, hostingNeedsRepair: true as const, exitsInARow: 3 })), { ...raw, serviceIdentityNeedsRepair: "damaged" }, "no other flag comes with it");
+  assert.equal(withRepairFlag(raw, shown({ hostingNeedsRepair: true as const })), raw, "a row with no registration repair is returned as it is");
+  assert.equal(withRepairFlag(raw, new Map()), raw, "a row the window has not listed is returned as it is");
 });

@@ -2175,6 +2175,33 @@ test("a launch-ready space row that asks for Repair is not drawn as connected", 
   } finally { a.dom.window.close(); }
 });
 
+for (const [count, description] of [[1, "One space below needs a repair."], [2, "2 spaces below need a repair."]] as const) {
+  test(`the headline stays Connected and the description points at the ${count === 1 ? "row" : "rows"} that ask for a registration repair`, async () => {
+    const spaces = ["team", "research", "plain"].slice(0, count).map(space => ({ space, desired: true, observed: "connected" }));
+    const account = { mode: "account", hostSupport: "supported", spaces: [...spaces, { space: "plain", desired: true, observed: "connected" }] };
+    const status = { state: "ready", version: "test", account, serviceIdentityRepair: spaces.map(({ space }) => ({ space })),
+      managers: account.spaces.map(({ space }) => ({ space, state: "answering", instanceId: `instance-${space}`, connectors: [{ state: "available" }] })) };
+    const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+    try {
+      assert.equal(a.node("sidebar-status-word").textContent, "Connected");
+      assert.equal(a.node("connection-title").textContent, "This computer is connected");
+      assert.equal(a.node("connection-description").textContent, description);
+    } finally { a.dom.window.close(); }
+  });
+}
+
+test("a space row with a saved refusal that asks for a registration repair keeps the existing headline", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }, { space: "plain", desired: true, observed: "connected" },
+    { space: "held", desired: true, observed: "connected", lastRefusal: "space connection refused; inspect daemon status" }] };
+  const status = { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team" }, { space: "held" }],
+    managers: account.spaces.map(({ space }) => ({ space, state: "answering", instanceId: `instance-${space}`, connectors: [{ state: "available" }] })) };
+  const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+  try {
+    assert.equal(a.node("connection-title").textContent, "Can't connect to one of your spaces");
+    assert.equal(a.node("connection-description").textContent, "Each space below shows what happened.");
+  } finally { a.dom.window.close(); }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 

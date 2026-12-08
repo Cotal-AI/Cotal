@@ -3782,6 +3782,14 @@ export const scenarios = [
     assert.notEqual(tone.dot, tone.green, "the dot of a row that asks for Repair is not the connected green");
     assert.doesNotMatch(tone.dotClass, /\bconnected\b/);
   } },
+  // Two launch-ready rows ask for a registration repair beside one that needs nothing: the sidebar word and the headline stay Connected, the description points at the rows.
+  { name: "repair-rows-connected-two", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: ["acme-team", "research", "docs"].map(space => ({ space, desired: true, observed: "connected" })) }, statusFields: { serviceIdentityRepair: [{ space: "acme-team" }, { space: "research" }] } }, expect: async page => {
+    await page.locator('[data-testid="connected-space-row"]').first().waitFor();
+    assert.equal(await page.locator("#sidebar-status-word").textContent(), "Connected");
+    assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "ok");
+    assert.equal(await page.locator("#connection-title").textContent(), "This computer is connected");
+    assert.equal(await page.locator("#connection-description").textContent(), "2 spaces below need a repair.");
+  } },
   { name: "windows-deferred-space-restart", state: { platform: "win32", installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "refused", lastRefusal: "The installed release takes effect the next time the background service starts.", windowsActivationDeferred: true },
   ] } }, expect: async page => {
