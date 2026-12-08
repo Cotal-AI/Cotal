@@ -19,7 +19,15 @@ export * from "./agent-command-list.js";
 export * from "./registry-client.js";
 export type { RegistryService, RegistryServiceHandle, RegistryServiceInputs } from "./registry-service.js";
 export * from "./endpoint-envelope.js";
-export * from "./endpoint-records.js";
+export {
+  recordsBucket, openRecordsBucket, readRecordLeader, LIFECYCLE_HEAD, UID_RESERVATION,
+  OBLIGATION_EP_SENTINEL, OBLIGATION, POLICY_VERSION, RETIREMENT_FRONTIER, GOVERN_HEAD,
+  RECORD_KINDS, AUTHORITY_KIND_DEFS, callerReadableRecordKind, registerRecordKind,
+  recordAtomicKey, recordSpecKey, recordStatusKey, parseRecordKey, isCasLoss, createRecordEntry,
+  updateRecordEntry, deleteRecordEntry, assertStatusValue, decodeRecordJson, decodeEntry,
+  readRecord, readAtomicRecord, watchRecord,
+  type RecordQualifier, type RecordKindDef, type ParsedRecordKey, type MergedRecord,
+} from "./endpoint-records.js";
 export * from "./lifecycle-state.js";
 export * from "./environment-manager-grants.js";
 export * from "./lifecycle-saga.js";
