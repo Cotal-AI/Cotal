@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
-import { channelBucket, chatStream, chatSubject, displayLabelStream, isStreamNotFound, type EpCaller } from "@cotal-ai/core";
+import { channelBucket, chatStream, chatSubject, DISPLAY_LABEL_PURGE, displayLabelRows, displayLabelStream, isStreamNotFound, type EpCaller } from "@cotal-ai/core";
 import { readMaintenanceJournal } from "@cotal-ai/workspace";
+import { tagsCommand } from "../../cli/src/commands/tags.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 
 type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
@@ -81,6 +82,27 @@ export async function checkOwedLabels(opts: Options) {
   check("a direct label-purge call while the seal is owed answers the bare sentence on the wire, without the client's Nothing was removed, and removes nothing", !wire.ok &&
     JSON.stringify(wire.error) === JSON.stringify({ code: "failed-precondition", message: off, details: [{ kind: "ai.cotal.tags.channel-label-seal-owed" }], outcome: "not-executed" }) &&
     JSON.stringify(await observe()) === JSON.stringify(before), wire);
+  const table = displayLabelRows as readonly { name: string; input: { required: readonly string[] }; output: { properties: Record<string, unknown> } }[];
+  const writeRows = table.filter(row => "status" in row.output.properties || row.name === DISPLAY_LABEL_PURGE);
+  console.log(`label write commands the auth service registers: ${writeRows.map(row => row.name).join(", ")} (of ${table.map(row => row.name).join(", ")})`);
+  const sentence = JSON.stringify({ code: "failed-precondition", message: off, details: [{ kind: "ai.cotal.tags.channel-label-seal-owed" }], outcome: "not-executed" });
+  const directRefused: string[] = [];
+  for (const row of writeRows) {
+    const args = { channel, ...(row.input.required.includes("tag") ? { tag: row.name === "label-set" ? "status:owed" : "owed-every" } : {}) };
+    const reply = await opts.direct(row.name, args);
+    if (!reply.ok && JSON.stringify(reply.error) === sentence && JSON.stringify(await observe()) === JSON.stringify(before)) directRefused.push(row.name);
+  }
+  check("every label write command the auth service registers, driven directly, is refused with the owed sentence and creates nothing", writeRows.length === table.length - 2 && writeRows.length >= 4 &&
+    directRefused.length === writeRows.length && directRefused.join() === writeRows.map(row => row.name).join(), { driven: writeRows.map(row => row.name), directRefused });
+  const writeTags = (tagsCommand.subcommands ?? []).filter(sub => !sub.reads);
+  console.log(`cotal tags subcommands that write: ${writeTags.map(sub => sub.name).join(", ")}`);
+  const cliRefused: string[] = [];
+  for (const sub of writeTags) {
+    const row = await refusals(sub.name, "tags", sub.name, channel, sub.name === "set" ? "status:owed" : "owed-every", "--plain");
+    if (row.result.code === 2 && row.result.out.includes(off) && row.same) cliRefused.push(sub.name);
+  }
+  check("every cotal tags subcommand that writes is refused with the owed sentence, exit 2, and creates nothing", writeTags.length >= 3 &&
+    cliRefused.length === writeTags.length && cliRefused.join() === writeTags.map(sub => sub.name).join(), { driven: writeTags.map(sub => sub.name), cliRefused });
   const unmarked = journal();
   check("the journal still holds the mark after the refusals", unmarked !== undefined && launch()?.displayLabelSealOwed === true, { unmarked });
 

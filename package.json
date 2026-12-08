@@ -1193,6 +1193,7 @@
     "smoke:down-host-auth:live": "tsx implementations/cli/smoke/down-host-auth-live.smoke.ts",
     "smoke:up-default-persona:live": "tsx implementations/cli/smoke/up-default-persona-live.smoke.ts",
     "smoke:channel-purge-static-creds": "tsx implementations/cli/smoke/channel-purge-static-creds.smoke.ts",
+    "smoke:channel-delete-owed-seal": "tsx implementations/cli/smoke/channel-delete-owed-seal.smoke.ts",
     "smoke:flag-inventory": "tsx bin/smoke/flag-inventory.smoke.ts",
     "smoke:capability-census": "tsx bin/smoke/capability-census.smoke.ts",
     "smoke:connector-bundle-text": "tsx bin/smoke/connector-bundle-text.smoke.ts",
