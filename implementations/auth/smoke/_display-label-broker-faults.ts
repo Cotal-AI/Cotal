@@ -15,6 +15,7 @@ import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
 import { checkPurgeCallers } from "./_display-label-callers.js";
 import { checkPurgeWord } from "./_display-label-word.js";
+import { checkWebAfterBearer } from "./_display-label-late-bearer.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
 import { checkPurgeAuditAndChecks } from "./_display-label-purge-checks.js";
 import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
@@ -397,6 +398,8 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
       await checkEditHeldAcrossPurge(purge);
       await checkAdminLostAfterClear(purge);
       await checkPurgeCallers({ ...purge, home, cli, cliWith, directory: fixture.dir });
+      await checkPurgeWord({ ...purge, cli });
+      await checkWebAfterBearer({ ...purge, home, cli });
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);
