@@ -212,8 +212,8 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   const Q = "msg_2525fcdff001IGFoExykWn47VA";
   const copies = (n: number) => Array.from({ length: n }, (_, i) => `${P}_${i + 1}`);
   const asStrings = [...copies(13)].sort();
-  check("copies:the sort of a fork's copied ids by string puts _10 before _2, which is what a numeric order must undo",
-    asStrings.indexOf(`${P}_10`) < asStrings.indexOf(`${P}_2`));
+  check("copies:the string order of a fork's copied ids puts _10 before _2, and the source's order undoes that: it puts _2 before _10",
+    asStrings.indexOf(`${P}_10`) < asStrings.indexOf(`${P}_2`) && compareCursors2(`${P}_2:0`, `${P}_10:0`) < 0);
   const order = (ids: string[]) => ids.map((id) => id.slice(P.length + 1)).join(" ");
   const s = writeOrderServer(5);
   const user13: OpenCode2Message[] = copies(13).map((id, i) => (i % 3 === 0 ? user(id) : i % 3 === 1 ? step(id, [text("a")], { streamed: 5, completed: 6 }) : { id, type: "idle", time: { created: 9 }, outcome: "succeeded" as const }));
@@ -226,9 +226,18 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   s.set([...user13, user(live)]);
   check("copies:a record written after the copies is read from the last copy's cursor, and a read from a middle copy starts after it",
     keys((await src.read(all.cursor)).records) === `${live}:-1` && keys((await src.read(`${P}_9:-1`)).records).startsWith(`${P}_10:-1 ${P}_11:-2`));
-  check("copies:ids that only look like a copy compare as strings: another fork's prefix, a suffix with a leading zero, a suffix too long, no suffix",
-    compareCursors2(`${P}_2:0`, `${Q}_10:0`) < 0 && compareCursors2(`${P}_10:0`, `${P}_02:0`) > 0 && compareCursors2(`${P}_9:0`, `${P}_1234567890:0`) > 0 && compareCursors2(`${P}:0`, `${P}_1:0`) < 0,
-    [compareCursors2(`${P}_2:0`, `${Q}_10:0`), compareCursors2(`${P}_10:0`, `${P}_02:0`), compareCursors2(`${P}_9:0`, `${P}_1234567890:0`), compareCursors2(`${P}:0`, `${P}_1:0`)]);
+  // Each look-alike is placed against a copy of the same fork. Where the string order and the numeric order agree
+  // the assertion cannot tell them apart, so each line says whether it discriminates: only the pairs whose string
+  // order differs from their numeric order do. _10 vs _02 and _9 vs _1234567890 are such pairs: as copies they would
+  // compare 10 > 2 and 9 < 1234567890, as look-alikes they compare as strings, the other way round.
+  const lookalikes: Array<[string, string, number, boolean]> = [
+    [`${P}_2:0`, `${Q}_10:0`, -1, false],
+    [`${P}_10:0`, `${P}_02:0`, 1, true],
+    [`${P}_9:0`, `${P}_1234567890:0`, 1, true],
+    [`${P}:0`, `${P}_1:0`, -1, false],
+  ];
+  const wrong = lookalikes.filter(([a, b, want]) => Math.sign(compareCursors2(a, b)) !== want).map(([a, b]) => `${a.slice(-12)} vs ${b.slice(-12)}`);
+  check("copies:ids that only look like a copy compare as strings (another fork's prefix, a leading zero, ten digits, no suffix); the leading-zero and ten-digit pairs are the ones whose numeric order would differ", wrong.length === 0, wrong);
   check("copies:ids with no copy among them compare as strings, as before", compareCursors2("msg_2:0", "msg_10:0") > 0 && compareCursors2("msg_a:0", "msg_b:0") < 0 && compareCursors2(`${live}:0`, `${P}_1:0`) > 0);
 }
 
@@ -254,9 +263,10 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
   const bad: string[] = [];
   for (const a of ids) for (const b of ids) {
     if (before(a, b) !== -before(b, a)) bad.push(`antisymmetry ${a.slice(-6)} ${b.slice(-6)}`);
+    if ((a === b) !== (before(a, b) === 0)) bad.push(`equal ${a.slice(-6)} ${b.slice(-6)}`);
     for (const c of ids) if (before(a, b) < 0 && before(b, c) < 0 && before(a, c) >= 0) bad.push(`cycle ${a.slice(-6)} < ${b.slice(-6)} < ${c.slice(-6)}`);
   }
-  check("order:the id order is a strict order over a mixed set of copies, look-alikes, unrelated ids and a notice: no pair disagrees with its reverse and no three form a cycle",
+  check("order:the id order is a strict order over a mixed set of copies, look-alikes, unrelated ids and a notice: no pair disagrees with its reverse, no two different ids compare equal, and no three form a cycle",
     bad.length === 0, bad.slice(0, 4));
 }
 
@@ -382,6 +392,29 @@ const tool = (id: string, status: "streaming" | "running" | "completed"): OpenCo
     vanished.join(" ") === "msg_fork_notice_ses_1:0" && r.cursor === "msg_fork_notice_ses_1:0" && r.records.length === 0, { vanished, cursor: r.cursor, records: keys(r.records) });
 }
 
-const EXPECTED = 47;
+{
+  // A seat that was stuck before the upgrade. The source it ran on read a fork from the start in string order, so its
+  // read position is the fork notice (above every id written after it), and the live turns written after the fork
+  // sit behind that position for good. Pinned here as the source behaves today: the cursor matches no record,
+  // nothing is handed over, the position is kept, and the log line is the one a revert gets.
+  const P = "msg_2525fcdfe001IGFoExykWn47VA";
+  const notice: OpenCode2Message = { id: "msg_fork_notice_ses_1", type: "synthetic", time: { created: 5 } };
+  const copies = [user(`${P}_1`), step(`${P}_2`, [text("a")], { streamed: 3, completed: 4 })];
+  const turn = (n: number): OpenCode2Message[] => [user(`msg_25260000${n}0aaaaaaaaaaaaaaaa`, 100 * n), step(`msg_25260000${n}1aaaaaaaaaaaaaaaa`, [text("b")], { streamed: 100 * n + 2, completed: 100 * n + 3 })];
+  const saved = `${notice.id}:-1`;
+  const w = writeOrderServer(2);
+  const logged: string[] = [];
+  const src = new OpenCode2SessionSource({ page: w.page, onVanished: (c) => logged.push(c), onStuck: (c) => logged.push(`stuck ${c}`) });
+  w.set([...copies, notice, ...turn(1)]);
+  const first = await src.read(saved);
+  w.set([...copies, notice, ...turn(1), ...turn(2)]);
+  const later = await src.read(saved);
+  check("stuck:a seat saved on the fork notice by the old source is handed nothing on its first read, nor after a new turn is written, and keeps its position",
+    first.records.length === 0 && later.records.length === 0 && first.cursor === saved && later.cursor === saved, { first: keys(first.records), later: keys(later.records), cursor: later.cursor });
+  check("stuck:the log line for that seat says its position is on a fork notice that is not a revert, once, and the vanished line is not used",
+    logged.length === 1 && logged[0] === `stuck ${saved}`, logged);
+}
+
+const EXPECTED = 49;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();
