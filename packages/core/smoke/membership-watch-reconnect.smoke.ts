@@ -742,6 +742,80 @@ try {
     await ep.stop();
   }
 
+  // The client library recreates an ordered consumer under a serial of 2 or more. Refusing those creates and leaving the
+  // watch's own first create alone isolates the library's recreate from the endpoint's arm.
+  const refuseRecreates = (stream: string, control: { on: boolean; refused: number }) => (conn: NatsConnection) => {
+    const request = conn.request.bind(conn);
+    conn.request = (async (subject: string, ...rest: unknown[]) => {
+      const m = new RegExp(`^\\$JS\\.API\\.CONSUMER\\.CREATE\\.${stream}\\.oc_[A-Za-z0-9]+_(\\d+)`).exec(subject);
+      if (control.on && m && Number(m[1]) >= 2) { control.refused++; throw new Error("create refused"); }
+      return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+    }) as typeof conn.request;
+  };
+
+  // The library gives up after 30 failed creates when nothing was ever received: it ends its status iterator and tells the
+  // caller through onClosed. The watch is then not alive. Nothing else triggers a pass here, so the watch must request one
+  // itself, and once creates work again it must deliver. Takes the library's own backoff: 65 to 194 s.
+  {
+    const space = await newSpace("gaveup");
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { on: false, refused: 0 };
+    const { ep } = await newEndpoint(space, refuseRecreates(stream, control));
+    const rows: MembershipChange[] = [];
+    const closed: Error[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); }, (err) => { closed.push(err); });
+    await until(() => replays(rows) > 0, 5_000);
+    const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void } }> } }).conn.membershipFeedWatches][0];
+    control.on = true;
+    intent.iter?.reset();
+    const gaveUp = await until(() => closed.length > 0, 260_000);
+    control.on = false;
+    await wait(500);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 20_000);
+    check("gaveup: the library refused 30 creates and gave up, which the caller was told", gaveUp && control.refused >= 30, { gaveUp, refused: control.refused, closed: closed.length });
+    check("gaveup: the watch is then replaced without any other trigger and delivers a later change", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
+  // A watch that has received a message never makes the library give up: it retries for good. The reconnect check holds off
+  // while the library is recreating, for a bounded time, and then replaces the watch.
+  {
+    const space = await newSpace("bound");
+    await putMember(space, memberKey());
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { on: false, refused: 0 };
+    const { ep, nc } = await newEndpoint(space, refuseRecreates(stream, control));
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { armMembershipWatch: (...a: unknown[]) => Promise<void> };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const arm = subs.armMembershipWatch.bind(subs);
+    const armedAt: number[] = [];
+    subs.armMembershipWatch = (...args) => { armedAt.push(Date.now()); return arm(...args); };
+    const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void } }> } }).conn.membershipFeedWatches][0];
+    control.on = true;
+    const resetAt = Date.now();
+    intent.iter?.reset();
+    await wait(300);
+    await nc().reconnect();
+    const replacedInTime = await until(() => armedAt.length > 0, 70_000);
+    const replacedAfter = armedAt.length > 0 ? armedAt[0] - resetAt : undefined;
+    control.on = false;
+    await wait(500);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 20_000);
+    subs.armMembershipWatch = arm;
+    check("bound: the library kept failing to recreate and the check replaced the watch after holding off for 25 to 45 s", replacedInTime && replacedAfter !== undefined && replacedAfter >= 25_000 && replacedAfter <= 45_000, { replacedInTime, replacedAfter, refused: control.refused });
+    check("bound: the replaced watch delivers a later change and the broker holds one consumer", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // The old consumer's callback is muted from the moment the replacement starts, so a change the old consumer would deliver
   // while the replacement is being armed reaches the caller only through the replacement's replay. A change written during
   // the arm must reach the caller exactly once, as an update or in the replay.
