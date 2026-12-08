@@ -113,6 +113,7 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert(workflow.jobs['release-pack'].steps.some(s => s.with?.path === 'product' && s.with.ref.includes('needs.select.outputs.source')));
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);
+  assert.equal(workflow.jobs['release-cells']['timeout-minutes'], "${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || 30 }}");
 });
 const censusRoots = new Set();
 test.after(() => {

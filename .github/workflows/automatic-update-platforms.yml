@@ -375,7 +375,8 @@ jobs:
     if: always() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success'
     name: upgrade-${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # The Windows project-trust-migration cells take 23 to 26 minutes when they pass.
+    timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || 30 }}
     strategy:
       fail-fast: false
       max-parallel: 56
