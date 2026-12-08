@@ -1,5 +1,23 @@
 # cotal-ai
 
+## 0.199.3
+
+### Patch Changes
+
+- d41ed0e: On Windows, Restart to update gives the app’s background checks time to finish before starting the update.
+- Updated dependencies [e375c43]
+  - @cotal-ai/auth@0.199.3
+  - @cotal-ai/manager@0.199.3
+  - @cotal-ai/connector-core@0.199.3
+  - @cotal-ai/cli@0.199.3
+  - @cotal-ai/delivery@0.199.3
+  - @cotal-ai/registry@0.199.3
+  - @cotal-ai/runtime@0.199.3
+  - @cotal-ai/core@0.199.3
+  - @cotal-ai/owner-session@0.199.3
+  - @cotal-ai/seat@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
 ## 0.199.2
 
 ### Patch Changes
