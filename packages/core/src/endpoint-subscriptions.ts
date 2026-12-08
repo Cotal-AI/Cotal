@@ -42,11 +42,13 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   }
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
-/** The kind of a failure: the name and code of the innermost error in its cause chain. */
+/** The kind of a failure: the name, code and first words of the message of the innermost error in its cause chain, so two
+ *  plain errors with different messages are different kinds. Digits and ids in the message are ignored. */
 function errorClass(err: unknown): string {
-  let inner = err as { name?: string; code?: unknown; cause?: unknown } | undefined;
+  let inner = err as { name?: string; code?: unknown; message?: unknown; operation?: unknown; cause?: unknown } | undefined;
   for (let i = 0; i < 6 && inner?.cause !== undefined && inner.cause !== null; i++) inner = inner.cause as typeof inner;
-  return `${inner?.name ?? "Error"}/${String(inner?.code ?? "")}`;
+  const words = String(inner?.message ?? "").toLowerCase().replace(/[0-9a-z_]*\d[0-9a-z_]*/g, "#").split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+  return `${inner?.name ?? "Error"}/${String(inner?.code ?? "")}/${String(inner?.operation ?? "")}/${words}`;
 }
 
 export type MembershipFeedWatch = {
