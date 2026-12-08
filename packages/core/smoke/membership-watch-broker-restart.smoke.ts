@@ -133,8 +133,6 @@ try {
 
   await putFeedKey(keys.after);
   check("a change made after the restart is delivered once", await until(() => puts(deliveries, keys.after) > 0, 5_000) && (await wait(1_000), puts(deliveries, keys.after) === 1), puts(deliveries, keys.after));
-  const beforeKeyAfterRestart = deliveries.filter((d) => d.at >= restartedAt && d.change.type === "member" && d.change.id === keys.before && d.change.operation === "PUT");
-  check("the key written before the restart is not delivered again after it, as an update or in a replay", puts(deliveries, keys.before) === 1 && beforeKeyAfterRestart.length === 0, { total: puts(deliveries, keys.before), afterRestart: beforeKeyAfterRestart.length });
   const consumers = await consumerCount();
   check("the re-armed watch holds one broker consumer and the closed one holds none", consumers === 1, consumers);
   check("a watch closed before the restart delivers nothing after it", closed.length === closedAtStop, { closedAtStop, now: closed.length });

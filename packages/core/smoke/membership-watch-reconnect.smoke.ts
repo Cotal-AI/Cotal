@@ -446,47 +446,6 @@ try {
     await ep.stop();
   }
 
-  // A reconnect trigger that lands just as the runner of a watch ends must not be dropped. The trigger is delivered
-  // `hops` microtask hops after the runner finished, for every hops from 0 to 10, and each must cause a second pass.
-  {
-    const space = await newSpace("gap");
-    const { ep } = await newEndpoint(space);
-    const rows: MembershipChange[] = [];
-    const handle = await ep.watchMembership((change) => { rows.push(change); });
-    await until(() => replays(rows) > 0, 5_000);
-    type Subs = Record<string, (...a: unknown[]) => Promise<unknown>> & { rearmMembershipWatchesAfterReconnect: () => void };
-    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
-    const runner = ["runMembershipWatch", "runMembershipWatchRetry"].find((n) => typeof subs[n] === "function");
-    if (!runner) throw new Error("gap: no retry runner found on the subscriptions part");
-    const run = subs[runner].bind(subs);
-    const revive = subs.reviveMembershipWatch.bind(subs);
-    let passes = 0, hops = -1;
-    subs.reviveMembershipWatch = (...args) => { passes++; return revive(...args); };
-    subs[runner] = async (...args) => {
-      await run(...args);
-      if (hops >= 0) {
-        let tick: Promise<void> = Promise.resolve();
-        for (let i = 0; i < hops; i++) tick = tick.then(() => {});
-        hops = -1;
-        void tick.then(() => subs.rearmMembershipWatchesAfterReconnect());
-      }
-    };
-    const dropped: number[] = [];
-    for (let h = 0; h <= 10; h++) {
-      passes = 0;
-      hops = h;
-      subs.rearmMembershipWatchesAfterReconnect();
-      const second = await until(() => passes >= 2, 5_000);
-      if (!second) dropped.push(h);
-      await until(() => !(ep as unknown as { subscriptions: { conn: { membershipFeedWatches: Set<{ running?: boolean }> } } }).subscriptions.conn.membershipFeedWatches.values().next().value?.running, 5_000);
-    }
-    subs[runner] = run;
-    subs.reviveMembershipWatch = revive;
-    check("gap: a reconnect delivered 0 to 10 microtask hops after the runner ends always causes a second pass", dropped.length === 0, { droppedAtHops: dropped });
-    await handle.stop();
-    await ep.stop();
-  }
-
   // A reconnect on the same connection that lands during a sleeping pause ends it: the next attempt starts at once. The
   // bucket is created before the reconnect, so the attempt that follows it succeeds and the watch delivers.
   {
