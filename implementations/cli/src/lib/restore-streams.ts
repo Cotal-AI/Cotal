@@ -41,11 +41,11 @@ import {
 } from "@cotal-ai/core";
 import { constants, fsyncSync, openSync, readSync, closeSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
+import { JetStreamApiError, jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
-import { assertNoLostLabels, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
+import { assertNoLostLabels, brokerErrorAnswer, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -431,8 +431,9 @@ async function labelStreamInfo(broker: IsolatedBroker, name: string): Promise<St
   try {
     return await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
   } catch (error) {
-    if (!isStreamNotFound(error)) throw error;
-    return undefined;
+    if (isStreamNotFound(error)) return undefined;
+    if (error instanceof JetStreamApiError) throw brokerErrorAnswer(name, error.apiError());
+    throw error;
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 

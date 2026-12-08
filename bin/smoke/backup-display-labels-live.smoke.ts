@@ -651,6 +651,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--seal-read-only"], 1, WAYOUT],
   [["--first-read-only"], 1, WAYOUT],
   [["--error-answer-only"], 1, WAYOUT],
+  [["--first-answer-only"], 1, WAYOUT],
   [["--owner-alive-only"], 1, WAYOUT],
   [["--owner-unknown-only"], 1, WAYOUT],
   [["--owner-alive-sealed-only"], 1, WAYOUT],
@@ -787,9 +788,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 111);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 174);
-    assert.equal(counted(), 58 + 174);
+    assert.equal(FOCUSED_MODES.length, 112);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 175);
+    assert.equal(counted(), 58 + 175);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
