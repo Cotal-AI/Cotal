@@ -25,6 +25,7 @@ import {
 import {
   CommandFailure,
   acquireMaintenanceLock,
+  assertMaintenanceLock,
   assessMaintenanceClaim,
   assessRestoreClaim,
   bindRestoreListener,
@@ -91,6 +92,7 @@ import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sw
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
 import { displayCmd } from "./self-exec.js";
+import { c } from "../ui.js";
 import { localDiagnostic } from "../telemetry.js";
 import { assertEndpointUnreachable } from "./endpoint-cut.js";
 import { acquireStackOperationLock } from "./stack-journal.js";
@@ -231,26 +233,70 @@ async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord
   await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
 }
 
-/** The handshake record of a maintenance broker that is empty, unparsable or names no process. */
-function unreadableBrokerRecord(root: string): string | undefined {
-  const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
-  let names: string[];
-  try { names = readdirSync(attempts); } catch { return attempts; }
-  for (const name of names.filter((entry) => entry.endsWith(".pids"))) {
-    try {
-      const pids = JSON.parse(readFileSync(join(attempts, name), "utf8")) as { broker?: unknown; watchdog?: unknown } | null;
-      if ([pids?.broker, pids?.watchdog].every((pid) => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0)) continue;
-    } catch { /* unreadable */ }
-    return join(attempts, name);
-  }
-  return undefined;
+/** An empty record that is older than this was left by a start that was interrupted, not by one still going
+ *  on: a private broker whose start process is gone is stopped by its watchdog within 3.25 s (a check every
+ *  250 ms, then 3 s before it is killed), and a start waits at most 15 s for its broker. 30 s leaves margin. */
+const INTERRUPTED_START_AGE_MS = 30_000;
+
+interface BrokerRecord { path: string; shape: "names" | "young" | "leftover" | "evidence" | "other" }
+
+const isPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+const pidGone = (pid: number): boolean => {
+  try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+};
+
+/** Whether a broker started for this record has written its log: a start that died before any broker
+ *  leaves that log absent or empty, one whose broker ran leaves the broker's startup lines in it. */
+function brokerLogWritten(record: string): boolean {
+  try { return lstatSync(record.replace(/\.pids$/, ".log")).size > 0; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
-function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord): void {
+/** The handshake records that keep `attemptProcessesGone` from answering true, each with what it is: one
+ *  that names a process not proven gone, or one that is empty, unreadable or names no process. A
+ *  `leftover` is an empty regular file older than the bound with no broker log beside it; `evidence` is
+ *  the same with a broker log, so a broker may run unwatched. */
+function blockingBrokerRecords(root: string): BrokerRecord[] {
+  const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
+  let names: string[];
+  try { names = readdirSync(attempts); } catch { return [{ path: attempts, shape: "other" }]; }
+  const blocking: BrokerRecord[] = [];
+  for (const name of names.filter((entry) => entry.endsWith(".pids"))) {
+    const path = join(attempts, name);
+    let named: unknown[] = [undefined];
+    try {
+      const pids = JSON.parse(readFileSync(path, "utf8")) as { broker?: unknown; watchdog?: unknown } | null;
+      named = [pids?.broker, pids?.watchdog];
+    } catch { /* unreadable */ }
+    if (named.every(isPid)) {
+      if (!named.every(pidGone)) blocking.push({ path, shape: "names" });
+      continue;
+    }
+    const stat = lstatSync(path);
+    const empty = stat.isFile() && stat.size === 0, old = Date.now() - stat.mtimeMs > INTERRUPTED_START_AGE_MS;
+    blocking.push({ path, shape: !empty ? "other" : !old ? "young" : brokerLogWritten(path) ? "evidence" : "leftover" });
+  }
+  return blocking;
+}
+
+/** Refuses a start while a record shows that a maintenance broker of this root may still hold the store. A
+ *  record that only an interrupted start can have left is removed, and only under `lock`, which every
+ *  creator of such a record holds from creating it until its watchdog is spawned. */
+function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): void {
   if (attemptProcessesGone(root)) return;
+  let blocking = blockingBrokerRecords(root);
+  if (blocking.length && blocking.every((record) => record.shape === "leftover")) {
+    assertMaintenanceLock(lock, root);
+    for (const record of blocking) {
+      rmSync(record.path);
+      console.log(c.dim(`removed the leftover record of an interrupted start: ${record.path}`));
+    }
+    if (attemptProcessesGone(root)) return;
+    blocking = blockingBrokerRecords(root);
+  }
   const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
-  const unreadable = unreadableBrokerRecord(root);
-  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; this release has no command that clears it`);
+  const unreadable = blocking.find((record) => record.shape !== "names");
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; ${unreadable.shape === "evidence" ? "remove that file once no broker of this root runs" : "this release has no command that clears it"}`);
   throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
 
@@ -281,11 +327,12 @@ async function checkRestoreLabelRecovery(prepared: PreparedRestore, heldLock?: M
   const journal = readMaintenanceJournal(prepared.root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
     throw new Error(`restore attempt ${prepared.attemptId}: its journal changed before its display label storage was checked; nothing was started`);
-  assertNoMaintenanceBroker(prepared.root, journal);
-  if (journal.launch.displayLabelCut !== undefined) return recordedSealCheck(prepared.root, journal);
   const lock = heldLock ?? acquireMaintenanceLock(prepared.root);
-  try { await recoverEarlierReleaseRestore(prepared.root, journal, lock); }
-  finally { if (!heldLock) releaseMaintenanceLock(lock); }
+  try {
+    assertNoMaintenanceBroker(prepared.root, journal, lock);
+    if (journal.launch.displayLabelCut !== undefined) await recordedSealCheck(prepared.root, journal);
+    else await recoverEarlierReleaseRestore(prepared.root, journal, lock);
+  } finally { if (!heldLock) releaseMaintenanceLock(lock); }
 }
 
 /** An adopted listener keeps serving; a store of an earlier release that owes its seal records the debt. */
@@ -300,7 +347,7 @@ export function deferRestoreLabelSeal(prepared: PreparedRestore, heldLock: Maint
 export async function assertActiveRestoreLabels(root: string, journal: RestoreActiveRecord, lock: MaintenanceLock): Promise<void> {
   const owed = journal.launch.displayLabelSealOwed === true;
   if (journal.launch.displayLabelCut === undefined && !owed) return;
-  assertNoMaintenanceBroker(root, journal);
+  assertNoMaintenanceBroker(root, journal, lock);
   if (!owed) return recordedSealCheck(root, journal);
   await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
   await coldLabelSealCheck(root, journal, null, undefined);

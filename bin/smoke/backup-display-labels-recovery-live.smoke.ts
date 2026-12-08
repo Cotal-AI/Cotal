@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable, isStreamNotFound } from "@cotal-ai/core";
@@ -642,6 +642,124 @@ async function orphanHandshake(): Promise<void> {
   } finally { await held.stop(); }
 }
 
+const AGED = () => new Date(Date.now() - 120_000);
+const targetOf = (journal: Journal | undefined): string => {
+  assert.ok(journal && (journal.state === "commit-intent" || journal.state === "active" || journal.state === "degraded"));
+  return journal.restore.target.path;
+};
+const leave = (file: string, content: string, aged: boolean): string => {
+  mkdirSync(attemptsDir, { recursive: true, mode: 0o700 });
+  const path = join(attemptsDir, file);
+  writeFileSync(path, content);
+  if (aged) utimesSync(path, AGED(), AGED());
+  return path;
+};
+const escaped = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const brokerRecordSentence = (record: string, ending: string) =>
+  new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty, unreadable or names no process, so it cannot be shown that none holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; ${ending}`);
+const YOUNG_ENDING = "this release has no command that clears it";
+const HAND_STEP = "remove that file once no broker of this root runs";
+
+/** `up` over an old empty record with a `.conf` and an empty `.log` of the same start beside it, for the
+ *  journal state the root is in. Returns what differs from a start that cleared the record. */
+async function clearedStart(what: string): Promise<string[]> {
+  const found: string[] = [];
+  const record = leave("restore-orphan.pids", "", true);
+  const conf = leave("restore-orphan.conf", "{}\n", false);
+  const log = leave("restore-orphan.log", "", false);
+  let result = invoke(["up", "--detach"]);
+  for (let time = 1; time <= 3; time++) {
+    console.log(`  · ${what}: up ${time}: exit ${result.status}: ${output(result).trim().split("\n").join(" | ")}`);
+    if (result.status === 0 || time === 3) break;
+    result = invoke(["up", "--detach"]);
+  }
+  if (result.status !== 0) found.push(`${what}: up exited ${result.status}`);
+  const line = output(result).split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
+  if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the printed line is ${JSON.stringify(line)}`);
+  if (existsSync(record)) found.push(`${what}: the record is still there`);
+  if (readFileSync(conf, "utf8") !== "{}\n" || !existsSync(log) || statSync(log).size !== 0) found.push(`${what}: the files beside the record were changed`);
+  if (readMaintenanceJournal(root)?.state !== "active") found.push(`${what}: the journal is ${readMaintenanceJournal(root)?.state}`);
+  if (!(await isReachable(server))) found.push(`${what}: no listener is reachable`);
+  for (const path of [record, conf, log]) rmSync(path, { force: true });
+  return found;
+}
+
+/** `up` with the record named by `file` there: it refuses with `sentence`, writes nothing and leaves the record as it was. */
+function refusedKeeping(what: string, file: string, sentence: (record: string) => RegExp): void {
+  const record = join(attemptsDir, file);
+  const before = { launch: launchOf(readMaintenanceJournal(root)), stat: lstatSync(record), content: lstatSync(record).isSymbolicLink() ? undefined : readFileSync(record, "utf8") };
+  const refused = invoke(["up", "--detach"]);
+  assert.notEqual(refused.status, 0, `${what}: ${output(refused)}`);
+  assert.match(output(refused), sentence(record), what);
+  assert.doesNotMatch(output(refused), /the leftover record of an interrupted start/, what);
+  const after = lstatSync(record);
+  assert.equal(after.ino, before.stat.ino, `${what}: the record is the same file`);
+  assert.equal(after.isSymbolicLink(), before.stat.isSymbolicLink(), what);
+  if (before.content !== undefined) assert.equal(readFileSync(record, "utf8"), before.content, what);
+  assert.deepEqual(launchOf(readMaintenanceJournal(root)), before.launch, what);
+}
+
+/** A record the crash of a start can leave, empty and old, clears at the next `up`; every other shape refuses and stays. */
+async function orphanRecordCleared(): Promise<void> {
+  const absent = absentArtifact();
+  must("backup", "restore", absent);
+  must("down", "--yes");
+  const activeStopped = await clearedStart("active restore, stopped");
+  must("up", "--detach");
+  finish();
+  interruptAtCommitIntent(absent);
+  const interrupted = await clearedStart("interrupted restore at commit intent");
+  assert.deepEqual(activeStopped, []);
+  pass("an old empty record is removed by the next up of an active restore, with one line naming it, and the restore starts");
+  assert.deepEqual(interrupted, []);
+  pass("an old empty record is removed by the next up of an interrupted restore, with one line naming it, and the restore starts");
+
+  must("down", "--yes");
+  const young = leave("restore-young.pids", "", false);
+  refusedKeeping("young empty", "restore-young.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  rmSync(young);
+  pass("a young empty record keeps the existing sentence and stays");
+
+  const live = leave("restore-live.pids", JSON.stringify({ broker: process.pid, watchdog: process.pid }), true);
+  refusedKeeping("names a live process", "restore-live.pids", () => new RegExp(`${name}: a maintenance broker this root started may still hold .*; its watchdog stops it within seconds, then run .*up.* again; nothing was started`));
+  rmSync(live);
+  pass("a record that names a live process keeps the old sentence and stays, however old it is");
+
+  const unparsable = leave("restore-unparsable.pids", "{\"broker\":", true);
+  refusedKeeping("unparsable", "restore-unparsable.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  rmSync(unparsable);
+  pass("an old record that is not empty and cannot be read keeps the existing sentence and stays");
+
+  const aim = leave("restore-link-target", "", true);
+  const link = join(attemptsDir, "restore-link.pids");
+  symlinkSync(aim, link);
+  refusedKeeping("symbolic link", "restore-link.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  assert.equal(lstatSync(aim).size, 0);
+  rmSync(link);
+  rmSync(aim);
+  pass("a symbolic link named like a record is never removed");
+
+  const evidenced = leave("restore-evidenced.pids", "", true);
+  const evidence = leave("restore-evidenced.log", "[1] Starting nats-server\n", false);
+  refusedKeeping("old empty with a started broker's log", "restore-evidenced.pids", (record) => brokerRecordSentence(record, HAND_STEP));
+  assert.equal(readFileSync(evidence, "utf8"), "[1] Starting nats-server\n");
+  rmSync(evidenced);
+  rmSync(evidence);
+  pass("an old empty record with a non-empty log of the same start is refused with the hand step and stays");
+
+  const held = await startIsolatedBroker({
+    root, storeDir: targetOf(readMaintenanceJournal(root)), space, mode: "open",
+    deadline: new Date(Date.now() + 600_000), label: "restore", attemptId: "restore-evidence",
+    initialScope: { profile: "restore", scope: { operation: "validate", stream: name } },
+  });
+  try {
+    const started = readdirSync(attemptsDir).filter((entry) => entry.startsWith("restore-evidence-") && entry.endsWith(".log"));
+    assert.equal(started.length, 1);
+    assert.ok(statSync(join(attemptsDir, started[0]!)).size > 0, "a started broker's log is not empty");
+  } finally { await held.stop(); }
+  pass("a private broker that started has written its log, so an empty log is what a start that died before any broker leaves");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -657,6 +775,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--active-running-only": [activeRunning, 2],
   "--owed-then-recovered-only": [owedThenRecovered, 1],
   "--orphan-handshake-only": [orphanHandshake, 2],
+  "--orphan-record-cleared-only": [orphanRecordCleared, 8],
 };
 
 try {
