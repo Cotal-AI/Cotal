@@ -269,7 +269,8 @@ if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes
 }
 await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
   { ...env, ...(args.includes("--retained-incompatible-worker") ? { COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : {}),
-    ...(args.includes("--native-assertion-repros") ? { COTAL_SMOKE_LEGACY_OWNER_PROTOCOLS: "1" } : {}) });
+    ...(args.includes("--native-assertion-repros") ? { COTAL_SMOKE_LEGACY_OWNER_PROTOCOLS: "1" } : {}),
+    ...(args.includes("--native-heartbeat-outcome-repros") ? { COTAL_SMOKE_HEARTBEAT_OUTCOMES: "1" } : {}) });
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
   await run(["--input-type=module", "-e", `
@@ -317,6 +318,8 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
     ? [[...nativeAssertionFlags, "--native-assertion-legacy-owner"]]
     : args.includes("--native-assertion-current-repros")
     ? [[...nativeAssertionFlags, "--native-assertion-worker-death"]]
+    : args.includes("--native-heartbeat-outcome-repros")
+    ? [[...nativeAssertionFlags, "--native-heartbeat-outcomes"]]
     : args.includes("--service-connection-repros")
     ? [directInstall, [...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")

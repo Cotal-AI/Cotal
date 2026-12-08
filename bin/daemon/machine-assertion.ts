@@ -11,6 +11,7 @@ type Account = { issuer: string; sub: string; ownerKey: string };
 type Slot = { owner: string; instanceId: string; token: string; issuedAt: number; expiresAt: number; refreshAt: number; key: KeyObject };
 const assertions = new Map<string, Map<string, Slot>>();
 const supported = new Map<string, Set<string>>();
+const removed = new Map<string, Map<string, number>>();
 const now = () => Math.floor(Date.now() / 1000);
 
 export class ComputerDeviceKeyError extends Error {
@@ -86,8 +87,17 @@ export function machineAssertionExpired(home: string, space: string): boolean {
   return row !== undefined && row.expiresAt <= now();
 }
 
+export function machineAssertionLeaseExpiry(home: string, space: string, owner: string): number | undefined {
+  const row = assertions.get(home)?.get(space);
+  return row?.owner === owner ? row.expiresAt : undefined;
+}
+
 export function forgetMachineAssertion(home: string, space: string): void {
   assertions.get(home)?.delete(space);
+  supported.get(home)?.delete(space);
+  const revisions = removed.get(home) ?? new Map<string, number>();
+  revisions.set(space, (revisions.get(space) ?? 0) + 1);
+  removed.set(home, revisions);
 }
 
 export function machineAssertionHeartbeat(home: string, account: Account, machineId: string, slugs: readonly string[], enabled: boolean) {
@@ -97,6 +107,7 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
     try { return [readDaemonServiceIdentity(space, home)]; } catch { return []; }
   });
   const spaces = identities.map(({ space, instanceId }) => ({ space, instanceId }));
+  const revisions = new Map(removed.get(home));
   const owner = account.ownerKey, current = assertions.get(home);
   return {
     requested: spaces.length > 0,
@@ -119,6 +130,8 @@ export function machineAssertionHeartbeat(home: string, account: Account, machin
         const identity = identities.find(row => row.space === raw.space);
         if (!identity) continue;
         try {
+          if (revisions.get(identity.space) !== removed.get(home)?.get(identity.space)
+            || readDaemonServiceIdentity(identity.space, home).instanceId !== identity.instanceId) continue;
           const p = decodeJwt(raw.token);
           if (p.computer_id !== machineId || p.space !== identity.space || p.sub !== account.sub || p.idp_iss !== account.issuer || p.account_public_key !== identity.accountPublicKey || p.instance_id !== identity.instanceId
             || typeof p.iat !== "number" || typeof p.exp !== "number" || !Number.isSafeInteger(p.iat) || !Number.isSafeInteger(p.exp) || p.exp <= now()

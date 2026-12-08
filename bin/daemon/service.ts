@@ -155,7 +155,7 @@ export interface ServiceConnections {
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
-  retryingComputerPossession?(space: string): boolean;
+  retryingComputerPossession?(space: string): boolean | Promise<boolean>;
   snapshot?(): readonly ServiceConnectionResult[];
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
   resume(progress?: (completed: number, total: number) => void): Promise<readonly string[]>;

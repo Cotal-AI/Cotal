@@ -12,6 +12,7 @@ import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
+import type { WorkerHeartbeat } from "./worker-heartbeat.js";
 
 const ACCOUNT_POLL_MS = 5_000;
 type AccountContext = AccountPollContext & { work?: Promise<void>; pollAt?: number; logged?: string };
@@ -142,7 +143,7 @@ function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler:
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
  *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
-export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}) {
+export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}, nativeHeartbeat?: WorkerHeartbeat) {
   const notify = () => { try { onChange?.(); } catch {} };
   let vitals: ComputerVitals | undefined;
   let vitalsError: string | undefined;
@@ -226,7 +227,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
-      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, { beginRetry, finishRetry, requireSignIn }, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
+      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, { beginRetry, finishRetry, requireSignIn }, repair, nativeHeartbeat).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
         reconciler.accountHealth(account.ownerKey, false, error instanceof IdpUnreachableError);

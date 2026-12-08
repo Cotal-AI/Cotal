@@ -319,12 +319,14 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
   const conflicts = new Map<string, { owner: string; candidate: string; holder: string }>();
   const health = new Map<string, number>();
   const offline = new Set<string>();
+  const heartbeatSlots = new Map<string, { owner: string; issuedAt?: number; expiresAt?: number }>();
   let signedIn = new Set<string>();
   const connectedHere = (space: string) => services.status(space).state === "connected" || managers.status(space).state === "answering";
   const disconnect = (space: string) => disconnectAccountSpace(services, managers, space);
   let queue = Promise.resolve();
   const serial = <T>(run: () => Promise<T>): Promise<T> => { const next = queue.then(run); queue = next.then(() => {}, () => {}); return next; };
   const localRemoval = (space: string) => {
+    heartbeatSlots.delete(space);
     const state = saved.spaces[space];
     if (state) {
       state.removedAt = state.revision;
@@ -345,7 +347,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     delete saved.spaces[space];
     try { persist(); }
     catch (error) { saved.spaces[space] = state; throw error; }
-    refusals.delete(space); retryAt.delete(space); managerOnly.delete(space);
+    refusals.delete(space); retryAt.delete(space); managerOnly.delete(space); heartbeatSlots.delete(space);
   };
   const mayAttempt = (attempt: RemovalAttempt, signal?: AbortSignal) => !attemptedSessions.has(attempt) || attemptedSessions.get(attempt) !== signal;
   const autoRemove = async (space: string, state: ManagedSpace, signal?: AbortSignal) => {
@@ -399,7 +401,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
       await removeUndesired(space, state, signal);
     }
     await reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-      refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect, localRemoval });
+      refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect, localRemoval, heartbeatSlots });
   });
   const repairRemoval = (space: string, withdrawnOnly: boolean) => serial(async () => {
     const state = saved.spaces[space];
@@ -436,12 +438,18 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;
     const computerReason = !removed && computerRegistrationRefusal(service.reason) ? service.reason : undefined;
     const lastRefusal = progress?.state === "running" ? undefined : progress?.state === "failed" ? DISCONNECT_REFUSED : statusScopeRefused ? hosted?.lastRefusal : refusals.get(space) ?? (deferred ? hosted.lastRefusal : computerReason);
-    const paused = !removed && prior !== undefined && offline.has(prior.owner) && desiredByOwner.get(prior.owner)?.has(space) === true && machineAssertionExpired(home, space);
+    const lease = heartbeatSlots.get(space);
+    const expired = lease && lease.owner === prior?.owner ? lease.expiresAt !== undefined && lease.expiresAt * 1000 <= Date.now() : machineAssertionExpired(home, space);
+    const paused = !removed && prior !== undefined && offline.has(prior.owner) && desiredByOwner.get(prior.owner)?.has(space) === true && expired;
     const machineService = machineServiceState(service.state, managerOnlyHere, paused);
     return { space, desired, observed, ...(machineService ? { machineService } : {}),
       ...(progress ? { removal: progress } : {}), ...(lastRefusal ? { lastRefusal } : {}), ...(deferred ? { windowsActivationDeferred: true as const } : {}), custodyRecovery: recoveryFor(space) };
   };
   return { apply, localRemoval, localAddition, serial, repairRemoval,
+    noteHeartbeatSlots(owner: string, slots: readonly { space: string; issuedAt?: number; expiresAt?: number }[]) {
+      for (const [space, slot] of heartbeatSlots) if (slot.owner === owner) heartbeatSlots.delete(space);
+      for (const slot of slots) heartbeatSlots.set(slot.space, { ...slot, owner });
+    },
     askAgain: (space: string) => serial(() => askForApprovalAgain(services, space, refusals, retryAt)),
     attemptedRemoval: (space: string) => saved.spaces[space]?.removalAttempt !== undefined,
     computerRefusalOwners: () => new Set(Object.entries(saved.spaces).flatMap(([space, row]) => computerRegistrationRefusal(services.status(space).reason ?? refusals.get(space)) ? [row.owner] : [])),
@@ -467,12 +475,13 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
 }
 
 async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fresh, signal, session, failures, saved, persist, conflicts,
-  refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect, localRemoval }: {
+  refusals, retryAt, managerOnly, managers, services, home, observe, connectedHere, disconnect, localRemoval, heartbeatSlots }: {
   account: AuthSpaceCatalogAccount; snapshot: SpaceCatalogSnapshot; bindingRevisions: Record<string, number>; fresh: boolean; signal?: AbortSignal;
   session?: string; failures: Map<string, ManagerStartFailureCode>; saved: Saved; persist: () => void;
   conflicts: Map<string, { owner: string; candidate: string; holder: string }>; refusals: Map<string, string>; retryAt: Map<string, AccountRetry>;
   managerOnly: Set<string>; managers: Managers; services: ServiceConnections; home: string; observe?: ObserveWrite;
   connectedHere: (space: string) => boolean; disconnect: (space: string) => Promise<void>; localRemoval: (space: string) => void;
+  heartbeatSlots: ReadonlyMap<string, { owner: string; issuedAt?: number }>;
 }) {
     for (const row of snapshot.spaces) {
       signal?.throwIfAborted();
@@ -495,8 +504,9 @@ async function reconcileDesiredSpaces({ account, snapshot, bindingRevisions, fre
         continue;
       }
       // A living connection or remembered resume already owns the retry for rejected possession.
-      if (services.retryingComputerPossession?.(row.slug)) continue;
-      const retry = retryAt.get(row.slug), issueTime = machineAssertionIssueTime(home, row.slug, account.ownerKey);
+      if (await services.retryingComputerPossession?.(row.slug)) continue;
+      const lease = heartbeatSlots.get(row.slug);
+      const retry = retryAt.get(row.slug), issueTime = lease?.owner === account.ownerKey ? lease.issuedAt : machineAssertionIssueTime(home, row.slug, account.ownerKey);
       const newer = retry?.registrationAt !== undefined && (issueTime ?? 0) > retry.registrationAt;
       if (retry && Date.now() < retry.at && !newer) continue;
       let awaitingManager = true;

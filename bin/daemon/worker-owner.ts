@@ -13,6 +13,8 @@ import { linuxDaemonWorkerHost } from "./manager-host-linux.js";
 import { safeDiagnostic } from "./manager-unit-log.js";
 import { relayManagerControl } from "./manager-unit.js";
 import { workerChannel, workerCalls } from "./worker-channel.js";
+import { createWorkerHeartbeat } from "./worker-heartbeat.js";
+import { COMPUTER_HEARTBEAT_METHOD, COMPUTER_HEARTBEAT_PROTOCOL } from "./worker-protocol.js";
 import { AGENT_APP_SIGN_IN_TIMEOUT_MS, DAEMON_MANAGER_START_QUEUE_TIMEOUT_MS, DAEMON_OWNER_PROTOCOLS, DAEMON_WORKER_CALL_TIMEOUT_MS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonStatus } from "./protocol.js";
 import type { DaemonRequestWorker, ServeOptions } from "./server.js";
@@ -396,6 +398,7 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
   initialized: (peer: Peer) => void;
   replace: (peer: Peer, version: string) => Promise<void>;
 }) {
+  const heartbeat = createWorkerHeartbeat(machineHome);
   return async (peer: Peer, method: string, args: unknown[]) => {
     const [token, space] = args;
     if (method === "initialized") return initialized(peer);
@@ -411,6 +414,9 @@ function ownerCalls({ machineHome, services, stopAllowed, relay, writer, initial
       return relay(slug, launch, frame);
     }
     if (peer !== writer() || token !== peer.generation.token) throw new Error("Daemon worker does not hold the current writer token");
+    if (peer.version >= COMPUTER_HEARTBEAT_PROTOCOL && method === COMPUTER_HEARTBEAT_METHOD) return heartbeat(space);
+    if (peer.version >= COMPUTER_HEARTBEAT_PROTOCOL && method === "computer-assertion-retry")
+      return typeof space === "string" && await services.retryingComputerPossession?.(space) === true;
     if (method === "replace" && typeof space === "string") return replace(peer, space);
     if (typeof space !== "string" || (method !== "register" && method !== "register-again" && method !== "repair-registration" && method !== "connect" && method !== "disconnect")) throw new Error("Unknown daemon worker owner call");
     const result = await withIdpSessionDir(machineHome, () => method === "repair-registration" ? services.register(space, true) : method === "register-again" ? services.register(space, undefined, true) : services[method](space));

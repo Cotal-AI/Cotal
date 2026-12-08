@@ -501,7 +501,9 @@ const closedProposal = declinedProposal || process.argv.includes("--account-clos
 const assertedProposal = process.argv.includes("--account-asserted-proposal");
 const nativeAssertionLegacyOwner = process.argv.includes("--native-assertion-legacy-owner");
 const nativeAssertionWorkerDeath = process.argv.includes("--native-assertion-worker-death");
-if (nativeAssertionLegacyOwner || nativeAssertionWorkerDeath) {
+const nativeHeartbeatOutcomes = process.argv.includes("--native-heartbeat-outcomes");
+let breakNextHeartbeat = false, heartbeatTransportLosses = 0, legacyHeartbeatPuts = 0;
+if (nativeAssertionLegacyOwner || nativeAssertionWorkerDeath || nativeHeartbeatOutcomes) {
   assert.ok(accountOnly && assertedProposal && realManagerUnits, "native assertion cells require account assertions and real worker units");
 }
 const assertedAskAgain = process.argv.includes("--account-asserted-ask-again");
@@ -689,6 +691,13 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       accountRegistration = JSON.parse(Buffer.concat(chunks).toString()) as typeof accountRegistration;
+      if (nativeHeartbeatOutcomes && req.headers["cotal-computer-assertion"] !== "v1") legacyHeartbeatPuts++;
+      if (breakNextHeartbeat && req.headers.dpop) {
+        breakNextHeartbeat = false;
+        heartbeatTransportLosses++;
+        req.socket.destroy();
+        return;
+      }
       if (liveProbeRepro) probeHeartbeats.push(accountRegistration?.managerStartFailures);
       const asserted = computerEnabled && req.headers["cotal-computer-assertion"] === "v1";
       if (assertedProposal && !computerEnabled) assert.equal((accountRegistration as { computerAssertion?: unknown }).computerAssertion, undefined);
@@ -3983,6 +3992,24 @@ process.stdin.once('data', () => {
           try {
             accountDesired = true;
             const pending = await waitAccount(s => accountRow(s)?.observed === "connected" && accountRow(s)?.lastRefusal === undefined && accountRow(s)?.machineService === (hostedShape ? undefined : "approval-pending"), "A0 desired space is launch-ready and reports an unapproved machine service apart", detail);
+            if (nativeHeartbeatOutcomes) {
+              const marker = join(home, "heartbeat-not-started");
+              writeFileSync(marker, "", { mode: 0o600 });
+              try {
+                await waitAccount(() => legacyHeartbeatPuts > 0, "a received not-started result permits an ordinary heartbeat PUT", () => ({ legacyHeartbeatPuts }));
+                assert.ok(legacyHeartbeatPuts > 0, "the typed not-started result must permit fallback");
+              } finally { rmSync(marker); }
+              setComputerAssertionPin(ctx[0]!.stateDir);
+              computerEnabled = true;
+              breakNextHeartbeat = true;
+              const legacyBefore = legacyHeartbeatPuts, pollsBefore = accountPolls;
+              await waitAccount(() => heartbeatTransportLosses === 1 && accountPolls > pollsBefore,
+                "an unknown heartbeat outcome leaves desired-space polling live", () => ({ heartbeatTransportLosses, polls: accountPolls - pollsBefore }));
+              assert.equal(heartbeatTransportLosses, 1);
+              assert.equal(legacyHeartbeatPuts, legacyBefore, "an unknown result must not fall back to a proofless PUT");
+              await waitAccount(() => assertedHeartbeats > 0, "the next poll retries the owner-managed heartbeat", () => ({ heartbeats: assertedHeartbeats }));
+              return;
+            }
             if (nativeAssertionLegacyOwner) {
               setComputerAssertionPin(ctx[0]!.stateDir);
               computerEnabled = true;

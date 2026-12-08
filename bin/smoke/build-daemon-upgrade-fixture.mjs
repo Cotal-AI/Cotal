@@ -221,6 +221,15 @@ for (const version of versions) {
       .replace(negotiation, `${negotiation}\n        process.stderr.write("smoke worker protocol " + JSON.stringify({ version, offered: message.protocols }) + "\\n");`)
       .replace(dispatch, `${dispatch}\n        process.stderr.write("smoke worker method " + JSON.stringify(method) + "\\n");`));
   }
+  if (version === versions[0] && process.env.COTAL_SMOKE_HEARTBEAT_OUTCOMES === '1') {
+    const heartbeat = join(build, 'dist/daemon/worker-heartbeat.js');
+    const source = readFileSync(heartbeat, 'utf8');
+    const dispatch = 'return async (input) => {';
+    if (!source.includes(dispatch)) throw new Error('The heartbeat outcome fixture could not locate its owner call');
+    writeFileSync(heartbeat, source.replace(dispatch, `${dispatch}
+      const { existsSync } = await import('node:fs');
+      if (existsSync(home + '/heartbeat-not-started')) return { kind: 'not-started' };`));
+  }
   const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;
   if (broken && version === versions[1]) {
     const serve = ['dist/daemon/command.js', 'async function serve(args) {'];
