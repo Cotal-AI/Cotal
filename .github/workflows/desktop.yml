@@ -583,7 +583,8 @@ jobs:
     outputs:
       packages: ${{ steps.packages.outputs.sha256 }}
     steps:
-      # The tag must point at a commit that is already on main. Checked before anything is checked out.
+      # A release tag must point at a commit that is already on main. Checked before anything is checked out, here
+      # and not in the proof jobs: only this job makes the packages the release stages.
       - name: Refuse a version tag whose commit is not on main
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
@@ -595,7 +596,7 @@ jobs:
           status=$(gh api "repos/$REPO/compare/main...$SHA" --jq .status)
           case "$status" in
             identical|behind) echo "tagged commit $SHA is on main ($status)" ;;
-            *) echo "::error::tagged commit $SHA is not on main (compare status: ${status:-unknown}); refusing to build it with the signing credentials"; exit 1 ;;
+            *) echo "::error::tagged commit $SHA is not on main (compare status: ${status:-unknown}); refusing to build and stage release installers from it"; exit 1 ;;
           esac
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: pnpm/action-setup@0e279bb959325dab635dd2c09392533439d90093 # v6.0.8
@@ -621,7 +622,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Output 'Building unsigned validation packages.'
-          & pnpm --dir desktop exec tauri build --bundles deb,rpm
+          $args = @('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm')
+          & pnpm @args
           if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed.' }
           & pnpm --dir desktop check:size
           if ($LASTEXITCODE -ne 0) { throw 'Desktop bundle size budget exceeded.' }
@@ -841,7 +843,7 @@ jobs:
             grep -E 'share/icons/.*\.png' "$manifest"
           done
           # Each package names its own format, so Check now offers the matching download. The deb's is read
-          # here; the rpm's is read from a real install in the Fedora step above.
+          # here; the rpm's is read from a real install in the linux-rpm-files job.
           deb_format=$(dpkg-deb --fsys-tarfile "$deb" | tar -xO --wildcards '*usr/lib/Cotal/package-format')
           echo "deb marker: $deb_format"
           test "$deb_format" = deb
@@ -1047,11 +1049,12 @@ jobs:
             running=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
               -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name' | wc -l)
             # Linux is several jobs, and a job that waits for the others is not listed until they have ended. Its stage job
-            # stages the artifact, so Linux has ended when that job has completed, or when a Linux job has failed.
+            # stages the artifact, so Linux has ended when that job has completed, or when any Linux job has completed with
+            # a conclusion other than success: the stage job then never runs, listed or not.
             linux=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
               -q '.jobs[] | select(.name | startswith("linux-")) | "\(.name) \(.status) \(.conclusion // "-")"')
             linux_ended=false
-            if grep -qE '^linux-stage completed ' <<< "$linux" || grep -qE '^linux-[a-z-]+ completed (failure|cancelled|timed_out)$' <<< "$linux"; then linux_ended=true; fi
+            if grep -qE '^linux-stage completed ' <<< "$linux" || awk '$2 == "completed" && $3 != "success" { found = 1 } END { exit !found }' <<< "$linux"; then linux_ended=true; fi
             [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
             for name in "${expected[@]}"; do
               [[ "$attached" == *" $name "* ]] && continue

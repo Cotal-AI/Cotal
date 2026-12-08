@@ -107,12 +107,32 @@ test('a skipped stage job ends the wait with the existing sentence', { skip: !po
   assert.equal(run.sleeps, 0);
 });
 
-test('a Linux job that failed or was cancelled ends the wait without waiting for the stage job', { skip: !posix }, () => {
-  for (const conclusion of ['failure', 'cancelled', 'timed_out']) {
+test('a Linux job that completed with any conclusion but success ends the wait without waiting for the stage job', { skip: !posix }, () => {
+  for (const conclusion of ['failure', 'cancelled', 'timed_out', 'skipped', 'neutral', 'action_required', 'stale']) {
     const run = runLoop([{ jobs: [...nativeDone, ...linuxJobs({ 'linux-daemon': ['linux-daemon', done, conclusion] }, false)], artifacts: others }]);
     assert.equal(run.status, 1, `${conclusion}: ${run.out}`);
     assert.match(run.out, fullSentence, conclusion);
     assert.equal(run.sleeps, 0, conclusion);
+  }
+});
+
+test('a Linux job that is still running, or that succeeded, does not end the wait by itself', { skip: !posix }, () => {
+  const running = linuxJobs({ 'linux-deb': ['linux-deb', 'in_progress'] }, false);
+  const finished = { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS };
+  const run = runLoop([{ jobs: [...nativeDone, ...running], artifacts: others }, finished]);
+  assert.equal(run.status, 0, run.out);
+  assert.equal(run.sleeps, 1);
+});
+
+test('on a tag run none of the Linux jobs is skipped by its own condition, and only a tag run reads the loop', () => {
+  // A dispatch mode that builds only part of the platforms skips jobs by their `if`. The attach loop runs only in a tag
+  // push, where every input is empty, so none of the nine can be skipped there and a skipped job cannot end a wait wrongly.
+  const tagRun = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+  assert.equal(workflow.jobs.release.if, tagRun);
+  for (const name of LINUX) {
+    const condition = workflow.jobs[name].if;
+    const holds = condition === tagRun || new Function('inputs', `return (${condition.replaceAll('github.event_name', 'push')});`)({}) === true;
+    assert.ok(holds, `${name} runs on a tag push`);
   }
 });
 
@@ -128,6 +148,8 @@ test('Windows and macOS still running keeps the wait even when Linux is staged',
 // ---------------------------------------------------------------------------------------------------------
 // The graph.
 test('the Linux leg is its own jobs and the native build keeps only macOS and Windows', () => {
+  for (const name of Object.keys(workflow.jobs).filter(name => name.startsWith('linux-')))
+    assert.equal(workflow.jobs[name].uses, undefined, `${name} calls no reusable workflow, so the jobs list names it by its key`);
   for (const name of LINUX) assert.ok(workflow.jobs[name], `job ${name}`);
   assert.deepEqual(Object.keys(workflow.jobs).filter(name => name.startsWith('linux-')).sort(), [...LINUX].sort());
   const matrix = workflow.jobs['native-build'].strategy.matrix.include;
@@ -189,6 +211,12 @@ test('no Linux job holds a secret or can write', () => {
     assert.equal(workflow.jobs[name].permissions, undefined, `${name} asks for no permission of its own`);
   }
   assert.deepEqual(workflow.permissions, { contents: 'read' });
+});
+
+test('the Linux build passes its bundle list as an argument array, as the build step it came from did', () => {
+  const build = stepsOf('linux-package').find(step => step.name === 'Build desktop packages');
+  assert.match(build.run, /\$args = @\('--dir', 'desktop', 'exec', 'tauri', 'build', '--bundles', 'deb,rpm'\)\s+& pnpm @args/);
+  assert.ok(!/--bundles deb,rpm/.test(build.run), 'no bare comma list on a native command line');
 });
 
 test('promotion waits for every Linux job, and the macOS and Windows build keeps its signing steps', () => {
