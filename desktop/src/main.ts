@@ -133,7 +133,9 @@ const updatingCheckMessage = "An app update or move is already in progress.";
 let nextAppApplyTick = 0;
 let appliedUpdate: AppUpdateReceipt | undefined;
 let retriedOccupiedUpdate: AppUpdateReceipt | undefined;
-let automaticAgentWait: { version: string; retried: boolean } | undefined;
+let automaticAgentWait: { version: string; afterFrame: number; retried: boolean } | undefined;
+let statusFrameNumber = 0;
+const statusFrameNumbers = new WeakMap<Record<string, unknown>, number>();
 let serviceStatus: Record<string, unknown> | undefined;
 /** One status read has completed, answered or failed, which includes the app's own cut-off of a read that never returned. */
 let statusReadDone = false;
@@ -211,8 +213,10 @@ function renderConnectionTitle(title: string, surface: SurfaceState): void {
 }
 function occupiedUpdateReadyToRetry(): AppUpdateReceipt | string | undefined {
   if (appPlatform !== "win32" || !windowHidden) return;
+  const inventory = deferredStatus ?? serviceStatus;
   if (automaticAgentWait && !automaticAgentWait.retried && automaticAgentWait.version === appUpdate?.version &&
-      hasReadableEmptyInventory(deferredStatus ?? serviceStatus)) return automaticAgentWait.version;
+      inventory && (statusFrameNumbers.get(inventory) ?? 0) > automaticAgentWait.afterFrame &&
+      hasReadableEmptyInventory(inventory)) return automaticAgentWait.version;
   if (deferredStatus !== undefined || !hasReadableEmptyInventory(serviceStatus)) return;
   return occupiedUpdateReceipt(appliedUpdate, retriedOccupiedUpdate, appUpdate?.version);
 }
@@ -236,10 +240,12 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
     renderSettings(waitForRequests);
     if (waitForRequests) requests = daemon.holdBackground();
     if (earlyRetry && typeof earlyRetry !== "string") retriedOccupiedUpdate = earlyRetry;
-    automaticAgentWait = typeof earlyRetry === "string" ? { version: earlyRetry, retried: true } : undefined;
+    automaticAgentWait = typeof earlyRetry === "string" && automaticAgentWait ? { ...automaticAgentWait, retried: true } : undefined;
     if (requests?.settled) await requests.settled;
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
-    if (!explicit && !earlyRetry && appPlatform === "win32" && appUpdate.reasonCode === "agents-running" && appUpdate.version) automaticAgentWait = { version: appUpdate.version, retried: false };
+    if (!explicit && !earlyRetry && appPlatform === "win32" && appUpdate.reasonCode === "agents-running" && appUpdate.version) {
+      automaticAgentWait = { version: appUpdate.version, afterFrame: statusFrameNumber, retried: false };
+    }
     if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -253,7 +259,6 @@ async function applyAppUpdate(explicit = false, tick = false, pressed = false): 
     appApplyRunning = false; appRetryRunning = false;
     watchRecovery.applyFinished();
     showStage(stage);
-    if (deferredStatus && !rowOperation && !selectionPending && typeof occupiedUpdateReadyToRetry() === "string") void applyAppUpdate(false, true);
   }
 }
 async function chooseAppUpdate(): Promise<void> {
@@ -1720,6 +1725,7 @@ function startStatusWatch(): void {
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
     if (frame.event !== "status" || !frame.result) return;
+    if (appPlatform === "win32") statusFrameNumbers.set(frame.result, ++statusFrameNumber);
     watchStarting = false;
     watchActive = true;
     setWatchMode(typeof frame.watchMode === "string" ? frame.watchMode : "push");
@@ -1762,9 +1768,11 @@ function startStatusWatch(): void {
       setWatchMode(mode);
       const statusObj = error.result?.status;
       if (statusObj && typeof statusObj === "object" && !Array.isArray(statusObj)) {
+        const status = statusObj as Record<string, unknown>;
+        if (appPlatform === "win32") statusFrameNumbers.set(status, ++statusFrameNumber);
         const space = selectedSpace();
         const generation = ++refreshGeneration;
-        await applyStatus(statusObj as Record<string, unknown>, () => generation === refreshGeneration && space === selectedSpace(), true);
+        await applyStatus(status, () => generation === refreshGeneration && space === selectedSpace(), true);
       } else {
         upgradeNeeded = true;
         if (typeof error.detail?.daemonVersion === "string") daemonVersion = error.detail.daemonVersion;
@@ -1794,6 +1802,7 @@ async function refresh(afterPowerCheck = false, background = false): Promise<boo
   const current = () => generation === refreshGeneration && space === selectedSpace();
   try {
     const status = await request({ op: "status" }, background);
+    if (appPlatform === "win32") statusFrameNumbers.set(status, ++statusFrameNumber);
     if (current()) deferredStatus = undefined;
     await applyStatus(status, current, background);
     if (!current()) return;
