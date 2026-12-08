@@ -9,7 +9,7 @@ import { decodeJwt } from "jose";
 import { platformSupervisorEnded } from "./platform-supervisor.js";
 import type { managerGateReads } from "./callout-authority.js";
 import { authorizeRemoteManagerRenewal, isRenewal, holdsRunFence, issueRemoteManagerAuthority } from "./manager-authority.js";
-import { assertCurrentManagerGate, assertCurrentManagerRegistration, assertManagerGatePrincipal, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
+import { assertCurrentManagerGate, assertCurrentManagerRegistration, assertManagerGateNotRetired, assertManagerGatePrincipal, remoteManagerCurrentRegistrationProof } from "./retained-manager-validation.js";
 import { authorizeRemoteManagerMaintenance, completeRemoteManagerMaintenance } from "./manager-maintenance.js";
 import { deregisterUserEndpoint } from "./endpoint-deregister.js";
 import { parsePrincipalKey } from "@cotal-ai/core";
@@ -167,9 +167,11 @@ export function managerIssuanceAuthority(deps: ManagerIssuanceDeps): Pick<AuthAu
         }),
         issue: async ({ actors, request: r }) => {
           const existing = await observeLegacyManagerGate(r.instanceId);
-          // Principal only: prepare carries no registration proof and resumes a frozen gate.
-          if (r.operation === "prepare" && existing !== null)
+          // Principal and not retired: prepare carries no registration proof and resumes a frozen gate.
+          if (r.operation === "prepare" && existing !== null) {
             assertManagerGatePrincipal(existing, r.instanceId, owner, "manager-service prepare");
+            assertManagerGateNotRetired(existing, r.instanceId, "manager-service prepare");
+          }
           if (r.operation === "prepare" && existing === null) {
             await provisionEndpointGateOpen(authKv, {
               endpoint: "manager", instanceId: r.instanceId, principal: remoteManagerServePrincipal(owner, r.instanceId),

@@ -575,6 +575,8 @@
     "smoke:manager-service-authority": "tsx implementations/auth/smoke/manager-service-authority.smoke.ts",
     "smoke:manager-prepare-foreign-owner": "tsx implementations/auth/smoke/manager-prepare-foreign-owner.smoke.ts",
     "smoke:manager-prepare-foreign-owner-broker": "tsx implementations/auth/smoke/manager-prepare-foreign-owner-broker.smoke.ts",
+    "smoke:manager-prepare-retired-gate": "tsx implementations/auth/smoke/manager-prepare-retired-gate.smoke.ts",
+    "smoke:manager-prepare-retired-gate-broker": "tsx implementations/auth/smoke/manager-prepare-retired-gate-broker.smoke.ts",
     "probe:remote-manager-executor-authority": "tsx implementations/auth/smoke/remote-manager-executor-authority.probe.ts",
     "smoke:owned-child-cleanup": "tsx implementations/auth/smoke/owned-child-cleanup.smoke.ts",
     "smoke:manager-goal-index": "tsx implementations/auth/smoke/manager-goal-index.smoke.ts",
