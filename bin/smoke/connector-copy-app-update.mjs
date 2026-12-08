@@ -4,6 +4,7 @@
 // (`desktop-runtime.json`) and is installed at the same path, as the app's updater replaces its runtime in place.
 // With a Manager from the older build still running, the newer build's connector setup and Repair must run, never
 // be refused because a Manager runs, and must leave the copy the running Manager loaded unchanged.
+import "../../packages/smoke-kit/src/telemetry-env.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";

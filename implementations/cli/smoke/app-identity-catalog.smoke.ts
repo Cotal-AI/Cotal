@@ -1,4 +1,5 @@
 /** Run the built CLI as a native connector would, against a changing loopback account catalog. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";

@@ -1,3 +1,4 @@
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import strictAssert from 'node:assert/strict';
 import { countedAssert, emitSentinel } from './sentinel.mjs';
 const { assert, cells } = countedAssert(strictAssert);

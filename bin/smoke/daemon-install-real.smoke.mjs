@@ -60,7 +60,7 @@ function call(verb, ...flags) {
 
 function callWithEnv(env, verb, ...flags) {
   const child = spawnSync(process.execPath, [cli, "daemon", verb, "--daemon-home", home, "--json", ...flags], {
-    env,
+    env: smokeTelemetryEnv(env),
     encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });

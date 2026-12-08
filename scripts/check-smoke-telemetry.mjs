@@ -5,7 +5,9 @@
  * shared opt-outs. Every other smoke file is checked by shape. Importing `@cotal-ai/smoke-kit` sets
  * DO_NOT_TRACK in the suite's own environment, so a launch that inherits or copies `process.env` is
  * covered. A file is flagged when that cannot reach a launch: it launches the CLI without importing
- * smoke-kit or naming an opt-out, or it gives a launch an environment built from named keys alone.
+ * smoke-kit, or it gives a launch an environment built from named keys alone. An opt-out named
+ * elsewhere in the file does not count, because it covers only the launch that names it, and a
+ * launch that copies the runner's environment sends telemetry from any run outside CI.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -229,7 +231,7 @@ function inspectShape(file, path) {
     ts.forEachChild(node, visit);
   }
   visit(file);
-  if (launches && !importsKit && !optOutNames.test(file.text))
+  if (launches && !importsKit)
     failures.push(`${path}: launches the CLI without importing @cotal-ai/smoke-kit, so nothing sets its telemetry opt-outs`);
 }
 
