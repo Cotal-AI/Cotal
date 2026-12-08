@@ -648,6 +648,96 @@ try {
     await ep.stop();
   }
 
+  // A rebuild that tears its epoch down while the watch's retry sleeps: the loop is woken by the teardown, and it must not
+  // arm on the epoch that is being torn down. The rebuild takes the branch that waits for cleanup before it drops the
+  // connection (the transport reported down), and the wait is widened so that the woken loop has time to run.
+  {
+    const space = await newSpace("teardown");
+    const { ep, transportUp, nc } = await newEndpoint(space);
+    const spy = spyOnRetry(ep);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { armMembershipWatch: (...a: unknown[]) => Promise<void> };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const arm = subs.armMembershipWatch.bind(subs);
+    const internals = ep as unknown as { conn: { nc?: NatsConnection; nativeBound: boolean }; deliveryLease: { settleDeliveryLeaseWatches: () => Promise<void> } };
+    const lease = internals.deliveryLease;
+    const settle = lease.settleDeliveryLeaseWatches.bind(lease);
+    let widen = false;
+    lease.settleDeliveryLeaseWatches = async () => { if (widen) await wait(600); return settle(); };
+    let oldSocket: NatsConnection | undefined;
+    const armsOnTornEpoch: string[] = [];
+    subs.armMembershipWatch = async (...args) => {
+      if (widen && internals.conn.nc !== undefined && internals.conn.nc === oldSocket) armsOnTornEpoch.push(`old socket closed: ${oldSocket.isClosed()}`);
+      return arm(...args);
+    };
+    await restartBroker();
+    await until(() => transportUp(), 10_000);
+    const inLongPause = await until(() => spy.long().length >= 1 && spy.sleeping() === 1, 15_000);
+    oldSocket = nc();
+    await setupSpaceStreams({ servers: SERVERS, space });
+    internals.conn.nativeBound = false;
+    widen = true;
+    const outcome = await ep.reconnect().then(() => "resolved", (e: Error) => `rejected: ${e.message}`);
+    widen = false;
+    subs.armMembershipWatch = arm;
+    lease.settleDeliveryLeaseWatches = settle;
+    await wait(500);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 20_000);
+    check("teardown: the retry was inside its long pause when the rebuild began", inLongPause && outcome === "resolved", { inLongPause, outcome });
+    check("teardown: no arm starts on the epoch that the rebuild is tearing down", armsOnTornEpoch.length === 0, { armsOnTornEpoch });
+    check("teardown: after the rebuild the watch delivers a later change and the broker holds exactly its consumer", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
+  // A retired consumer whose delete keeps timing out must not stop an arm. The first reconnect retires a consumer with every
+  // delete refused; a rebuild then re-arms the watch while the deletes are still refused. The watch must be armed and deliver,
+  // the undeleted name must stay in the retired list, and once deletes work a later pass must remove it.
+  {
+    const space = await newSpace("cleanup");
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { refuse: false, missing: false, refused: [] as string[] };
+    const { ep, transportUp, nc } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (control.missing && subject.startsWith(`$JS.API.CONSUMER.INFO.${stream}.`)) throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.ConsumerNotFound, description: "consumer not found" });
+        if (control.refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) { control.refused.push(subject.split(".").pop() as string); throw new TimeoutError(); }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const first = await consumersOf(space);
+    control.refuse = true;
+    control.missing = true;
+    await nc().reconnect();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 10_000);
+    const retiredFirst = await until(() => control.refused.includes(first[0]), 10_000);
+    control.missing = false;
+    const retiredList = () => ((ep as unknown as { subscriptions: { conn: { membershipFeedWatches: Set<{ retired?: { name: string }[] }> } } }).subscriptions.conn.membershipFeedWatches.values().next().value?.retired ?? []).map((r) => r.name);
+    const outcome = await ep.reconnect().then(() => "resolved", (e: Error) => `rejected: ${e.message}`);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 10_000);
+    const keptWhileRefused = retiredList().includes(first[0]);
+    control.refuse = false;
+    (ep as unknown as { subscriptions: { rearmMembershipWatchesAfterReconnect: () => void } }).subscriptions.rearmMembershipWatchesAfterReconnect();
+    const cleaned = await until(() => retiredList().length === 0, 10_000);
+    const left = await consumersOf(space);
+    check("cleanup: the first reconnect retired a consumer and its delete was refused", first.length === 1 && retiredFirst, { first, refused: control.refused.length });
+    check("cleanup: a rebuild with every delete still refused arms the watch and it delivers a later change", outcome === "resolved" && seen, { outcome, seen });
+    check("cleanup: the consumer that could not be deleted stays in the retired list while deletes are refused", keptWhileRefused, { retired: retiredList() });
+    check("cleanup: once deletes work a later pass deletes it, and the broker holds only the watch's consumer", cleaned && left.length === 1 && !left.includes(first[0]), { cleaned, first, left });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // An endpoint with no "error" listener whose rebuild fails while the membership store is absent must still
   // re-arm its watch: an emit must not be able to stop the retry from being armed.
   {
