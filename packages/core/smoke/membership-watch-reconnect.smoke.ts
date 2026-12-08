@@ -850,6 +850,109 @@ try {
     await ep.stop();
   }
 
+  // The profile that reads the membership store may create and look up its watch consumers but not delete them, so the
+  // client library's own delete of the old name is refused. That consumer then stays on the broker under the recorded name
+  // while the library, which has already moved its subscription, creates the next one. After the grace the watch must be
+  // replaced even though the recorded name is still there, and the loop must be paced while it cannot be.
+  {
+    const space = await newSpace("keptdead");
+    await putMember(space, memberKey());
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { on: false, refused: 0 };
+    const refuse = refuseRecreates(stream, control);
+    const { ep, nc } = await newEndpoint(space, (conn) => {
+      refuse(conn);
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (control.on && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) throw new Error("delete refused");
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const receivedBefore = rows.some((c) => c.type === "member");
+    const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void } }> } }).conn.membershipFeedWatches][0];
+    const recorded = (await consumersOf(space))[0];
+    control.on = true;
+    intent.iter?.reset();
+    await wait(300);
+    await nc().reconnect();
+    const holdsRecorded = (await consumersOf(space)).includes(recorded);
+    // Passes are counted at the shipped pass entry, over a fixed window that starts when the grace has ended.
+    type Subs = { reviveMembershipWatch: (...a: unknown[]) => Promise<void> };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const revive = subs.reviveMembershipWatch.bind(subs);
+    const passAt: number[] = [];
+    subs.reviveMembershipWatch = (...args) => { passAt.push(Date.now()); return revive(...args); };
+    await wait(31_000);
+    const before = passAt.length;
+    await wait(10_000);
+    const passesInWindow = passAt.length - before;
+    // The grace has ended, the old name is still there and the library's creates are still refused, so only a replacement
+    // made by the endpoint can deliver. (Once creates work again the library recreates the consumer itself, which would
+    // heal the watch whatever the endpoint does.)
+    const stillThere = (await consumersOf(space)).includes(recorded);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 15_000);
+    const bound = (await consumersOf(space)).length;
+    control.on = false;
+    subs.reviveMembershipWatch = revive;
+    check("keptdead: the watch had received a message and the old consumer is still on the broker under the recorded name", receivedBefore && holdsRecorded && stillThere, { receivedBefore, holdsRecorded, stillThere });
+    check("keptdead: with the old name still standing and the library's creates still refused, the watch is replaced within 15 s of the grace and delivers a later change", seen, { seen, refused: control.refused, consumers: bound });
+    check("nospin: in the refused state the loop is paced, at most 6 passes in the 10 s after the grace, not hundreds", passesInWindow <= 6, { passesInWindow });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
+  // A create that the client library has already sent when the watch is replaced can land on the broker under a new name that
+  // nothing records. The replacement deletes the name it recorded, not that one. The broker's own report of that consumer says
+  // what is left: it has no subscriber, and it is removed after its inactive threshold.
+  {
+    const space = await newSpace("late");
+    const stream = `KV_${membershipBucket(space)}`;
+    const gate = { on: false, held: 0, release: () => {} };
+    const released = new Promise<void>((resolve) => { gate.release = resolve; });
+    const { ep } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        const m = new RegExp(`^\\$JS\\.API\\.CONSUMER\\.CREATE\\.${stream}\\.oc_[A-Za-z0-9]+_(\\d+)`).exec(subject);
+        if (gate.on && m && Number(m[1]) >= 2) { gate.on = false; gate.held++; await released; }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void }; consumerName?: string }> } }).conn.membershipFeedWatches][0];
+    gate.on = true;
+    intent.iter?.reset();
+    const held = await until(() => gate.held > 0, 5_000);
+    type Subs = { membershipWatchIntact: (...a: unknown[]) => Promise<boolean>; rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const intact = subs.membershipWatchIntact.bind(subs);
+    subs.membershipWatchIntact = async () => { subs.membershipWatchIntact = intact; return false; };
+    subs.rearmMembershipWatchesAfterReconnect();
+    await wait(1_500);
+    const liveName = intent.consumerName;
+    gate.release();
+    await wait(2_000);
+    const jsz = await (await fetch(`http://127.0.0.1:${MON}/jsz?consumers=true&streams=true&accounts=true&config=true`)).json() as
+      { account_details?: { stream_detail?: { name: string; consumer_detail?: { name: string; push_bound?: boolean; config?: { inactive_threshold?: number } }[] }[] }[] };
+    const mine = (jsz.account_details ?? []).flatMap((a) => a.stream_detail ?? []).filter((st) => st.name === stream).flatMap((st) => st.consumer_detail ?? []);
+    const live = mine.filter((c) => c.name === liveName);
+    const others = mine.filter((c) => c.name !== liveName);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 10_000);
+    check("late: the create the library had already sent was held while the watch was replaced", held && liveName !== undefined, { held: gate.held, liveName });
+    check("late: the live watch's consumer is on the broker with a subscriber, and the watch delivers", live.length === 1 && live[0].push_bound === true && seen, { live, seen });
+    check("late: any other consumer has no subscriber and an inactive threshold of 300 s", others.every((c) => c.push_bound !== true && c.config?.inactive_threshold === 300_000_000_000), { others });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // The old consumer's callback is muted from the moment the replacement starts, so a change the old consumer would deliver
   // while the replacement is being armed reaches the caller only through the replacement's replay. A change written during
   // the arm must reach the caller exactly once, as an update or in the replay.
