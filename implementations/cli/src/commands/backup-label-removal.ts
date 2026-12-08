@@ -25,7 +25,10 @@ export function takesLabelStep(recorded: Recorded): recorded is CommitIntentReco
 export async function recoverLabelStep(args: ParsedArgs, root: string, recorded: CommitIntentRecord, attemptId: string, presentation: Presentation): Promise<boolean> {
   const stream = displayLabelStream(recorded.space);
   const target = { root, space: recorded.space, attemptId, revision: recorded.revision };
-  if (!labelFilesListed(recorded.restore.targetPath, recorded.space)) return false;
+  let listed: boolean;
+  try { listed = labelFilesListed(recorded.restore.targetPath, recorded.space); }
+  catch (error) { throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${stream}: the display label files of the stopped target ${recorded.restore.targetPath} could not be listed: ${(error as Error).message}; nothing was removed`, { target, cause: error }); }
+  if (!listed) return false;
   if (args.values["dry-run"]) {
     writeResult(presentation, { command: "backup recover", target, result: { kind: "backup-maintenance-preview", operation: "recover", ...target, state: recorded.state, restoreTarget: recorded.restore.targetPath, labelStream: stream, effectAttempted: false } }, (data): Report => ({ sections: [{ title: "Maintenance operation plan", blocks: [
       { kind: "fields", rows: [["Operation", data.operation], ["Root", data.root], ["Space", data.space], ["Restore attempt", data.attemptId], ["Journal revision", String(data.revision)], ["Recorded state", data.state], ["Restore target", data.restoreTarget], ["Label stream", data.labelStream]] },

@@ -198,6 +198,7 @@ is not an empty display label stream that `cotal up` accepts (sealed, or left un
 For such a stream it refuses, removes nothing, and the next step is `cotal up`. Its result kind is `backup-label-stream-removed`. It changes no
 other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
 continues the attempt. In every other state `recover` answers as before.
+When `cotal up` resumes a restore, and when this step opens the stopped target, a record of a maintenance broker start that was interrupted is removed: an empty record older than 30 seconds with no broker log written beside it. The command prints `removed the leftover record of an interrupted start: <path>` on stderr. A younger empty record refuses and stays, and so does an empty record whose time lies in the future, which no command removes and which clears once the computer's clock passes that time.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does
 not take `--store-dir`. It requires the matching healthy active restore and
 removes only its unchanged retained old-store identity; it never removes the restored target.
@@ -403,6 +404,7 @@ Resuming an interrupted restore that
 recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
 and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
 again: if its label stream later disappears from disk, startup does not notice.
+An active restore whose journal records a display label state without its label cut is refused by `cotal up` with `<stream>: restore attempt <attempt> recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`.
 
 Stopped client-managed KV ordered consumers are ephemeral read residue, not backup state. Backup
 ignores only the pinned client's exact stopped shapes: ordinary last-value watchers, a watcher of one
@@ -446,6 +448,7 @@ In a space that runs without authentication, the receipt adds: "This space runs 
 
 A restored label is the value in the restored space, and cannot create a channel or grant access. It is the value at the backup's cut, not necessarily the last value before the outage.
 A channel purge leaves the rows of a restored, sealed label store in place.
+When `space delete` cannot read a space's display label stream, it fails with `OPERATION_FAILED` (exit 5) before it deletes anything and says `could not read display label stream <stream>; absence and impact were not inferred`.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
