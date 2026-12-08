@@ -687,7 +687,7 @@ async function clearedStart(what: string): Promise<string[]> {
 /** `up` with the record named by `file` there: it refuses with `sentence`, writes nothing and leaves the record as it was. */
 function refusedKeeping(what: string, file: string, sentence: (record: string) => RegExp): number | null {
   const record = join(attemptsDir, file);
-  const before = { launch: launchOf(readMaintenanceJournal(root)), stat: lstatSync(record), content: lstatSync(record).isSymbolicLink() ? undefined : readFileSync(record, "utf8") };
+  const before = { launch: launchOf(readMaintenanceJournal(root)), stat: lstatSync(record), content: lstatSync(record).isFile() ? readFileSync(record, "utf8") : undefined };
   const refused = invoke(["up", "--detach"]);
   assert.notEqual(refused.status, 0, `${what}: ${output(refused)}`);
   assert.match(output(refused), sentence(record), what);
@@ -756,14 +756,19 @@ async function orphanRecordCleared(): Promise<void> {
   rmSync(unparsable);
   pass("a record that is not empty and cannot be read is refused with the hand step and stays");
 
+  const notRegular = (record: string) => new RegExp(`${name}: the entry at ${escaped(record)} is not a regular file, so it cannot be shown that no maintenance broker holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; this release has no command that clears it`);
   const aim = leave("restore-link-target", "", true);
   const link = join(attemptsDir, "restore-link.pids");
   symlinkSync(aim, link);
-  refusedKeeping("symbolic link", "restore-link.pids", (record) => brokerRecordSentence(record, HAND_STEP));
+  refusedKeeping("symbolic link", "restore-link.pids", notRegular);
   assert.equal(lstatSync(aim).size, 0);
   rmSync(link);
   rmSync(aim);
-  pass("a symbolic link named like a record is never removed");
+  const folder = join(attemptsDir, "restore-folder.pids");
+  mkdirSync(folder);
+  refusedKeeping("folder", "restore-folder.pids", notRegular);
+  rmSync(folder, { recursive: true });
+  pass("a symbolic link or a folder named like a record is never removed and is refused without a remove instruction");
 
   const evidenced = leave("restore-evidenced.pids", "", true);
   const evidence = leave("restore-evidenced.log", "[1] Starting nats-server\n", false);
