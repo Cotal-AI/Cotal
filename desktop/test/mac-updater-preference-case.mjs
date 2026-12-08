@@ -125,6 +125,7 @@ async function settingsAfterVerdict({ run, app, ax, diagnostic }, note) {
  * is an hour away, so the case waits for the shorter observable: the update file is not requested in the apply gap
  * plus a poll plus slack. It shows what follows a failed preference read. It does not show that busy request slots
  * happen on a person's Mac. After the close nothing here presses, retries or closes again.
+ * The proof opens Settings before the close, and the page's other read of the preference, while Settings is open, is in selectView only (desktop/src/main.ts:2245), which runs when a view is selected and not on a timer or a status frame, so a Settings view left selected behind a closed window does not read the preference again.
  */
 export async function closedPreferenceCase(ctx) {
   const { requests, record, ax, setMode, installed, target, out, run, call, node, cli, cotalHome } = ctx;

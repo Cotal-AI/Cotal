@@ -52,7 +52,7 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   const closed = workflow.jobs['updater-closed-window'];
   assert.equal(closed.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window");
   assert.equal(closed.needs, undefined);
-  for (const name of ['render', 'native-build']) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window/);
+  for (const name of ['render', 'native-build']) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window\b/);
   const preference = workflow.jobs['updater-closed-window-preference'];
   assert.equal(workflow.on.workflow_dispatch.inputs.updater_closed_window_preference.default, false);
   assert.equal(preference.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference");
