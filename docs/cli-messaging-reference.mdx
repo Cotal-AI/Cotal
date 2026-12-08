@@ -645,6 +645,7 @@ still deletes that channel's retained messages. When the chat stream is not on t
 purge has nothing to delete. The saved entry is still removed, and the receipt says 0 messages
 were purged. In `--json`, `result.removed` says whether a saved entry was removed and
 `result.displayLabels` reports `kept`, `cleared`, `checked`, `not-present` or `restored-empty`.
+On a user-auth mesh, `--purge` of a name with no saved entry, no retained messages and no label row is refused with the same `TARGET_NOT_FOUND`, and the Auth service writes no label row.
 On a user-auth mesh, the Auth service clears the labels before the command removes history and
 metadata, and clears them again once both are gone, unless the channel was absent at discovery and nothing was purged or removed. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
 `cotal tags list` command. A later history or metadata failure, or a final clear that is refused, reports a partial outcome (exit 4); an unconfirmed final clear exits 3,
