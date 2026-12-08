@@ -85,6 +85,7 @@
     "smoke:release-cold-contract": "node --test scripts/publication-budget.test.mjs scripts/release-promotion.test.mjs scripts/publication-identity.test.mjs && node scripts/release-cold.smoke.mjs && node scripts/release-cold-publish.smoke.mjs",
     "smoke:release-notes-detail": "node scripts/release-notes-detail.smoke.mjs",
     "smoke:desktop-linux-split": "node --test --test-concurrency=1 scripts/desktop-linux-split.test.mjs",
+    "smoke:release-tag-early": "node --test --test-concurrency=1 scripts/release-tag-early.test.mjs",
     "smoke:schema-remaining15-diagnostic": "pnpm --dir packages/core exec node --test --test-concurrency=1 smoke/schema-remaining15-diagnostic.test.mjs",
     "smoke:schema-remaining15-schemasafe-comparison": "node --test --test-concurrency=1 packages/core/smoke/schema-remaining15-schemasafe-comparison.test.mjs",
     "smoke:schema-schemasafe-public-errors": "node --test --test-concurrency=1 packages/core/smoke/schema-schemasafe-public-errors.test.mjs",
