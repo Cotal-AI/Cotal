@@ -112,6 +112,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --dir desktop exec playwright-core install --with-deps chromium
       - run: pnpm --dir desktop test:render
+      - name: Verify Rule 0 window states
+        run: pnpm --dir desktop test:render:rule-zero
       - name: Verify desktop motion
         run: pnpm --dir desktop test:render
         env:
