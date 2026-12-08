@@ -5,12 +5,27 @@ import { computerServiceIssue, computerSpaces, withExitsInARow, computerSpaceSta
 
 test("computer status can pause or recover without replacing launch readiness", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
-  assert.deepEqual(computerServiceIssue({ ...row, machineService: "paused-offline" }), { text: "Computer status paused: offline" });
+  assert.deepEqual(computerServiceIssue({ ...row, machineService: "paused-offline" }), { text: "Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself." });
   const unknown = { ...row, lastRefusal: "computer-assertion-unknown-key" };
   assert.equal(computerSpaceState(unknown, true), "Connected");
   assert.equal(computerServiceIssue(unknown)?.recovery?.action, "check-computer");
-  assert.equal(computerServiceIssue({ ...row, lastRefusal: "computer-possession-invalid" })?.recovery?.action, "sign-in");
+  assert.equal(computerServiceIssue({ ...row, lastRefusal: "computer-possession-invalid" })?.recovery?.action, "check-computer");
   assert.equal(computerServiceIssue(row), undefined);
+});
+
+test("a computer-status refusal does not turn a starting space into attention", () => {
+  const row = { space: "mine", desired: true, observed: "starting", lastRefusal: "computer-possession-invalid" };
+  assert.equal(computerSummary([row], false), "starting");
+});
+
+test("computer status can explain a problem without offering a separate action", () => {
+  const row = { space: "mine", desired: true, observed: "connected" };
+  assert.deepEqual(computerServiceIssue({ ...row, lastRefusal: "computer-assertion-mismatch" }), {
+    text: "This computer's registration does not match this space, so this space is not getting this computer's status.",
+  });
+  assert.deepEqual(computerServiceIssue({ ...row, lastRefusal: "computer-assertion-unsupported" }), {
+    text: "This space is not set up to get this computer's status.",
+  });
 });
 
 test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {

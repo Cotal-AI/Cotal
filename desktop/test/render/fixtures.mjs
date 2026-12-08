@@ -3033,7 +3033,8 @@ export const scenarios = [
   ] } }, expect: async page => {
     const row = page.locator('[data-testid="connected-space-row"]');
     assert.deepEqual(await row.locator("strong").allTextContents(), ["Acme team"]);
-    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Computer status paused: offline", "Connected"]);
+    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself.", "Connected"]);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Remove"]);
     assert.equal(await page.locator('#other-spaces [data-testid="other-space-row"] button').textContent(), "Add");
     await page.evaluate(() => {
       const current = window.__renderState.account.spaces[0];
@@ -3043,7 +3044,7 @@ export const scenarios = [
     });
     const check = row.getByRole("button", { name: "Check again for Acme team" });
     await check.waitFor();
-    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not verify the computer's status update.*Connected/);
+    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not confirm this computer.*Connected/);
     const previous = await page.evaluate(() => window.__renderState.catalogRefreshes ?? 0);
     await check.click();
     await page.waitForFunction(count => window.__renderState.catalogRefreshes > count, previous);
@@ -3057,8 +3058,24 @@ export const scenarios = [
     assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Connected"]);
   } },
   ...[
+    { name: "repair", details: { serviceIdentityNeedsRepair: "lost" }, observed: "connected", buttons: ["Repair", "Remove"] },
+    { name: "keeps-stopping", details: { exitsInARow: 2 }, observed: "starting", buttons: ["Remove"] },
+  ].map(({ name, details, observed, buttons }) => ({
+    name: `computer-status-with-${name}`,
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true,
+      account: { mode: "account", hostSupport: "supported", spaces: [
+        { space: "acme-team", desired: true, observed, machineService: "unavailable", lastRefusal: "computer-possession-invalid", ...details },
+      ] },
+    },
+    expect: async page => {
+      const row = page.locator('[data-testid="connected-space-row"][data-space="acme-team"]');
+      assert.deepEqual(await row.locator("button").allTextContents(), buttons);
+      assert.ok((await row.locator(".space-state").allTextContents()).includes("This space could not confirm this computer, so it is not getting this computer's status. Cotal keeps trying by itself."));
+    },
+  })),
+  ...[
     ["computer-assertion-unknown-key", "Check again"],
-    ["computer-possession-invalid", "Sign in"],
+    ["computer-possession-invalid", "Check again"],
   ].map(([lastRefusal, oldAction]) => ({
     name: `removed-${lastRefusal}`,
     state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, multiple: true, restoreRemovedSpace: true,
