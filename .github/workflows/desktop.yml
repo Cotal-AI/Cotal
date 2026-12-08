@@ -585,7 +585,7 @@ jobs:
   # runs the proofs that read the staged runtime. Every other linux job is a proof or the stage job, and the stage job
   # uploads the release installers only when all of them have passed, as the last step of the one job did.
   linux-package:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     outputs:
@@ -655,7 +655,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   linux-daemon:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -679,7 +679,7 @@ jobs:
       - name: Verify retention from a pnpm global installation
         run: pnpm exec tsx bin/smoke/daemon-pnpm-runtime.smoke.ts
   linux-systemd-installed:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -714,7 +714,7 @@ jobs:
           export PATH="$system_node:$PATH"
           TMPDIR="$RUNNER_TEMP" pnpm smoke:daemon-installed-systemd --real-systemd --expect-root-node
   linux-systemd-hosted:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -767,7 +767,7 @@ jobs:
       - name: Agent apps through the desktop bridge
         run: pnpm smoke:daemon-desktop-agent-apps
   linux-desktop-unit:
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -788,7 +788,7 @@ jobs:
       - run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --no-default-features --lib
   linux-rpm-files:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -821,7 +821,7 @@ jobs:
           FEDORA
   linux-deb:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -874,7 +874,7 @@ jobs:
           retention-days: 7
   linux-rpm-command:
     needs: [linux-package]
-    if: '!inputs.codex_windows_preserve_files && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
+    if: '!inputs.codex_windows_preserve_files && !inputs.updater_closed_window && !inputs.updater_closed_window_preference && !inputs.updater_windows_resume_service && !inputs.updater_windows_idle_manager && (inputs.updater_windows_install_again == ''off'' || !inputs.updater_windows_install_again)'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
