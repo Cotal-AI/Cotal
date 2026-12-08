@@ -1274,6 +1274,7 @@ async function recoverOldActiveRestore(absent: string): Promise<void> {
   assert.ok(active?.state === "active");
   const launch = { ...active.launch };
   delete launch.displayLabelCut;
+  delete launch.displayLabelState;
   delete launch.previousLabelsEmpty;
   writeFileSync(journalPath, JSON.stringify({ ...active, launch }));
   assert.equal(await isReachable(server), false);
