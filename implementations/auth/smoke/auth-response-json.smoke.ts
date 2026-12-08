@@ -25,16 +25,36 @@ mkdirSync(join(root, ".cotal"));
 process.chdir(root);
 let status = 200, answer = "{}";
 let redirectTo: string | undefined, elsewhereHits = 0;
+let exchangeRedirect: { status: number; to: string } | undefined, exchangeHits = 0;
+let retireRedirect: { status: number; to: string } | undefined, retireHits = 0, retiringUid = "";
+const second = { hits: 0, methods: [] as string[], bytes: [] as number[], withProof: 0, withLifecycle: 0 };
+const secondServer = createServer(async (req, res) => {
+  let raw = ""; for await (const chunk of req) raw += chunk;
+  second.hits++; second.methods.push(req.method ?? ""); second.bytes.push(raw.length);
+  if (raw.includes("fixture-idp-proof")) second.withProof++;
+  if (retiringUid && raw.includes(retiringUid)) second.withLifecycle++;
+  res.writeHead(404).end();
+});
 const server = createServer(async (req, res) => {
   let raw = ""; for await (const chunk of req) raw += chunk;
   if (req.url === "/elsewhere") { elsewhereHits++; res.writeHead(404).end(); return; }
+  if (req.url === "/interactive-lifecycle/retire") {
+    retireHits++;
+    if (retireRedirect) { res.writeHead(retireRedirect.status, { location: retireRedirect.to }).end(); return; }
+  }
+  if (req.url === "/exchange") {
+    exchangeHits++;
+    if (exchangeRedirect) { res.writeHead(exchangeRedirect.status, { location: exchangeRedirect.to }).end(); return; }
+  }
   if (redirectTo && req.url?.endsWith("/manager-instances")) { res.writeHead(307, { location: redirectTo }).end(); return; }
   if (req.url === "/api/auth/token") { res.setHeader("content-type", "application/json"); res.end('{"token":"fixture-idp-proof"}'); return; }
   res.writeHead(status, { "content-type": answer.startsWith("<") ? "text/html" : "application/json" });
   res.end(answer === "retired" ? JSON.stringify({ retired: true, lifecycleUid: JSON.parse(raw).lifecycleUid }) : answer);
 });
 await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+await new Promise<void>(done => secondServer.listen(0, "127.0.0.1", done));
 const origin = `http://127.0.0.1:${(server.address() as import("node:net").AddressInfo).port}`;
+const secondOrigin = `http://127.0.0.1:${(secondServer.address() as import("node:net").AddressInfo).port}`;
 const idpUrl = `${origin}/api/auth`, space = "json-local", actor = "probe_agent", owner = `u_${"a".repeat(26)}`;
 const dir = userAuthStateDir(root, space), store = workspaceSecretStore(root);
 const emptyStore: SecretStore = { identity: { kind: "injected", coordinate: "auth-json-empty" }, get: async () => undefined, put: async () => {}, create: async () => true, delete: async () => {} };
@@ -116,6 +136,31 @@ try {
     redirectTo = undefined;
   }
 
+  // The exchange body carries the login proof, so neither arm follows a redirect and the redirect's target gets no request.
+  for (const local of [true, false]) {
+    const credentials = () => cotalAuthProvider.userCredentials({ store: local ? store : emptyStore, dir: local ? dir : remoteDir, space: local ? space : remoteSpace, actor });
+    const face = local ? "local exchange" : "remote exchange";
+    const reset = () => { exchangeHits = 0; second.hits = 0; second.methods = []; second.bytes = []; second.withProof = 0; };
+    const report = (what: string) => console.log(`${face} ${what}: first listener ${exchangeHits} request(s), second listener ${second.hits} request(s) (methods ${second.methods.join(",") || "-"}, body bytes ${second.bytes.join(",") || "-"}, bodies carrying the proof ${second.withProof})`);
+    set(200, { token: "fixture-bearer" });
+    reset();
+    const control = await credentials().then((value) => value, (error: unknown) => error);
+    report("answered 200");
+    assert.equal(exchangeHits, 1, `${face} control reaches the exchange once`);
+    assert.deepEqual(control, { bearer: "fixture-bearer", sentinelCreds: local ? callout.sentinelCreds : "fixture-remote-sentinel" }, `${face} control still signs in`);
+    assert.equal(second.hits, 0, `${face} control sends nothing to the second listener`);
+    for (const code of [307, 308, 302]) {
+      exchangeRedirect = { status: code, to: `${secondOrigin}/exchange` };
+      reset();
+      const outcome = await credentials().then(() => undefined, (error: unknown) => error);
+      exchangeRedirect = undefined;
+      report(`answered ${code}`);
+      assert.equal(exchangeHits, 1, `${face} ${code}: the exchange is reached once`);
+      assert.equal(second.hits, 0, `${face} ${code}: the redirect's target gets no request`);
+      assert.ok(outcome instanceof Error && new RegExp(`exchange at .* answered ${code} with redirect Location .*redirects are refused`).test(outcome.message) && (outcome as { code?: string }).code === "refused", `${face} ${code}: the redirect is refused by name`);
+    }
+  }
+
   for (const local of [true, false]) {
     const face = local ? "local bearer CLI" : "remote bearer CLI";
     set(200, { token: "fixture-bearer" });
@@ -151,12 +196,37 @@ try {
     await assert.rejects(run(), (error: unknown) => isCommandFailure(error) && error.outcome === "refused" && error.code === "PERMISSION_DENIED" && error.message.includes("fixture-denial"), "readable retirement denial remains refused");
     set(200, {}); await assert.rejects(run(), (error: unknown) => isCommandFailure(error) && error.outcome === "unknown", "valid JSON without retirement result remains unknown");
   }
+  // The retirement request carries the service capability and the lifecycle id, and a redirect's answer
+  // could not say whether the retirement ran, so it is unknown and the row stays.
   set(200, "retired");
+  retireHits = 0; second.hits = 0;
   await command.run({ values: { space, owner }, positionals: ["revoke", actor], raw: [] });
   assert.equal(findInteractiveActor(dir, owner, actor), undefined, "readable successful retirement allows revoke");
+  console.log(`lifecycle retirement answered 200: first listener ${retireHits} request(s), second listener ${second.hits} request(s)`);
+  assert.equal(retireHits, 1, "the retirement control reaches the service once");
+  assert.equal(second.hits, 0, "the retirement control sends nothing to the second listener");
+  retiringUid = grantActor(dir, { owner, actor, scope: ["spawn"], allowSubscribe: [">"], allowPublish: [">"] }).lifecycleUid!;
+  const retireFailures: string[] = [];
+  for (const code of [307, 308, 302]) {
+    retireRedirect = { status: code, to: `${secondOrigin}/interactive-lifecycle/retire` };
+    retireHits = 0; second.hits = 0; second.methods = []; second.bytes = []; second.withLifecycle = 0;
+    const outcome = await command.run({ values: { space, owner }, positionals: ["revoke", actor], raw: [] }).then(() => undefined, (error: unknown) => error);
+    retireRedirect = undefined;
+    console.log(`lifecycle retirement answered ${code}: first listener ${retireHits} request(s), second listener ${second.hits} request(s) (methods ${second.methods.join(",") || "-"}, body bytes ${second.bytes.join(",") || "-"}, bodies carrying the lifecycle id ${second.withLifecycle})`);
+    const refused = isCommandFailure(outcome) && outcome.outcome === "unknown" && outcome.code === "OPERATION_UNKNOWN" && new RegExp(`answered ${code} with redirect Location .*redirects are refused`).test(outcome.message);
+    const problems = [
+      retireHits === 1 ? "" : `first listener saw ${retireHits}`,
+      second.hits === 0 ? "" : `the redirect's target got ${second.hits} request(s)`,
+      refused ? "" : "the redirect was not refused by name as an unknown outcome",
+      findInteractiveActor(dir, owner, actor) === undefined ? "the actor row changed" : "",
+    ].filter(Boolean);
+    if (problems.length) retireFailures.push(`${code}: ${problems.join("; ")}`);
+  }
+  assert.deepEqual(retireFailures, [], "actor retirement refuses a redirect, sends nothing to its target and leaves the row");
   console.log("auth-response-json smoke: passed");
   emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
+  await new Promise<void>((done, reject) => secondServer.close(error => error ? reject(error) : done()));
   await new Promise<void>((done, reject) => server.close(error => error ? reject(error) : done()));
   process.chdir(cwd);
   for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
