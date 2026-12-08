@@ -153,11 +153,12 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
       const asg = await readAssignment(ctx, service.endpoint, service.instanceId);
       if (asg.state === "absent" || asg.row.owner !== granterOwner || asg.row.state !== "bound" || asg.row.cancel !== null) return out(denied("not-found"));
       const a = asg.row;
+      if (a.computer && grantee.owner !== a.owner) return out(denied("permission-denied"));
       const gate = await endpoint(ctx, serviceAssignmentGate(inv.host, a.reservation));
       if (gate.kind !== "approved" || gate.row.serviceAuthority.approvalDigest !== service.approvalDigest) return out(denied("conflict"));
       const now = Date.now();
       if (!serviceGateApprovalLive(gate.row.serviceAuthority, seconds(now))) return out(denied("expired"));
-      const name = await nameOf(ctx, service.endpoint);
+      const name = await nameOf(ctx, service.endpoint, service.instanceId);
       if (name === undefined || name.owner !== granterOwner || name.revision !== gate.row.nameAuthorityRevision) return out(denied("conflict"));
       const capabilities = parseEndpointCapabilities(req.input.capabilities);
       if (capabilities.length === 0 || capabilities.some((c) => c.endpoint !== service.endpoint || c.instanceId !== service.instanceId || c.instanceOnly !== true))
@@ -288,7 +289,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
       if (gate.kind === "revoked") return refuse("revoked");
       if (gate.kind !== "approved" || gate.row.serviceAuthority.approvalDigest !== p.approvalDigest || gate.row.nameAuthorityRevision !== p.nameAuthorityRevision) return refuse("conflict");
       if (!serviceGateApprovalLive(gate.row.serviceAuthority, seconds(Date.now()))) return refuse("expired");
-      const name = await nameOf(ctx, p.grant.endpoint);
+      const name = await nameOf(ctx, p.grant.endpoint, p.grant.instanceId);
       if (name === undefined || name.owner !== op.projection.subjectOwner || name.revision !== p.nameAuthorityRevision) return refuse("conflict");
       try {
         const refs = await callerParentRefs({ space, ledgerDir: opts.ledgerDir, grantee: p.grantee, capabilities: p.grant.capabilities, expectedRefs: p.grant.parentRefs,

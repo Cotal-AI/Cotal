@@ -719,6 +719,10 @@ export function endpointServePermissions(space: string, pr: MintPrincipal, opts:
   const rows = epServeGrantRows(space, {
     endpoint: snap.endpoint, instanceId: snap.instanceId, epoch: snap.epoch, ephemeralCommands,
   });
+  if (opts.endpointServe.descriptor.endpointType === "asserted-machine-status") {
+    const root = spacePrefix(space);
+    rows.sub = rows.sub.filter(row => !["ep.one", "ep.all", "ep.v1.one", "ep.v1.all"].some(rail => row.startsWith(`${root}.${rail}.`)));
+  }
   // §13.9 bind rows, from the BRANDED snapshot only (journal class is registered truth,
   // pools are the authorizing provisioner's pre-created durables): a journal-class instance
   // binds the shared `eff_<e>` effects durable, a pool-owning one binds each owned

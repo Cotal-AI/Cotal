@@ -74,7 +74,7 @@ export function hasDaemonServiceRegistrationRecords(space: string, home: string)
 
 /** Remove only a stopped machine service's private records, never its Manager or the lifetime lock.
  *  The caller must hold the space's operation queue or the daemon's lifetime exclusion. */
-export function removeServiceRecords(home: string, space: string): string[] {
+export function removeServiceRecords(home: string, space: string, keepSelector = false): string[] {
   const root = join(home, "daemon");
   const dir = join(root, spaceSegment(space));
   if (!lstatSync(root, { throwIfNoEntry: false })) return [];
@@ -83,6 +83,12 @@ export function removeServiceRecords(home: string, space: string): string[] {
   checkDir(dir);
   const removed: string[] = [];
   const damaged = serviceIdentityRepairState(space, home)?.kind === "damaged";
+  let keepValidSelector = false;
+  if (keepSelector && !damaged) {
+    const identity = readLocalRecordSource(daemonIdentityFile(space, home), 4096, true);
+    try { keepValidSelector = identity !== undefined && parseDaemonServiceIdentity(space)(JSON.parse(identity.toString())) !== undefined; }
+    catch { /* An unreadable identity does not retain the selector. */ }
+  }
   if (damaged) {
     // mkdtemp reserves an empty directory exclusively; rename cannot replace another saved entry.
     const saved = mkdtempSync(join(dir, ".damaged-service-identity-"));
@@ -91,8 +97,9 @@ export function removeServiceRecords(home: string, space: string): string[] {
     removed.push(`${spaceSegment(space)}/service-identity.json`);
   }
   // Forget resume first. A partial removal must not automatically reconnect after a restart.
-  for (const name of ["service-connect.json", "service-store", "register-request.json", ...readdirSync(dir).filter(name => /^register-request\.json\.again-[0-9a-f]{32}$/.test(name)), "service-identity.json"]) {
-    if (damaged && name === "service-identity.json") continue;
+  const pending = readdirSync(dir).filter(name => /^register-request\.json\.again-[0-9a-f]{32}$/.test(name));
+  for (const name of ["service-connect.json", "service-store", ...(keepValidSelector ? [] : ["register-request.json"]), ...pending, "service-identity.json"]) {
+    if ((damaged || keepValidSelector) && name === "service-identity.json") continue;
     const path = join(dir, name);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) continue;

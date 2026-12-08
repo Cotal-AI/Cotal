@@ -1,7 +1,32 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { computerSpaces, withExitsInARow, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
+import { computerServiceIssue, computerSpaces, withExitsInARow, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
+
+test("computer status can pause or recover without replacing launch readiness", () => {
+  const row = { space: "mine", desired: true, observed: "connected" };
+  assert.deepEqual(computerServiceIssue({ ...row, machineService: "paused-offline" }), { text: "Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself." });
+  const unknown = { ...row, lastRefusal: "computer-assertion-unknown-key" };
+  assert.equal(computerSpaceState(unknown, true), "Connected");
+  assert.equal(computerServiceIssue(unknown)?.recovery?.action, "check-computer");
+  assert.equal(computerServiceIssue({ ...row, lastRefusal: "computer-possession-invalid" })?.recovery?.action, "check-computer");
+  assert.equal(computerServiceIssue(row), undefined);
+});
+
+test("a computer-status refusal does not turn a starting space into attention", () => {
+  const row = { space: "mine", desired: true, observed: "starting", lastRefusal: "computer-possession-invalid" };
+  assert.equal(computerSummary([row], false), "starting");
+});
+
+test("computer status can explain a problem without offering a separate action", () => {
+  const row = { space: "mine", desired: true, observed: "connected" };
+  assert.deepEqual(computerServiceIssue({ ...row, lastRefusal: "computer-assertion-mismatch" }), {
+    text: "This computer's registration does not match this space, so this space is not getting this computer's status.",
+  });
+  assert.deepEqual(computerServiceIssue({ ...row, lastRefusal: "computer-assertion-unsupported" }), {
+    text: "This space is not set up to get this computer's status.",
+  });
+});
 
 test("a lost machine registration keeps one Repair action after an unconfirmed close", () => {
   const space = { space: "team", desired: true, observed: "not-requested" };
@@ -21,6 +46,16 @@ test("computer list follows desired intent while retaining connected local space
   assert.deepEqual(computerSpaces({ spaces: [desired, local] }), [desired, local]);
   assert.deepEqual(computerSpaces({ spaces: [{ ...desired, desired: false, observed: "disconnected" }, local] }), [local]);
   assert.deepEqual(computerSpaces({ spaces: [desired, local] }).map(row => row.space), ["mine", "legacy"]);
+});
+
+test("removed rows omit stale computer status and preserve removal failures and custody", () => {
+  const removed = { space: "removed", desired: true, observed: "removed on this computer" };
+  const stale = { ...removed, machineService: "paused-offline", lastRefusal: "computer-possession-invalid" };
+  const failed = { ...removed, space: "failed", lastRefusal: "local removal could not stop the space; inspect daemon status" };
+  const held = { ...removed, space: "held", custodyRecovery: { candidate: "candidate", holder: "holder" } };
+  const connected = { ...stale, space: "connected", observed: "connected" };
+  assert.deepEqual(computerSpaces({ spaces: [stale, failed, held, connected] }), [removed, failed, held, connected]);
+  assert.equal(stale.lastRefusal, "computer-possession-invalid");
 });
 
 for (const observed of ["refused", "ended", "conflict", "credential-expired", "credential-not-yet-valid", "disconnected", "unavailable", "local-state-error", "reconnect-not-saved", "account-mismatch", "not-signed-in", "not-registered", "unsupported", "stopped"]) {

@@ -15,6 +15,12 @@ import type { UserTokenIssuer } from "./issuer.js";
 import type { ServiceHostGranter, ServiceHostRequest, ServiceHostResult, ServiceProposalTombstoneView, ServiceProposalView } from "./service-host-contract.js";
 import { serviceRegisterHostRequest, type ServiceHostOperations, type ServiceServeOperation, type ServiceServeResult } from "./service-host-ops.js";
 import { serviceHostOperationId } from "./service-host-kernel.js";
+import { MACHINE_STATUS_ENDPOINT } from "./native-service-name.js";
+import { computerAssertionRefusals } from "./computer-assertion.js";
+import { singleDocumentClosure, VOID_SCHEMA_DIGEST } from "@cotal-ai/core";
+
+const MACHINE_CLOSURE = singleDocumentClosure({ urn: MACHINE_STATUS_ENDPOINT, revision: 1, attributes: [], events: [],
+  commands: [{ name: "machine-status", class: "ephemeral", targeted: false, capability: "read", inputDigest: VOID_SCHEMA_DIGEST, outputDigest: VOID_SCHEMA_DIGEST }] }).closureDigest;
 
 export const SERVICE_ENDPOINT_AUTHORITY_PATH = "/service-endpoint-authority";
 /** The authenticated host route: an owner's decisions and reads with a fresh IdP proof on either
@@ -158,7 +164,8 @@ const echoOf = (r: ServiceAuthorityRequest): Echo =>
 /** A `denied` protocol result with its HTTP status: 401 bad proof, 409 conflict or a closed proposal,
  *  422 refused input, 429 a bound, 403 every other authority refusal. */
 export function serviceAuthorityDenied(request: ServiceAuthorityRequest, reason: string): ServiceAuthorityReply {
-  return { status: STATUS[reason] ?? 403, body: { ...echoOf(request), state: "denied", reason } };
+  const computer = reason.startsWith("computer-") ? computerAssertionRefusals[reason as keyof typeof computerAssertionRefusals] : undefined;
+  return { status: computer?.[0] ?? STATUS[reason] ?? 403, body: { ...echoOf(request), state: "denied", reason } };
 }
 
 const unknown = (detail: string): ServiceAuthorityReply =>
@@ -166,7 +173,24 @@ const unknown = (detail: string): ServiceAuthorityReply =>
 
 /** The caller one verified proof establishes: an IdP owner, or a service renewal or access proof
  *  whose signed witness the face checked. A service proof is never owner authority. */
-export type ServiceAuthorityCaller = { kind: "idp"; owner: string } | { kind: "service"; witness: ServiceRegistrationWitness };
+export type ServiceAuthorityCaller = { kind: "idp"; owner: string; computer?: import("./computer-assertion.js").VerifiedComputerAssertion } | { kind: "service"; witness: ServiceRegistrationWitness };
+
+async function issueServingMaterial(door: ServiceAuthorityDoor, request: ServiceAuthorityRequest,
+  r: Extract<ServiceServeResult, { state: "current" }>, startedAt: number, assertionExpiry?: number): Promise<ServiceAuthorityReply> {
+  // Bounds fixed at admission, never extended by a late answer.
+  const cap = (ttl: number) => Math.min(startedAt + ttl, r.rootExpiresAt, r.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER, assertionExpiry ?? Number.MAX_SAFE_INTEGER);
+  const accessExpiresAt = cap(SERVICE_ACCESS_TTL_SECONDS), renewalExpiresAt = cap(SERVICE_RENEWAL_TTL_SECONDS);
+  const expired = () => accessExpiresAt <= Math.floor(Date.now() / 1000);
+  const expiryRefusal = () => serviceAuthorityDenied(request, assertionExpiry === accessExpiresAt ? "computer-assertion-expired" : "expired");
+  if (expired()) return expiryRefusal();
+  let accessBearer: string, renewalProof: string;
+  try {
+    accessBearer = await door.material!.issueServiceAccess({ witness: r.witness, expiresAt: accessExpiresAt });
+    renewalProof = await door.material!.issueServiceRenewal({ witness: r.witness, expiresAt: renewalExpiresAt });
+  } catch { return expired() ? expiryRefusal() : unknown(`the ${request.operation} material was not minted`); }
+  if (assertionExpiry !== undefined && expired()) return expiryRefusal();
+  return { status: 200, body: { ...echoOf(request), state: "credential", witness: r.witness, duty: "serve", accessBearer, accessExpiresAt, renewalProof, renewalExpiresAt, snapshot: r.snapshot } };
+}
 
 /** Answer one parsed request for its verified caller. The face has already checked the account,
  *  space and the proof matrix; for a service proof it checked the signature and that the proof
@@ -174,6 +198,7 @@ export type ServiceAuthorityCaller = { kind: "idp"; owner: string } | { kind: "s
 export async function answerServiceAuthority(door: ServiceAuthorityDoor, request: ServiceAuthorityRequest, caller: ServiceAuthorityCaller): Promise<ServiceAuthorityReply> {
   const echo = echoOf(request), startedAt = Math.floor(Date.now() / 1000);
   const owner = caller.kind === "idp" ? caller.owner : caller.witness.principal.owner;
+  const computer = caller.kind === "idp" ? caller.computer : undefined;
   const reply = (status: number, arm: object): ServiceAuthorityReply => ({ status, body: { ...echo, ...arm } });
   const deny = (reason: string) => serviceAuthorityDenied(request, reason);
   if (caller.kind === "service" && "witness" in request && serviceWitnessDigest(request.witness) !== serviceWitnessDigest(caller.witness))
@@ -213,6 +238,10 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
     let compiled: ReturnType<typeof compileServiceRegistration>;
     try { compiled = compileServiceRegistration(request.registration); }
     catch (e) { if (e instanceof ServiceRegistrationRefusal) return deny(e.reason); throw e; }
+    if (computer && (compiled.clusterDigests.length !== 1 || compiled.clusterDigests[0] !== MACHINE_CLOSURE)) return deny("computer-assertion-mismatch");
+    const admission = request.endpoint === MACHINE_STATUS_ENDPOINT ? await door.engine.computerAdmission(owner, request.instanceId, computer, request.expected.state === "unregistered") : "legacy";
+    if (admission === "unavailable") return unknown("computer registration admission was unavailable");
+    if (admission !== "asserted" && admission !== "legacy") return deny(admission);
     const requestId = engineRequestId("register", request.requestId), operationId = serviceHostOperationId(door.space, requestId);
     const requestDigest = serviceAuthorityRequestDigest(request);
     // Past approval the owner's assignment decides: its registration phase writes an intent and
@@ -220,7 +249,7 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
     const phase = await door.engine.serviceState(owner, request.endpoint, request.instanceId);
     if (phase.state === "unavailable") return unknown("the selector's assignment is not readable");
     if (phase.state === "approved" || phase.state === "revoking") {
-      const r = await door.engine.serve({ operation: "register", caller: "owner", owner, endpoint: request.endpoint, instanceId: request.instanceId,
+      const r = await door.engine.serve({ operation: "register", caller: "owner", computer, owner, endpoint: request.endpoint, instanceId: request.instanceId,
         requestId: request.requestId, requestDigest, engineRequestId: requestId,
         witness: request.expected.state === "registered" ? request.expected.witness : null,
         register: { ...compiled, artifacts: request.registration.contractArtifacts } });
@@ -258,26 +287,16 @@ export async function answerServiceAuthority(door: ServiceAuthorityDoor, request
 
   if (request.operation === "activate" || request.operation === "renew" || request.operation === "ready") {
     if (request.operation !== "ready" && door.material === undefined) return deny("unsupported");
+    const admission = request.endpoint === MACHINE_STATUS_ENDPOINT && request.operation !== "ready"
+      ? await door.engine.computerAdmission(owner, request.instanceId, computer, false) : "legacy";
+    if (admission === "unavailable") return unknown("computer authority was unavailable");
+    if (admission !== "asserted" && admission !== "legacy") return deny(admission);
     const r = await door.engine.serve({ operation: request.operation, caller: caller.kind === "idp" ? "owner" : "service", owner,
-      endpoint: request.endpoint, instanceId: request.instanceId, requestId: request.requestId, requestDigest: serviceAuthorityRequestDigest(request),
+      computer, endpoint: request.endpoint, instanceId: request.instanceId, requestId: request.requestId, requestDigest: serviceAuthorityRequestDigest(request),
       engineRequestId: engineRequestId(request.operation, request.requestId), witness: request.witness });
     if (r.state === "ready") return reply(200, { state: "ready", witness: r.witness, reportedAt: r.reportedAt });
     if (r.state !== "current") return served(r) ?? unknown(`${request.operation} answered ${r.state}`);
-    // Bounds fixed at admission: never extended by a late answer.
-    const cap = (ttl: number) => Math.min(startedAt + ttl, r.rootExpiresAt, r.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER);
-    const accessExpiresAt = cap(SERVICE_ACCESS_TTL_SECONDS), renewalExpiresAt = cap(SERVICE_RENEWAL_TTL_SECONDS);
-    if (accessExpiresAt <= Math.floor(Date.now() / 1000)) return deny("expired");
-    let accessBearer: string, renewalProof: string;
-    try {
-      accessBearer = await door.material!.issueServiceAccess({ witness: r.witness, expiresAt: accessExpiresAt });
-      renewalProof = await door.material!.issueServiceRenewal({ witness: r.witness, expiresAt: renewalExpiresAt });
-    } catch {
-      // Only a fixed expiry that has passed is expired. Any other failure to mint leaves the current
-      // registration with no material, so it is unknown and a replay mints replacement material.
-      if (accessExpiresAt <= Math.floor(Date.now() / 1000)) return deny("expired");
-      return unknown(`the ${request.operation} material was not minted`);
-    }
-    return reply(200, { state: "credential", witness: r.witness, duty: "serve", accessBearer, accessExpiresAt, renewalProof, renewalExpiresAt, snapshot: r.snapshot });
+    return issueServingMaterial(door, request, r, startedAt, admission === "asserted" ? computer?.expiresAt : undefined);
   }
 
   if (request.operation === "status") {

@@ -427,7 +427,7 @@ export const cotalAuthProvider: AuthProvider = {
     return serviceEndpointRenewal(cotalAuthProvider, opts);
   },
 
-  async serviceEndpointAuthority({ store, dir, sessionDir, request: raw, proof, timeoutMs, signal }) {
+  async serviceEndpointAuthority({ store, dir, sessionDir, request: raw, proof, timeoutMs, signal, computerAssertion }) {
     const startedAt = performance.now(), request = parseServiceAuthorityRequest(raw);
     return withServiceAuthorityBudget(request.operation, { timeoutMs, signal }, async (budget) => {
       const target = serviceClientTarget(store, dir, request.space);
@@ -442,7 +442,7 @@ export const cotalAuthProvider: AuthProvider = {
         ? { kind: "idp" as const, token: await fetchIdpJwt(target.idpUrl, requireIdpSession(sessionDir ?? homeCotalDir(), target.idpUrl).token, budget.signal) }
         : checked.proof;
       budget.check();
-      const result = await postRemoteServiceAuthority(target.base, { request, proof: actualProof }, { signal: budget.signal, timeoutMs: budget.remainingMs() });
+      const result = await postRemoteServiceAuthority(target.base, { request, proof: actualProof }, { signal: budget.signal, timeoutMs: budget.remainingMs(), computerAssertion });
       budget.check();
       assertServiceViewFreshness(result, startedAt);
       return { result, sentinelCreds };

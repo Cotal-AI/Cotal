@@ -27,7 +27,6 @@ export function createNativeServiceCalloutAuthority(opts: {
   const { registry, reader, resolveAssignment, readClusterArtifact, assertOpen } = opts;
   const dataAccount = { ...opts.dataAccount }, stores = registryStores(registry), space = stores.space;
   const authority: NativeServiceCalloutAuthority = Object.freeze({ space, accountPublicKey: dataAccount.pub });
-  const names = nativeServiceNameAuthority(registry, { space, accountPublicKey: dataAccount.pub });
   authorities.set(authority, async (raw, supplied) => {
     const token = structuredClone(raw), connection = parseServiceConnectionBinding(supplied.connection);
     const { inboxNonce, admittedAt } = supplied, expiresAt = Math.min(token.exp, admittedAt + SERVICE_ACCESS_TTL_SECONDS);
@@ -44,7 +43,8 @@ export function createNativeServiceCalloutAuthority(opts: {
       throw new Error("service callout assignment belongs to another native account or space");
     await readNativeServiceAccess(registry, reader(), binding, token, expiresAt);
     const serve = await authorizeServeGrant(stores.recordsKv, { space, endpoint: witness.endpoint, instanceId: witness.instanceId,
-      epoch: witness.processEpoch, holder: { owner: witness.principal.owner }, authority: names, readClusterArtifact,
+      epoch: witness.processEpoch, holder: { owner: witness.principal.owner },
+      authority: nativeServiceNameAuthority(registry, { space, accountPublicKey: dataAccount.pub }, witness.instanceId), readClusterArtifact,
       readProcessEpoch: async () => {
         const gate = await readNativeServiceGate(registry, binding);
         if (!gate) throw new Error("service callout has no native gate");

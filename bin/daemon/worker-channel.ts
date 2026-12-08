@@ -54,11 +54,11 @@ export function workerCalls(send: (message: object) => boolean, version: number)
   let closed = false;
   const pending = new Map<number, (error?: Error, value?: unknown) => void>();
   return {
-    call(method: string, args: readonly unknown[]): Promise<unknown> {
+    call(method: string, args: readonly unknown[], timeoutMs = DAEMON_WORKER_CALL_TIMEOUT_MS): Promise<unknown> {
       if (closed || pending.size >= 256) return Promise.reject(new Error("Daemon worker control is unavailable"));
       const id = ++next;
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => finish(new Error(`Daemon worker ${method} timed out`)), DAEMON_WORKER_CALL_TIMEOUT_MS);
+        const timer = setTimeout(() => finish(new Error(`Daemon worker ${method} timed out`)), timeoutMs);
         const finish = (error?: Error, value?: unknown) => {
           clearTimeout(timer);
           pending.delete(id);

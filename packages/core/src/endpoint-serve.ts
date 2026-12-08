@@ -727,9 +727,9 @@ export function serveEndpoint(
     // same three shapes. The parsed subject carries which one a request rode; the handler reads
     // it off `ctx.subject.rail`, never off the body.
     for (const rail of ["ep", `ep.${EP_RAIL_V1}`]) {
-      if (!omitClass.has(cmd))
+      if (serve.descriptor.endpointType !== "asserted-machine-status" && !omitClass.has(cmd))
         subs.push(nc.subscribe(`${p}.${rail}.one.${e}.${cmd}.>`, { queue: epClassQueueGroup(identity.endpoint), callback: cb }));
-      subs.push(nc.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
+      if (serve.descriptor.endpointType !== "asserted-machine-status") subs.push(nc.subscribe(`${p}.${rail}.all.${e}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
       subs.push(nc.subscribe(`${p}.${rail}.inst.${e}.${iId}.${cmd}.>`, { queue: incarnationQueue, callback: cb }));
     }
   }

@@ -20,6 +20,7 @@ import { serveCallout } from "./callout-authority.js";
 import { ConnectLimiter, type ConnectLimits } from "./connect-limit.js";
 import { createIdpBridge } from "./idp.js";
 import { pinnedJwksResolver } from "./issuer.js";
+import { computerAssertionDoor } from "./computer-assertion-door.js";
 import { completeRemoteRetainedAgentValidation } from "./retained-manager-validation.js";
 import { type ObserveManagerGate } from "./managed-agent-enrollment.js";
 import { validateRetainedManagedAgent } from "./continuity.js";
@@ -459,7 +460,7 @@ export async function startAuthService(inputs: HostedContextInputs & {
     if (!host.endpoint.includes("."))
       throw new Error(`auth-service: platformControl.host.endpoint "${host.endpoint}" must be a reverse-DNS name; single-label names are reserved (SPEC 13.2)`);
   }
-  const badFace = inputs.publicFace && checkPublicFace(inputs.publicFace);
+  const badFace = inputs.publicFace && checkPublicFace(inputs.publicFace, true);
   if (badFace) throw new Error(badFace);
   if (inputs.calloutLimits !== undefined) calloutLimits(inputs.calloutLimits);
   const started = await startAuthContext({
@@ -549,6 +550,18 @@ function drainingCallout(
   };
 }
 
+// Stop admission, let accepted requests settle within the public request deadline, then cut
+// whatever is still open so a stuck client cannot hold this context's close forever.
+async function closeServer(srv: ReturnType<typeof createServer> | undefined): Promise<void> {
+  if (srv === undefined || !srv.listening) return;
+  const closed = new Promise<void>((r) => srv.close(() => r()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
+  clearTimeout(timer);
+  srv.closeAllConnections();
+  await closed;
+}
+
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
   const { space, server, dir, secrets, port } = o;
   const log = o.log ?? ((l: string) => console.error(l));
@@ -603,17 +616,6 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
   let nc: NatsConnection | undefined;
   let http: ReturnType<typeof createServer> | undefined;
   let publicHttp: ReturnType<typeof createServer> | undefined;
-  // Stop admission, let accepted requests settle within the public request deadline, then cut
-  // whatever is still open so a stuck client cannot hold this context's close forever.
-  const closeServer = async (srv: ReturnType<typeof createServer> | undefined): Promise<void> => {
-    if (srv === undefined || !srv.listening) return;
-    const closed = new Promise<void>((r) => srv.close(() => r()));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([closed, new Promise<void>((r) => { timer = setTimeout(r, PUBLIC_DEADLINE_MS); })]);
-    clearTimeout(timer);
-    srv.closeAllConnections();
-    await closed;
-  };
   try {
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
@@ -659,6 +661,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // Set once the public face binds. An enrolled child's bearer exchanges there without the
     // loopback capability, so enrollment needs that face.
     let publicUrl: string | undefined;
+    let loopbackUrl: string | undefined;
     const failures: number[] = []; // rolling-window timestamps of REFUSED exchanges
     const badCaps: number[] = []; // rolling-window timestamps of invalid-capability attempts
     const issueToolResultConsent = o.toolResultConsents === undefined ? undefined : createToolResultConsentSigner({
@@ -669,7 +672,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     const ctx: HandlerCtx = {
       connectLimiter,
       ...(issueToolResultConsent ? { issueToolResultConsent } : {}),
-      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer } } : {}),
+      ...(serviceEngine !== undefined ? { serviceAuthority: { space, accountPublicKey: keys.dataAccount.pub, engine: serviceEngine, material: issuer },
+        computerAssertion: computerAssertionDoor(dir, (isPublic) => isPublic ? publicUrl : loopbackUrl) } : {}),
       ...(plane.serviceEndpointHost !== undefined ? { serviceHost: plane.serviceEndpointHost } : {}),
       issuer,
       bridge,
@@ -725,7 +729,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     });
     const addr = loopback.address();
     const boundPort = typeof addr === "object" && addr ? addr.port : port;
-    const url = `http://127.0.0.1:${boundPort}`;
+    const url = loopbackUrl = `http://127.0.0.1:${boundPort}`;
 
     // The optional PUBLIC face: its own server, its own closed route table, its own budgets — also
     // loopback-bound (the operator's reverse proxy terminates TLS and forwards here).

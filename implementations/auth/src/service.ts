@@ -1250,6 +1250,7 @@ export interface HandlerCtx {
   issueToolResultConsent?: (raw: unknown) => Promise<import("@cotal-ai/core").ToolResultConsent>;
   /** Present only with `serviceEndpoints`: the public service endpoint authority door. */
   serviceAuthority?: ServiceAuthorityDoor;
+  computerAssertion?: ReturnType<typeof import("./computer-assertion-door.js").computerAssertionDoor>;
   /** Present only with `serviceEndpoints`: the in-process host the `/service-endpoint-host` route
    *  answers from, after it has authenticated the granter it passes. */
   serviceHost?: ServiceEndpointHost;

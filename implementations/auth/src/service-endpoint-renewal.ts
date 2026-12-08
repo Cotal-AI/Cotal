@@ -22,9 +22,10 @@ import { randomBytes } from "node:crypto";
 import {
   ServiceAuthorityTransportError, serviceWitnessDigest,
   type AuthProvider, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceEndpointCredential, type ServiceEndpointRenewal,
-  type ServiceEndpointRenewalState, type ServiceRegistrationWitness,
+  type ServiceEndpointRenewalState, type ServiceRegistrationWitness, type ServiceComputerProof,
 } from "@cotal-ai/core";
 import { spaceSegment } from "@cotal-ai/workspace";
+import { computerAssertionRefusals } from "./computer-assertion.js";
 
 const KIND = "service-endpoint-renewal";
 type Credential = Extract<ServiceAuthorityResult, { state: "credential" }>;
@@ -39,7 +40,7 @@ function serviceRenewalKey(witness: ServiceRegistrationWitness): string {
 }
 
 /** Denials that do not end the source: the next pull replays the same request. */
-const TRANSIENT = new Set(["rate-limited"]);
+const TRANSIENT = new Set(["rate-limited", "computer-assertion-expired", "computer-assertion-required"]);
 /** Denial codes reported by name (each ends the source). Any other is reported as `unrecognized`, so no remote text escapes. */
 const KNOWN = new Set(["expired", "approval-revoked", "root-revoked", "stale-witness", "permission-denied", "unauthenticated", "proof-mismatch",
   "unsupported", "conflict", "resource-exhausted", "registration-pending", "bad-request", "registration-active", "approval-mismatch", "not-found"]);
@@ -63,7 +64,7 @@ function parseRecord(raw: string, witnessDigest: string): RenewalRecord {
 }
 
 /** Build the renewal source for one witness over the provider's own authority client. */
-export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: SecretStore; dir: string; sessionDir?: string; witness: ServiceRegistrationWitness }): ServiceEndpointRenewal {
+export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: SecretStore; dir: string; sessionDir?: string; witness: ServiceRegistrationWitness; computerAssertion?: () => ServiceComputerProof | undefined }): ServiceEndpointRenewal {
   const { store, dir, sessionDir, witness } = opts;
   if (!provider.serviceEndpointAuthority) throw new Error("this auth provider does not host service endpoints");
   const authority = provider.serviceEndpointAuthority.bind(provider);
@@ -71,6 +72,7 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
   let state: ServiceEndpointRenewalState = { state: "idle" };
   let sentinelCreds: string | undefined;
   let inflight: Promise<Shared> | undefined;
+  let possessionRetryAt = 0;
   let closed = false;
   const abort = new AbortController();
 
@@ -90,10 +92,13 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
     state = { state: "ended", reason };
     throw new Error(`service renewal ended (${reason}); nothing more will be requested for this registration`);
   };
-  const outage = (sentence: string, cause?: Extract<ServiceEndpointRenewalState, { state: "unavailable" }>["cause"]): never => {
-    state = { state: "unavailable", ...(cause ? { cause } : {}) };
+  const outage = (sentence: string, cause?: Extract<ServiceEndpointRenewalState, { state: "unavailable" }>["cause"], reason?: string): never => {
+    state = { state: "unavailable", ...(cause ? { cause } : {}), ...(reason ? { reason } : {}) };
     throw new Error(sentence);
   };
+  const possessionWait = () => Object.assign(new Error("the space could not verify the computer assertion; the next pull retries it"), {
+    retryAfterSeconds: Math.max(0, possessionRetryAt - Date.now()) / 1000,
+  });
 
   /** The stored record, with any store or parse failure reported as fixed text. */
   async function readRecord(): Promise<RenewalRecord> {
@@ -106,13 +111,14 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
     const rec = await readRecord();
     const m = rec.material;
     // No material, or a renewal proof past its expiry: replay the persisted activate on the signed-in login.
-    const renewing = m !== null && m.renewalExpiresAt > nowS();
+    const computerAssertion = opts.computerAssertion?.();
+    const renewing = !computerAssertion && m !== null && m.renewalExpiresAt > nowS();
     const operation = renewing ? "renew" : "activate";
     const request = { v: 1, kind: "service-endpoint-authority", operation, requestId: renewing ? rec.renewRequestId : rec.activateRequestId,
       space: witness.space, accountPublicKey: witness.accountPublicKey, endpoint: witness.endpoint, instanceId: witness.instanceId, witness } as ServiceAuthorityRequest;
     let answer: { result: ServiceAuthorityResult; sentinelCreds: string };
     try {
-      answer = await authority({ store, dir, ...(sessionDir === undefined ? {} : { sessionDir }), request, signal: abort.signal, ...(renewing ? { proof: { kind: "service-renewal", token: m.renewalProof } } : {}) });
+      answer = await authority({ store, dir, ...(sessionDir === undefined ? {} : { sessionDir }), request, computerAssertion, signal: abort.signal, ...(renewing ? { proof: { kind: "service-renewal", token: m.renewalProof } } : {}) });
     } catch (e) {
       if (closed) throw new Error("service renewal is closed");
       if (e instanceof ServiceAuthorityTransportError) outage(`service renewal is unavailable (${operation} not confirmed); the next pull replays the same request`);
@@ -123,6 +129,13 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
     }
     const r = answer!.result;
     if (r.state === "denied") {
+      if (computerAssertion && r.reason === "computer-possession-invalid") {
+        possessionRetryAt = Date.now() + 30_000;
+        state = { state: "unavailable", reason: r.reason };
+        throw possessionWait();
+      }
+      if (computerAssertion && Object.hasOwn(computerAssertionRefusals, r.reason))
+        outage("the space could not verify the computer assertion; the next pull retries it", undefined, r.reason);
       if (TRANSIENT.has(r.reason)) outage(`service renewal is unavailable (${r.reason}); the next pull replays the same request`);
       end(KNOWN.has(r.reason) ? r.reason : "unrecognized");
     }
@@ -142,6 +155,7 @@ export function serviceEndpointRenewal(provider: AuthProvider, opts: { store: Se
   const shared = (): Promise<Shared> => {
     if (closed) return Promise.reject(new Error("service renewal is closed"));
     if (state.state === "ended") return Promise.reject(new Error(`service renewal ended (${state.reason}); nothing more will be requested for this registration`));
+    if (Date.now() < possessionRetryAt) return Promise.reject(possessionWait());
     inflight ??= pull().finally(() => { inflight = undefined; });
     return inflight;
   };

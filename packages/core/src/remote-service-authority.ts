@@ -33,6 +33,8 @@ export interface ServiceAuthorityInfo {
   issuer?: string;
   /** The authority's published verification keys, the set its `GET /jwks` serves. */
   keys?: readonly ServiceIssuerKey[];
+  /** Client projection of the opt-in HTTP response header, not part of the JSON body. */
+  computerAssertion?: "v1";
 }
 
 /** A transport failure never permits a new mutation identity or an unqualified replay. */
@@ -112,6 +114,12 @@ export type ServiceAuthorityProof =
   | { kind: "idp"; token: string }
   | { kind: "service-renewal"; token: string }
   | { kind: "service-access"; token: string };
+
+/** Local credential input. The device signer stays with the daemon. */
+export interface ServiceComputerProof {
+  token: string;
+  sign: (url: string, nonce?: string) => Promise<string>;
+}
 
 export interface ServiceAuthorityEnvelope {
   request: ServiceAuthorityRequest;

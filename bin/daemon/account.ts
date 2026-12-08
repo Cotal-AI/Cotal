@@ -5,17 +5,34 @@ import { defaultComputerName, readComputerName, saveComputerName } from "./compu
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
 import { daemonCommandCopy } from "./guidance.js";
-import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloud, type AccountCloudReason } from "./account-retry.js";
+import { ACCOUNT_CLOUD_QUIET_MS, accountCloudNotice, accountSignInRequired, clearAccountRetry, noteAccountRetry, pollAccountComputer, writeAccountSpaceIntent, type AccountCloudReason, type AccountPollContext } from "./account-retry.js";
 import { IdpSessionRejectedError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, signedInMachineAccounts, withIdpSessionDir } from "@cotal-ai/auth";
-import type { SpaceCatalogSnapshot } from "@cotal-ai/cli/space-catalog";
 import { accountComputerId, accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { writeDirectory, type ObserveWrite } from "./write-observation.js";
 import type { AccountScope, CloudRepair } from "./cloud-repair.js";
+import type { WorkerHeartbeat } from "./worker-heartbeat.js";
 
 const ACCOUNT_POLL_MS = 5_000;
-type AccountContext = { state: AccountComputerStatus; etag?: string; intentGeneration?: number; lastHeartbeat: number; sentHosting?: string; sentAck?: string; snapshot?: SpaceCatalogSnapshot; revision?: number; bindingRevisions?: Record<string, number>; abort: AbortController; work?: Promise<void>; failures: number; retryAt: number; pollAt?: number; logged?: string; cloud?: AccountCloud };
+type AccountContext = AccountPollContext & { work?: Promise<void>; pollAt?: number; logged?: string };
+
+function reportedAccount(context: AccountContext): AccountComputerStatus {
+  const { state, assertionKeyWarning } = context;
+  return assertionKeyWarning && state.mode === "account" && !state.message ? { ...state, message: assertionKeyWarning } : state;
+}
+
+async function refreshComputerAssertions(owners: ReadonlySet<string>, contexts: ReadonlyMap<string, AccountContext>, settle: (owner: string) => Promise<void>) {
+  await Promise.all([...owners].map(async owner => {
+    const context = contexts.get(owner);
+    if (!context || context.state.mode !== "account") return;
+    await context.work;
+    context.lastHeartbeat = 0;
+    delete context.assertionRetryAt;
+    context.retryAt = 0;
+    await settle(owner);
+  }));
+}
 
 function readSignedOutIdp(home: string): string | undefined {
   const file = join(home, "daemon", "signed-out-account.json");
@@ -126,7 +143,7 @@ function accountScope(contexts: ReadonlyMap<string, AccountContext>, reconciler:
 
 /** Poll account intent without interpreting transport failure as an empty desired set. `repair`
  *  answers Cloud's repair requests from each account's spaces document, in that account's heartbeat. */
-export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}) {
+export function createAccountComputer(home: string, version: string, reconciler: ReturnType<typeof createAccountReconciler>, onChange?: () => void, repair?: CloudRepair, observe?: ObserveWrite, log: (line: string) => void = () => {}, nativeHeartbeat?: WorkerHeartbeat) {
   const notify = () => { try { onChange?.(); } catch {} };
   let vitals: ComputerVitals | undefined;
   let vitalsError: string | undefined;
@@ -210,11 +227,10 @@ export function createAccountComputer(home: string, version: string, reconciler:
       if (context.work || context.state.mode === "per-space" || context.state.mode === "sign-in-required") return;
       const now = Date.now();
       if (context.retryAt > now || (scheduled && !context.retryAt && (context.pollAt ?? 0) > now)) return;
-      const hooks = { beginRetry, finishRetry, requireSignIn };
-      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, hooks, repair).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
+      context.work = pollAccountComputer(home, account, machineId, name, version, vitals, vitalsError, reconciler, context, abort.signal, { beginRetry, finishRetry, requireSignIn }, repair, nativeHeartbeat).then((polled) => { reconciler.accountHealth(account.ownerKey, !polled.transient && context.state.mode !== "sign-in-required"); }).catch((error: unknown) => {
         if (context.abort.signal.aborted || abort.signal.aborted) return;
         if (error instanceof IdpSessionRejectedError) { requireSignIn(context); reconciler.accountHealth(account.ownerKey, false); return; }
-        reconciler.accountHealth(account.ownerKey, false);
+        reconciler.accountHealth(account.ownerKey, false, error instanceof IdpUnreachableError);
         if (error instanceof Error && error.message.startsWith("invalid computer")) {
           finishRetry(context);
           context.retryAt = Date.now() + ACCOUNT_POLL_MS;
@@ -259,6 +275,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
+    refreshComputerAssertions: () => paused || stopped ? Promise.resolve() : refreshComputerAssertions(reconciler.computerRefusalOwners(), contexts, settlePoll),
     async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
     resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
@@ -297,7 +314,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
       const ordered = [...contexts.values()].sort((a, b) => Number(b.state.hostSupport === "supported") - Number(a.state.hostSupport === "supported") || (a.state.idpUrl ?? "").localeCompare(b.state.idpUrl ?? "") || (a.state.sub ?? "").localeCompare(b.state.sub ?? ""));
       const computers = new Map<string | undefined, typeof ordered[number]>();
       for (const context of ordered) if (!computers.has(context.state.machineId)) computers.set(context.state.machineId, context);
-      return { ...(ordered[0]?.state ?? state), accounts: [...computers.values()].map(context => ({ ...context.state, spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
+      return { ...(ordered[0] ? reportedAccount(ordered[0]) : state), accounts: [...computers.values()].map(context => ({ ...reportedAccount(context), spaces: reconciler.view().filter(row => context.snapshot?.spaces.some(space => space.slug === row.space) || !row.desired) })), sessions: ordered.map(context => ({ idpUrl: context.state.idpUrl, sub: context.state.sub, mode: context.state.mode, cloud: context.state.cloud, reason: context.state.reason })), spaces: reconciler.view() };
     },
     async close() { stopped = true; if (timer) clearTimeout(timer); await repair?.close(); abort.abort(); await work; await Promise.all([...tasks]); await reconciler.settled(); },
   };

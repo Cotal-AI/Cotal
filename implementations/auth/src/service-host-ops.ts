@@ -22,7 +22,9 @@ import { openAuthorityClient, serviceHostEffectGrants, serviceHostEffectLabel, t
 import { findInteractiveActor } from "./ledger.js";
 import { openLifecycleRegistry, registryStores, type LifecycleRegistry } from "./lifecycle-registry.js";
 import { activatedServiceGateRow, serviceGateRows, type ServiceAssignmentBinding, type ServiceGateRows } from "./native-service-gate.js";
-import { nativeServiceNameAuthority, serviceNameKey, serviceNameRowBytes } from "./native-service-name.js";
+import { computerNameKey, nativeServiceNameAuthority, serviceNameKey, serviceNameRowBytes } from "./native-service-name.js";
+import { computerServiceAdmission } from "./computer-service-admission.js";
+import type { VerifiedComputerAssertion } from "./computer-assertion.js";
 import { type PlaneClaimHold } from "./plane-claim.js";
 import { SERVICE_CALLER_PAYLOAD_KEY } from "./service-caller-payload.js";
 import { servicePolicyKey } from "./service-caller-policy.js";
@@ -42,7 +44,7 @@ import { serviceHostServing, type Binding, type Bound } from "./service-host-ser
 
 /** What discovery located for one invocation before its effect connection opens. */
 export interface ServiceHostScopeTarget {
-  operation: "startup" | "register" | "decide" | "revoke" | "name-bind" | "serve" | "caller-grant" | "caller-revoke";
+  operation: "startup" | "register" | "decide" | "revoke" | "name-bind" | "serve" | "caller-grant" | "caller-revoke" | "computer-bind";
   operationId: string | null;
   proposalId: string | null;
   owner: string | null;
@@ -77,6 +79,9 @@ export function serviceHostScopeKeys(account: { accountPublicKey: string; space:
   };
   switch (t.operation) {
     case "startup": auth.push(ADMISSION_KEY); break;
+    case "computer-bind":
+      if (t.endpoint === null || t.instanceId === null) bad("a computer binding scope names its selector");
+      auth.push(assignmentKey(t.endpoint, t.instanceId), computerNameKey(t.instanceId)); custody("bootstrap"); break;
     case "register": auth.push(opKeyOf(), proposalKey(hexN(t.proposalId, 64)), CAPACITY_KEY); break;
     case "decide":
       auth.push(opKeyOf(), proposalKey(hexN(t.proposalId, 64)), CAPACITY_KEY);
@@ -195,6 +200,7 @@ export interface ServiceHostOperationsOptions {
 export interface ServiceServeRequest {
   operation: ServiceServeOperation;
   caller: "owner" | "service";
+  computer?: VerifiedComputerAssertion;
   owner: string; endpoint: string; instanceId: string;
   /** The public request id and digest, and the engine request id of its full idempotency key. */
   requestId: string; requestDigest: string; engineRequestId: string;
@@ -202,6 +208,15 @@ export interface ServiceServeRequest {
   witness: ServiceRegistrationWitness | null;
   /** register only: the compiled surface and the submitted artifacts. */
   register?: { clusterDigests: string[]; commands: Command[]; artifacts: unknown[] };
+}
+
+function computerServeRefusal(row: Extract<Assignment, { state: "bound" }>, req: ServiceServeRequest) {
+  const { computer } = row;
+  if (!computer || req.operation === "ready") return undefined;
+  if (!req.computer) return "computer-assertion-required";
+  if (req.computer.computerId !== computer.id || req.computer.registrationId !== computer.generation || req.computer.jkt !== computer.jkt)
+    return "computer-assertion-mismatch";
+  if (req.computer.expiresAt * 1000 <= Date.now()) return "computer-assertion-expired";
 }
 export type ServiceServeResult =
   | { state: "registered"; witness: ServiceRegistrationWitness; snapshot: ServiceRegistrationSnapshot }
@@ -240,6 +255,7 @@ export interface ServiceHostOperations {
   readonly accountPublicKey: string;
   /** Internal register admission; the public register route that verifies the owner calls it. */
   register(raw: unknown): Promise<ServiceRegisterResult>;
+  computerAdmission: ReturnType<typeof computerServiceAdmission>;
   /** Owner and operator decisions plus the native reads implemented by this host. */
   handle(raw: unknown): Promise<ServiceHostResult>;
   /** One owner's assignment at a selector, from one discovery read of its record and endpoint gate.
@@ -379,6 +395,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     try { return (findInteractiveActor(opts.ledgerDir, o, "cli") ?? findInteractiveActor(opts.ledgerDir, o, "web")) !== undefined; }
     catch { return false; }
   };
+  const computerAdmission = computerServiceAdmission({ space, accountPublicKey, interactive, invoke, discoveryCtx });
 
   // Normal-startup admission: absent creates `open` epoch 1; `open` is used; `quarantined` stays.
   // An unknown or unavailable create fails construction closed.
@@ -561,7 +578,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
       epgate = serviceGateRows(ctx.h.registry, binding);
     }
     const principal = { owner: a.owner, actor: serviceEndpointActor(binding), lifecycleUid: binding.lifecycleUid };
-    const name = await nameOf(ctx, a.endpoint), nameBinding = name?.owner === a.owner ? name : null;
+    const name = await nameOf(ctx, a.endpoint, a.instanceId), nameBinding = name?.owner === a.owner ? name : null;
     const gate = await endpoint(ctx, { epgate });
     if (gate.kind === "absent" || gate.kind === "pending") {
       if (a.state === "fenced") return held("assignment-inconsistent", ctx.step, "the fenced assignment has no retired endpoint gate");
@@ -585,7 +602,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   async function instanceRead(req: Extract<ServiceHostRequest, { operation: "instance-read" }>): Promise<ReadOut<ServiceInstanceView>> {
     try {
       const ctx = discoveryCtx("instance-read"), a = await readAssignment(ctx, req.input.endpoint, req.input.instanceId);
-      if (a.state === "absent" || (req.granter.kind === "owner" && a.row.owner !== req.granter.owner)) return { state: "absent" };
+      if (a.state === "absent" || (req.granter.kind === "owner" && a.row.owner !== req.granter.owner)
+        || (a.row.state === "bound" && a.row.computer && a.row.computer.expiresAt <= seconds(Date.now()))) return { state: "absent" };
       return { state: "present", record: { value: await instanceView(ctx, a.row), revision: a.revision } };
     } catch (err) { if (err instanceof Held || err instanceof EpEnvelopeError) return denied("unavailable"); throw err; }
   }
@@ -618,7 +636,8 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
         if (!m) return { state: "page", records, nextCursor: null };
         seq = m.seq + 1;
         const key = m.subject.slice(prefix.length), current = await read(ctx, key, "assignment", parseServiceAssignmentRecord);
-        if (current.state === "absent" || current.revision !== m.seq || (ownerFilter !== null && current.row.owner !== ownerFilter)) continue;
+        if (current.state === "absent" || current.revision !== m.seq || (ownerFilter !== null && current.row.owner !== ownerFilter)
+          || (current.row.state === "bound" && current.row.computer && current.row.computer.expiresAt <= seconds(Date.now()))) continue;
         if (records.length === req.input.limit) return { state: "page", records, nextCursor: instanceCursor(ownerFilter, lastIncluded) };
         records.push({ value: await instanceView(ctx, current.row), revision: current.revision });
         lastIncluded = m.seq;
@@ -735,7 +754,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
 
   /** R1 §A: a new admission's key history and state check, read before anything is written. */
   async function admissible(ctx: Ctx, req: ServiceServeRequest, b: Bound, id: string): Promise<ServiceServeResult | undefined> {
-    if (req.operation === "register") {
+    if (req.operation === "register" && b.row.computer === undefined) {
       const k = await keyHistory(ctx, req, b, id);
       if (k !== undefined) return k;
     }
@@ -746,12 +765,13 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     const a = g.row.serviceAuthority, current = stampWitness(ctx, b.binding, g.row);
     if (req.operation === "register") {
       if (a.activationIssued) return deniedServe("registration-active");
-      const p = await readProposal(ctx, b.row.proposalId);
-      if (p.state !== "value" || p.row.kind !== "service-proposal-terminal" || p.row.state !== "approved" || p.row.approvalDigest !== a.approvalDigest)
-        return held("registration-inconsistent", ctx.step, "the assignment's approved proposal is not readable");
-      const r = req.register!;
-      if (proposalBodyDigest({ owner: b.binding.owner, endpoint: b.binding.endpoint, instanceId: b.binding.instanceId }, r.clusterDigests, r.commands) !== p.row.proposalDigest)
-        return deniedServe("approval-mismatch");
+      if (b.row.computer === undefined) {
+        const p = await readProposal(ctx, b.row.proposalId), r = req.register!;
+        if (p.state !== "value" || p.row.kind !== "service-proposal-terminal" || p.row.state !== "approved" || p.row.approvalDigest !== a.approvalDigest)
+          return held("registration-inconsistent", ctx.step, "the assignment's approved proposal is not readable");
+        if (proposalBodyDigest({ owner: b.binding.owner, endpoint: b.binding.endpoint, instanceId: b.binding.instanceId }, r.clusterDigests, r.commands) !== p.row.proposalDigest)
+          return deniedServe("approval-mismatch");
+      }
       const expected = req.witness === null ? undefined : serviceWitnessDigest(req.witness);
       if ((current === undefined) !== (expected === undefined) || (current !== undefined && serviceWitnessDigest(current) !== expected)) return deniedServe("conflict");
       return undefined;
@@ -789,6 +809,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     catch (err) { if (err instanceof Held) return { state: "unavailable", detail: `the assignment is not readable (${err.reason})` }; throw err; }
     if (b.state === "absent") return deniedServe("permission-denied");
     if (b.state === "fenced") return deniedServe("approval-revoked");
+    const refusal = computerServeRefusal(b.row, req); if (refusal) return deniedServe(refusal);
     if (req.witness !== null && !namesBinding(req.witness, b.binding)) return deniedServe("permission-denied");
     const intent: Intent = { v: 1, kind: "service-request-intent", operationId: id, operation: req.operation, account: { accountPublicKey, space },
       owner: o, endpoint: e, instanceId: i, requestId: req.requestId, requestDigest: req.requestDigest,
@@ -891,8 +912,9 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     await readyBefore(ctx);
     try {
       await native(ctx, () => registerServiceInstance(stores.recordsKv, { space, instanceId: b.binding.instanceId, registrant: { owner: b.binding.owner },
-        spec: { endpoint: b.binding.endpoint, owner: b.binding.owner, clusterDigests: [...r.clusterDigests], protocol: { v: 1 } },
-        authority: nativeServiceNameAuthority(inv.h.registry, { space, accountPublicKey }), barrier, readClusterArtifact: (d) => artifacts.get(d) }));
+        spec: { endpoint: b.binding.endpoint, owner: b.binding.owner, clusterDigests: [...r.clusterDigests], protocol: { v: 1 },
+          ...(b.row.computer ? { endpointType: "asserted-machine-status" } : {}) },
+        authority: nativeServiceNameAuthority(inv.h.registry, { space, accountPublicKey }, b.binding.instanceId), barrier, readClusterArtifact: (d) => artifacts.get(d) }));
     } catch (err) {
       if (decided === undefined || !(err instanceof Held)) throw err;
       if (decided === "running") return held("unknown", ctx.step, "another invocation of this request froze the gate and has not completed");
@@ -947,7 +969,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     if (!servingApprovalLive(a, seconds(Date.now()), b.binding.instanceId)) return deniedServe("expired");
     const root = await rootExpiresAt(ctx, inv, b.binding, current.rootCredentialId);
     if (typeof root !== "number") return root;
-    const name = await nameOf(ctx, b.binding.endpoint);
+    const name = await nameOf(ctx, b.binding.endpoint, b.binding.instanceId);
     if (name === undefined || name.owner !== b.binding.owner || name.revision !== current.nameAuthorityRevision) return deniedServe("stale-witness");
     ctx.step = "Y-status";
     const at = seconds(Date.now()), stores = registryStores(inv.h.registry);
@@ -999,6 +1021,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
     if (b.state === "bound" && q.reader.kind === "service" && !namesBinding(q.reader.witness, b.binding)) return { kind: "not-found" };
     // Rule 3: cancellation and revocation first.
     if (b.state === "fenced") return status({ state: "revoking", operationId: b.row.cancel.operationId, phase: "deny-new-landed" });
+    if (b.row.computer && b.row.computer.expiresAt <= seconds(Date.now())) return { kind: "not-found" };
     const g = await endpoint(ctx, b);
     if (b.row.cancel !== null) return status({ state: "revoking", operationId: b.row.cancel.operationId, phase: g.kind === "revoked" ? "deny-new-landed" : "deny-new-pending" });
     if (g.kind === "revoked" || g.kind === "foreign") return unavailable(`the endpoint gate is ${g.kind} without a bound cancel`);
@@ -1105,6 +1128,7 @@ export async function openServiceHostOperations(opts: ServiceHostOperationsOptio
   return Object.freeze({
     space, accountPublicKey,
     register: (raw: unknown) => tracked(register(raw)),
+    computerAdmission: (...args: Parameters<typeof computerAdmission>) => tracked(computerAdmission(...args)),
     handle: (raw: unknown) => tracked(handle(raw)),
     serviceState: (owner: string, endpoint: string, instanceId: string) => tracked(serviceState(owner, endpoint, instanceId)),
     serve: (request: ServiceServeRequest) => tracked(serve(request)),

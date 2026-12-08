@@ -18,6 +18,8 @@ import { answerServiceAuthority, serviceAuthorityDenied, serviceAuthorityInfo, s
 import { validateServiceRenewalProof } from "./service-renewal.js";
 import { findInteractiveActor } from "./ledger.js";
 import type { HandlerCtx } from "./service.js";
+import { ComputerAssertionRefusal } from "./computer-assertion.js";
+import { COMPUTER_ASSERTION_V1 } from "./computer-assertion-door.js";
 
 /** Each chat-session route's CLOSED body: an unknown or missing field refuses before any read. */
 const CHAT_SESSION_FIELDS: Readonly<Record<"open" | "bearer" | "retire", { required: readonly string[]; optional: readonly string[] }>> = {
@@ -188,7 +190,9 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
   if (door === undefined) return send(res, 404, { error: "service endpoint authority is not enabled for this space" });
   if (req.headers.origin !== undefined) return send(res, 403, { error: "browser-origin requests are not served here" });
   const noStore = { "cache-control": "no-store" };
-  if (req.method === "GET") return send(res, 200, serviceAuthorityInfo(door, ctx.issuer), noStore);
+  if (req.method === "GET") return send(res, 200, serviceAuthorityInfo(door, ctx.issuer), {
+    ...noStore, ...(ctx.computerAssertion?.supported(req) ? COMPUTER_ASSERTION_V1 : {}),
+  });
   if (req.method !== "POST") return send(res, 405, { error: "GET or POST only" });
   if (!/^application\/json\b/.test(req.headers["content-type"] ?? ""))
     return send(res, 415, { error: "content-type must be application/json" });
@@ -206,10 +210,20 @@ export async function handleServiceEndpointAuthority(req: IncomingMessage, res: 
   if (request.space !== door.space || request.accountPublicKey !== door.accountPublicKey) return answer(serviceAuthorityDenied(request, "account-mismatch"));
   let caller: ServiceAuthorityCaller;
   try {
-    caller = proof.kind === "idp"
-      ? { kind: "idp", owner: deriveOwnerForIdpSubject(ctx.ownerSecret, ctx.bridgeIdp.issuer, (await verifyIdpToken(proof.token, ctx.bridgeIdp)).sub) }
-      : { kind: "service", witness: await verifyServiceProof(proof, request, ctx.issuer, door.space) };
+    if (proof.kind === "idp") {
+      const { sub } = await verifyIdpToken(proof.token, ctx.bridgeIdp);
+      const asserted = await ctx.computerAssertion?.check(req, request, ctx.bridgeIdp.issuer, sub, !policy.requireCapability);
+      if (asserted?.nonce !== undefined) return send(res, 401, { error: "The space requires a fresh DPoP nonce.", code: "use_dpop_nonce" },
+        { ...noStore, "www-authenticate": 'DPoP error="use_dpop_nonce"', "dpop-nonce": asserted.nonce });
+      caller = { kind: "idp", owner: deriveOwnerForIdpSubject(ctx.ownerSecret, ctx.bridgeIdp.issuer, sub), computer: asserted?.evidence };
+    } else caller = { kind: "service", witness: await verifyServiceProof(proof, request, ctx.issuer, door.space) };
   } catch (e) {
+    if (e instanceof ComputerAssertionRefusal) {
+      policy.recordFailure(ctx, peer);
+      if (peerThrottled) return answer(serviceAuthorityDenied(request, "rate-limited"));
+      if (e.reason === "unavailable") return send(res, 503, { error: e.message, code: e.reason }, noStore);
+      return answer(serviceAuthorityDenied(request, e.reason));
+    }
     policy.recordFailure(ctx, peer);
     console.error(`auth-service: refused a service endpoint authority proof: ${e instanceof Error ? e.message : String(e)}`);
     return answer(serviceAuthorityDenied(request, peerThrottled ? "rate-limited" : "unauthenticated"));

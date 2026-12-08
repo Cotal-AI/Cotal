@@ -23,12 +23,13 @@ import { join } from "node:path";
 import { lstatSync, readdirSync, unlinkSync } from "node:fs";
 import { decodeJwt } from "jose";
 import { assertLifecycleToken, contractDigest, parseServiceRegistrationWitness, resolveAuthProvider, serviceWitnessDigest, ServiceAuthorityTransportError, singleDocumentClosure, VOID_SCHEMA_DIGEST, writeSecretFileAtomic, type ServiceAuthorityRequest, type ServiceAuthorityResult, type ServiceRegistrationWitness } from "@cotal-ai/core";
-import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, homeCotalDir, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { claimIdentityRecord, codeSpan, findMesh, FsSecretStore, isDiskFull, readLocalRecordSource, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { ACCOUNT_MISMATCH_MESSAGE, connectCheck, readDaemonServiceIdentity } from "./connect.js";
 import type { RegisterResult } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { diskFullRefusal } from "./disk-state.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { machineAssertionFor } from "./machine-assertion.js";
 import { DAEMON_ENDPOINT, daemonRegisterFile, hasDaemonServiceRegistrationRecords } from "./service-records.js";
 import { closeRemoteServiceRegistration } from "@cotal-ai/auth";
 
@@ -41,6 +42,7 @@ export const DAEMON_REGISTRATION = { clusterDigests: [closure.closureDigest], co
 
 const KIND = "cotal-daemon-register-request";
 interface RegisterRecord { v: 1; kind: typeof KIND; space: string; instanceId: string; requestId: string; bodyDigest: string }
+export type UnconfirmedAssertedRegistrations = Map<string, Ids>;
 
 const parseRecord = (space: string) => (raw: unknown): RegisterRecord | undefined => {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
@@ -91,8 +93,20 @@ const DENIED: Record<string, string> = {
   unauthenticated: "the space did not accept this machine's sign-in",
   "rate-limited": "the space is rate-limiting registrations; try again later",
   "resource-exhausted": "the space has no room left for this daemon's requests",
+  "computer-assertion-required": "the space needs this computer's assertion",
+  "computer-assertion-expired": "this computer's assertion expired before the space could use it",
+  "computer-assertion-invalid": "the space could not use this computer's assertion",
+  "computer-assertion-mismatch": "the assertion does not match this computer and service instance",
+  "computer-assertion-unknown-key": "the space does not know the assertion's signing key",
+  "computer-assertion-bad-signature": "the space could not verify the assertion's signature",
+  "computer-assertion-unsupported": "the space has no computer assertion key configured",
+  "computer-possession-invalid": "the space could not verify this computer's device key",
 };
 const UNRECOGNIZED = "unrecognized";
+
+export function computerRegistrationRefusal(reason: string | undefined): reason is string {
+  return reason !== undefined && reason.startsWith("computer-") && Object.hasOwn(DENIED, reason);
+}
 
 export function closedProposalReason(reason: string | undefined): reason is "proposal-expired" | "proposal-refused" {
   return reason === "proposal-expired" || reason === "proposal-refused";
@@ -132,8 +146,8 @@ export async function closeLostServiceRegistration(space: string, home: string, 
   if (!readLocalRecordSource(file, 4096, true)?.equals(saved)) throw new Error("The saved registration changed while Repair was running.");
 }
 
-export async function registerDaemon(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite, again = false): Promise<RegisterResult> {
-  const sent = await sendRegister(space, home, signal, observe, again);
+export async function registerDaemon(space: string, home: string, signal: AbortSignal, observe: ObserveWrite | undefined, again: boolean, legacyOnly: boolean, unconfirmed: UnconfirmedAssertedRegistrations): Promise<RegisterResult> {
+  const sent = await sendRegister(space, home, signal, observe, unconfirmed, again, legacyOnly);
   return "outcome" in sent ? sent : registerAnswer(sent.result, sent.ids);
 }
 
@@ -178,7 +192,7 @@ async function renewalWitness(space: string, home: string): Promise<ServiceRegis
 
 /** Use a stored service proof before considering human sign-in. Without renewal material, replay
  *  the persisted register request unchanged. Neither path mints a new registration request. */
-export async function daemonWitness(space: string, home: string = homeCotalDir(), signal?: AbortSignal, observe?: ObserveWrite): Promise<{ witness: ServiceRegistrationWitness } | RegisterResult> {
+export async function daemonWitness(space: string, home: string, signal: AbortSignal, observe: ObserveWrite | undefined, unconfirmed: UnconfirmedAssertedRegistrations): Promise<{ witness: ServiceRegistrationWitness } | RegisterResult> {
   let witness: ServiceRegistrationWitness | undefined;
   try { witness = await renewalWitness(space, home); } catch {
     return { outcome: "local-state-error", space, message: "the daemon could not use its local service records; restore the original identity, registration and renewal records before retrying" };
@@ -200,13 +214,15 @@ export async function daemonWitness(space: string, home: string = homeCotalDir()
     }
     return { witness };
   }
-  const sent = await sendRegister(space, home, signal, observe);
+  const sent = await sendRegister(space, home, signal, observe, unconfirmed);
   if ("outcome" in sent) return sent;
   if (sent.result.state === "registered") return { witness: sent.result.witness };
   return registerAnswer(sent.result, sent.ids);
 }
 
-async function sendRegister(space: string, home: string, signal?: AbortSignal, observe?: ObserveWrite, again = false): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
+async function sendRegister(space: string, home: string, signal: AbortSignal, observe: ObserveWrite | undefined, unconfirmed: UnconfirmedAssertedRegistrations, again = false, legacyOnly = again): Promise<RegisterResult | { result: ServiceAuthorityResult; ids: Ids }> {
+  const outstanding = unconfirmed.get(space);
+  if (outstanding) { again = false; legacyOnly = false; }
   const ready = await connectCheck(space, home, signal, undefined, observe);
   signal?.throwIfAborted();
   if (ready.outcome !== "ready-to-register") return ready;
@@ -215,9 +231,10 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
   const bodyDigest = contractDigest(base);
   let record: RegisterRecord;
   try {
-    record = claimIdentityRecord(daemonRegisterFile(space, home), "daemon register request", parseRecord(space), () => ({
-      v: 1, kind: KIND, space, instanceId: ready.instanceId, requestId: randomBytes(16).toString("hex"), bodyDigest,
-    }));
+    record = claimIdentityRecord(daemonRegisterFile(space, home), "daemon register request", parseRecord(space), () => {
+      if (outstanding) throw new Error("the original asserted registration request is missing");
+      return { v: 1, kind: KIND, space, instanceId: ready.instanceId, requestId: randomBytes(16).toString("hex"), bodyDigest };
+    });
   } catch (error) {
     observe?.(error, join(daemonRegisterFile(space, home), ".."));
     if (isDiskFull(error)) return { outcome: "local-state-error", space, message: diskFullRefusal("register").message };
@@ -227,6 +244,9 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
   if (record.instanceId !== ready.instanceId || record.bodyDigest !== bodyDigest)
     return { outcome: "conflict", space, requestId: record.requestId,
       message: "this daemon already sent a different registration for this space; nothing was sent. Confirm the change before removing its register request file by hand" };
+  const computerAssertion = legacyOnly ? undefined : machineAssertionFor(home, space, ready.instanceId);
+  if (outstanding && (!computerAssertion || record.requestId !== outstanding.requestId || ready.instanceId !== outstanding.instanceId))
+    return unconfirmedRegistration(outstanding);
   let pendingFile: string | undefined;
   if (again) {
     const prior = record;
@@ -246,14 +266,16 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
   try {
     const provider = resolveAuthProvider();
     if (!provider.serviceEndpointAuthority) return { outcome: "unsupported-by-space", space, message: "the space's auth service does not host service endpoints, so the daemon cannot register with it" };
-    result = (await provider.serviceEndpointAuthority({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), sessionDir: home, request, signal })).result;
+    result = (await provider.serviceEndpointAuthority({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), sessionDir: home, request, signal,
+      computerAssertion })).result;
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: "the space's auth service does not host service endpoints, so the daemon cannot register with it" };
     // Only the stock transport's own unknown outcome may have reached the space.
-    if (e instanceof ServiceAuthorityTransportError && e.outcome === "unknown")
-      return { outcome: "unconfirmed", ...ids,
-        message: "the space did not confirm the registration request; run the same command again to replay it unchanged" };
+    if (e instanceof ServiceAuthorityTransportError && e.outcome === "unknown") {
+      if (computerAssertion) unconfirmed.set(space, ids);
+      return unconfirmedRegistration(ids);
+    }
     // Everything else failed before any send. A sign-in the IdP rejected (stock `fetchIdpJwt`'s fixed
     // 401 sentence; it carries no code) or none at all (`signed-out`) needs a new sign-in.
     if ((e as { code?: unknown }).code === "signed-out" || /rejected the cached session/.test((e as Error).message ?? ""))
@@ -261,6 +283,7 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
         remedy: `run ${codeSpan(daemonCommandCopy("login", home, [["--idp", entry.userAuth!.idp.url]]))}` };
     return { outcome: "refused", space, message: NOT_SENT };
   }
+  if (outstanding && result.state === "registered") unconfirmed.delete(space);
   if (again && result.state === "approval-required" && PROPOSAL_ID.test(result.proposalId)) {
     try { writeSecretFileAtomic(daemonRegisterFile(space, home), JSON.stringify(record, null, 2)); }
     catch (error) {
@@ -273,6 +296,11 @@ async function sendRegister(space: string, home: string, signal?: AbortSignal, o
 }
 
 type Ids = { space: string; requestId: string; endpoint: string; instanceId: string };
+
+function unconfirmedRegistration(ids: Ids): RegisterResult {
+  return { outcome: "unconfirmed", ...ids,
+    message: "the space did not confirm the registration request; run the same command again to replay it unchanged" };
+}
 
 /** The daemon's outcome for one stock register answer. */
 export function registerAnswer(result: ServiceAuthorityResult, ids: Ids): RegisterResult {

@@ -111,6 +111,7 @@ export function serviceHostDecisions(deps: ServiceHostDecisionsDeps) {
   /** V4: once deny-new has landed (or the assignment is fenced), close an `approving` proposal of
    *  this assignment truthfully from the gate, then release its capacity. */
   async function v4(ctx: Ctx, asg: Assignment, gate: EndpointClass | undefined): Promise<ServiceHostDebt[]> {
+    if (asg.state === "bound" && asg.computer) return [];
     ctx.step = "V4-close";
     const landed = gate && (gate.kind === "approved" || gate.kind === "revoked") ? gate.row.serviceAuthority.approvalDigest : null;
     const prop = await closeProposal(ctx, asg.proposalId, (p) => p.state.state === "approving" && p.state.assignmentDigest === asg.assignmentDigest

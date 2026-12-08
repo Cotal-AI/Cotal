@@ -1,7 +1,7 @@
 import { execFile, type ExecFileException } from "node:child_process";
 import { registry, type Extension } from "./registry.js";
 import type { SecretStore } from "./secret-store.js";
-import type { ServiceAuthorityInfo, ServiceAuthorityProof, ServiceAuthorityRequest, ServiceAuthorityResult, ServiceRegistrationWitness } from "./remote-service-authority.js";
+import type { ServiceAuthorityInfo, ServiceAuthorityProof, ServiceAuthorityRequest, ServiceAuthorityResult, ServiceComputerProof, ServiceRegistrationWitness } from "./remote-service-authority.js";
 import type {
   RemoteManagerAdminAuthorizationRequest,
   RemoteManagerAdminAuthorizationResult,
@@ -264,6 +264,7 @@ export interface AuthProvider extends Extension {
     sessionDir?: string;
     request: ServiceAuthorityRequest;
     proof?: Exclude<ServiceAuthorityProof, { kind: "idp" }>;
+    computerAssertion?: ServiceComputerProof;
     /** Remaining local query budget. Describe queries are capped at two seconds. */
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -277,7 +278,7 @@ export interface AuthProvider extends Extension {
    * with the same no-fallback rule as serviceEndpointAuthority. Optional, so a provider without
    * service endpoints refuses at the caller.
    */
-  serviceEndpointRenewal?(opts: { store: SecretStore; dir: string; sessionDir?: string; witness: ServiceRegistrationWitness }): ServiceEndpointRenewal;
+  serviceEndpointRenewal?(opts: { store: SecretStore; dir: string; sessionDir?: string; witness: ServiceRegistrationWitness; computerAssertion?: () => ServiceComputerProof | undefined }): ServiceEndpointRenewal;
   /**
    * Request the closed remote manager-service authority material from the host's loopback/operator
    * exchange. This is an explicitly typed lifecycle protocol, not a generic profile mint: the
@@ -727,7 +728,7 @@ export function resolveAuthProvider(): AuthProvider {
 export type ServiceEndpointRenewalState =
   | { readonly state: "idle" }
   | { readonly state: "current"; readonly accessExpiresAt: number; readonly renewalExpiresAt: number }
-  | { readonly state: "unavailable"; readonly cause?: "store" | "credential-expired" }
+  | { readonly state: "unavailable"; readonly cause?: "store" | "credential-expired"; readonly reason?: string }
   | { readonly state: "ended"; readonly reason: string }
   | { readonly state: "closed" };
 

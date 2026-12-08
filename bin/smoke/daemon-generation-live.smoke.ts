@@ -268,7 +268,9 @@ if (args.length === 0 || args.includes("--retain-hosted-repro") || args.includes
   if (args.includes("--runtime-copy-node")) process.exit(0);
 }
 await run([join(repo, "bin/smoke/build-daemon-upgrade-fixture.mjs"), fixture, "--workspace-source"],
-  args.includes("--retained-incompatible-worker") ? { ...env, COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : env);
+  { ...env, ...(args.includes("--retained-incompatible-worker") ? { COTAL_SMOKE_INCOMPATIBLE_WORKER: "1" } : {}),
+    ...(args.includes("--native-assertion-repros") ? { COTAL_SMOKE_LEGACY_OWNER_PROTOCOLS: "1" } : {}),
+    ...(args.includes("--native-heartbeat-outcome-repros") ? { COTAL_SMOKE_HEARTBEAT_OUTCOMES: "1" } : {}) });
 if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")) {
   const home = join(root, "cold-home");
   await run(["--input-type=module", "-e", `
@@ -309,8 +311,15 @@ if (args.includes("--cold-reconcile") || args.includes("--cold-reconcile-quota")
 } else {
   const directInstall = ["--retain-hosted-repro", "--real-manager-units"];
   const serviceConnectionFlags = ["--retain-hosted-repro", "--retained-service-connection", "--real-manager-units"];
+  const nativeAssertionFlags = [...directInstall, "--account-only", "--account-asserted-proposal"];
   const cases = args.includes("--legacy-stop-consent-repro")
     ? [["--update-repro", "--deferred-activation-repro", "--legacy-stop-consent-repro"]]
+    : args.includes("--native-assertion-repros")
+    ? [[...nativeAssertionFlags, "--native-assertion-legacy-owner"]]
+    : args.includes("--native-assertion-current-repros")
+    ? [[...nativeAssertionFlags, "--native-assertion-worker-death"]]
+    : args.includes("--native-heartbeat-outcome-repros")
+    ? [[...nativeAssertionFlags, "--native-heartbeat-outcomes"]]
     : args.includes("--service-connection-repros")
     ? [directInstall, [...serviceConnectionFlags, "--retained-self-update"], [...serviceConnectionFlags, "--retained-auto-update"], [...serviceConnectionFlags, "--retained-worker-death"], [...serviceConnectionFlags, "--retained-service-renewal"]]
     : args.includes("--manual-admission-repros")

@@ -26,6 +26,7 @@ import { daemonCommandCopy, NON_USER_AUTH_MESSAGE, NON_USER_AUTH_REMEDY } from "
 import { diskFullRefusal } from "./disk-state.js";
 import { DAEMON_ENDPOINT, daemonIdentityFile, hasDaemonServiceRegistrationRecords, parseDaemonServiceIdentity, serviceIdentityRepairState, SERVICE_IDENTITY_KIND, type DaemonServiceIdentity } from "./service-records.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { noteMachineAssertionSupport } from "./machine-assertion.js";
 
 /** Shared diagnosis when the live authority no longer matches the daemon's pinned account. */
 export const ACCOUNT_MISMATCH_MESSAGE = "the space now answers with a different account than this daemon pinned; nothing was changed. Confirm the space was not replaced before removing the daemon's identity for it by hand";
@@ -99,6 +100,7 @@ export async function connectCheck(space: string, home: string = homeCotalDir(),
     if (!provider.serviceEndpointInfo) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };
     const info = await provider.serviceEndpointInfo({ store: workspaceSecretStore(entry.root), dir: userAuthStateDir(entry.root, space, { readOnly: true }), space, signal });
     accountPublicKey = info.accountPublicKey;
+    noteMachineAssertionSupport(home, space, info.computerAssertion === "v1");
   } catch (e) {
     const status = (e as { httpStatus?: number }).httpStatus;
     if (status === 404) return { outcome: "unsupported-by-space", space, message: SENTENCE["unsupported-by-space"] };

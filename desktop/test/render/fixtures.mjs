@@ -301,6 +301,7 @@ export function nativeStub(scenario) {
         return await new Promise(resolve => { window.__closeStatusWatch = resolve; });
       }
       if (request.op === "spaces" && state.catalogFailure) throw new Error("The space catalog could not be refreshed.");
+      if (request.op === "spaces" && request.refresh) state.catalogRefreshes = (state.catalogRefreshes ?? 0) + 1;
       if (request.op === "spaces") return ok({ signedInProviders: state.signedIn ? (state.signedInProviders ?? ["https://cloud.cotal.ai/api/auth"]) : [], ...(state.otherProviderFailed && request.refresh ? { refresh: "partial", failedProviders: ["https://hack.cotal.ai/api/auth"] } : {}), spaces: state.catalogSpaces ?? (state.signedIn && !state.empty ? [{ space: "acme-team", label: "Acme team", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_acme", kind: state.personal ? "personal" : "team", role: "owner" }, ...(state.multiple ? [{ space: "research", label: "Research", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_research", kind: "team", role: "member" }] : [])] : []) });
       if (request.op === "name") { if (request.name !== undefined) state.computerName = request.name; return ok({ computer: state.computerName ?? state.aboutMachine ?? "Studio-Mac" }); }
       if (request.op === "service-status") {
@@ -343,6 +344,14 @@ export function nativeStub(scenario) {
         state.accountRequests.push({ ...request });
         const row = state.account.spaces.find(item => item.space === request.space);
         delete row.custodyRecovery; delete row.lastRefusal; row.observed = "connected";
+        return ok({ state: "ready" });
+      }
+      if (request.op === "space-intent" && state.restoreRemovedSpace) {
+        state.accountRequests.push({ ...request });
+        const row = state.account.spaces.find(item => item.space === request.space);
+        if (row && request.enabled) {
+          delete row.lastRefusal; delete row.machineService; row.desired = true; row.observed = "connected";
+        }
         return ok({ state: "ready" });
       }
       if (request.op === "service-disconnect") {
@@ -3015,6 +3024,92 @@ export const scenarios = [
     assert.equal(await removed.locator("button").textContent(), "Add");
     assert.deepEqual(await main.locator("strong").allTextContents(), ["Acme team"]);
   } },
+  { name: "computer-status-recovery-with-removed-space", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, catalogSpaces: [
+    { space: "acme-team", label: "Acme team", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_acme", kind: "team", role: "owner" },
+    { space: "personal-space", label: "Personal space", mode: "user", idp: "https://cloud.cotal.ai/api/auth", catalogId: "sp_personal", kind: "personal", role: "owner" },
+  ], account: { mode: "account", hostSupport: "supported", spaces: [
+    { space: "acme-team", desired: true, observed: "connected", machineService: "paused-offline" },
+    { space: "personal-space", desired: true, observed: "removed on this computer" },
+  ] } }, expect: async page => {
+    const row = page.locator('[data-testid="connected-space-row"]');
+    assert.deepEqual(await row.locator("strong").allTextContents(), ["Acme team"]);
+    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Can't reach your account, so this space is not getting this computer's status. Cotal keeps trying by itself.", "Connected"]);
+    assert.deepEqual(await row.locator("button").allTextContents(), ["Remove"]);
+    assert.equal(await page.locator('#other-spaces [data-testid="other-space-row"] button').textContent(), "Add");
+    await page.evaluate(() => {
+      const current = window.__renderState.account.spaces[0];
+      current.machineService = "unavailable";
+      current.lastRefusal = "computer-assertion-unknown-key";
+      window.__pushStatus();
+    });
+    const check = row.getByRole("button", { name: "Check again for Acme team" });
+    await check.waitFor();
+    assert.match((await row.locator(".space-state").allTextContents()).join(" "), /could not confirm this computer.*Connected/);
+    const previous = await page.evaluate(() => window.__renderState.catalogRefreshes ?? 0);
+    await check.click();
+    await page.waitForFunction(count => window.__renderState.catalogRefreshes > count, previous);
+    await page.evaluate(() => {
+      const current = window.__renderState.account.spaces[0];
+      delete current.machineService;
+      delete current.lastRefusal;
+      window.__pushStatus();
+    });
+    await row.getByRole("button", { name: "Remove Acme team" }).waitFor();
+    assert.deepEqual(await row.locator(".space-state").allTextContents(), ["Connected"]);
+  } },
+  ...[
+    { name: "repair", details: { serviceIdentityNeedsRepair: "lost" }, observed: "connected", buttons: ["Repair", "Remove"] },
+    { name: "keeps-stopping", details: { exitsInARow: 2 }, observed: "starting", buttons: ["Remove"] },
+  ].map(({ name, details, observed, buttons }) => ({
+    name: `computer-status-with-${name}`,
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true,
+      account: { mode: "account", hostSupport: "supported", spaces: [
+        { space: "acme-team", desired: true, observed, machineService: "unavailable", lastRefusal: "computer-possession-invalid", ...details },
+      ] },
+    },
+    expect: async page => {
+      const row = page.locator('[data-testid="connected-space-row"][data-space="acme-team"]');
+      assert.deepEqual(await row.locator("button").allTextContents(), buttons);
+      assert.ok((await row.locator(".space-state").allTextContents()).includes("This space could not confirm this computer, so it is not getting this computer's status. Cotal keeps trying by itself."));
+    },
+  })),
+  ...[
+    ["computer-assertion-unknown-key", "Check again"],
+    ["computer-possession-invalid", "Check again"],
+  ].map(([lastRefusal, oldAction]) => ({
+    name: `removed-${lastRefusal}`,
+    state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, multiple: true, restoreRemovedSpace: true,
+      account: { mode: "account", hostSupport: "supported", spaces: [
+        { space: "acme-team", desired: true, observed: "connected", machineService: "unavailable", lastRefusal },
+        { space: "research", desired: true, observed: "connected" },
+      ] },
+    },
+    expect: async page => {
+      const active = page.locator('[data-testid="connected-space-row"][data-space="acme-team"]');
+      const removed = page.locator('[data-testid="other-space-row"][data-space="acme-team"]');
+      await active.getByRole("button", { name: `${oldAction} for Acme team` }).waitFor();
+      await page.evaluate(() => {
+        window.__renderState.account.spaces[0].observed = "removed on this computer";
+        window.__pushStatus();
+      });
+      await page.waitForFunction(() => Array.from(document.querySelectorAll('li[data-space="acme-team"] .space-state'))
+        .some(node => node.textContent === "Removed on this computer"));
+      if (await active.count()) {
+        const before = await page.evaluate(() => ({ refreshes: window.__renderState.catalogRefreshes ?? 0, logins: window.__renderState.logins ?? 0 }));
+        await active.getByRole("button", { name: `${oldAction} for Acme team` }).click();
+        await page.waitForFunction(({ refreshes, logins }) => (window.__renderState.catalogRefreshes ?? 0) > refreshes || (window.__renderState.logins ?? 0) > logins, before);
+        const after = await page.evaluate(() => ({ refreshes: window.__renderState.catalogRefreshes ?? 0, logins: window.__renderState.logins ?? 0,
+          observed: window.__renderState.account.spaces[0].observed }));
+        assert.fail(`${lastRefusal}: removed row stayed in the main list with ${oldAction}; refreshes +${after.refreshes - before.refreshes}, sign-ins +${after.logins - before.logins}, state ${after.observed}`);
+      }
+      await page.locator("#other-spaces summary").click();
+      assert.deepEqual(await removed.locator(".space-state").allTextContents(), ["Removed on this computer"]);
+      assert.deepEqual(await removed.locator("button").allTextContents(), ["Add"]);
+      await removed.getByRole("button", { name: "Add Acme team" }).click();
+      await active.getByRole("button", { name: "Remove Acme team" }).waitFor();
+      assert.deepEqual(await page.evaluate(() => window.__renderState.accountRequests), [{ op: "space-intent", space: "acme-team", enabled: true }]);
+    },
+  })),
   ...["removed", "connected", "refused"].map(outcome => ({ name: outcome === "removed" ? "remove-space-awaits-status" : `remove-space-awaits-status-${outcome}`, state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "connected" },
   ] } }, act: async page => {

@@ -182,10 +182,10 @@ export function checkAdvertisedServer(raw: string): string | undefined {
 
 /** The public face's value rules, one set for the CLI flags and the hosted input. A public face
  *  without a port has no listener for the rest to apply to. */
-function checkPublicFace(face: PublicFaceInput): string | undefined {
+function checkPublicFace(face: PublicFaceInput, allowLoopback = false): string | undefined {
   if (!Number.isInteger(face.port) || face.port < 0 || face.port > 65535)
     return `auth-service: a public face needs a port number, got ${face.port}`;
-  if (face.url !== undefined && !/^https:\/\//.test(face.url))
+  if (face.url !== undefined && !/^https:\/\//.test(face.url) && !(allowLoopback && /^http:\/\/127\.0\.0\.1:[0-9]+\//.test(face.url)))
     return `auth-service: --exchange-public-url must be an https:// URL (TLS terminates at the reverse proxy), got "${face.url}"`;
   return (face.advertisedServer !== undefined ? checkAdvertisedServer(face.advertisedServer) : undefined)
     ?? (face.agentProvisioningUrl !== undefined ? checkAgentProvisioningUrl(face.agentProvisioningUrl) : undefined);

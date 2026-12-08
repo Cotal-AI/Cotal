@@ -7,11 +7,15 @@ import { accountRecordDir } from "./account-identity.js";
 import type { AccountComputerStatus } from "./account-state.js";
 import type { createAccountReconciler } from "./account-reconcile.js";
 import { REPAIR_CAPABILITY, type CloudRepair } from "./cloud-repair.js";
+import { ComputerDeviceKeyError, machineAssertionHeartbeat } from "./machine-assertion.js";
+import type { WorkerHeartbeat } from "./worker-heartbeat.js";
 
 const ACCOUNT_RETRY_EARLY_WINDOW_MS = 600_000;
 const ACCOUNT_RETRY_CEILING_MS = 300_000;
 /** A Cloud problem stays quiet for the first minute, then names itself. */
 export const ACCOUNT_CLOUD_QUIET_MS = 60_000;
+const ASSERTION_REFRESH_MS = 5000;
+const ASSERTION_MISS_RETRY_MS = 30_000;
 
 export type AccountCloudReason = "refused" | "unreachable" | "rate-limited";
 
@@ -85,11 +89,14 @@ export function accountSignInRequired(reason?: "computer-removed"): { mode: "sig
     : { mode: "sign-in-required", message: "sign in again", logged: "needs a sign-in" };
 }
 
-interface AccountPollContext {
+export interface AccountPollContext {
   state: AccountComputerStatus;
   etag?: string;
   intentGeneration?: number;
   lastHeartbeat: number;
+  assertionSupport?: boolean;
+  assertionRetryAt?: number;
+  assertionKeyWarning?: string;
   sentHosting?: string;
   sentAck?: string;
   snapshot?: SpaceCatalogSnapshot;
@@ -105,6 +112,18 @@ interface AccountPollHooks {
   beginRetry: (context: AccountPollContext, reason: AccountCloudReason, retryAfterMs?: number) => void;
   finishRetry: (context: AccountPollContext) => void;
   requireSignIn: (context: AccountPollContext, reason?: "computer-removed") => void;
+}
+
+function prepareAssertion(assertion: ReturnType<typeof machineAssertionHeartbeat>, context: AccountPollContext) {
+  try {
+    const prepared = assertion?.prepare();
+    if (prepared) delete context.assertionKeyWarning;
+    return prepared;
+  } catch (error) {
+    if (!(error instanceof ComputerDeviceKeyError)) throw error;
+    context.assertionKeyWarning = error.message;
+    return undefined;
+  }
 }
 
 /** Ask the token route whether this cached session still stands. The call carries a cancel signal, so the answer is not a JWT held from an earlier call. A rejection is final. A transport problem is not. */
@@ -126,7 +145,7 @@ function repairMetadata(repair: CloudRepair | undefined, ack: ReturnType<CloudRe
 }
 
 /** One registration and one desired-spaces read. A refusal retries or asks for a sign-in, and never empties the desired set. */
-export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair): Promise<{ transient: boolean }> {
+export async function pollAccountComputer(home: string, account: AuthSpaceCatalogAccount, machineId: string, name: string, version: string, vitals: { sampledAt: string } | undefined, vitalsError: string | undefined, reconciler: ReturnType<typeof createAccountReconciler>, context: AccountPollContext, signal: AbortSignal, hooks: AccountPollHooks, repair?: CloudRepair, nativeHeartbeat?: WorkerHeartbeat): Promise<{ transient: boolean }> {
   const state = context.state;
   // The host can name a Manager after this computer only when the computer says which ones it hosts.
   const spaces = context.snapshot?.spaces ?? [];
@@ -136,8 +155,9 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
   const hostedKey = JSON.stringify(hosting);
   const repairAccount = { key: account.ownerKey, dir: accountRecordDir(home, account) }, ack = repair?.ack(repairAccount), ackKey = JSON.stringify(ack ?? null);
   const sampled = vitals;
-  const call = (method: "PUT" | "GET") => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
-    ...(method === "GET" ? { etag: context.etag } : { metadata: { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) } }) });
+  const metadata = { name, platform: process.platform as "linux" | "darwin" | "win32", daemonVersion: version, ...hosting, ...(sampled && !vitalsError ? { vitals: sampled as never } : {}), ...repairMetadata(repair, ack) };
+  const call = (method: "PUT" | "GET", computerAssertion?: Parameters<typeof requestAccountMachine>[0]["computerAssertion"]) => requestAccountMachine({ dir: home, idpUrl: account.idpUrl, machineId, method, signal: AbortSignal.any([signal, context.abort.signal]),
+    ...(method === "GET" ? { etag: context.etag } : { computerAssertion, metadata }) });
   const settle = async (result: { status: number; body?: unknown; retryAfterMs?: number }): Promise<AccountReadOutcome> => {
     const bareRefusal = result.status === 401 || result.status === 403;
     const rejected = bareRefusal && await accountSessionRejected(home, account.idpUrl, AbortSignal.any([signal, context.abort.signal]));
@@ -147,17 +167,40 @@ export async function pollAccountComputer(home: string, account: AuthSpaceCatalo
     return outcome;
   };
   // A new repair ack goes out on this poll, not at the next minute's heartbeat.
-  if (Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || (repair && ackKey !== context.sentAck)) {
+  const slugs = spaces.map(row => row.slug);
+  const ordinaryDue = Date.now() - context.lastHeartbeat >= 60_000 || hostedKey !== context.sentHosting || Boolean(repair && ackKey !== context.sentAck);
+  const refreshDue = Date.now() >= (context.assertionRetryAt ?? 0);
+  const assertion = nativeHeartbeat === undefined ? machineAssertionHeartbeat(home, account, machineId, slugs, context.assertionSupport === true) : undefined;
+  if (nativeHeartbeat || ordinaryDue || (assertion?.refresh && refreshDue)) {
     context.abort.signal.throwIfAborted();
     const sentName = name;
-    const result = await call("PUT");
-    const outcome = await settle(result);
-    if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
-    if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
-    if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
-    const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
-    if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
-    context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    const prepared = prepareAssertion(assertion, context);
+    const remote = nativeHeartbeat ? await nativeHeartbeat({ owner: account.ownerKey, machineId, slugs, metadata, ordinaryDue, refreshDue }) : undefined;
+    const result = remote?.kind === "answered" ? { status: remote.status, retryAfterMs: remote.retryAfterMs,
+      body: remote.removed ? { code: "computer-removed" } : remote.lastSeenAt ? { v: 1, machine: { id: machineId, lastSeenAt: remote.lastSeenAt } } : undefined }
+      : !remote ? await call("PUT", prepared?.request ?? (nativeHeartbeat === false ? undefined : "probe"))
+      : remote.kind === "not-started" && ordinaryDue ? await call("PUT") : undefined;
+    if (remote?.kind === "idle" || remote?.kind === "answered") reconciler.noteHeartbeatSlots(account.ownerKey, remote.slots);
+    if (remote?.kind === "answered") {
+      if (remote.keyWarning) context.assertionKeyWarning = remote.keyWarning;
+      else if (remote.refreshed !== undefined) delete context.assertionKeyWarning;
+      if (remote.refreshed !== undefined) context.assertionRetryAt = Date.now() + (remote.refreshed ? ASSERTION_REFRESH_MS : ASSERTION_MISS_RETRY_MS);
+    }
+    if (result) {
+      const outcome = await settle(result);
+      if (outcome.kind !== "answered") return { transient: outcome.kind === "transient" };
+      if (result.status === 404) { state.mode = "per-space"; state.hostSupport = "unsupported"; state.message = "account computers unsupported; existing per-space connections remain local"; hooks.finishRetry(context); return { transient: false }; }
+      if (result.status !== 200 && result.status !== 201) throw new Error("computer registration unavailable");
+      const body = result.body as { v?: unknown; machine?: { id?: unknown; lastSeenAt?: unknown } } | undefined;
+      if (body?.v !== 1 || body.machine?.id !== machineId || typeof body.machine.lastSeenAt !== "string" || !Number.isFinite(Date.parse(body.machine.lastSeenAt))) throw new Error("invalid computer registration response");
+      if ("computerAssertion" in result) context.assertionSupport = result.computerAssertion === "v1";
+      context.abort.signal.throwIfAborted();
+      if (assertion?.requested) {
+        const refreshed = context.assertionSupport && assertion.accept(body, prepared?.key);
+        context.assertionRetryAt = Date.now() + (refreshed ? ASSERTION_REFRESH_MS : ASSERTION_MISS_RETRY_MS);
+      }
+      context.lastHeartbeat = sentName === name ? Date.now() : 0; context.sentHosting = hostedKey; context.sentAck = ackKey; state.lastRegistration = body.machine.lastSeenAt; state.hostSupport = "supported";
+    }
   }
   context.abort.signal.throwIfAborted();
   const generation = context.intentGeneration;

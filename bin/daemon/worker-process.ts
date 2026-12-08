@@ -11,6 +11,8 @@ import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
 import type { ObserveWrite } from "./write-observation.js";
+import { COMPUTER_HEARTBEAT_METHOD, COMPUTER_HEARTBEAT_PROTOCOL, COMPUTER_HEARTBEAT_TIMEOUT_MS } from "./worker-protocol.js";
+import type { WorkerHeartbeatReply, WorkerHeartbeatRequest } from "./worker-heartbeat.js";
 
 export function readWorkerTicket(unit: string, version: string): WorkerLaunchTicket {
   const nonce = process.env.COTAL_DAEMON_WORKER_NONCE;
@@ -20,7 +22,7 @@ export function readWorkerTicket(unit: string, version: string): WorkerLaunchTic
   return { unit, version, nonce };
 }
 
-function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"], initial: readonly ServiceConnectionResult[]) {
+function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"], initial: readonly ServiceConnectionResult[], protocol: number) {
   let state = new Map(initial.map(row => [row.space, row]));
   const change = async <T extends RegisterResult | ServiceConnectionResult>(method: string, space: string): Promise<T> => {
     const reply = await call(method, [space]) as { result: T; state: ServiceConnectionResult };
@@ -32,6 +34,10 @@ function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"]
     register: (space, repair, again) => withIdpSessionDir(home, () => change<RegisterResult>(repair ? "repair-registration" : again ? "register-again" : "register", space)),
     connect: space => change<ServiceConnectionResult>("connect", space),
     disconnect: space => change<ServiceConnectionResult>("disconnect", space),
+    ...(protocol >= COMPUTER_HEARTBEAT_PROTOCOL ? { retryingComputerPossession: async (space: string) => {
+      const lastRefusal = state.get(space)?.reason === "computer-possession-invalid";
+      return await call("computer-assertion-retry", [space], 500).catch(() => lastRefusal) === true;
+    } } : {}),
     async resume() { throw new Error("Only the connection owner may resume its machine transports"); },
     async close() { throw new Error("Only the connection owner may close its machine transports"); },
   } satisfies ServiceConnections;
@@ -166,12 +172,20 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
       admissions = managerStartAdmissions(channel.send, message.version);
       const call = calls.call;
       const verifyOwner = async () => await call("owned", []) === true;
-      proxy = serviceProxy(home, (method, args) => call(method, [token, ...args]), message.services);
+      proxy = serviceProxy(home, (method, args, timeout) => call(method, [token, ...args], timeout), message.services, message.version);
+      const nativeHeartbeat = message.version >= COMPUTER_HEARTBEAT_PROTOCOL && (async (request: WorkerHeartbeatRequest): Promise<WorkerHeartbeatReply> => {
+        try {
+          const reply = await call(COMPUTER_HEARTBEAT_METHOD, [token, request], COMPUTER_HEARTBEAT_TIMEOUT_MS) as WorkerHeartbeatReply;
+          if (reply.kind !== "unknown") return reply;
+        } catch { /* No confirmation; keep polling without replaying the PUT. */ }
+        opts.log?.("Account heartbeat outcome: unknown");
+        return { kind: "unknown" };
+      });
       const diskFull = createDiskFullState(notify);
       const counters = { requestsRefused: 0, statusAnswered: 0, spacesAnswered: 0, loginsStarted: 0, loginsRefused: 0,
         cancelsAnswered: 0, connectChecksAnswered: 0, registersAnswered: 0, serviceAnswered: 0 } as ServerCounters;
       worker = await createDaemonWorker(offered, { opts: { ...opts, stopAllowed: verifyOwner }, machineHome: home,
-        services: proxy.services, diskFull, counters, notifyStatusWatchers: notify, deferWithdrawals: true,
+        services: proxy.services, diskFull, counters, notifyStatusWatchers: notify, deferWithdrawals: true, nativeHeartbeat,
         control: async (space, launch, frame) => await call("manager", [token, space, launch, frame]) as Record<string, unknown>,
       });
       invoke = workerControl(worker, ticket.version, () => { lifecycle.start(worker!, async version => { await call("replace", [token, version]); }, diskFull.observe, verifyOwner); }, lifecycle.pause, value => { token = value; }, writes);

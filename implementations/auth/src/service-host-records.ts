@@ -153,7 +153,8 @@ type Cancel = { operationId: string; requestDigest: string; cause: RevokeCause }
 
 type Assignment =
   | { v: 1; kind: "service-assignment"; state: "bound"; endpoint: string; instanceId: string; owner: string; proposalId: string; assignmentDigest: string;
-      reservation: ServiceUidCustodyV1; creation: { operationId: string }; cancel: Cancel | null }
+      reservation: ServiceUidCustodyV1; creation: { operationId: string }; cancel: Cancel | null;
+      computer?: { id: string; generation: number; jkt: string; expiresAt: number } }
   | { v: 1; kind: "service-assignment"; state: "fenced"; endpoint: string; instanceId: string; owner: string; proposalId: string; assignmentDigest: string; cancel: Cancel };
 
 interface Admission { v: 1; kind: "service-host-admission"; state: "open" | "quarantined"; epoch: number; restoreId: string | null }
@@ -372,14 +373,22 @@ export function parseServiceAssignmentRecord(raw: unknown): Assignment {
     owner: owner(x.owner), proposalId: hexN(x.proposalId, 64), assignmentDigest: digest(x.assignmentDigest) });
   if (o?.v !== 1 || o?.kind !== "service-assignment") bad("unknown version or kind");
   if (o.state === "bound") {
-    closed(raw, ["v", "kind", "state", "endpoint", "instanceId", "owner", "proposalId", "assignmentDigest", "reservation", "creation", "cancel"]);
+    closed(raw, ["v", "kind", "state", "endpoint", "instanceId", "owner", "proposalId", "assignmentDigest", "reservation", "creation", "cancel"], ["computer"]);
     const r = reservation(o.reservation), c = closed(o.creation, ["operationId"]);
     if (contractDigest(r) !== o.assignmentDigest || r.assignment.endpoint !== o.endpoint || r.assignment.instanceId !== o.instanceId || r.assignment.owner !== o.owner)
       bad("the bound reservation does not match its assignment");
-    return { ...base(o), state: "bound", reservation: r, creation: { operationId: token(c.operationId, "operationId") }, cancel: o.cancel === null ? null : cancelOf(o.cancel) };
+    return { ...base(o), state: "bound", reservation: r, creation: { operationId: token(c.operationId, "operationId") }, cancel: o.cancel === null ? null : cancelOf(o.cancel),
+      ...(o.computer !== undefined ? { computer: parseComputerAssignment(o.computer, o.endpoint) } : {}) };
   }
   closed(raw, ["v", "kind", "state", "endpoint", "instanceId", "owner", "proposalId", "assignmentDigest", "cancel"]); pick(o.state, ["fenced"]);
   return { ...base(o), state: "fenced", cancel: cancelOf(o.cancel) };
+}
+
+function parseComputerAssignment(raw: unknown, endpoint: unknown) {
+  const o = closed(raw, ["id", "generation", "jkt", "expiresAt"]), id = word(o.id, 36), jkt = word(o.jkt, 43), generation = ms(o.generation);
+  if (endpoint !== "ai.cotal.machine" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id) || !/^[\w-]{43}$/.test(jkt) || generation < 1)
+    bad("invalid asserted computer assignment");
+  return { id, generation, jkt, expiresAt: ms(o.expiresAt) };
 }
 
 export type ServiceServeOperation = "register" | "activate" | "renew" | "ready";

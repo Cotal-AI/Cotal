@@ -11,7 +11,7 @@ import { registryStores, registryMaxPayload, type LifecycleRegistry } from "./li
 import { readNativeServiceCallerPolicy } from "./service-caller-policy.js";
 import { parseServiceAdmissionRecord, parseServiceAssignmentRecord } from "./service-host-ops.js";
 import { readNativeServiceGate } from "./native-service-gate.js";
-import { readNativeServiceName } from "./native-service-name.js";
+import { readServiceSelectorName } from "./native-service-name.js";
 import { readRegistryServiceRoot } from "./service-root-reader.js";
 import { parseServiceCallerPayloadRecord, serviceCallerPayloadCheck, SERVICE_CALLER_PAYLOAD_KEY } from "./service-caller-payload.js";
 
@@ -53,6 +53,7 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
       throw new EpEnvelopeError("permission-denied", "endpoint caller parent lifecycle or covering grants changed");
     const asg = await read(`svcasg.${endpointToken(grant.endpoint)}.${grant.instanceId}`, parseServiceAssignmentRecord);
     if (!asg || asg.state !== "bound" || asg.cancel !== null || asg.owner !== source.owner) continue;
+    if (asg.computer && (asg.owner !== grantee.owner || asg.computer.expiresAt <= Math.floor(Date.now() / 1000))) continue;
     const binding = { accountPublicKey, space, owner: asg.owner, endpoint: grant.endpoint, instanceId: grant.instanceId,
       lifecycleUid: asg.reservation.native.lifecycleUid, assignmentDigest: asg.assignmentDigest };
     const gate = await readNativeServiceGate(registry, binding);
@@ -61,7 +62,7 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
     if (!authority.activationIssued || !authority.registration || authority.approvalDigest !== grant.serviceApprovalDigest
       || source.approvalDigest !== grant.serviceApprovalDigest || source.nameAuthorityRevision !== gate.row.nameAuthorityRevision
       || !serviceGateApprovalLive(authority, Math.floor(Date.now() / 1000))) continue;
-    const name = await readNativeServiceName(registry, { accountPublicKey, space }, grant.endpoint);
+    const name = await readServiceSelectorName(registry, { accountPublicKey, space }, grant.endpoint, grant.instanceId);
     if (!name || name.owner !== source.owner || name.revision !== source.nameAuthorityRevision) continue;
     const root = await readRegistryServiceRoot(registry, binding, authority.rootCredentialId!, Date.now());
     if (grant.capabilities.some(c => c.endpoint !== grant.endpoint || c.instanceId !== grant.instanceId || c.instanceOnly !== true
@@ -71,7 +72,7 @@ export async function effectiveEndpointCaller(registry: LifecycleRegistry, accou
     if (!endpointCapabilitiesWithin({ space, child: { caller, capabilities: grant.capabilities }, parent: { caller, capabilities: authority.callerCeiling } })) continue;
     evidence.push({ assignmentDigest: asg.assignmentDigest, registration: authority.registration, nameRevision: name.revision,
       root: authority.rootCredentialId, rootExpiresAt: root.expiresAt, approval: authority.approvalDigest, parents });
-    expiresAt = Math.min(expiresAt, root.expiresAt, authority.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER);
+    expiresAt = Math.min(expiresAt, root.expiresAt, authority.approvalExpiresAt ?? Number.MAX_SAFE_INTEGER, asg.computer?.expiresAt ?? Number.MAX_SAFE_INTEGER);
     capabilities.push(...grant.capabilities);
     // The baseline describe grant is class-only. Generic resolve with an exact instance requires
     // the reserved describe row on that same instance, never another endpoint or command.

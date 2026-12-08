@@ -6,17 +6,19 @@
  * moves one engine-written proposal past its expiry ("sim expiry": a controlled fixture timestamp,
  * not 24 h elapsed). Nothing here is native, Cloud or production acceptance, and nothing proves a
  * human decision. */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { SignJWT, exportJWK, generateKeyPair } from "jose";
+import { SignJWT, calculateJwkThumbprint, exportJWK, generateKeyPair } from "jose";
 import { createAccount } from "@nats-io/nkeys";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
+import { connect } from "@nats-io/transport-node";
 import {
   SERVICE_ACCESS_TTL_SECONDS, SERVICE_AUTHORITY_MAX_BYTES, VOID_SCHEMA, VOID_SCHEMA_DIGEST, contractDigest, epAuthBucket, epgateKey, mintCreds, newIdentity, parseServiceAuthorityResult, setupSpaceStreams,
-  serveAuthenticityOf, singleDocumentClosure, type ParsedArgs, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult,
+  endpointToken, epClassQueueGroup, serveAuthenticityOf, singleDocumentClosure, spacePrefix, standaloneConnectOpts, type ParsedArgs, type SecretStore, type ServiceAuthorityRequest, type ServiceAuthorityResult,
 } from "@cotal-ai/core";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { openAuthorityClient } from "../src/authority-client.js";
@@ -26,7 +28,7 @@ import { grantActor } from "../src/ledger.js";
 import { fetchIdpJwt, saveIdpSession } from "../src/login.js";
 import { authClientSentinelKey, ensurePinnedIdp, loadOwnerSecret, saveAuthServiceInfo } from "../src/store.js";
 import type { ServiceEndpointHost, ServiceHostRequest, ServiceHostResult } from "../src/service-host-contract.js";
-import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo } from "../src/service-authority-client.js";
+import { postRemoteServiceAuthority, readRemoteServiceAuthorityInfo, serviceAuthorityUrl } from "../src/service-authority-client.js";
 import { serviceEndpointHostCall } from "../src/service-host-client.js";
 import { mintServiceCallerPayloadObserverCreds } from "../src/service-caller-payload-bootstrap.js";
 import { serviceAuthorityEngineRequestId, serviceHostGranterFor } from "../src/service-endpoint-authority.js";
@@ -45,10 +47,75 @@ const call = (host: ServiceEndpointHost, req: object): Promise<ServiceHostResult
 const operator = { kind: "operator", auditId: "fixture-operator" } as const;
 const endpoint = "org.example.orders", reserved = "auth";
 
+/** Forward the real request body and proof through a public mount unrecognizable to the upstream. */
+async function authorityProxy(upstream: string) {
+  const mounts = ["/s/proxy-space", "/issuer/proxy-space", "/unlisted/proxy-space"];
+  const proxy = createServer(async (req, res) => {
+    if (!mounts.some(path => req.url === `${path}/service-endpoint-authority`)) { res.writeHead(404).end(); return; }
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (typeof value === "string" && ["content-type", "authorization", "dpop", "cotal-computer-assertion", "forwarded", "x-forwarded-host"].includes(name)) headers.set(name, value);
+      }
+      const answer = await fetch(serviceAuthorityUrl(upstream), {
+        method: req.method, headers, ...(chunks.length ? { body: Buffer.concat(chunks) } : {}),
+      });
+      const replyHeaders: Record<string, string> = {};
+      answer.headers.forEach((value, name) => { replyHeaders[name] = value; });
+      res.writeHead(answer.status, replyHeaders);
+      res.end(Buffer.from(await answer.arrayBuffer()));
+    } catch { res.writeHead(502).end(); }
+  });
+  const listen = (host: string) => new Promise<void>((resolve, reject) => {
+    const fail = (error: Error) => reject(error);
+    proxy.once("error", fail);
+    proxy.listen(0, host, () => { proxy.off("error", fail); resolve(); });
+  });
+  let host = "[::1]";
+  try { await listen("::1"); }
+  catch (error) {
+    if (!["EAFNOSUPPORT", "EADDRNOTAVAIL"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    host = "127.0.0.1";
+    await listen(host);
+  }
+  const origin = `http://${host}:${(proxy.address() as { port: number }).port}`;
+  return { base: origin + mounts[0], alias: origin + mounts[1], unlisted: origin + mounts[2], close: () => new Promise<void>(resolve => proxy.close(() => resolve())) };
+}
+
+/** Use the installed release's HTTP client and parser, not a local copy of its schema. */
+async function releasedClientDenial(module: string, url: string, envelope: object) {
+  const child = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { readFileSync } from "node:fs";
+    const { postRemoteServiceAuthority } = await import(process.argv[1]);
+    const { url, envelope } = JSON.parse(readFileSync(0, "utf8"));
+    try {
+      const { state, reason } = await postRemoteServiceAuthority(url, envelope);
+      console.log(JSON.stringify({ state, reason }));
+    } catch (error) {
+      console.log(JSON.stringify({ outcome: error.outcome, httpStatus: error.httpStatus }));
+    }
+  `, module], { stdio: ["pipe", "pipe", "inherit"], timeout: 35_000,
+    env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("COTAL_"))), DO_NOT_TRACK: "1" } });
+  const done = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject); child.once("close", resolve);
+  });
+  child.stdin.end(JSON.stringify({ url, envelope }));
+  let output = "";
+  for await (const chunk of child.stdout) output += String(chunk);
+  if (await done !== 0) throw new Error("released authority client failed to run");
+  return JSON.parse(output) as { state?: string; reason?: string; outcome?: string; httpStatus?: number };
+}
+
 // ---- the signed IdP fixture -----------------------------------------------------------------------
 const key = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(key.publicKey), kid: "svauth-idp" };
 const sessions = new Map<string, string>();
+let computerJwks: { keys: object[] } | undefined;
+let jwksMode: "down" | "redirect" | undefined, jwksReads = 0, redirectedReads = 0;
+let beforeJwksReply: (() => void) | undefined;
+let redirectTarget = "";
 let origin = "";
 const mint = (sub: string, aud = origin) => {
   const now = Math.floor(Date.now() / 1000);
@@ -57,6 +124,13 @@ const mint = (sub: string, aud = origin) => {
 const idp = createServer(async (req, res) => {
   res.setHeader("content-type", "application/json");
   if (req.url === "/api/auth/jwks") return void res.end(JSON.stringify({ keys: [jwk] }));
+  if (req.url?.startsWith("/computer-jwks") && computerJwks) {
+    jwksReads++;
+    beforeJwksReply?.();
+    if (jwksMode === "down") { res.writeHead(503); return void res.end("{}"); }
+    if (jwksMode === "redirect") { res.writeHead(302, { location: redirectTarget }); return void res.end(); }
+    return void res.end(JSON.stringify(computerJwks));
+  }
   const sub = req.url === "/api/auth/token" ? sessions.get((req.headers.authorization ?? "").replace(/^Bearer /, "")) : undefined;
   if (sub === undefined) { res.writeHead(401); return void res.end("{}"); }
   res.end(JSON.stringify({ token: await mint(sub) }));
@@ -95,17 +169,17 @@ try {
   // Fixture rows: A signs in from the CLI, B from the web; C has no interactive row.
   grantActor(stateDir, { owner: ownerA, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [] });
   const webApp = grantActor(stateDir, { owner: ownerA, actor: "web_app", scope: [], allowSubscribe: [], allowPublish: [] });
-  grantActor(stateDir, { owner: ownerB, actor: "web", scope: [], allowSubscribe: [], allowPublish: [] });
+  const webB = grantActor(stateDir, { owner: ownerB, actor: "web", scope: [], allowSubscribe: [], allowPublish: [] });
   process.env.COTAL_HOME = home;
   const signIn = (s: "a" | "b" | "c") => saveIdpSession(home, idpUrl, { token: `session-${s}`, expiresAt: Math.floor(Date.now() / 1000) + 600, sub: `user-${s}` });
   const inputs = { context: { accountPublicKey, lifecycleUid: "life-0" }, space, servers: fx.servers, store: a.store, storeIdentity: a.store.identity,
-    stateDir, publicFace: { port: 0, trustedProxy: false } };
+    stateDir, publicFace: { port: 0, advertisedServer: "wss://broker.example.test", trustedProxy: false } };
   const raw = async (base: string, body: unknown, init: { method?: string; headers?: Record<string, string> } = {}) => {
     const r = await fetch(`${base}/service-endpoint-authority`, { method: init.method ?? "POST", headers: { "content-type": "application/json", ...init.headers },
       ...(init.method === "GET" ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }) });
     const text = await r.text();
     let json: unknown; try { json = JSON.parse(text); } catch { json = text; }
-    return { status: r.status, body: json as Record<string, unknown>, cacheControl: r.headers.get("cache-control") };
+    return { status: r.status, body: json as Record<string, unknown>, cacheControl: r.headers.get("cache-control"), nonce: r.headers.get("dpop-nonce") };
   };
 
   // ---- A: default off ----
@@ -183,6 +257,16 @@ try {
   const otherProposal = other.state === "approval-required" ? other.proposalId : "";
   const sameSelector = await viaProvider("b", register(i1, registration(orders), r1.requestId));
   c.check("C6 another owner on a live selector is refused selector-pending, not given that proposal", denied(sameSelector, "selector-pending"), sameSelector);
+  const machine = cluster("ai.cotal.machine", [cmd("machine-status")]);
+  const legacyMachine = () => ({ ...register(rid(), registration(machine)), endpoint: "ai.cotal.machine" });
+  const machineA = legacyMachine(), machineB = legacyMachine();
+  const legacyA = await raw(pub, { request: machineA, proof: await idpProof("a") });
+  const legacyB = await raw(pub, { request: machineB, proof: await idpProof("b") });
+  const legacyReplay = await raw(pub, { request: machineA, proof: await idpProof("a") });
+  c.check("C6b without a computer assertion pin, legacy machine registers create separate proposals and replay the same proposal",
+    [legacyA, legacyB, legacyReplay].every((r) => r.status === 202 && r.body.state === "approval-required" && typeof r.body.proposalId === "string")
+    && legacyA.body.proposalId !== legacyB.body.proposalId && legacyA.body.proposalId === legacyReplay.body.proposalId,
+    { legacyA, legacyB, legacyReplay });
   const rC = register(i3);
   const noRow = await viaProvider("c", rC), cOp = await opRead(engineOp(ownerC, rC));
   c.check("C7 an owner without a current interactive row is refused and binds nothing", denied(noRow, "permission-denied") && cOp.state === "absent", { noRow, cOp });
@@ -560,6 +644,247 @@ try {
   c.check("L11 --auth-timeout <seconds> becomes the callout deadline in milliseconds; its absence keeps the callout's default, and a value that is not whole seconds refuses",
     parsed({ "auth-timeout": "10" }).calloutLimits?.authTimeoutMs === 10000 && parsed({}).calloutLimits === undefined
     && ["0", "1.5", "-2", "10s", ""].every(refusedTimeout));
+
+  const assertionRequest = (instanceId = rid()) => ({ ...register(instanceId, registration(machine)), endpoint: "ai.cotal.machine" });
+  const assertionKey = await generateKeyPair("EdDSA"), device = await generateKeyPair("EdDSA");
+  const deviceJwk = await exportJWK(device.publicKey), jkt = await calculateJwkThumbprint(deviceJwk);
+  const machineAId = randomUUID(), machineBId = randomUUID();
+  const assertionIssuer = `${origin}/computer-assertion`;
+  const assertionJwk = { ...await exportJWK(assertionKey.publicKey), kid: "computer-v1" };
+  const jwksPath = "/computer-jwks";
+  computerJwks = { keys: [assertionJwk] };
+  const issue = (subject: string, computerId: string, i: string, opts: { expiry?: number; kid?: string; badSignature?: boolean; claims?: object } = {}) => {
+    const now = Math.floor(Date.now() / 1000), exp = opts.expiry ?? now + 240;
+    return new SignJWT({ idp_iss: origin, computer_id: computerId, registration_id: 1, space, account_public_key: accountPublicKey,
+      endpoint: "ai.cotal.machine", instance_id: i, cnf: { jkt }, ...opts.claims }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: opts.kid ?? assertionJwk.kid })
+      .setIssuer(assertionIssuer).setAudience("ai.cotal.machine").setSubject(subject).setIssuedAt(exp < now ? exp - 10 : now).setExpirationTime(exp)
+      .setJti(randomUUID()).sign(opts.badSignature ? device.privateKey : assertionKey.privateKey);
+  };
+  const signProof = (token: string, htu: string, nonce?: string, claims?: object) =>
+    new SignJWT({ htu, htm: "POST", iat: Math.floor(Date.now() / 1000), ath: createHash("sha256").update(token).digest("base64url"), ...(nonce ? { nonce } : {}), ...claims })
+      .setProtectedHeader({ alg: "EdDSA", typ: "dpop+jwt", jwk: deviceJwk }).setJti(randomUUID()).sign(device.privateKey);
+  const asserted = async (request: ServiceAuthorityRequest, who: "a" | "b", token: string, base = pub) => postRemoteServiceAuthority(base, { request, proof: await idpProof(who) }, {
+    computerAssertion: { token, sign: (htu, nonce) => signProof(token, htu, nonce) },
+  });
+  const pinFile = join(stateDir, "computer-assertion.json");
+  const pin = (path = jwksPath, publicAuthorityUrls?: unknown) => writeFileSync(pinFile, JSON.stringify({ issuer: assertionIssuer, jwksUri: `${origin}${path}`, publicAuthorityUrls }), { mode: 0o600 });
+  const reqA = machineA, reqB = assertionRequest(), now = Math.floor(Date.now() / 1000);
+  const token = await issue("user-a", machineAId, reqA.instanceId, { expiry: now + 18 });
+  c.check("N1 the unconfigured authority does not advertise assertions and explicitly refuses an assertion", (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion === undefined
+    && denied(await asserted(reqA, "a", token), "computer-assertion-unsupported"));
+  pin();
+  c.check("N2 the running authority picks up a new assertion pin", (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion === "v1");
+  c.check("N2a an IdP-only legacy client still opens an approval proposal against a pinned peer",
+    (await viaProvider("a", assertionRequest())).state === "approval-required");
+  const boundA = await asserted(reqA, "a", token), boundB = await asserted(reqB, "b", await issue("user-b", machineBId, reqB.instanceId));
+  c.check("N3 two asserted accounts register the exact daemon service without proposals in the same space",
+    boundA.state === "registered" && boundB.state === "registered" && boundA.witness.principal.owner === ownerA && boundB.witness.principal.owner === ownerB
+    && boundA.snapshot.spec.value.endpointType === "asserted-machine-status", { boundA, boundB });
+  const wrong = await asserted(reqA, "a", await issue("user-a", machineBId, reqA.instanceId));
+  const noProof = await viaProvider("a", reqA), foreign = await viaProvider("b", { ...request("status", { target: { kind: "instance" } }, reqA.instanceId), endpoint: reqA.endpoint });
+  c.check("N4 another computer, a same-account session without proof, and a cross-account status read are refused",
+    denied(wrong, "computer-assertion-mismatch") && denied(noProof, "computer-assertion-required") && denied(foreign, "not-found"), { wrong, noProof, foreign });
+  for (const [who, reason] of [["b", "computer-assertion-required"], ["a", "computer-assertion-mismatch"]] as const) {
+    const envelope = { request: reqB, proof: await idpProof(who) };
+    const legacy = await raw(pub, envelope);
+    c.check(`N4a the ${reason} denial without DPoP uses the legacy shape`, legacy.body.reason === reason && !("message" in legacy.body), legacy);
+    if (process.env.RELEASED_AUTH_CLIENT) {
+      const result = await releasedClientDenial(process.env.RELEASED_AUTH_CLIENT, pub, envelope);
+      c.check(`N4b the released client parses ${reason} as a refusal`, result.state === "denied" && result.reason === reason, result);
+    }
+  }
+  const dead = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { expiry: now - 1 }));
+  const bad = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { badSignature: true }));
+  const unknownKey = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId, { kid: "unknown" }));
+  c.check("N5 expired, bad-signature, and unknown-key assertions have distinct refusal codes",
+    denied(dead, "computer-assertion-expired") && denied(bad, "computer-assertion-bad-signature") && denied(unknownKey, "computer-assertion-unknown-key"), { dead, bad, unknownKey });
+  if (boundB.state === "registered") {
+    const bToken = await issue("user-b", machineBId, reqB.instanceId), htu = `${pub.replace(/\/$/, "")}/service-endpoint-authority`;
+    const bEnvelope = { request: reqB, proof: await idpProof("b") };
+    const sendProof = async (jwt: string, proof?: string, envelope = bEnvelope) => raw(pub, envelope, { headers: { authorization: `DPoP ${jwt}`, ...(proof ? { dpop: proof } : {}) } });
+    for (const [label, claims] of [["htu", { htu: `${htu}/other` }], ["ath", { ath: "incorrect" }], ["htm", { htm: "GET" }], ["proof iat", { iat: Math.floor(Date.now() / 1000) - 31 }]] as const) {
+      const reply = await sendProof(bToken, await signProof(bToken, htu, undefined, claims));
+      c.check(`N8 ${label} mismatch refuses possession`, reply.status === 401 && reply.body.reason === "computer-possession-invalid");
+    }
+    const otherThumbprint = await calculateJwkThumbprint(await exportJWK(assertionKey.publicKey));
+    const otherDevice = await issue("user-b", machineBId, reqB.instanceId, { claims: { cnf: { jkt: otherThumbprint } } });
+    c.check("N8 the wrong device key refuses possession", (await sendProof(otherDevice, await signProof(otherDevice, htu))).body.reason === "computer-possession-invalid");
+    const first = await sendProof(bToken, await signProof(bToken, htu));
+    const signed = await signProof(bToken, htu, first.nonce ?? undefined);
+    const landed = await sendProof(bToken, signed), replay = await sendProof(bToken, signed);
+    const altered = { ...bEnvelope, request: { ...reqB, requestId: rid() } };
+    const scoped = await sendProof(bToken, await signProof(bToken, htu, replay.nonce ?? undefined), altered);
+    c.check("N9 the live nonce is single-use and bound to the exact request", first.status === 401 && !!first.nonce && landed.status === 200
+      && replay.status === 401 && !!replay.nonce && replay.nonce !== first.nonce && scoped.status === 401 && !!scoped.nonce);
+    const mismatch = [["sub", "user-a", {}], ["space", "user-b", { space: "different-space" }], ["instance", "user-b", { instance_id: rid() }],
+      ["issuer", "user-b", { idp_iss: `${origin}/other` }], ["endpoint", "user-b", { endpoint: "org.example.other" }], ["broker account", "user-b", { account_public_key: createAccount().getPublicKey() }]] as const;
+    for (const [label, subject, claims] of mismatch) {
+      const jwt = await issue(subject, machineBId, reqB.instanceId, { claims });
+      c.check(`N10 signed ${label} mismatch refuses admission`, (await sendProof(jwt)).body.reason === "computer-assertion-mismatch");
+    }
+    const [, data, signature] = bToken.split(".");
+    for (const [label, header] of [["alg", { alg: "none" }], ["typ", { typ: "JWT" }], ["extra protected field", { cty: "JWT" }]] as const) {
+      const protectedHeader = Object.assign({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: assertionJwk.kid }, header);
+      const encoded = Buffer.from(JSON.stringify(protectedHeader)).toString("base64url");
+      c.check(`N11 ${label} confusion is refused`, (await sendProof(`${encoded}.${data}.${signature}`)).body.reason === "computer-assertion-invalid");
+    }
+    const extraCnf = await issue("user-b", machineBId, reqB.instanceId, { claims: { cnf: { jkt, extra: true } } });
+    c.check("N11 an extra confirmation claim is refused", (await sendProof(extraCnf)).body.reason === "computer-assertion-invalid");
+    const bActivation = { v: 1 as const, kind: "service-endpoint-authority" as const, operation: "activate" as const, space, accountPublicKey,
+      endpoint: reqB.endpoint, instanceId: reqB.instanceId, requestId: rid(), witness: boundB.witness };
+    const currentGeneration = await issue("user-b", machineBId, reqB.instanceId, { claims: { registration_id: 2 } });
+    const current = await asserted(bActivation, "b", currentGeneration);
+    const old = await asserted({ ...bActivation, requestId: rid() }, "b", bToken);
+    c.check("N11 activate refuses an older registration generation", current.state === "credential" && denied(old, "computer-assertion-mismatch"));
+    const replacementKey = await exportJWK(assertionKey.publicKey);
+    const keyMismatch = await issue("user-b", machineBId, reqB.instanceId, { claims: { registration_id: 2, cnf: { jkt: otherThumbprint } } });
+    const differentKey = await postRemoteServiceAuthority(pub, { request: { ...bActivation, requestId: rid() }, proof: await idpProof("b") }, {
+      computerAssertion: { token: keyMismatch, sign: (htu, nonce) => new SignJWT({ htu, htm: "POST", ath: createHash("sha256").update(keyMismatch).digest("base64url"), ...(nonce ? { nonce } : {}) })
+        .setProtectedHeader({ alg: "EdDSA", typ: "dpop+jwt", jwk: replacementKey }).setIssuedAt().setJti(randomUUID()).sign(assertionKey.privateKey) },
+    });
+    c.check("N11 activate refuses a different device key at the same registration generation", denied(differentKey, "computer-assertion-mismatch"));
+    if (process.platform !== "win32") {
+      chmodSync(pinFile, 0o644);
+      try { c.check("N12 a non-private pin refuses without a restart", (await sendProof(bToken)).status === 503); }
+      finally { chmodSync(pinFile, 0o600); }
+    }
+    const bProof = await signProof(bToken, htu);
+    pin(`${jwksPath}?stage=warm`);
+    const warm = await sendProof(bToken, bProof);
+    jwksMode = "down";
+    const cached = await sendProof(bToken, bProof);
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    const invalidKid = await issue("user-b", machineBId, reqB.instanceId, { kid: "outage-key" });
+    const cachedMiss = await sendProof(invalidKid);
+    c.check("N13 a fresh known key remains usable during a key-set outage; an unknown key fails closed",
+      warm.status === 401 && !!warm.nonce && cached.status === 401 && !!cached.nonce && cachedMiss.status === 503);
+    pin(`${jwksPath}?stage=cold`);
+    const before = jwksReads;
+    const failures = [await sendProof(bToken), await sendProof(bToken), await sendProof(bToken)];
+    c.check("N14 cold key-set failures are bounded to one fetch within the cooldown", failures.every(reply => reply.status === 503) && jwksReads === before + 1);
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    jwksMode = undefined;
+    const recovered = await sendProof(bToken, bProof);
+    c.check("N14 a subsequent request recovers when the key-set URL answers", recovered.status === 401 && !!recovered.nonce && jwksReads === before + 2);
+    pin(`${jwksPath}?stage=redirect`);
+    const redirectCount = redirectedReads;
+    const target = createServer((_req, res) => { redirectedReads++; res.end(JSON.stringify(computerJwks)); });
+    await new Promise<void>(resolve => target.listen(0, "127.0.0.1", resolve));
+    redirectTarget = `http://127.0.0.1:${(target.address() as { port: number }).port}/redirected-jwks`;
+    try {
+      jwksMode = "redirect";
+      c.check("N15 a pinned key-set redirect fails without following the Location", (await sendProof(bToken)).status === 503 && redirectedReads === redirectCount);
+    } finally { jwksMode = undefined; await new Promise<void>(resolve => target.close(() => resolve())); }
+    pin(`${jwksPath}?stage=old`);
+    beforeJwksReply = () => { pin(`${jwksPath}?stage=new`); beforeJwksReply = undefined; };
+    const changed = await sendProof(bToken), changedRecovered = await sendProof(bToken, bProof);
+    c.check("N16 a pin changed during verification invalidates the old keys", changed.status === 503 && changedRecovered.status === 401 && !!changedRecovered.nonce);
+  }
+  if (boundA.state === "registered") {
+    const activation = { v: 1 as const, kind: "service-endpoint-authority" as const, operation: "activate" as const, space, accountPublicKey,
+      endpoint: reqA.endpoint, instanceId: reqA.instanceId, requestId: rid(), witness: boundA.witness };
+    const credentials = await asserted(activation, "a", token);
+    c.check("N6 neither serving bearer nor renewal proof outlives the computer assertion", credentials.state === "credential"
+      && credentials.accessExpiresAt === now + 18 && credentials.renewalExpiresAt === now + 18, credentials.state);
+    const grant = await call(host, { v: 1, kind: "service-endpoint-host", operation: "caller-grant", requestId: rid(), granter: { kind: "owner", owner: ownerA },
+      input: { grantee: { owner: ownerB, actor: "web", lifecycleUid: webB.lifecycleUid! }, service: { endpoint: reqA.endpoint, instanceId: reqA.instanceId, approvalDigest: boundA.witness.approvalDigest },
+        capabilities: [{ endpoint: reqA.endpoint, command: "machine-status", instanceId: reqA.instanceId, instanceOnly: true }], expectedPolicyRevision: 0 } });
+    c.check("N6c an asserted service owner cannot grant its instance to another account", grant.state === "denied" && grant.reason === "permission-denied", grant);
+    if (credentials.state === "credential") {
+      const bareRenew = await postRemoteServiceAuthority(pub, { request: { ...activation, operation: "renew", requestId: rid() }, proof: { kind: "service-renewal", token: credentials.renewalProof } });
+      c.check("N6d the renewal proof alone cannot extend asserted authority", denied(bareRenew, "computer-assertion-required"));
+      const nc = await connect({ servers: fx.servers, reconnect: false, ...standaloneConnectOpts({ bearer: credentials.accessBearer, sentinelCreds: a.sentinelCreds, tls: false }) });
+      try {
+        const prefix = `${spacePrefix(space)}.ep.v1`, endpoint = endpointToken(reqA.endpoint);
+        const exact = nc.subscribe(`${prefix}.inst.${endpoint}.${reqA.instanceId}.machine-status.>`);
+        const broad = nc.subscribe(`${prefix}.one.${endpoint}.machine-status.>`, { queue: epClassQueueGroup(reqA.endpoint) });
+        await nc.flush();
+        c.check("N6a the live broker allows the exact service subscription but refuses its class rail", !exact.isClosed() && broad.isClosed());
+        const remaining = Math.max(0, (now + 18) * 1000 - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const lost = await Promise.race([nc.closed().then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), remaining + 2000); })]);
+          c.check("N6b the broker closes a live assertion-bound credential at its expiry", lost && Math.floor(Date.now() / 1000) >= now + 18);
+        } finally { clearTimeout(timer); }
+      } finally { await nc.close(); }
+    }
+    const untilExpiry = (now + 18) * 1000 - Date.now() + 100;
+    if (untilExpiry > 0) await new Promise(resolve => setTimeout(resolve, untilExpiry));
+    const read = await viaProvider("a", { v: 1, kind: "service-endpoint-authority", operation: "status", space, accountPublicKey, endpoint: reqA.endpoint,
+      instanceId: reqA.instanceId, requestId: rid(), target: { kind: "instance" } });
+    c.check("N7 asserted authority disappears from owner status when the account host stops issuing", denied(read, "not-found"), read);
+  }
+  const binding = await call(host, { ...bindReq, requestId: rid(), input: { ...bindReq.input, endpoint: machineA.endpoint } });
+  if (binding.state === "bound") {
+    const approveMachine = async (proposalId: string) => {
+      const proposal = await propRead(proposalId);
+      return call(host, { v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "decide", granter: { kind: "owner", owner: ownerA },
+        input: { proposalId, expectedProposalRevision: proposal.state === "present" ? proposal.record.revision : 0,
+          expectedNameRevision: binding.binding.revision, decision: "approve", callerCeiling: [] } });
+    };
+    const already = assertionRequest(), opened = await viaProvider("a", already);
+    if (opened.state !== "approval-required") throw new Error("legacy fixture did not open a proposal");
+    const approved = await approveMachine(opened.proposalId);
+    const legacy = await viaProvider("a", already);
+    const withProof = await asserted(already, "a", await issue("user-a", machineAId, already.instanceId));
+    c.check("N17 an approved legacy instance keeps its witness, spec and routing even when given an assertion", approved.state === "approved"
+      && legacy.state === "registered" && withProof.state === "registered" && withProof.witness.approvalDigest === legacy.witness.approvalDigest
+      && withProof.snapshot.spec.value.endpointType === legacy.snapshot.spec.value.endpointType && legacy.snapshot.spec.value.endpointType !== "asserted-machine-status");
+    const live = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId));
+    const leftover = await approveMachine(String(legacyA.body.proposalId));
+    const still = await asserted(reqA, "a", await issue("user-a", machineAId, reqA.instanceId));
+    c.check("N18 approving the leftover legacy proposal cannot displace or shadow the asserted selector", leftover.state !== "approved"
+      && live.state === "registered" && still.state === "registered" && still.witness.approvalDigest === live.witness.approvalDigest
+      && still.snapshot.spec.value.endpointType === "asserted-machine-status", { approval: leftover.state, registered: still.state });
+  } else c.check("N17 the operator binds the legacy machine service name", false, binding);
+  const proxy = await authorityProxy(pub);
+  try {
+    const request = assertionRequest(), assertion = await issue("user-a", machineAId, request.instanceId);
+    const htu = serviceAuthorityUrl(proxy.base), aliasHtu = serviceAuthorityUrl(proxy.alias);
+    const discovery = () => fetch(new URL("/.well-known/cotal-mesh", pub)).then(reply => reply.text());
+    const before = await discovery();
+    const absent = await asserted(request, "a", assertion, proxy.base);
+    c.check("P1 a pooled public face refuses the genuine proxy target until it is pinned", denied(absent, "computer-possession-invalid"));
+    pin(jwksPath, [htu.replace(/^http:/, "HTTP:"), aliasHtu, "https://PUBLIC.example.test:443/s/proxy-space/service-endpoint-authority"]);
+    const first = await asserted(request, "a", assertion, proxy.base), alias = await asserted(request, "a", assertion, proxy.alias);
+    const direct = await asserted(request, "a", assertion);
+    c.check("P2 both exact pinned proxy URLs and the public face URL register on the same live authority", first.state === "registered"
+      && alias.state === "registered" && direct.state === "registered" && first.witness.approvalDigest === alias.witness.approvalDigest
+      && direct.witness.approvalDigest === first.witness.approvalDigest, { first: first.state, alias: alias.state, direct: direct.state });
+    c.check("P2 proxy pins leave the public discovery bundle unchanged", (await discovery()) === before && JSON.parse(before).userAuth?.endpoints?.url === pub);
+    const unlisted = await asserted(request, "a", assertion, proxy.unlisted);
+    c.check("P3 another path on the same proxy is refused", denied(unlisted, "computer-possession-invalid"));
+    const envelope = { request, proof: await idpProof("a") };
+    const proofRequest = async (target: string, signedTarget: string, nonce?: string) => raw(target, envelope, { headers: {
+      authorization: `DPoP ${assertion}`, dpop: await signProof(assertion, signedTarget, nonce),
+      forwarded: "host=public.example.test;proto=https", "x-forwarded-host": "public.example.test",
+    } });
+    const challenge = await proofRequest(proxy.base, htu);
+    const cross = await proofRequest(proxy.alias, aliasHtu, challenge.nonce ?? undefined);
+    const used = await proofRequest(proxy.base, htu, challenge.nonce ?? undefined);
+    c.check("P4 a nonce issued for one pinned URL cannot be used at another", challenge.status === 401 && !!challenge.nonce
+      && cross.status === 401 && !!cross.nonce && cross.nonce !== challenge.nonce && used.status === 200);
+    const httpsTarget = "https://public.example.test/s/proxy-space/service-endpoint-authority";
+    const httpsChallenge = await proofRequest(proxy.base, httpsTarget);
+    const httpsProof = await proofRequest(proxy.base, httpsTarget, httpsChallenge.nonce ?? undefined);
+    const localFace = await proofRequest(on.url, httpsTarget);
+    c.check("P4 canonical HTTPS htu passes on the public face but not the private face", !!httpsChallenge.nonce && httpsProof.status === 200
+      && localFace.body.reason === "computer-possession-invalid");
+    pin(jwksPath, [aliasHtu]);
+    const removed = await asserted(request, "a", assertion, proxy.base), retained = await asserted(request, "a", assertion, proxy.alias);
+    c.check("P5 removing one pinned URL takes effect without restarting or affecting the other", denied(removed, "computer-possession-invalid") && retained.state === "registered");
+    c.check("P5 forwarded host headers do not authorize a removed HTTPS target", (await proofRequest(proxy.base, httpsTarget)).body.reason === "computer-possession-invalid");
+    const invalid = ["http://localhost/service-endpoint-authority", "http://public.example.test/service-endpoint-authority", "https://*.example.test/service-endpoint-authority",
+      "https://example.test/*/service-endpoint-authority", "https://user@example.test/service-endpoint-authority", "https://example.test/service-endpoint-authority?x=1",
+      "https://example.test/service-endpoint-authority#frag", "https://example.test/s/proxy-space"];
+    let advertisedInvalid = false;
+    for (const url of invalid) {
+      pin(jwksPath, [url]);
+      advertisedInvalid ||= (await readRemoteServiceAuthorityInfo(pub, space)).computerAssertion !== undefined;
+    }
+    const broken = await proofRequest(on.url, serviceAuthorityUrl(on.url));
+    c.check("P6 invalid aliases disable support and fail closed for assertions", !advertisedInvalid && broken.status === 503);
+  } finally { pin(); await proxy.close(); }
 } finally {
   await harness?.close().catch(() => {});
   if (prevHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = prevHome;

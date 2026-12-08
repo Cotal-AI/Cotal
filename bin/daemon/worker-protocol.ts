@@ -1,9 +1,12 @@
 import { dirname, join } from "node:path";
 import { DAEMON_MANAGER_START_READ_TIMEOUT_MS, type DaemonRequest, type DaemonResponse, type DaemonStatus, type ServiceConnectionResult } from "./protocol.js";
 
-export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2];
-export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2];
+export const DAEMON_OWNER_PROTOCOLS: readonly number[] = [1, 2, 3];
+export const DAEMON_WORKER_PROTOCOLS: readonly number[] = [1, 2, 3];
 export const MANAGER_START_ADMISSION_PROTOCOL = 2;
+export const COMPUTER_HEARTBEAT_PROTOCOL = 3;
+export const COMPUTER_HEARTBEAT_METHOD = "computer-assertion-heartbeat";
+export const COMPUTER_HEARTBEAT_TIMEOUT_MS = 4_000;
 
 export type WorkerRequest = Exclude<DaemonRequest, { op: "daemon-stop" | "service-hold-admission" | "restore-lifetime" | "status-watch" }>;
 
@@ -71,8 +74,8 @@ export function workerRequestMutates(request: WorkerRequest): boolean {
     case "login-cancel":
     case "manager-status":
     case "service-status":
-    case "spaces":
     case "status": return false;
+    case "spaces": return request.refresh === true;
     default: return true;
   }
 }

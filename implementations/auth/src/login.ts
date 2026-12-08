@@ -830,7 +830,8 @@ export async function requestAccountMachine(opts: {
   metadata?: { name: string; platform: "linux" | "darwin" | "win32"; daemonVersion: string; managers: readonly { spaceId: string; instanceId: string }[]; managerStartFailures?: readonly { spaceId: string; code: string; message?: string; action: "repair" | "sign-in" | "none" }[]; vitals?: { sampledAt: string; cpu: { logicalCount: number; utilisationPercent: number; intervalMs: number; load1?: number; load5?: number; load15?: number }; memory: { totalBytes: number; availableBytes: number }; filesystems: Array<{ mount: string; totalBytes: number; freeBytes: number }>; uptimeSeconds: number }; capabilities?: readonly string[]; repair?: object };
   etag?: string; signal?: AbortSignal;
   intent?: { spaceId: string; enabled: boolean; expectedRevision: number };
-}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number }> {
+  computerAssertion?: { spaces: readonly { space: string; instanceId: string }[]; sign: (url: string, nonce?: string) => Promise<string> } | "probe";
+}): Promise<{ status: number; etag?: string; body?: unknown; retryAfterMs?: number; computerAssertion?: "v1" }> {
   const idp = normalizeIdpUrl(opts.idpUrl);
   if (!/^[0-9a-f-]{36}$/.test(opts.machineId)) throw new Error("invalid computer identity");
   const session = requireIdpSession(opts.dir, idp);
@@ -839,25 +840,36 @@ export async function requestAccountMachine(opts: {
     ? `${new URL(idp).origin}/api/machines/${opts.machineId}/spaces/${encodeURIComponent(opts.intent.spaceId)}`
     : `${new URL(idp).origin}/api/cli/machines/${opts.machineId}${opts.method === "GET" ? "/spaces" : ""}`;
   const headers: Record<string, string> = { authorization: `Bearer ${session.token}` };
+  const assertion = opts.method === "PUT" && !opts.intent ? opts.computerAssertion : undefined;
+  if (assertion) headers["cotal-computer-assertion"] = "v1";
   if (opts.etag) headers["if-none-match"] = opts.etag;
   if (opts.method === "PUT") headers["content-type"] = "application/json";
-  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : opts.metadata) : undefined;
+  const metadata = (value: typeof opts.metadata) => assertion && assertion !== "probe" ? { ...value, computerAssertion: { spaces: assertion.spaces } } : value;
+  let body = opts.method === "PUT" ? JSON.stringify(opts.intent ? { enabled: opts.intent.enabled, expectedRevision: opts.intent.expectedRevision } : metadata(opts.metadata)) : undefined;
   if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384 && !opts.intent && opts.metadata?.managerStartFailures) {
     const managerStartFailures = opts.metadata.managerStartFailures.map(({ spaceId, code, action }) => ({ spaceId, code, action }));
-    body = JSON.stringify({ ...opts.metadata, managerStartFailures });
+    body = JSON.stringify(metadata({ ...opts.metadata, managerStartFailures }));
     if (Buffer.byteLength(body, "utf8") > 16384) {
       const { managerStartFailures: _, ...original } = opts.metadata;
-      body = JSON.stringify(original);
+      body = JSON.stringify(metadata(original));
     }
   }
   if (body !== undefined && Buffer.byteLength(body, "utf8") > 16384) throw new Error("invalid computer registration exceeds 16384 bytes");
-  const response = await idpFetch(url, { method: opts.method, headers, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}) }, opts.signal);
+  const send = async (nonce?: string) => idpFetch(url, { method: opts.method, redirect: "manual", ...(opts.method === "PUT" ? { body } : {}),
+    headers: { ...headers, ...(assertion && assertion !== "probe" ? { dpop: await assertion.sign(url, nonce) } : {}) } }, opts.signal);
+  let response = await send();
+  const nonce = response.headers.get("dpop-nonce");
+  if (assertion && assertion !== "probe" && response.status === 400 && nonce && /^[\x21\x23-\x5b\x5d-\x7e]{1,256}$/.test(nonce)) {
+    const challenge = await readAccountRefusal(response) as { error?: unknown } | undefined;
+    if (challenge?.error === "use_dpop_nonce") response = await send(nonce);
+  }
   const etag = response.headers.get("etag");
   // A refusal can name a removed computer. Other error bodies stay unread.
   const errorBody = !response.ok && (response.status === 401 || response.status === 403 || response.status === 404)
     ? await readAccountRefusal(response) : undefined;
   const retryAfterMs = response.status === 429 ? accountRetryAfterHeader(response.headers.get("retry-after")) : undefined;
-  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+  return { status: response.status, ...(etag ? { etag } : {}), ...(response.ok ? { body: await idpJson<unknown>(url, response, opts.signal) } : {}), ...(errorBody ? { body: errorBody } : {}), ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    ...(response.headers.get("cotal-computer-assertion") === "v1" ? { computerAssertion: "v1" as const } : {}) };
 }
 
 /** A delay in seconds, or an HTTP date, as milliseconds from now. Absent when the header is not usable. */

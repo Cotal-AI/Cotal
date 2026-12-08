@@ -7,6 +7,7 @@ import { registryStores, type LifecycleRegistry } from "./lifecycle-registry.js"
 import { parseServiceHostRequest, type ServiceHostRequest, type ServiceNameView } from "./service-host-contract.js";
 
 interface NameContext { accountPublicKey: string; space: string }
+export const MACHINE_STATUS_ENDPOINT = "ai.cotal.machine";
 interface NameRow extends NameContext {
   v: 1;
   kind: "service-name";
@@ -23,6 +24,27 @@ export function serviceNameKey(endpoint: string): string {
   const token = endpointToken(endpoint);
   if (reserved.has(endpoint)) throw new EpEnvelopeError("permission-denied", "native control endpoint names cannot be service bindings");
   return `servicename.${token}`;
+}
+
+export const computerNameKey = (instanceId: string) => `svccomputer.${instanceId}`;
+
+/** An asserted selector has a separate immutable name binding. The same record also pins the computer. */
+export async function readComputerName(reg: LifecycleRegistry, expected: NameContext, instanceId: string) {
+  const entry = await registryStores(reg).authKv.get(computerNameKey(instanceId));
+  if (!entry) return undefined;
+  if (entry.operation !== "PUT") throw new EpEnvelopeError("failed-precondition", "computer name binding has deletion history");
+  const row = parseRow(entry.value);
+  if (row.endpoint !== MACHINE_STATUS_ENDPOINT || row.space !== expected.space || row.accountPublicKey !== expected.accountPublicKey)
+    throw new EpEnvelopeError("conflict", "computer name binding belongs to another space or account");
+  return { ...row, revision: entry.revision };
+}
+
+export async function readServiceSelectorName(reg: LifecycleRegistry, expected: NameContext, endpoint: string, instanceId: string) {
+  if (endpoint === MACHINE_STATUS_ENDPOINT) {
+    const computer = await readComputerName(reg, expected, instanceId);
+    if (computer !== undefined) return computer;
+  }
+  return readNativeServiceName(reg, expected, endpoint);
 }
 function context(reg: LifecycleRegistry, expected: NameContext): NameContext {
   const stores = registryStores(reg);
@@ -91,10 +113,10 @@ export async function bindNativeServiceName(reg: LifecycleRegistry, expected: Na
 }
 
 /** Application-service name decisions only. Native control endpoints retain their own authority. */
-export function nativeServiceNameAuthority(reg: LifecycleRegistry, expected: NameContext): ServiceNameAuthority {
+export function nativeServiceNameAuthority(reg: LifecycleRegistry, expected: NameContext, instanceId?: string): ServiceNameAuthority {
   const binding = context(reg, expected);
   return { authorize: async (endpoint, owner) => {
-    const found = await readNativeServiceName(reg, binding, endpoint);
+    const found = instanceId === undefined ? await readNativeServiceName(reg, binding, endpoint) : await readServiceSelectorName(reg, binding, endpoint, instanceId);
     return { authorized: found !== undefined && found.owner === owner, revision: found?.revision ?? 0 };
   } };
 }

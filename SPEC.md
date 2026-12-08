@@ -2280,6 +2280,70 @@ moved registration, 422 on refused input, 429 on a bound and 403 otherwise. An a
 completed after the proof, an unread, unknown or inconsistent record, or a `held` engine answer is a
 503 with no protocol echo, because the request may already be bound.
 
+**Asserted machine status.** An opted-in authority GET carries `Cotal-Computer-Assertion: v1`.
+An authority with a usable `computer-assertion.json` echoes the header without changing the JSON
+answer. The private pin contains `issuer`, `jwksUri`, and optional `publicAuthorityUrls`, separate
+from the sign-in IdP pin. `publicAuthorityUrls` lists complete public authority URLs, including any
+proxy path prefix and the `/service-endpoint-authority` suffix. Each entry must use HTTPS, or HTTP
+with a loopback IP literal. Entries cannot contain wildcards, credentials, queries or fragments.
+The public face accepts a signed `htu` matching its own authority URL or a listed URL after the
+same URL normalization used to derive the request target. It compares the signed string exactly
+and does not use host or forwarding headers. The private face accepts only its own authority URL.
+The list is reread without restart and does not change the discovery bundle. A change to the issuer
+or key-set URL discards cached keys from the earlier pin. The verifier obtains keys
+only from that pinned URL. It caches the key set for up to 300 seconds, does not follow redirects,
+and can refresh on an unknown `kid`. A key-set fetch has a three-second timeout. At least one
+second separates fetch attempts, including after a failure.
+
+The account computer probes its existing authenticated heartbeat PUT with
+`Cotal-Computer-Assertion: v1`. Only after the account host echoes that header does the daemon
+add `computerAssertion: {spaces: [{space, instanceId}]}` and a device-key `DPoP` proof for the PUT.
+`space` is the mesh slug. The host can challenge with HTTP 400, `error: use_dpop_nonce` and
+`DPoP-Nonce`. The client retries once, with the same body and a fresh proof. A successful response
+may add `computerAssertions: [{space, token}]`, omitting refused spaces. The issuer MUST pin one
+instance for each account, computer and space across authorized key changes and disable or
+re-enable. Within a space and broker account, the issuer MUST refuse to assert an instance ID for
+a different computer or account once it has asserted that ID. The stock authority reserves the
+selector for its first successful claim. Without an echo, the request body retains its legacy shape.
+
+For `ai.cotal.machine` only, a register or activate with an IdP envelope can present
+`Authorization: DPoP <assertion>` and the `DPoP` proof header. The compact Ed25519 JWT uses
+`alg: EdDSA`, `typ: cotal-computer-assertion+jwt` and `kid`. Signed claims bind `iss`, `idp_iss`,
+`sub`, `aud: ai.cotal.machine`, `computer_id`, positive integer `registration_id`, `space`,
+`account_public_key`, `endpoint: ai.cotal.machine`, `instance_id`, `cnf.jkt`, `jti`, and integer
+seconds `iat` and `exp`. The issue time may be up to five seconds ahead of the authority's clock.
+Expiry is strict and at most 300 seconds after issue. The IdP proof and
+current space membership still must pass. The authority matches the computer generation and
+canonical machine-status contract before releasing a registration. RFC 9449 possession uses
+`typ: dpop+jwt`, `alg: EdDSA`, a public Ed25519 `jwk`, and `htm`, `htu`, `iat`, `jti`, `ath`,
+and `nonce`. The authority checks the exact target and the hash of the supplied assertion. The
+proof's `iat` must be newer than 30 seconds ago and no more than five seconds ahead of the
+authority's clock. A nonce expires after 30 seconds and the verifier holds at most 1,024 pending
+nonces. It consumes a nonce once against the signed target, assertion and request. A missing or stale nonce can
+answer 401 with `WWW-Authenticate: DPoP error="use_dpop_nonce"` and `DPoP-Nonce`. The client retries
+with the same operation identity and a freshly signed proof. Assertion material never contributes
+to the stable registration request digest.
+
+A valid proof creates a native binding for the verified owner and exact instance without opening
+a proposal. It cannot replace another computer's selector or a legacy binding. Existing legacy
+bindings retain their approval and routing. A request without an assertion still takes the legacy
+path unless it claims an asserted selector. Denials carry a `reason`. A missing assertion or
+mismatched binding returns 403 with `computer-assertion-required` or `computer-assertion-mismatch`.
+Malformed, expired or unverified proof returns 401 with `computer-assertion-invalid`,
+`computer-assertion-expired`, `computer-assertion-unknown-key`, `computer-assertion-bad-signature`,
+or `computer-possession-invalid`. A missing pin returns 422 `computer-assertion-unsupported` for an
+assertion request. An unreadable or changing pin, a key set that cannot be checked, or a full
+challenge store returns 503. A denial to a legacy client has no additional message field.
+
+The registered spec of an asserted instance uses `endpointType: asserted-machine-status`.
+Its service and Describe subscribe only on the exact instance rails. Owner discovery and caller
+rights are scoped to that instance and account. A fresh asserted activate replays the established
+witness to mint new material. Its access bearer, broker credential, and renewal proof cannot
+outlive the assertion. A renewal request with only a renewal proof gets
+`computer-assertion-required` and cannot extend asserted authority. If issuance
+stops, the lease lapses by its last assertion's expiry. The selector remains reserved to its
+computer and owner.
+
 Register compiles the submitted closures in memory. Each cluster digest names a submitted manifest
 whose root names a submitted cluster document, each verified against its content digest. The schema
 closures the commands reference (each `inputDigest` and `outputDigest`) MAY be submitted with them;

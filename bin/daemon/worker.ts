@@ -7,6 +7,7 @@ import type { ConnectCheckResult, DaemonResponse, DaemonStatus, HostedManager, R
 import { createLoginCoordinator } from "./login.js";
 import { connectCheck } from "./connect.js";
 import { serviceReconnectStatus, type ServiceConnections } from "./service.js";
+import type { WorkerHeartbeat } from "./worker-heartbeat.js";
 import { serviceIdentityRepairSpaces } from "./service-records.js";
 import { hasCheckableServiceRegistration } from "./register.js";
 import { CommandFailure, isCommandFailure, isConnectRefusal, isDiskFull, isMeshRegistryError, meshesDir, oneLine, shellPath, spaceSegment } from "@cotal-ai/workspace";
@@ -286,7 +287,8 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return;
     }
     if (req.op === "spaces") {
-      replyTask(desktopSpaces(machineHome, req.refresh === true).then((result) => {
+      replyTask(desktopSpaces(machineHome, req.refresh === true).then(async (result) => {
+        if (req.refresh === true) await account.refreshComputerAssertions();
         counters.spacesAnswered++;
         return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
       }, (error: unknown) => {
@@ -314,7 +316,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
   };
 }
 
-export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals, createManagers = createHostedManagers }: {
+export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals, nativeHeartbeat, createManagers = createHostedManagers }: {
   opts: ServeOptions;
   machineHome: string;
   services: ServiceConnections;
@@ -323,6 +325,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   notifyStatusWatchers: () => void;
   control?: ManagerControl;
   deferWithdrawals?: boolean;
+  nativeHeartbeat?: WorkerHeartbeat;
   createManagers?: typeof createHostedManagers;
 }) {
   negotiateDaemonWorkerProtocol(ownerProtocols, DAEMON_WORKER_PROTOCOLS);
@@ -338,7 +341,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
   const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
-  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
+  const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log, nativeHeartbeat);
   const startedAt = new Date();
   let generation: DaemonStatus["generation"];
   const status = (): DaemonStatus => ({ ...daemonStatusFrame({

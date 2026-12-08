@@ -206,6 +206,41 @@ for (const version of versions) {
     if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 99');
     writeFileSync(protocol, changed);
   }
+  if (version === versions[0] && process.env.COTAL_SMOKE_LEGACY_OWNER_PROTOCOLS === '1') {
+    const protocol = join(build, 'dist/daemon/worker-protocol.js');
+    const source = readFileSync(protocol, 'utf8');
+    const advertised = /DAEMON_OWNER_PROTOCOLS = \[[\d, ]+\]/;
+    if (!advertised.test(source)) throw new Error('The legacy owner fixture could not locate its protocol list');
+    writeFileSync(protocol, source.replace(advertised, 'DAEMON_OWNER_PROTOCOLS = [1, 2]'));
+    const owner = join(build, 'dist/daemon/worker-owner.js');
+    const ownerSource = readFileSync(owner, 'utf8');
+    const negotiation = 'const version = negotiateDaemonWorkerProtocol(DAEMON_OWNER_PROTOCOLS, workerProtocolVersions(message.protocols));';
+    const welcome = 'send({ kind: "welcome", version, services: options.services.snapshot?.() ?? [] });';
+    const dispatch = 'return async (peer, method, args) => {';
+    if (![negotiation, welcome, dispatch].every(line => ownerSource.includes(line))) throw new Error('The legacy owner fixture could not locate its worker dispatch');
+    const capture = (name, value) => `appendFileSync(fixtureJoin(process.env.COTAL_HOME, ${JSON.stringify(name)}), JSON.stringify(${value}) + "\\n", { mode: 0o600 });`;
+    const fsImport = 'import { appendFileSync } from "node:fs";\n';
+    const captureImports = fsImport + 'import { join as fixtureJoin } from "node:path";\n';
+    writeFileSync(owner, captureImports + ownerSource
+      .replace(negotiation, `${negotiation}\n        ${capture('fixture-worker-offers.jsonl', '{ owner: DAEMON_OWNER_PROTOCOLS, worker: message.protocols }')}`)
+      .replace(welcome, `${welcome}\n        ${capture('fixture-owner-selection.jsonl', 'version')}`)
+      .replace(dispatch, `${dispatch}\n        ${capture('fixture-owner-methods.jsonl', 'method')}`));
+    const worker = join(build, 'dist/daemon/worker-process.js');
+    const workerSource = readFileSync(worker, 'utf8');
+    const selection = 'chosen = negotiateDaemonWorkerProtocol(offered, DAEMON_WORKER_PROTOCOLS);';
+    if (!workerSource.includes(selection)) throw new Error('The legacy owner fixture could not locate worker protocol selection');
+    writeFileSync(worker, captureImports + workerSource.replace(selection,
+      `${selection}\n        ${capture('fixture-worker-selection.jsonl', 'chosen')}`));
+  }
+  if (version === versions[0] && process.env.COTAL_SMOKE_HEARTBEAT_OUTCOMES === '1') {
+    const heartbeat = join(build, 'dist/daemon/worker-heartbeat.js');
+    const source = readFileSync(heartbeat, 'utf8');
+    const dispatch = 'return async (input) => {';
+    if (!source.includes(dispatch)) throw new Error('The heartbeat outcome fixture could not locate its owner call');
+    writeFileSync(heartbeat, source.replace(dispatch, `${dispatch}
+      const { existsSync } = await import('node:fs');
+      if (existsSync(home + '/heartbeat-not-started')) return { kind: 'not-started' };`));
+  }
   const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;
   if (broken && version === versions[1]) {
     const serve = ['dist/daemon/command.js', 'async function serve(args) {'];
