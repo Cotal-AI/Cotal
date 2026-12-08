@@ -1,8 +1,9 @@
-import { clearDisplayLabels, displayLabelCaller, DISPLAY_LABEL_PURGE_SCOPE, EpEnvelopeError, issuedPermitsSubject,
-  openDisplayLabelBucket, preflightDisplayLabelPurge, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
+import { clearDisplayLabels, displayLabelBucket, displayLabelCaller, DISPLAY_LABEL_PURGE_SCOPE, EpEnvelopeError, issuedPermitsSubject,
+  openDisplayLabelBucket, preflightDisplayLabelPurge, readDisplayLabels, type EpServeContext, type IssuedCaller } from "@cotal-ai/core";
+import { Kvm } from "@nats-io/kv";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { assertLabelsOn, labelRequestCaller, resolveDisplayLabelCaller, type DisplayLabelAuthorityDeps } from "./display-label-authority.js";
-import { labelReadFailure } from "./display-label-list.js";
+import { channelExists, labelChannelNotFound, labelReadFailure } from "./display-label-list.js";
 import { findActorUnified } from "./ledger.js";
 
 const message = "You are not authorized to purge that channel.";
@@ -45,6 +46,10 @@ export function labelPurgeHandler(deps: DisplayLabelAuthorityDeps, nc: NatsConne
     try {
       assertLabelsOn(deps);
       const state = await preflightDisplayLabelPurge(nc, deps.space, channel);
+      const row = state === "absent" ? undefined : await new Kvm(nc).open(displayLabelBucket(deps.space), { allow_direct: false })
+        .then(kv => readDisplayLabels({ kv }, deps.space, channel)).catch(() => { throw labelReadFailure(); });
+      if (typeof row !== "string" && (row?.revision ?? 0) === 0 && !await channelExists(deps.records, deps.space, channel).catch(() => { throw labelReadFailure(); }))
+        throw labelChannelNotFound();
       if (state === "restored-empty") {
         outcome = "not-executed";
         result = "restored-empty";

@@ -179,6 +179,8 @@ export async function channels(args: ParsedArgs): Promise<void> {
     }
   } catch (error) {
     if (error instanceof CommandFailure) throw error;
+    if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && absentFromDiscovery)
+      await refuseUnknownChannel(name!, values, target, "remove");
     if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);
     if (error instanceof ChannelHistoryRemovalFailed || (error instanceof ChannelRegistryRemovalFailed && error.labelsCleared)) {
       const history = error instanceof ChannelRegistryRemovalFailed ? error.purged : undefined;

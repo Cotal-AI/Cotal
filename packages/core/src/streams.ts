@@ -1170,7 +1170,10 @@ export async function clearChannel(opts: {
     if (!servicePurge && opts.staticLabelCreds) staticLabels = await connectOperation(opts.servers, { ...opts, creds: opts.staticLabelCreds });
     const labelConn = staticLabels ?? nc;
     const labels = opts.bearer !== undefined && userConnId !== undefined
-      ? await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer }, userConnId)
+      ? await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer }, userConnId).catch(error => {
+          if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && !opts.absentFromDiscovery) return "absent" as const;
+          throw error;
+        })
       : opts.creds !== undefined && !opts.staticLabelCreds ? await requireNoLabelStore(jsm, opts.space)
       : await preflightDisplayLabelPurge(labelConn, opts.space, opts.channel).catch(error => {
           if (!(error instanceof EpEnvelopeError)) throw new ChannelLabelStoreUnavailable(error);

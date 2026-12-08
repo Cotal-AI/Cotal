@@ -26,6 +26,7 @@ import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js
 import { checkDisplayLabelClientRefusals } from "./_display-label-client-checks.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
 import { checkPurgerPath } from "./_display-label-purger-path.js";
+import { checkPurgeOfUnknownName } from "./_display-label-unknown.js";
 import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 
 const suite = createSuite();
@@ -205,6 +206,8 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
       const name = "purge.permission-cell";
       const subject = `$KV.${bucket}.channel.${name}`;
       const target = { servers: server, space, channel: name, bearer: token, sentinelCreds, labelDiscoveryBearer: discoveryBearer };
+      const seeded = await cli("channel", "set", name, "--desc", "Permission cell fixture", "--plain");
+      assert.equal(seeded.code, 0, seeded.out);
       const success = await clearChannel(target);
       const entry = await jsm.streams.getMessage(stream, { last_by_subj: subject });
       withdraw();
@@ -424,7 +427,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 197;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 200;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -438,6 +441,7 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   const upgrade = await cli("tags", "list", channel, "--json");
   suite.check("a freshly exchanged credential without tags is refused without restart guidance", upgrade.code === 2 && !/sign in again|restart your managed agent/i.test(upgrade.out), upgrade);
   grant(alpha, "cli", ["admin", "tags"], [">"], a.uid);
+  await checkPurgeOfUnknownName({ space, server, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, cli, check: suite.check });
   const seed = await cli("channel", "set", channel, "--desc", "Shared display labels", "--plain");
   assert.equal(seed.code, 0, seed.out);
   const other = await cli("channel", "set", "labels.other", "--desc", "Another channel", "--plain");
