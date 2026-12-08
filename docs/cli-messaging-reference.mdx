@@ -647,7 +647,7 @@ were purged. In `--json`, `result.removed` says whether a saved entry was remove
 `result.displayLabels` reports `kept`, `cleared`, `not-present` or `restored-empty`.
 On a user-auth mesh, `--purge` of a name with no saved entry, no retained messages and no label row is refused with the same `TARGET_NOT_FOUND`, and the Auth service writes no label row.
 On a user-auth mesh, the Auth service clears the labels before the command removes history and
-metadata, and clears them again once both are gone, unless the channel was absent at discovery and nothing was purged or removed. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
+metadata, and clears them again once both are gone. This command skips the second clearing when the channel was absent at discovery and nothing was purged or removed; the web dashboard and the console do no discovery and always clear twice. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
 `cotal tags list` command. A later history or metadata failure, or a final clear that is refused, reports a partial outcome (exit 4); an unconfirmed final clear exits 3,
 and repeating the purge can finish the removal. A restored space refuses a purge of a channel with
 saved labels before removing anything. A channel without saved labels can be purged without writing
