@@ -790,6 +790,7 @@ const brokerRecordSentence = (record: string, ending: string) =>
 const youngSentence = (record: string) =>
   new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty; it was written less than 30 seconds ago, so a start may still be under way; run \`.*up\` again in half a minute; nothing was started(?!;)`);
 const HAND_STEP = "remove that file once no broker of this root runs";
+const notice = (text: string) => text.split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
 
 /** `up` over an old empty record with a `.conf` and an empty `.log` of the same start beside it, for the
  *  journal state the root is in. Returns what differs from a start that cleared the record. */
@@ -805,7 +806,6 @@ async function clearedStart(what: string): Promise<string[]> {
     result = invoke(["up", "--detach"]);
   }
   if (result.status !== 0) found.push(`${what}: up exited ${result.status}`);
-  const notice = (text: string) => text.split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
   const line = notice(result.stderr);
   if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the line on stderr is ${JSON.stringify(line)}`);
   if (notice(result.stdout).length) found.push(`${what}: the line is on stdout`);
@@ -924,6 +924,47 @@ async function orphanRecordCleared(): Promise<void> {
   pass("a private broker that started has written its log, so an empty log is what a start that died before any broker leaves");
 }
 
+/** `backup recover --yes --json` over an old empty record of an interrupted start: the notice goes to stderr
+ *  once, stdout stays one JSON document, and the exit status and document are those of a run with no record.
+ *  `up` has no `--json` form that reaches the check: `up.ts` refuses `--json` before it. */
+async function orphanRecordJson(): Promise<void> {
+  const artifact = absentArtifact();
+  const drifted = join(root, "label-stream-drifted.saved");
+  await unsealedStream(drifted, { max_msg_size: 200 });
+  const intent = interruptAtCommitIntent(artifact);
+  assert.ok(intent.state === "commit-intent");
+  const labelDir = labelDirOf(intent);
+  const putStreamBack = () => { rmSync(labelDir, { recursive: true, force: true }); cpSync(drifted, labelDir, { recursive: true }); };
+  putStreamBack();
+  const before = asEarlierRelease();
+  const recover = () => invoke(["backup", "recover", intent.restore.attemptId, "--yes", "--json"]);
+
+  const without = recover();
+  assert.equal(without.status, 0, output(without));
+  const document = JSON.parse(without.stdout);
+  assert.equal(notice(without.stderr).length, 0, "no record, no notice");
+  assert.equal(existsSync(labelDir), false, "the run without a record removed the stream");
+  assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(before));
+
+  putStreamBack();
+  const record = leave("restore-orphan.pids", "", true);
+  leave("restore-orphan.conf", "{}\n", false);
+  leave("restore-orphan.log", "", false);
+  const withRecord = recover();
+  console.log(`  · with an old empty record: exit ${withRecord.status}\n    stdout ${withRecord.stdout.trim()}\n    stderr ${withRecord.stderr.trim().split("\n").join(" | ")}`);
+  assert.equal(withRecord.status, without.status, output(withRecord));
+  assert.deepEqual(JSON.parse(withRecord.stdout), document, "stdout is the one document the run without a record printed");
+  const line = notice(withRecord.stderr);
+  assert.equal(line.length, 1, `stderr holds the line once: ${JSON.stringify(line)}`);
+  assert.ok(line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`));
+  assert.equal(notice(withRecord.stdout).length, 0, "the line is not on stdout");
+  assert.equal(withRecord.stderr.split("\n").filter((entry) => !entry.includes("the leftover record of an interrupted start")).join("\n"), without.stderr, "stderr holds nothing else that differs");
+  assert.equal(existsSync(record), false, "the record is gone");
+  assert.equal(existsSync(labelDir), false, "the stream was removed");
+  assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(before));
+  pass("backup recover --yes --json over an old empty record prints one JSON document on stdout, the notice once on stderr, removes the record, and ends as it does with no record");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -941,6 +982,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--owed-then-recovered-only": [owedThenRecovered, 1],
   "--orphan-handshake-only": [orphanHandshake, 2],
   "--orphan-record-cleared-only": [orphanRecordCleared, 9],
+  "--orphan-record-json-only": [orphanRecordJson, 1],
   "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 
