@@ -786,6 +786,33 @@ try {
     }) as typeof conn.request;
   };
 
+  // The reconnect check and its grace read `name` off the client library's consumer object, through a cast, because the library does
+  // not type it. If an update of the library stops exposing it, the check silently goes to the lookup and the grace stops working.
+  // This cell reads the field through the shipped watch: after the arm it is the recorded name, and while the library's recreate
+  // is refused it is a different string.
+  {
+    const space = await newSpace("libname");
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { on: false, refused: 0 };
+    const { ep } = await newEndpoint(space, refuseRecreates(stream, control));
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Intent = { consumer?: { name?: unknown; reset?: unknown }; consumerName?: string; iter?: { reset: () => void } };
+    const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<Intent> } }).conn.membershipFeedWatches][0];
+    const afterArm = intent.consumer?.name;
+    const recorded = intent.consumerName;
+    control.on = true;
+    intent.iter?.reset();
+    const renamed = await until(() => typeof intent.consumer?.name === "string" && intent.consumer.name !== recorded, 5_000);
+    const whileRefused = intent.consumer?.name;
+    check("libname: after the arm the client library's consumer object exposes `name` as a string equal to the recorded consumer name", typeof afterArm === "string" && afterArm === recorded, { afterArm, recorded });
+    check("libname: while the library's recreate is refused its consumer object's `name` is a string that differs from the recorded name", renamed && typeof whileRefused === "string" && whileRefused !== recorded, { whileRefused, recorded, refused: control.refused });
+    control.on = false;
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // The library gives up after 30 failed creates when nothing was ever received: it ends its status iterator and tells the
   // caller through onClosed. The watch is then not alive. Nothing else triggers a pass here, so the watch must request one
   // itself, and once creates work again it must deliver. Takes the library's own backoff: 65 to 194 s.
