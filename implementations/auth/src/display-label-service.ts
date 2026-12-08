@@ -1,4 +1,4 @@
-import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, EpEnvelopeError,
+import { assertInboxConnId, channelBucket, chatStream, DEV_OWNER, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_PURGE, DISPLAY_LABEL_RESTORED_READ_ONLY_DETAIL, EpEnvelopeError,
   DISPLAY_LABEL_KEY_PREFIX, displayLabelBucket, displayLabelStream, mintLifecycleUid, newIdentity, principalKey, recordsBucket, registerServingInstance,
   type EpServeContext, type SecretStore } from "@cotal-ai/core";
 import { jetstreamManager } from "@nats-io/jetstream";
@@ -67,7 +67,7 @@ function labelRefusal(reason: string, outcome: "executed" | "not-executed" | "un
   if (reason === "channel-not-found") return labelChannelNotFound();
   if (reason === "channel-discovery-failed" || reason === "label-read-failed") return labelReadFailure();
   if (reason === "restored-read-only")
-    return new EpEnvelopeError("failed-precondition", "Display labels are read-only in this restored space.", undefined, "not-executed");
+    return new EpEnvelopeError("failed-precondition", "Display labels are read-only in this restored space.", [{ kind: DISPLAY_LABEL_RESTORED_READ_ONLY_DETAIL }], "not-executed");
   if (reason.endsWith("-limit"))
     return new EpEnvelopeError("resource-exhausted", "The channel's display label limit would be exceeded.", [{ kind: "ai.cotal.tags.channel-label-limit" }], outcome);
   if (reason.endsWith("-record") || reason === "foreign-record-kind")

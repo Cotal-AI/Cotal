@@ -14,6 +14,8 @@ const labelVersion = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INT
 export const DISPLAY_LABEL_BATCH_LIMIT = 50;
 export const DISPLAY_LABEL_BATCH_LIMIT_DETAIL = "ai.cotal.tags.channel-label-batch-limit";
 export const DISPLAY_LABEL_READ_FAILED_DETAIL = "ai.cotal.tags.channel-label-read-failed";
+export const DISPLAY_LABEL_RESTORED_READ_ONLY_DETAIL = "ai.cotal.tags.channel-label-restored-read-only";
+export const DISPLAY_LABEL_SEAL_OWED_DETAIL = "ai.cotal.tags.channel-label-seal-owed";
 
 function closed(properties: Record<string, unknown>, optional: Record<string, unknown> = {}) {
   return { type: "object", additionalProperties: false, required: Object.keys(properties), properties: { ...properties, ...optional } };

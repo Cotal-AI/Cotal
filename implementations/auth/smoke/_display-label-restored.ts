@@ -19,7 +19,8 @@ const cut = "2026-10-12T10:20:30.456Z";
 const unavailable = { code: "unavailable", message: "The display label state could not be read.",
   details: [{ kind: "ai.cotal.tags.channel-label-read-failed" }], outcome: "not-executed" };
 const denied = { code: "permission-denied", message: "You are not authorized to use display labels on that channel.", outcome: "not-executed" };
-const readOnly = { code: "failed-precondition", message: "Display labels are read-only in this restored space.", outcome: "not-executed" };
+const readOnly = { code: "failed-precondition", message: "Display labels are read-only in this restored space.",
+  details: [{ kind: "ai.cotal.tags.channel-label-restored-read-only" }], outcome: "not-executed" };
 
 async function labelState(jsm: JetStreamManager, stream: string, subject: string) {
   const { config, state: { messages, bytes, last_seq } } = await jsm.streams.info(stream);

@@ -1,5 +1,5 @@
 import {
-  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, EpEnvelopeError, TAGS_CAPABILITY,
+  AUTH_ENDPOINT, DISPLAY_LABEL_COMMANDS, DISPLAY_LABEL_LIST_MANY, DISPLAY_LABEL_READ_FAILED_DETAIL, DISPLAY_LABEL_SEAL_OWED_DETAIL, EpEnvelopeError, TAGS_CAPABILITY,
   actorLedgerSource, assertCredentialIdTail, channelInAllow, channelRoute, credRowKey,
   epAuthBucket, epRequestGrantRows, isIssuedCaller, issuedPermitsPattern, issuedPermitsSubject, patternInAllow,
   readPluginChannelSpaceState, type EpServeContext, type HeldIssuerSession, type IssuedCaller, type IssuedSourceRef,
@@ -33,7 +33,7 @@ export function assertLabelsOn(deps: Pick<DisplayLabelAuthorityDeps, "sealOwed">
   let owed: boolean;
   try { owed = deps.sealOwed(); }
   catch { throw new EpEnvelopeError("unavailable", "The display label state could not be read.", [{ kind: DISPLAY_LABEL_READ_FAILED_DETAIL }], "not-executed"); }
-  if (owed) throw new EpEnvelopeError("failed-precondition", DISPLAY_LABELS_OFF_OWED, undefined, "not-executed");
+  if (owed) throw new EpEnvelopeError("failed-precondition", DISPLAY_LABELS_OFF_OWED, [{ kind: DISPLAY_LABEL_SEAL_OWED_DETAIL }], "not-executed");
 }
 
 const sameSource = (a: IssuedSourceRef, b: IssuedSourceRef) => a.space === b.space && a.bucket === b.bucket && a.key === b.key;

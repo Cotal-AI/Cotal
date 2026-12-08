@@ -409,6 +409,10 @@ try {
       const person = await connectAs(alpha, caller);
       try { return await callLabelPurge(space, person, name); }
       finally { await person.nc.close(); }
+    }, async (command, args) => {
+      const person = await connectAs(alpha, caller);
+      try { return (await person.call(command, args)).reply; }
+      finally { await person.nc.close(); }
     });
   } else await checkOrdinaryLabels(alpha, beta, grant);
 } catch (error) {
@@ -420,7 +424,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 15 : backupCase ? 4 : 189;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 16 : backupCase ? 4 : 189;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -575,7 +579,7 @@ async function checkPurgeEndpoint(first: Awaited<ReturnType<typeof connectAs>>, 
 }
 
 async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import("@cotal-ai/core").EndpointReply>,
-  purge?: (channel: string) => Promise<{ ok: boolean; data?: unknown }>) {
+  purge?: (channel: string) => Promise<{ ok: boolean; data?: unknown }>, direct?: Parameters<typeof import("./_display-label-owed.js").checkOwedLabels>[0]["direct"]) {
   const { checkDisplayLabelBackup, checkPairedLabelRestore } = await import("./_display-label-backup.js");
   const seed = await cli("channel", "set", channel, "--desc", "Saved label channel", "--plain");
   assert.equal(seed.code, 0, seed.out);
@@ -584,7 +588,8 @@ async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import(
   const options = { server, space, dataAccount: keys.dataAccount, cli, channel, directory: temp, check: suite.check };
   if (backupCase === "owed") {
     const { checkOwedLabels } = await import("./_display-label-owed.js");
-    await checkOwedLabels({ ...options, root, caller, cliWith, idpUrl: base });
+    assert.ok(direct);
+    await checkOwedLabels({ ...options, root, caller, cliWith, idpUrl: base, direct });
   } else if (backupCase === "paired") {
     assert.ok(refused && purge);
     await checkPairedLabelRestore({ ...options, root, caller, refused, purge, idpUrl: base });

@@ -11,6 +11,7 @@ type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Options = Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space" | "dataAccount"> & {
   channel: string; cli: Cli; cliWith: (extra: Record<string, string>, ...args: string[]) => ReturnType<Cli>; root: string;
   caller: EpCaller; idpUrl: string; directory: string; check: Check;
+  direct: (command: string, args: Record<string, unknown>) => Promise<{ ok: boolean; data?: unknown; error?: { code: string; message: string; details?: unknown; outcome?: string } }>;
 };
 
 const off = "Display labels are off for this space: it is still served by a restore that an earlier release began. Stop and start the mesh once; labels are then available read-only.";
@@ -66,6 +67,10 @@ export async function checkOwedLabels(opts: Options) {
   };
   const edit = await refusals("edit", "tags", "add", channel, "owed-edit", "--plain");
   check("a signed-in person's label edit is refused by name and no label stream is created", edit.result.code === 2 && edit.result.out.includes(off) && edit.same, edit);
+  const direct = await opts.direct("label-add", { channel, tag: "owed-direct" });
+  check("a direct label edit while the seal is owed carries the sentence, the code and the seal-owed detail kind and creates no label stream", !direct.ok &&
+    JSON.stringify(direct.error) === JSON.stringify({ code: "failed-precondition", message: off, details: [{ kind: "ai.cotal.tags.channel-label-seal-owed" }], outcome: "not-executed" }) &&
+    JSON.stringify(await observe()) === JSON.stringify(before), direct);
   const list = await refusals("list", "tags", "list", channel, "--plain");
   check("a label read is refused by name, not answered as an empty list, and no label stream is created", list.result.code === 2 && list.result.out.includes(off) &&
     !list.result.out.includes("No display labels.") && list.same, list);

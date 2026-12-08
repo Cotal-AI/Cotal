@@ -8199,7 +8199,11 @@ cut}`. `history` is `snapshot` or `empty`; `cut` is the recorded UTC time with m
 `null` when the cut was not recorded or history started empty. These values are current in the
 restored space. Never-restored spaces omit `restore`. Unproved stream state fails the read.
 After the ordinary edit checks, a broker-sealed restored store refuses edits with
-`failed-precondition`, outcome `not-executed`, and “Display labels are read-only in this restored space.”
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-restored-read-only`,
+and “Display labels are read-only in this restored space.” While `cotal up` still serves the live listener of a
+restore that an earlier release began and owes the label seal, every label command is refused with
+`failed-precondition`, outcome `not-executed`, detail `ai.cotal.tags.channel-label-seal-owed`, and a sentence that
+says labels are off for the space until the mesh is stopped and started once.
 
 `labelVersion` starts at zero. It changes when a channel's tags change and when a purge writes its fence, including for an empty set. A mutation
 reports `stored` or `unchanged`. Adding an existing label and removing an absent label are
