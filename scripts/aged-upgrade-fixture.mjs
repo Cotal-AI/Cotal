@@ -166,8 +166,10 @@ async function observeManagers(ctx, services, config) {
         }
         // The small-space counter has incremented without a corresponding native exit. Keep it in
         // evidence, and require the same answering PID throughout the window for every space.
+        // A Manager that moved by itself carries the restart count of its move.
         const requireZeroRestarts = !report.agedState.spaces.small.includes(space);
-        if (observation.version !== report.target || row?.managerVersion !== report.target || row.state !== 'answering' || !row.pid || !row.instanceId || (requireZeroRestarts && row.restarts !== 0) || !observation.answered.includes(space)) { ready = false; continue; }
+        const expectedRestarts = report.agedState.idleMove?.moved?.[space]?.restarts ?? 0;
+        if (observation.version !== report.target || row?.managerVersion !== report.target || row.state !== 'answering' || !row.pid || !row.instanceId || (requireZeroRestarts && row.restarts !== expectedRestarts) || !observation.answered.includes(space)) { ready = false; continue; }
         const prior = first.get(space);
         if (!prior) first.set(space, { pid: row.pid, instanceId: row.instanceId, daemonPid: observation.daemonPid,
           sampledAfterMs: at - started, answeredAfterDaemonStartMs: Date.parse(row.observedAt) - Date.parse(observation.daemonStartedAt) });
@@ -244,12 +246,39 @@ async function verifySeat(host, space, instance) {
   }
 }
 
+// A kept Manager that hosts nothing moves to the installed version by itself: a quiet minute, then the move.
+const idleMoveWaitMs = 330_000;
+
+async function readHostRows(host) {
+  const status = result(requireSuccess(await host.command('read hosted generations after automatic update', 'status')));
+  return status.managers?.filter(row => host.spaces.includes(row.space)) ?? [];
+}
+
 async function restartRetainedManagers(ctx, host, update) {
   if (update.exit !== 0) return;
-  const status = result(requireSuccess(await host.command('read hosted generations after automatic update', 'status')));
-  const retained = status.managers?.filter(row => host.spaces.includes(row.space) && row.managerVersion === ctx.report.source && row.managerVersion !== ctx.report.target) ?? [];
+  const { source, target } = ctx.report;
+  const onSource = rows => rows.filter(row => row.managerVersion === source && row.managerVersion !== target);
+  const first = onSource(await readHostRows(host));
+  if (!first.length) return;
+  const idleMove = ctx.report.agedState.idleMove = { waitedFrom: new Date().toISOString(), before: Object.fromEntries(first.map(row => [row.space, { instanceId: row.instanceId, restarts: row.restarts }])), moved: {} };
+  const started = Date.now();
+  let rows = await readHostRows(host);
+  // A row still moving is neither kept nor moved yet, so the wait covers it too.
+  while ((onSource(rows).length || rows.some(row => row.state !== 'answering')) && Date.now() - started < idleMoveWaitMs) {
+    await delay(5000);
+    rows = await readHostRows(host);
+    for (const row of rows) if (idleMove.before[row.space] && row.managerVersion === target && row.state === 'answering') idleMove.moved[row.space] = { instanceId: row.instanceId, restarts: row.restarts };
+  }
+  idleMove.elapsedMs = Date.now() - started;
+  // A Manager that moved by itself keeps its instance id and counts exactly one restart more.
+  for (const [space, after] of Object.entries(idleMove.moved)) {
+    const before = idleMove.before[space];
+    assert.equal(after.instanceId, before.instanceId, `${space}: the moved Manager must keep its instance id`);
+    assert.equal(after.restarts, before.restarts + 1, `${space}: the move must count exactly one restart`);
+  }
+  const retained = onSource(rows);
   if (!retained.length) return;
-  // Keep the installed target, sign-in and aged broker while replacing the retained source processes.
+  // Occupied rows stay on their version. Keep the installed target, sign-in and aged broker while replacing them.
   ctx.report.agedState.operatorRestart = { retained, startedAt: new Date().toISOString() };
   requireSuccess(await host.command('operator stops native CLI service', 'stop', ['--yes']));
   requireSuccess(await host.command('operator starts native CLI service', 'start'));

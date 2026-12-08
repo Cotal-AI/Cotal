@@ -92,6 +92,12 @@
  * Add --manual-admission-empty-repro instead for empty admission fencing and failure release.
  * Uses private same-source upgrade archives and holds then fails npm before replacement.
  * Occupied service handoff: daemon-generation-live.smoke.ts --retain-hosted-repro, with a real systemd user manager.
+ * Idle move of a kept Manager, with --retain-hosted-repro --real-manager-units (any one):
+ * --retained-idle-move, --idle-move-start (a start sent during the move runs once),
+ * --idle-move-launch-fails-once, --idle-move-launch-fails, --idle-move-sleeper (an asleep seat record keeps the Manager),
+ * --idle-move-slow-start (a start still provisioning when the quiet minute ends keeps the Manager),
+ * --idle-move-setup (the request setup sends, repeated through the move, never gets the old restart advice),
+ * --idle-move-account-poll (the daemon signed in to an account, so it probes the Manager every 5 s, and a login shell that takes a second to start).
  * Add --retained-service-connection for the machine endpoint, client sockets and push watches;
  * add --retained-service-requests to hold device login and a finite authority check at activation.
  * Credential expiry regression only: add --credential-expiry-only (C1, C2, C7, C10, C15 and C18).
@@ -131,6 +137,7 @@ import { openLifecycleRegistry, readLifecycleHeadForOperation } from "../../impl
 import { openAuthorityClient } from "../../implementations/auth/src/authority-client.js";
 import { daemonPaths, daemonPathsFor } from "../daemon/endpoint.js";
 import { lostHomeNativeFixture } from "./fixtures/daemon-lost-home.js";
+import { refusedBeforeSend } from "./fixtures/move-refusals.js";
 import { holdUpdateRequests, observeAcrossActivation, probeVerifiedClient, readMachineBindings, updateRequestGate, watchDesktopUpdate, watchUpdateConnections } from "./fixtures/daemon-update-connections.js";
 import { cachedDaemonStatus } from "../daemon/client.js";
 import { exchangeDesktopRequest } from "../daemon/desktop.js";
@@ -180,6 +187,15 @@ const retainedNativeIdentity = process.argv.includes("--retained-native-identity
 const retainedFreshIdentity = process.argv.includes("--retained-fresh-identity");
 const occupiedBridgeRepro = process.argv.includes("--occupied-bridge-repro");
 const realManagerUnits = process.argv.includes("--real-manager-units");
+const idleMoveStart = process.argv.includes("--idle-move-start");
+const idleMoveFailsOnce = process.argv.includes("--idle-move-launch-fails-once");
+const idleMoveFails = process.argv.includes("--idle-move-launch-fails");
+const idleMoveSleeper = process.argv.includes("--idle-move-sleeper");
+const idleMoveSlowStart = process.argv.includes("--idle-move-slow-start");
+const idleMoveSetup = process.argv.includes("--idle-move-setup");
+const idleMoveAccountPoll = process.argv.includes("--idle-move-account-poll");
+const retainedIdleMove = process.argv.includes("--retained-idle-move") || idleMoveStart || idleMoveFailsOnce || idleMoveFails || idleMoveSleeper || idleMoveSlowStart || idleMoveSetup || idleMoveAccountPoll;
+if (retainedIdleMove) assert.ok(retainHostedRepro && upgrading, "the idle move cells require the occupied installed-upgrade cell");
 const realUserRuntime = `/run/user/${process.getuid!()}`;
 const realUserBus = `unix:path=${realUserRuntime}/bus`;
 const realFixtureUnit = retainedAutoUpdate ? "cotal-daemon.service" : `cotal-handoff-smoke-${process.pid}.service`;
@@ -552,7 +568,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     return void res.end(JSON.stringify({ access_token: SESSION, expires_in: 3600 }));
   }
   // Per-space fixtures do not implement account-computer routes.
-  if (!accountOnly && !((retainedDesiredLogout || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
+  if (!accountOnly && !((retainedDesiredLogout || idleMoveAccountPoll || damagedLogoutCase === "restored") && accountDesired) && (req.url?.startsWith("/api/cli/machines/") || req.url?.startsWith("/api/machines/"))) {
     if (process.argv.includes("--exchange-retry-repro")) {
       if (req.headers.authorization !== `Bearer ${SESSION}`) { res.writeHead(401); res.end("{}"); return; }
       unsupportedComputerReads++;
@@ -571,7 +587,7 @@ const idpRequest = async (req: IncomingMessage, res: ServerResponse) => {
     if (accountDesired !== intent.enabled) { accountDesired = intent.enabled; accountBindingRevision = ++accountRevision; }
     res.end(JSON.stringify({ v: 1, machineId: req.url.split("/")[3], revision: accountRevision })); return;
   }
-  if ((accountOnly || retainedDesiredLogout || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
+  if ((accountOnly || retainedDesiredLogout || idleMoveAccountPoll || damagedLogoutCase === "restored") && req.url?.startsWith("/api/cli/machines/")) {
     if (process.argv.includes("--account-custody-repro") && req.headers.host === new URL(idpOrigin).host && custodyOldFails) {
       if (custodyStatus === 429) res.setHeader("retry-after", "1");
       res.writeHead(custodyStatus); res.end("{}"); return;
@@ -951,6 +967,13 @@ const fs = require('node:fs');
 const envFile = args.find(arg => arg.startsWith('--property=EnvironmentFile='));
 if (!envFile) process.exit(89);
 const env = { ...Object.fromEntries([...fs.readFileSync(envFile.slice('--property=EnvironmentFile='.length), 'utf8').matchAll(/^([A-Za-z_][A-Za-z0-9_]*)="((?:\\\\[\\s\\S]|[^"\\\\])*)"$/gm)].map(row => [row[1], row[2].replace(/\\\\(["\\\\])/g, '$1')])), ...${JSON.stringify(smokeTelemetryOff)} };
+const failures = ${JSON.stringify(join(root, "manager-launch-failures"))};
+if (match[1].startsWith('cotal-manager-') && fs.existsSync(failures)) {
+  const left = Number(fs.readFileSync(failures, 'utf8'));
+  if (left > 1) fs.writeFileSync(failures, String(left - 1)); else fs.rmSync(failures);
+  console.error('Failed to start transient service unit: Access denied.');
+  process.exit(1);
+}
 if (${realManagerUnits}) {
   const cleanEnv = { ...process.env };
   for (const key of Object.keys(cleanEnv)) if (key.startsWith("COTAL_")) delete cleanEnv[key];
@@ -2626,6 +2649,8 @@ if (process.env.COTAL_NAME === 'retained_upgrade_seat') {
   appendFileSync(evidence, 'start ' + process.pid + '\\n');
   ep.on('transport', state => { if (!state.connected) appendFileSync(evidence, 'disconnect ' + process.pid + '\\n' + 'at ' + Date.now() + '\\n'); });
 }
+if (['move_seat', 'slow_seat'].includes(process.env.COTAL_NAME)) appendFileSync(evidence + '.move', 'start ' + process.pid + '\\n');
+if (process.env.COTAL_NAME === 'slow_seat') await new Promise(resolve => setTimeout(resolve, 20000));
 ep.on('message', (message, delivery) => {
   const text = partsToText(message.parts);
   if (!text.startsWith('retain-hosted:')) { delivery.ack(); return; }
@@ -7282,6 +7307,234 @@ if (process.argv.includes('--self')) process.stdout.write = function(chunk, ...r
             assert.equal(fresh?.managerVersion, "0.151.3");
             assert.notEqual(fresh?.pid, manager.pid);
             check("RH a Manager first started after activation runs B", true);
+            if (retainedIdleMove) try {
+              const moveBoundMs = 300_000;
+              if (idleMoveAccountPoll) {
+                // A computer signed in to an account: the daemon asks the account service for its spaces every 5 s and, for every space it hosts, probes the
+                // Manager with a pinned status request that reads the login shell's PATH. Every other cell runs per-space, where there is no such poll.
+                // The Manager's PATH read runs "<login shell> -l -i -c" with HOME from the fixture, so a profile that sleeps a second makes each read take one.
+                // The machine service of the space is approved and connected first, as on a computer in use. Without it every pass of the poll ends at the
+                // approval step and waits 30 seconds, so the poll would probe the Manager only about every 35 seconds, not every pass.
+                const { decided } = await approve(host, ON, fixture.owner);
+                assert.equal(decided.state, "approved");
+                const connected = await cli("service-connect", "--space", ON);
+                assert.equal(connected.doc.result?.state, "connected", JSON.stringify(connected.doc));
+                writeFileSync(join(home, ".bash_profile"), "sleep 1\n", { mode: 0o600 });
+                const owner = createHash("sha256").update(`${idpOrigin}\0machine-owner`).digest("hex");
+                writeFileSync(join(daemonDir, "account-spaces.json"), JSON.stringify({ v: 1, spaces: { [ON]: { owner, id: ON, revision: accountBindingRevision } } }), { mode: 0o600 });
+                accountDesired = true; accountBindingRevision = ++accountRevision; retainedDesiredSpace = ON;
+                const pollsBefore = accountPolls;
+                const daemonPid = resultOf(await ask(paths.socket, { op: "status" })).pid as number;
+                process.kill(daemonPid, "SIGKILL");
+                const until = Date.now() + 90_000;
+                let ready = false;
+                while (Date.now() < until && !ready) {
+                  const frame = await ask(paths.socket, { op: "status" }, 2000).catch(() => undefined);
+                  const row = frame?.ok ? resultOf(frame).managers?.find((item: any) => item.space === ON) : undefined;
+                  ready = !!row && row.state === "answering" && row.pid === manager.pid && resultOf(frame!).pid !== daemonPid && accountPolls >= pollsBefore + 3;
+                  if (!ready) await sleep(500);
+                }
+                assert.ok(ready, "the restarted daemon must adopt the same Manager and poll the account service three times");
+                const readStart = Date.now();
+                assert.equal((await ask(paths.socket, { op: "status" }, 10_000)).ok, true);
+                const readMs = Date.now() - readStart;
+                assert.ok(readMs >= 1000, `the login shell's one second sleep did not reach the Manager's PATH read: a daemon status read took ${readMs} ms`);
+                console.log("RH account poll: a daemon status read takes", readMs, "ms");
+                assert.equal((await cli("service-status", "--space", ON)).doc.result?.state, "connected", "the machine service is still connected after the daemon restarted");
+                check("RH the daemon is signed in to an account and polls it, with a login shell that takes a second", true);
+              }
+              const managerRow = async () => {
+                const reply = await ask(paths.socket, { op: "status" }, 2000).catch(() => undefined);
+                return reply?.ok ? resultOf(reply).managers?.find((row: any) => row.space === ON) : undefined;
+              };
+              const kept = await managerRow();
+              assert.ok(kept && kept.pid === manager.pid && kept.managerVersion === "0.151.2", JSON.stringify(kept));
+              for (const until = Date.now() + 20_000; Date.now() < until; await sleep(1000)) {
+                const row = await managerRow();
+                assert.equal(row?.pid, manager.pid, "a Manager that hosts an agent must not be replaced");
+                assert.equal(row?.managerVersion, "0.151.2");
+              }
+              assert.equal(processBirth(previous.pid), birth, "the agent must still run");
+              check("RH an occupied kept Manager is not moved", true);
+              if (idleMoveFails || idleMoveFailsOnce) writeFileSync(join(root, "manager-launch-failures"), idleMoveFails ? "100000" : "1");
+              const sleeperRecord = join(daemonManagerRoot(ON, home), ".cotal", "seat-records", ON, "sleeper.json");
+              if (idleMoveSleeper) {
+                mkdirSync(dirname(sleeperRecord), { recursive: true, mode: 0o700 });
+                writeFileSync(sleeperRecord, JSON.stringify({ version: "cotal-seat-record/v2", state: "asleep", instanceId: manager.instanceId, crashes: [] }), { mode: 0o600 });
+              }
+              let endedAt = Date.now();
+              const ended = await call("stop", { name });
+              assert.equal(ended.ok, true, ended.error);
+              try {
+                if (idleMoveSleeper) {
+                  for (const until = Date.now() + 100_000; Date.now() < until; await sleep(1000)) {
+                    const row = await managerRow();
+                    assert.equal(row?.pid, manager.pid, "a Manager with an asleep seat record must not be replaced");
+                    assert.equal(row?.managerVersion, "0.151.2");
+                  }
+                  rmSync(sleeperRecord, { force: true });
+                  endedAt = Date.now();
+                }
+              } finally { if (idleMoveSleeper) rmSync(sleeperRecord, { force: true }); }
+              if (idleMoveSetup) {
+                // The request setup sends. Its status probe counts as one operation in flight, so a steady stream would keep the quiet minute from
+                // completing: ask once a second near the end of the quiet minute, and every 100 ms once the service row leaves answering.
+                const replies: { at: number; ms: number; state?: string; version?: string; next?: string; ok: boolean }[] = [];
+                const advice = /correct its connection or restart the daemon/;
+                let finalReply: Record<string, any> | undefined;
+                for (let idleSince = Date.now(); Date.now() < endedAt + moveBoundMs; ) {
+                  const row = await managerRow();
+                  const moving = Date.now() > endedAt + 50_000 && (row?.state !== "answering" || row?.managerVersion !== "0.151.2");
+                  if (Date.now() > endedAt + 50_000 && (moving || Date.now() - idleSince >= 1000)) {
+                    idleSince = Date.now();
+                    const begun = Date.now();
+                    const reply = await ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+                    const view = resultOf(reply);
+                    replies.push({ at: begun - endedAt, ms: Date.now() - begun, ok: reply.ok === true, state: view.state, version: view.managerVersion, next: view.next ?? (reply.error as { message?: string } | undefined)?.message });
+                    if (reply.ok && view.state === "answering" && view.managerVersion === "0.151.3") { finalReply = view; break; }
+                  }
+                  await sleep(moving ? 100 : 250);
+                }
+                const longest = Math.max(0, ...replies.map(row => row.ms));
+                const advised = replies.filter(row => advice.test(String(row.next)));
+                console.log("RH idle move setup", JSON.stringify({ seconds: Math.round((Date.now() - endedAt) / 1000), requests: replies.length, longestMs: longest, states: [...new Set(replies.map(row => `${row.state}@${row.version}`))], advised: advised.length, last: replies.at(-1) }));
+                assert.deepEqual(advised, [], "no answer to the request setup sends carries the advice to correct its connection or restart the daemon");
+                assert.ok(finalReply, `the request setup sends never got the installed version answering: ${JSON.stringify(replies.slice(-3))}`);
+                assert.equal(finalReply.instanceId, manager.instanceId, "the moved Manager keeps its instance id");
+                assert.equal(finalReply.restarts, kept.restarts + 1, "one launch: the move counted exactly one restart");
+                check("RH the request setup sends, repeated through a move, never gets the restart advice and ends on the installed version", true);
+                return;
+              }
+              if (idleMoveSlowStart) {
+                const steady = async () => {
+                  const row = await managerRow();
+                  if (row) {
+                    assert.equal(row.pid, manager.pid, "a Manager with a start in flight must not be replaced");
+                    assert.equal(row.managerVersion, "0.151.2");
+                    assert.equal(row.restarts, kept.restarts, "no move may be counted");
+                  }
+                };
+                while (Date.now() < endedAt + 50_000) { await steady(); await sleep(1000); }
+                let answered = false;
+                const slow = call("start", { name: "slow_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned slow start probe, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                void slow.then(() => { answered = true; }, () => { answered = true; });
+                while (!answered) { await steady(); await sleep(500); }
+                const reply = await slow;
+                assert.equal(reply.ok, true, reply.error);
+                const answeredAt = Date.now();
+                console.log("RH slow start", JSON.stringify({ sinceEndSeconds: Math.round((answeredAt - endedAt) / 1000) }));
+                while (Date.now() < answeredAt + 30_000) { await steady(); await sleep(1000); }
+                assert.equal(readFileSync(join(root, "seat-processes.log.move"), "utf8").trimEnd().split("\n").length, 1, "a start accepted before the quiet minute ended must run once");
+                assert.deepEqual(((await call("ps")).data as { name: string }[]).map(row => row.name), ["slow_seat"]);
+                await call("stop", { name: "slow_seat" });
+                check("RH a start still provisioning when the quiet minute ends keeps the Manager and is answered once", true);
+                return;
+              }
+              // Each probe the daemon's own refresh makes of the Manager sets the row's observedAt; the mover's read does not. Distinct values are polls.
+              const observed = new Map<string, number>();
+              const states: string[] = [];
+              const transitions: string[] = [];
+              const refusals: string[] = [];
+              const refusedAt: number[] = [];
+              let duringMove: Promise<unknown> | undefined;
+              // The auth service sheds a principal that has had 30 pinned selection refusals in a rolling minute: it answers "wait a minute and retry" to
+              // every pinned exchange of that principal, including the daemon's own read of the Manager it just started, until the oldest refusals are a
+              // minute old. A start refused at the exchange spends one of the 30, and so does each failed pinned read the daemon makes. Stay far under it:
+              // 200 ms apart for the first 10 refusals, 3 s for the next 5, then 10 s. No rolling minute holds more than 19 of this cell's refusals, and the
+              // first 10 cover the first two seconds of the gap, where the typed fence refusal and the first exchange refusals fall.
+              const pace = () => refusedAt.length < 10 ? 200 : refusedAt.length < 15 ? 3000 : 10_000;
+              if (idleMoveStart) {
+                duringMove = (async () => {
+                  // The window between the old Manager leaving and the new one registering is about three seconds. Watch the old process itself, which a
+                  // read costs nothing, and the service row off the same loop, and start as soon as either shows the move.
+                  let rowChanged = false;
+                  void (async () => {
+                    while (!rowChanged && Date.now() < endedAt + moveBoundMs) {
+                      const row = await managerRow();
+                      if (row && row.state !== "answering") rowChanged = true;
+                      else await sleep(1000);
+                    }
+                  })();
+                  const gone = () => processBirth(manager.pid) !== managerBirth || /\) [ZX] /.test(readFileSync(`/proc/${manager.pid}/stat`, "utf8"));
+                  while (!rowChanged && Date.now() < endedAt + moveBoundMs) {
+                    let exited = false;
+                    try { exited = gone(); } catch { exited = true; }
+                    if (exited) break;
+                    await sleep(20);
+                  }
+                  while (Date.now() < endedAt + moveBoundMs) {
+                    let reply: Awaited<ReturnType<typeof call>>;
+                    try {
+                      reply = await call("start", { name: "move_seat", agent: "daemon-smoke", events: false, persona: { prompt: "Owned idle move probe, no model.", subscribe: [], allowSubscribe: [], allowPublish: [], capabilities: [] } });
+                    } catch (error) {
+                      // Between the old Manager's deregistration and the new one's registration a pinned caller is turned away before anything is sent to a Manager:
+                      // at the credential exchange with the auth service, or at the connection the broker refuses.
+                      const text = error instanceof Error ? error.message : String(error);
+                      if (!refusedBeforeSend(text)) throw error;
+                      refusals.push(text.slice(0, 500));
+                      refusedAt.push(Date.now());
+                      await sleep(pace());
+                      continue;
+                    }
+                    if (reply.ok) return reply;
+                    refusals.push(JSON.stringify({ ...reply, data: undefined }).slice(0, 500));
+                    refusedAt.push(Date.now());
+                    assert.notEqual((reply as { nativeOutcome?: string }).nativeOutcome, "executed", "a refused start must not have run");
+                    await sleep(pace());
+                  }
+                  throw new Error("the start sent during the move was never answered");
+                })();
+                void duringMove.catch(() => {});
+              }
+              let moved: any;
+              let last: any;
+              while (Date.now() < endedAt + moveBoundMs) {
+                last = await managerRow();
+                if (typeof last?.observedAt === "string" && !observed.has(last.observedAt)) observed.set(last.observedAt, Date.now() - endedAt);
+                if (last && states.at(-1) !== last.state) { states.push(last.state); transitions.push(`${Math.round((Date.now() - endedAt) / 100) / 10}s ${last.state}`); }
+                if (last?.managerVersion === "0.151.3" && last.state === "answering") { moved = last; break; }
+                if (idleMoveFails && last?.state === "refused" && !last.pid) break;
+                await sleep(100);
+              }
+              const pollsFirstMinute = [...observed.values()].filter(at => at <= 60_000).length;
+              if (idleMoveAccountPoll) console.log("RH account polls", JSON.stringify({ firstMinute: pollsFirstMinute, wholeWait: observed.size, at: [...observed.values()].map(at => Math.round(at / 100) / 10) }));
+              console.log("RH idle move", JSON.stringify({ seconds: Math.round((Date.now() - endedAt) / 1000), states, transitions, firstRefusedAtS: refusedAt.length ? Math.round((refusedAt[0]! - endedAt) / 100) / 10 : undefined, refusals: [...new Set(refusals)], refused: refusals.length, refusedForMs: refusedAt.length ? refusedAt.at(-1)! - refusedAt[0]! : 0, last }));
+              if (idleMoveAccountPoll) assert.ok(pollsFirstMinute >= 8, `the daemon polled the Manager ${pollsFirstMinute} times in the first minute after its agent ended, fewer than 8: this run does not exercise a computer signed in to an account`);
+              if (idleMoveFails) {
+                assert.ok(!moved, "a Manager whose new start keeps failing must not report the installed version");
+                assert.ok(last?.state === "refused" && !last.pid, `status must say there is no Manager: ${JSON.stringify(last)}`);
+                assert.match(String(last.reason), /transient service unit|Access denied/, "status must carry why the new start failed");
+                assert.match(String(last.next), /cotal daemon setup/, "status must carry the existing next step");
+                assert.notEqual(processBirth(manager.pid), managerBirth, "the old Manager cannot be kept once it has stopped");
+                rmSync(join(root, "manager-launch-failures"), { force: true });
+                const restarted = await ask(paths.socket, { op: "manager-start", space: ON }, 100_000);
+                assert.equal(restarted.ok, true, JSON.stringify(restarted.error));
+                assert.equal(resultOf(restarted).managerVersion, "0.151.3");
+                check("RH a new start that keeps failing reports why, and the existing next step starts the installed version", true);
+              } else {
+                assert.ok(moved, `the kept Manager still reported ${last?.managerVersion} ${moveBoundMs / 1000} seconds after its last agent ended`);
+                assert.equal(moved.instanceId, manager.instanceId, "the moved Manager keeps its instance id");
+                assert.notEqual(moved.pid, manager.pid);
+                assert.notEqual(moved.retained, true);
+                assert.ok(moved.restarts > kept.restarts, "restarts must say a move happened");
+                const allowed = idleMoveFailsOnce ? ["answering", "stopping", "starting", "restarting", "refused"] : ["answering", "stopping", "starting"];
+                assert.deepEqual(states.filter(state => !allowed.includes(state)), [], `a move showed ${states.join(" > ")}`);
+                assert.equal(states.at(-1), "answering");
+                if (idleMoveFailsOnce) assert.ok(states.some(state => state === "refused" || state === "restarting"), `the failed start must be visible before the retry: ${states.join(" > ")}`);
+                assert.equal(((await call("managerStatus")).data as { version: string }).version, "0.151.3");
+                assert.equal((await lease()).instanceId, leaseBefore!.instanceId, "the moved Manager holds the same mesh lease identity");
+                if (idleMoveStart) {
+                  await duringMove;
+                  assert.equal(readFileSync(join(root, "seat-processes.log.move"), "utf8").trimEnd().split("\n").length, 1, "a start sent during the move must run once");
+                  const rows = (await call("ps")).data as { name: string }[];
+                  assert.deepEqual(rows.map(row => row.name), ["move_seat"]);
+                  await call("stop", { name: "move_seat" });
+                  check("RH a start sent during the move runs once", true);
+                } else check(idleMoveSleeper ? "RH an asleep seat record keeps the Manager for longer than the quiet period, and removing it lets the Manager move" : idleMoveFailsOnce ? "RH a new start that fails once is retried onto the installed version" : "RH a kept Manager moves to the installed version after its last agent ended, with the same instance id", true);
+              }
+            } catch (error) {
+              throw new Error(`RH idle move cell (${process.argv.filter(arg => /^--(retained-idle-move|idle-move-)/.test(arg)).join(" ")}): ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+            }
           } finally {
             endObservation.abort();
             watcher?.close();
