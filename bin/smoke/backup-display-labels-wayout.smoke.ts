@@ -2,7 +2,7 @@
  *  storage of a restore and no other command used to get an operator out. REAL broker, REAL CLI. */
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -477,6 +477,25 @@ async function unsealedEmptyIsLeftAlone(): Promise<void> {
   pass("an unsealed empty label stream is previewed, left alone with the usual refusal, and sealed by plain up");
 }
 
+/** A refusal's next step is text: with the target's `jetstream` folder unreadable it is the forward-only sentence, and
+ *  the refusal still prints. The folder is unreadable by mode, or replaced by a regular file when this process may read anything. */
+async function unreadableListingKeepsRefusal(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const folder = join(fixture.journal.restore.targetPath, "jetstream");
+  const aside = `${folder}.aside`;
+  const asRoot = process.getuid?.() === 0;
+  if (asRoot) { renameSync(folder, aside); writeFileSync(folder, ""); } else chmodSync(folder, 0o000);
+  let result: Run;
+  try { result = invoke(["backup", "restore", fixture.artifact]); }
+  finally { if (asRoot) { rmSync(folder); renameSync(aside, folder); } else chmodSync(folder, 0o755); }
+  console.log(`$ cotal backup restore <artifact>\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.notEqual(result.status, 0, output(result));
+  assert.doesNotMatch(output(result), /EACCES|ENOTDIR|permission denied|not a directory/i, "no raw filesystem error replaces the refusal");
+  assert.match(output(result), /Request refused/);
+  assert.ok(output(result).replace(/\s+/g, " ").includes("recover forward with bare `cotal up`") || output(result).replace(/\s+/g, " ").includes("recover forward with bare `pnpm cotal up`"), output(result));
+  pass("a refusal whose target folder cannot be listed still prints, with the forward-only next step");
+}
+
 async function sameAsBase(state: State): Promise<void> {
   const fixture = await stateFixture(state);
   const before = state === "pre-commit" || state === "active" ? undefined : storage(fixture.journal);
@@ -523,6 +542,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--removes-only": [() => removesOnlyTheStream(process.argv.includes("--rows") ? 3 : 0), 1],
   "--same-as-base-only": [() => sameAsBase(stateArg()), 1],
   "--permissions-only": [permissionsUnchanged, 1],
+  "--unreadable-listing-only": [unreadableListingKeepsRefusal, 1],
   "--unsealed-only": [unsealedEmptyIsLeftAlone, 1],
   "--seal-read-only": [unreadableSealIsNotDrift, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
