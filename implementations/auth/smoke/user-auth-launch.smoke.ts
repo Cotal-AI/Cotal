@@ -66,6 +66,7 @@ import { jwt } from "better-auth/plugins/jwt";
 import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { bearer } from "better-auth/plugins/bearer";
 import { toNodeHandler } from "better-auth/node";
+import { DEFAULT_AGENT } from "../../cli/src/lib/default-persona.js";
 import { pickFreePort } from "./_free-port.js";
 import { approveDevice } from "./_device-approval.js";
 const TSX = join(import.meta.dirname, "..", "..", "..", "node_modules", ".bin", "tsx");
@@ -326,10 +327,10 @@ try {
       parent: `${cliRow!.owner}.cli`, custody: { kind: "foreground" }, fresh: true,
     });
     defaultGranted = true;
-    check("full grant delegates the actual shipped default persona",
-      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run") && row.scope.includes("tags")));
+    check("full grant delegates the actual shipped default persona, which does not include tags",
+      loadActorLedger(stateDir).some(row => row.actor === defaultIdentity.id && row.scope.includes("run") && !row.scope.includes("tags")));
   } catch (error) {
-    check("full grant delegates the actual shipped default persona", false, String(error));
+    check("full grant delegates the actual shipped default persona, which does not include tags", false, String(error));
   } finally {
     if (defaultGranted) await cotalAuthProvider.revokeAgent({ dir: stateDir, owner: cliRow!.owner, actor: defaultIdentity.id, lifecycleUid: defaultLifecycle });
   }
@@ -387,6 +388,21 @@ try {
   const epSpawn = await cotal(["spawn", "ep-probe", "--foreground", "--space", SPACE], { env: nativeEnv });
   check("a foreground spawn of a persona naming endpoints is refused by name on a user-auth mesh",
     epSpawn.status !== 0 && epSpawn.out.includes("per-user auth mesh endpoint access comes from the service owner's grants") && epSpawn.out.includes("cotal service-endpoint grant"), epSpawn.out);
+
+  // A person granted --full before display labels holds spawn, run and role:default only (existing rows keep
+  // their scope). The shipped `up` leaves a byte-exact default persona alone, and that person still spawns it.
+  const olderFull = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--scope", "spawn,run,role:default", "--label", "smoke human"]);
+  check("an older --full row [spawn, run, role:default] is stored by the shipped grant command", olderFull.status === 0 && field(olderFull.out, "Capabilities", "spawn, run, role:default"), olderFull.out);
+  const defaultFile = join(root, ".cotal", "agents", "default.md");
+  writeFileSync(defaultFile, DEFAULT_AGENT);
+  const refresh = await cotal(["up", "--server", SERVER, "--space", SPACE]);
+  check("the shipped `up` leaves the byte-exact default persona as it was written", refresh.status === 0 && readFileSync(defaultFile, "utf8") === DEFAULT_AGENT,
+    { status: refresh.status, capabilities: readFileSync(defaultFile, "utf8").split("\n").find((line) => line.startsWith("capabilities")) });
+  const olderSpawn = await cotal(["spawn", "--foreground", "--space", SPACE], { env: nativeEnv });
+  check("a person granted --full before the upgrade spawns the default persona after it",
+    olderSpawn.status === 0 && olderSpawn.out.includes("COTAL_PLACEMENT_NATIVE_REACHED") && !olderSpawn.out.includes("would exceed its spawner's grant"), olderSpawn.out.slice(-900));
+  const narrowAgain = await cotal(["actor", "grant", "cli", "--sub", sub, "--full", "--allow-subscribe", "general", "--allow-publish", "general", "--label", "smoke human"]);
+  check("the narrow cli row the next cells use is stored again", narrowAgain.status === 0 && field(narrowAgain.out, "May read", "general"), narrowAgain.out);
 
   // The witness: a directly-minted static admin tap (pre-flip static+user coexist) on the chat wire.
   const auth = loadSoleSpaceAuth(authDir(root))!;

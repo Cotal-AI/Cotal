@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { writePrivateRecord, writeSecretFileCreateOnly } from "@cotal-ai/core";
-import { canonicalRoot, findMesh, personaDir } from "@cotal-ai/workspace";
+import { personaDir } from "@cotal-ai/workspace";
 import { mkdirPrivate } from "./private-directory.js";
 
 /** The name the seeded default persona's agents launch under, as its template declares. */
@@ -32,8 +32,6 @@ coordinate as peers rather than working in silos. Use the Cotal tools available 
 your peers and work with them. Edit this file to give yourself a name, role, and purpose.
 `;
 
-export const USER_DEFAULT_AGENT = DEFAULT_AGENT.replace("capabilities: [spawn, run]", "capabilities: [spawn, run, tags]");
-
 /** The byte-exact default template shipped before wildcard post permission. Keep this frozen: a
  *  future edit to the current template must not make an older untouched file ineligible for repair. */
 export const LEGACY_DEFAULT_AGENT = [
@@ -57,20 +55,19 @@ export const LEGACY_DEFAULT_AGENT = [
 /** Return the shipped replacement only for the byte-exact legacy default. Any user edit, including
  *  whitespace or frontmatter changes, keeps the persona under user ownership. Exported so the
  *  static template smoke can grade the upgrade decision without touching real setup state. */
-export function migrateLegacyDefaultAgent(current: string, userAuth = false): string | undefined {
-  if (userAuth && (current === DEFAULT_AGENT || current === LEGACY_DEFAULT_AGENT)) return USER_DEFAULT_AGENT;
+export function migrateLegacyDefaultAgent(current: string): string | undefined {
   return current === LEGACY_DEFAULT_AGENT ? DEFAULT_AGENT : undefined;
 }
 
-export function reconcileDefaultAgent(path: string, userAuth = false): "seeded" | "migrated" | "unchanged" {
+export function reconcileDefaultAgent(path: string): "seeded" | "migrated" | "unchanged" {
   if (existsSync(path)) {
-    const replacement = migrateLegacyDefaultAgent(readFileSync(path, "utf8"), userAuth);
+    const replacement = migrateLegacyDefaultAgent(readFileSync(path, "utf8"));
     if (replacement === undefined) return "unchanged";
     writePrivateRecord(path, replacement);
     return "migrated";
   }
   mkdirPrivate(dirname(path));
-  writePrivateRecord(path, userAuth ? USER_DEFAULT_AGENT : DEFAULT_AGENT);
+  writePrivateRecord(path, DEFAULT_AGENT);
   return "seeded";
 }
 
@@ -78,28 +75,22 @@ export function reconcileDefaultAgent(path: string, userAuth = false): "seeded" 
  *  only the byte-exact legacy template. `cotal setup`, `cotal space create` and a local `cotal up`
  *  all call this, so a space has its default however it was prepared. Returns the write, or
  *  nothing when the file stands as it was. */
-export function seedDefaultPersona(root: string, userAuth = false): { what: string; path: string } | undefined {
+export function seedDefaultPersona(root: string): { what: string; path: string } | undefined {
   const path = join(personaDir(root), "default.md");
-  const seeded = reconcileDefaultAgent(path, userAuth);
+  const seeded = reconcileDefaultAgent(path);
   if (seeded === "unchanged") return undefined;
   return { what: seeded === "seeded" ? "default persona" : "updated default persona permissions", path };
-}
-
-/** Setup selects the user template only when its project is the registered root for this space. */
-export function seedRegisteredDefaultPersona(root: string, space: string): ReturnType<typeof seedDefaultPersona> {
-  const registered = findMesh(space);
-  return seedDefaultPersona(root, registered?.mode === "user" && canonicalRoot(registered.root) === canonicalRoot(root));
 }
 
 /** Write the shipped default persona into `<root>/.cotal/agents/default.md` for a launch of the
  *  implicit default that found none there, as a catalog no setup or up prepared has none. Create-only:
  *  a file that appears meanwhile is kept and loaded as it stands. Returns the path written, or
  *  undefined when the file was already there. */
-export function writeDefaultPersonaForLaunch(root: string, userAuth = false): string | undefined {
+export function writeDefaultPersonaForLaunch(root: string): string | undefined {
   const path = join(personaDir(root), "default.md");
   mkdirPrivate(dirname(path));
   try {
-    writeSecretFileCreateOnly(path, userAuth ? USER_DEFAULT_AGENT : DEFAULT_AGENT);
+    writeSecretFileCreateOnly(path, DEFAULT_AGENT);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return undefined;
     throw e;

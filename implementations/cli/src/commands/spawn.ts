@@ -321,7 +321,7 @@ function readDirectPersona(target: PersonaSite, path: string, ref: string, from:
     }
   }
   let written: string | undefined;
-  try { written = writeDefaultPersonaForLaunch(project, target.mode === "user"); }
+  try { written = writeDefaultPersonaForLaunch(project); }
   catch (error) {
     const missing = missingPersona(target, ref, from, path);
     throw new CommandFailure("refused", "PERMISSION_DENIED", `${missing.message}, and the shipped one could not be written there: ${(error as Error).message}`, { target: { space, path }, remedy: missing.remedy });

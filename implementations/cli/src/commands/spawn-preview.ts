@@ -12,7 +12,7 @@ import { managerPin } from "../lib/manager-choice.js";
 import { unreadablePersona } from "../lib/persona-files.js";
 import { checkPromptSupport, refuseDirectSpawnName, spawnRerun, unsupportedVariantRemedy } from "./spawn-flags.js";
 import { checkHarness, invalidEnvironmentValues } from "./config.js";
-import { DEFAULT_AGENT, USER_DEFAULT_AGENT } from "../lib/default-persona.js";
+import { DEFAULT_AGENT } from "../lib/default-persona.js";
 import { refuseUnmintableName } from "./spawn-managed-launch.js";
 import type { spawnFlags, validateSpawnArguments } from "./spawn.js";
 
@@ -124,7 +124,7 @@ export async function spawnLaunchPreview(args: Pick<ParsedArgs, "positionals"> &
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" && useShippedDefault) {
       blockedDefault = brokenPersonaLink(path, { ...target, path }, true);
-      definition = parseAgentFileSource(targetMode === "user" ? USER_DEFAULT_AGENT : DEFAULT_AGENT, path);
+      definition = parseAgentFileSource(DEFAULT_AGENT, path);
       if (!blockedDefault) personaWrite = "shipped-default";
     } else if (code === "ENOENT") {
       throw missingPersonaFailure(site, ref, from, path, { ...target, path }, presentationOf(values));

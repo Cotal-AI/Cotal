@@ -601,7 +601,7 @@ export async function stackUp(request: StackUpRequest, native: StackUpNative): P
   const damage = brokerStoreWrite(root, space);
   if (damage.state === "damaged") warnings.push({ code: "STORE_DAMAGE_LOGGED", target: { root, space, brokerLog: damage.log }, message: storeDamageNotice(damage) });
   try {
-    const persona = seedDefaultPersona(root, mode === "user");
+    const persona = seedDefaultPersona(root);
     if (persona) written.push(persona);
   } catch (error) {
     warnings.push({ code: "PERSONA_NOT_WRITTEN", target: { root, space }, message: `the default persona was not written in ${root}: ${(error as Error).message}` });

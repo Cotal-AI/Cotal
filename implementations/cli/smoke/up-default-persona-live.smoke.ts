@@ -1,6 +1,6 @@
 /** LIVE: the default persona a detached `cotal up` seeds follows the mesh's mode.
  * Runs the real CLI against isolated open, static and user-auth stacks, with a loopback JWKS fixture.
- * An open or static mesh gets the default without `tags`; a user-auth mesh gets it with `tags`.
+ * Every mesh mode gets the same default, without `tags`, and a byte-exact default is not rewritten for one.
  * Needs nats-server on PATH. Run: pnpm smoke:up-default-persona:live (after pnpm build).
  */
 import { strict as assert } from "node:assert";
@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
-import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, USER_DEFAULT_AGENT } from "../src/lib/default-persona.js";
+import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT } from "../src/lib/default-persona.js";
 
 const tree = resolve(import.meta.dirname, "../../..");
 const scratch = mkdtempSync(join(tmpdir(), "cotal-up-default-persona-"));
@@ -26,7 +26,9 @@ type Cell = { name: string; mode: string[]; before?: string; expected: string };
 const cells: Cell[] = [
   { name: "open", mode: ["--open"], expected: DEFAULT_AGENT },
   { name: "static", mode: [], expected: DEFAULT_AGENT },
-  { name: "user", mode: ["--user-auth", "--idp", idpUrl], expected: USER_DEFAULT_AGENT },
+  { name: "user", mode: ["--user-auth", "--idp", idpUrl], expected: DEFAULT_AGENT },
+  { name: "user-current", mode: ["--user-auth", "--idp", idpUrl], before: DEFAULT_AGENT, expected: DEFAULT_AGENT },
+  { name: "user-legacy", mode: ["--user-auth", "--idp", idpUrl], before: LEGACY_DEFAULT_AGENT, expected: DEFAULT_AGENT },
   { name: "open-legacy", mode: ["--open"], before: LEGACY_DEFAULT_AGENT, expected: DEFAULT_AGENT },
 ];
 
@@ -55,7 +57,7 @@ async function run(cell: Cell) {
   try {
     suite.check(`${cell.name}: the detached start succeeds`, up.code === 0, up.out);
     const seeded = readFileSync(file, "utf8");
-    suite.check(`${cell.name}: default.md holds the ${cell.expected === USER_DEFAULT_AGENT ? "user" : "open and static"} default`, seeded === cell.expected,
+    suite.check(`${cell.name}: default.md holds the shipped default without tags`, seeded === cell.expected,
       seeded.split("\n").find(line => line.startsWith("capabilities")));
   } finally { await cli("down", "--yes"); }
 }
