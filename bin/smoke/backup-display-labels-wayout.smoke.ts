@@ -385,6 +385,39 @@ function permissionsUnchanged(): void {
   pass("the permissions of every existing call form are those of the base, and the removal login holds STREAM.INFO and STREAM.DELETE on one stream");
 }
 
+/** An earlier release's commit intent whose target holds a file where the `jetstream` folder belongs: the
+ *  strict read of its label files fails, and every form of the command refuses by name and changes nothing. */
+async function unlistableStore(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const { attemptId } = fixture;
+  const target = fixture.journal.restore.targetPath;
+  rmSync(join(target, "jetstream"), { recursive: true });
+  writeFileSync(join(target, "jetstream"), "not a folder\n");
+  const before = treeHash(root);
+  const forms = [["--dry-run"], ["--dry-run", "--json"], ["--yes"], ["--yes", "--json"]] as const;
+  let checked = 0;
+  for (const form of forms) {
+    const result = transcript(["backup", "recover", attemptId, ...form]);
+    const json = (form as readonly string[]).includes("--json");
+    assert.equal(result.status, 2, `${form.join(" ")}: a refusal, not a raw error\n${output(result)}`);
+    assert.doesNotMatch(output(result), /\n\s+at |ENOTDIR.*\n.*\n.*at /, `${form.join(" ")}: no stack trace`);
+    const sentence = new RegExp(`${name}: the display label files of the stopped target ${target.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")} could not be listed: .+; nothing was removed`);
+    if (json) {
+      const document = JSON.parse(result.stdout);
+      assert.equal(document.outcome, "refused", form.join(" "));
+      assert.equal(document.error.code, "LIFECYCLE_BLOCKED", form.join(" "));
+      assert.match(document.error.message, sentence, form.join(" "));
+    } else {
+      assert.match(output(result).replace(/\s+/g, " "), sentence, form.join(" "));
+      assert.match(output(result), /Code:\s+LIFECYCLE_BLOCKED/, form.join(" "));
+    }
+    assert.equal(treeHash(root), before, `${form.join(" ")}: the root's tree is identical`);
+    checked++;
+  }
+  assert.equal(checked, 4, "four forms were checked");
+  pass("backup recover over a target whose jetstream folder is a file refuses with LIFECYCLE_BLOCKED, the stream's name and 'nothing was removed', in all four forms, and changes nothing");
+}
+
 const BASE_PERMISSIONS = '{"one":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"update":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.CREATE.b","$JS.API.STREAM.INFO.b","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"dup":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"emptyUpdate":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.x","$JS.API.STREAM.INFO.x"]},"sub":{"allow":["_INBOX_C1.>"]}}}';
 
 const stateArg = (): State => {
@@ -400,6 +433,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--removes-only": [() => removesOnlyTheStream(process.argv.includes("--rows") ? 3 : 0), 1],
   "--same-as-base-only": [() => sameAsBase(stateArg()), 1],
   "--permissions-only": [permissionsUnchanged, 1],
+  "--unlistable-only": [unlistableStore, 1],
 };
 
 try {
