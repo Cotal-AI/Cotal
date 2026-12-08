@@ -1277,6 +1277,7 @@
     "smoke:artifact-store-repair:live": "tsx implementations/cli/smoke/artifact-store-repair-live.smoke.ts",
     "smoke:artifact-index-restore:live": "tsx implementations/cli/smoke/artifact-index-restore-live.smoke.ts",
     "smoke:artifact-store-no-reserve": "tsx packages/core/smoke/artifact-store-no-reserve.smoke.ts",
+    "smoke:space-setup-existing": "tsx packages/core/smoke/space-setup-existing.smoke.ts",
     "smoke:chat-history-limit": "tsx packages/core/smoke/chat-history-limit.smoke.ts",
     "smoke:chat-history-schema-diff": "tsx packages/core/smoke/chat-history-schema-diff.smoke.ts",
     "smoke:membership-store-no-reserve": "tsx packages/core/smoke/membership-store-no-reserve.smoke.ts",
