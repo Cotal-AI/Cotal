@@ -344,9 +344,9 @@ try {
     const before = inventory();
     const manager = row(before.services, "manager"), intake = row(before.services, "feedback-intake"), endpoint = row(before.services, "exec-endpoint");
     check("cotal service lists the manager before it is added, with cotal manager start as its next step",
-      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === "cotal manager start", before.services);
+      manager?.preset === "manager" && manager.definition === null && manager.state === "not started" && manager.next === `cotal manager start --space ${SPACE}`, before.services);
     check("  and a preset that needs files with the flags that start it",
-      intake?.state === "not started" && intake.next === "cotal service start feedback-intake --keys <file> --creds <file>", intake);
+      intake?.state === "not started" && intake.next === `cotal service start feedback-intake --keys <file> --creds <file> --space ${SPACE}`, intake);
     check("  and a preset that runs many instances with the add that names one", endpoint?.next.startsWith("cotal service add <name> --preset exec-endpoint") === true, endpoint);
     check("  and nothing is saved by listing", before.definitions.length === 0, before.definitions);
 
@@ -377,7 +377,7 @@ try {
       managerUp && out(start).includes(`saved manager in space ${SPACE} from the manager preset with its defaults`) && /Readiness observation:\s+endpoint-serving/.test(out(start)), out(start));
     const started = inventory();
     check("  and the listing shows it running, with cotal manager status next",
-      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === "cotal manager status" && started.definitions.includes("manager"), started.services);
+      row(started.services, "manager")?.state === "running" && row(started.services, "manager")?.next === `cotal manager status --space ${SPACE}` && started.definitions.includes("manager"), started.services);
     const again = cotal(["manager", "start"]);
     check("a second cotal manager start starts nothing", again.status === 0 && out(again).includes("Already running; nothing was started") && inventory().running.filter((name) => name === "manager").length === 1, out(again));
     // #7642: a start that named its space suggests the logs and stop in that space.
@@ -492,7 +492,7 @@ try {
       stopReceipt.outcome === "ok" && stopReceipt.result?.kind === "service-stop" && stopReceipt.result.instanceId === refusal.target?.instanceId &&
       stopReceipt.result.recordedState === "stopped" && !inventory().running.includes("manager"), out(stop));
     const after = row(inventory().services, "manager");
-    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === "cotal manager start", after);
+    check("  and the listing shows it stopped, with cotal manager start next", after?.state === "stopped" && after.next === `cotal manager start --space ${SPACE}`, after);
     const savedPreview = cotal(preview);
     check("a saved manager preview refuses the same unsupported new instance", savedPreview.status === 2 && out(savedPreview).includes("UNSUPPORTED"), out(savedPreview));
 

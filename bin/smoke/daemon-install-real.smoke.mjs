@@ -48,14 +48,19 @@ let uninstallAttempted = false;
 let uncertain = false;
 let clean = false;
 
-function check(name, condition) {
+function check(name, condition, continueOnFailure = false) {
   report.checks.push({ name, passed: Boolean(condition) });
-  assert.ok(condition, name);
+  if (!continueOnFailure) assert.ok(condition, name);
+  else if (!condition) process.exitCode = 1;
 }
 
 function call(verb, ...flags) {
+  return callWithEnv(smokeTelemetryEnv(), verb, ...flags);
+}
+
+function callWithEnv(env, verb, ...flags) {
   const child = spawnSync(process.execPath, [cli, "daemon", verb, "--daemon-home", home, "--json", ...flags], {
-    env: smokeTelemetryEnv(),
+    env,
     encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024, windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -101,6 +106,7 @@ import { appendFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename } from "node:path";
 const fault = ${JSON.stringify(fault ?? null)};
+let createAttempted = false;
 appendFileSync(${JSON.stringify(launches)}, "recording\\n");
 for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
   const original = childProcess[method];
@@ -109,6 +115,21 @@ for (const method of ["spawn", "spawnSync", "exec", "execSync", "execFile", "exe
     appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ method, program }) + "\\n");
     if (method === "spawnSync" && fault === "read" && program.toLowerCase() === "powershell.exe" && args[1]?.env?.COTAL_DAEMON_TASK) {
       return { status: 1, signal: null, stdout: "", stderr: "test task read refused" };
+    }
+    if (method === "spawnSync" && program.toLowerCase() === "schtasks.exe" && args[0]?.[0] === "/Create") {
+      createAttempted = true;
+      if (fault === "create-present") {
+        const result = original.call(this, file, ...args);
+        if (result.status !== 0) return result;
+        return { status: 1, signal: null, stdout: "", stderr: "test create reported failure" };
+      }
+      if (fault === "create" || fault === "create-read") return { status: 1, signal: null, stdout: "", stderr: "test task registration refused" };
+    }
+    if (method === "spawnSync" && fault === "create-read" && createAttempted && program.toLowerCase() === "powershell.exe" && args[1]?.env?.COTAL_DAEMON_TASK) {
+      return { status: 1, signal: null, stdout: "", stderr: "test follow-up read refused" };
+    }
+    if (method === "spawnSync" && fault === "run" && createAttempted && program.toLowerCase() === "schtasks.exe" && args[0]?.[0] === "/Run") {
+      return { status: 1, signal: null, stdout: "", stderr: "test task run refused" };
     }
     return original.call(this, file, ...args);
   };
@@ -122,7 +143,7 @@ syncBuiltinESMExports();
     writeFileSync(launches, "");
     const child = spawnSync(process.execPath, args, { ...options, encoding: "utf8", timeout: 120_000, input: `${JSON.stringify(request)}\n` });
     if (child.error) throw child.error;
-    const frame = JSON.parse(child.stdout.trim());
+    const frame = JSON.parse(child.stdout.trim().split("\n").at(-1));
     assert.equal(child.status, 0);
     return { ...frame, launches: readFileSync(launches, "utf8").trim() };
   };
@@ -494,6 +515,29 @@ try {
     const unreadable = recordDesktopBridge("read").instrumented({ op: "start" });
     check("unreadable task registration refuses before registration", unreadable.ok === false && unreadable.error?.code === "TARGET_UNAVAILABLE" && !unreadable.launches.includes('"program":"schtasks.exe"'));
     check("unreadable registration refusal leaves registration absent", inspect().present === false);
+    const deniedBridge = recordDesktopBridge("create");
+    const deniedStart = deniedBridge.instrumented({ op: "start" });
+    const deniedCli = callWithEnv(deniedBridge.options.env, "start");
+    const deniedPlan = desktop({ op: "repair-plan" });
+    const deniedRepair = deniedBridge.instrumented({ op: "repair-apply", digest: deniedPlan.digest, consent: ["start-stopped"] });
+    const deniedStep = deniedRepair.result?.steps?.find(step => step.step === "service-running");
+    check("refused registration retains the unchanged receipt and absent task", inspect().present === false && readFileSync(receipt).equals(receiptBefore) && readFileSync(plan.unitPath).equals(sourceBefore));
+    const falseAutostart = "Automatic start is on, and it could not be turned off";
+    const refusedRead = recordDesktopBridge("create-read").instrumented({ op: "start" });
+    check("create refusal with unreadable follow-up remains unknown", refusedRead.ok === false && refusedRead.error?.code === "OPERATION_UNKNOWN" && inspect().present === false);
+    for (const fault of ["create-present", "run"]) {
+      const refused = recordDesktopBridge(fault).instrumented({ op: "start" });
+      const task = inspect();
+      check(`${fault}: unconfirmed start leaves the registered task disabled`, refused.ok === false && refused.error?.code === "OPERATION_UNKNOWN" && task.present && task.enabled === false);
+      await statusUntil(false);
+      const removal = spawnSync(join(process.env.SystemRoot, "System32", "schtasks.exe"), ["/Delete", "/TN", plan.unit, "/F"], {
+        encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+      });
+      check(`${fault}: remove the disabled fixture registration`, removal.status === 0 && !removal.error && !removal.signal);
+    }
+    check(`confirmed create refusal has a distinct reason (got ${deniedStart.error?.code}/${deniedStart.error?.native?.code})`, deniedStart.ok === false && deniedStart.error?.native?.code === "TASK_REGISTRATION_REFUSED" && deniedStart.error.code !== "OPERATION_UNKNOWN", true);
+    check("CLI refusal does not claim automatic start is on for the absent task", deniedCli.exit === 2 && !deniedCli.body.error?.message?.includes(falseAutostart), true);
+    check("Repair refusal does not claim automatic start is on for the absent task", !!deniedStep?.failed && !deniedStep.detail?.includes(falseAutostart), true);
     const start = recordDesktopBridge().instrumented({ op: "start" });
     check(`desktop starts the service with a missing task (got ${start.error?.code})`, start.ok === true && start.result?.state === "start-requested");
     await statusUntil(true);

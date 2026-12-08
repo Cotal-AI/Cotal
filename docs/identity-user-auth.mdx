@@ -144,6 +144,16 @@ the session. The registry is reconciled under the provider's catalog lock, and a
 reconciliation was interrupted is reconciled again by the next refresh before it counts as fresh or
 not modified.
 
+`cotal sync`, and a command that prepares the catalog before it runs, waits up to 30 seconds for
+another process's sync, then stops before it does anything. A command with a JSON output, such as
+`cotal sync`, refuses with `DEPENDENCY_UNAVAILABLE` (exit 2), and other commands exit 1. When the
+process in the way still has the start token its lock record holds, the message names it, and the
+next step stops it before the lock file is removed, because the lock does not fence the files it
+guards. Otherwise the pid may belong to another process, as it always may on Windows, and the next
+step names no process to stop. For a process that is clearing a stale lock, the file to remove is
+`<lock>.reclaim`. A `.reclaim` file that no running process holds, left by an interrupted reclaim,
+stops the command the same way, and the next step removes that file.
+
 ### Registration pins
 
 The user-auth registration document may include one closed policy object:

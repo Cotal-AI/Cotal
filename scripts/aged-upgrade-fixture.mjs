@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { redactDiagnostic } from './hosted-consent-diagnostics.mjs';
+import { desktopPayload, requireSuccess } from './aged-desktop-payload.mjs';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
 import { ageRecords, brokerLatency, measureBrokerRtt } from '../implementations/auth/smoke/aged-upgrade-history.fixture.ts';
 
@@ -18,10 +19,6 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const json = file => JSON.parse(readFileSync(file, 'utf8'));
 const exec = promisify(execFile);
 const result = call => JSON.parse(call.stdout || '{}').result;
-function requireSuccess(call) {
-  assert.equal(call.exit, 0, call.stderr + call.stdout);
-  return call;
-}
 
 const managerTag = (home, space) => digest(JSON.stringify([home, space])).slice(0, 20);
 
@@ -44,21 +41,6 @@ function agedSettings(options) {
     predecessorGoals: integer('predecessor-goals', 55, 1, 200), // One serial status read per interrupted goal, about 12 seconds at 220 ms.
     runOperatorLifetimeSeconds: 60, // Stock issuer: implementations/auth/src/service-manager-runs.ts. No renewal during a scan.
   };
-}
-
-async function desktopPayload(ctx, version, path, sha) {
-  const { call, options, root } = ctx;
-  const archive = resolve(options[`desktop-${version}-deb`] ?? join(root, `Cotal_${version}_amd64.deb`));
-  if (!options[`desktop-${version}-deb`]) requireSuccess(await call('download published desktop package', 'curl', ['-fsSL', '--retry', '2', `https://github.com/Cotal-AI/Cotal/releases/download/v${version}/Cotal_${version}_amd64.deb`, '-o', archive]));
-  if (!sha) {
-    const metadata = requireSuccess(await call('read published desktop release digest', 'curl', ['-fsSL', `https://api.github.com/repos/Cotal-AI/Cotal/releases/tags/v${version}`]));
-    sha = JSON.parse(metadata.stdout).assets.find(asset => asset.name === `Cotal_${version}_amd64.deb`)?.digest?.replace(/^sha256:/, '');
-  }
-  assert.match(sha ?? '', /^[a-f0-9]{64}$/, 'released desktop archive digest is required');
-  assert.equal(digest(readFileSync(archive)), sha, `desktop package ${version} has a different release digest`);
-  requireSuccess(await call('extract released desktop package', 'dpkg-deb', ['-x', archive, path]));
-  assert.equal(json(join(path, 'usr/lib/Cotal/runtime/desktop-runtime.json')).version, version);
-  return { version, sha256: sha };
 }
 
 async function targetDesktop(ctx, sidecar, destination) {

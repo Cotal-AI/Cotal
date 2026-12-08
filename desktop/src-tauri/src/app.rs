@@ -202,6 +202,12 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
             std::fs::rename(dir.join("desktop-hold-listing"), dir.join("desktop-listing-armed")).is_ok()
         })
     } else { None };
+    #[cfg(all(windows, feature = "updater-e2e"))]
+    let hold_service = if matches!(request, DesktopRequest::Service {}) {
+        app.path().app_config_dir().ok().filter(|dir| {
+            std::fs::rename(dir.join("desktop-hold-service"), dir.join("desktop-service-armed")).is_ok()
+        })
+    } else { None };
     let command = app
         .shell()
         .sidecar(NODE_SIDECAR)
@@ -336,6 +342,12 @@ async fn run_request_with(app: &AppHandle, slots: &RequestSlots, request: Deskto
                             publish()?;
                         }
                         Some("result") if result.is_none() => {
+                            #[cfg(all(windows, feature = "updater-e2e"))]
+                            if let Some(dir) = &hold_service {
+                                let _ = std::fs::write(dir.join("desktop-service-held"), []);
+                                tokio::time::sleep(Duration::from_secs(12)).await;
+                                let _ = std::fs::write(dir.join("desktop-service-released"), []);
+                            }
                             #[cfg(all(windows, feature = "updater-e2e"))]
                             if let Some(dir) = &hold_listing {
                                 let route = match frame["result"]["management"].as_str() {

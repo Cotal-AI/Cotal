@@ -161,6 +161,7 @@ async function app(options: { commandLineUnavailable?: boolean; takeCommandLineN
         return ok({ version: options.appVersion ?? "test", machine: "My computer", platform: options.platform ?? "darwin", arch: "arm64", memoryBytes: 36 * 1024 ** 3 });
       }
       if (r.op === "start") {
+        if (options.serviceState === "task-registration-refused") return { v: 1, event: "result", ok: false, error: { code: "TARGET_UNAVAILABLE", native: { code: "TASK_REGISTRATION_REFUSED" } } } satisfies Frame;
         if (options.serviceState === "missing-unit-source") return { v: 1, event: "result", ok: false, error: { code: "TARGET_NOT_FOUND" } } satisfies Frame;
         if (options.installNotAnswering) {
           const reason = typeof options.installNotAnswering === "string" ? ` It refused to start: ${options.installNotAnswering}` : "";
@@ -1116,6 +1117,26 @@ test("Start service offers Repair when the recorded native unit is gone", async 
     await a.click("recover");
     assert.equal(a.calls.slice(beforeRepair).filter(call => call.op === "repair-plan").length, 1);
     assert.equal(a.node("repair-panel").hidden, false);
+  } finally { a.dom.window.close(); }
+});
+
+test("Windows registration refusal offers Try again and retries Start service", async () => {
+  const a = await app({ platform: "win32", installed: true, serviceState: "task-registration-refused" });
+  try {
+    await a.click("login"); await a.login();
+    const readyTitle = a.node("connection-title").textContent;
+    await a.stopByYou();
+    await a.tick();
+    assert.equal(a.node("recover").textContent, "Start service");
+    await a.click("recover");
+    assert.equal(a.node("connection-title").textContent, "The background service couldn't be set up again");
+    assert.equal(a.node("connection-description").textContent, "Its scheduled task is missing and Windows refused to add it back, so the service can't start. Nothing else was changed. If this keeps happening, something on this PC is stopping Cotal from adding scheduled tasks.");
+    assert.equal(a.node("recover").textContent, "Try again");
+    a.options.serviceState = undefined;
+    const before = a.calls.length;
+    await a.click("recover");
+    assert.equal(a.calls.slice(before).filter(call => call.op === "start").length, 1);
+    assert.equal(a.node("connection-title").textContent, readyTitle);
   } finally { a.dom.window.close(); }
 });
 
