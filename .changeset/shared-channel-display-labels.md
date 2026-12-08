@@ -15,3 +15,4 @@ After a restore, signed-in readers see the restored labels and their recorded cu
 Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
 A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
 While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
+`cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.

@@ -426,7 +426,7 @@ input that is not valid refuses the same way, naming each field and why: the act
 `spawn`, `supervise`, `tags` and `role:<r>`. Nothing is written. A channel needs no creation, so a grant may name one
 that has no message or registry entry yet.
 You can grant `tags` to an agent, but agents cannot use it to list or edit display labels in this release.
-`grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona and workflow runs where the mesh supports them. An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A
+`grant --full` includes all channels and scope `spawn,run,tags,role:default`, covering the shipped default persona, which does not itself include `tags`, and workflow runs where the mesh supports them. An explicit `--scope` still overrides that default, including `--scope ''`. Existing grants are unchanged until the operator grants them again. A
 `grant` that leaves off `--scope`, `--allow-subscribe` or `--allow-publish` without `--full` is
 refused and writes nothing. A re-grant **replaces the whole row**, not the one field you name, so to add a capability spell
 every field out: the new scope plus the row's current read set, post set, role and label
