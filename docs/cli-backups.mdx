@@ -451,7 +451,6 @@ In a space that runs without authentication, the receipt adds: "This space runs 
 
 A restored label is the value in the restored space, and cannot create a channel or grant access. It is the value at the backup's cut, not necessarily the last value before the outage.
 A channel purge in a restored space refuses when the channel has saved labels, and removes nothing, because the sealed store's rows cannot change. A channel with no saved labels purges as usual.
-A channel purge leaves the rows of a restored, sealed label store in place.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its
