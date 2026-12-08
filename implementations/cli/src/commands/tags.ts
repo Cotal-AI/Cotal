@@ -90,7 +90,7 @@ async function run(args: ParsedArgs) {
   if (!connection.bearer || !connection.epCaller) throw new CommandFailure("refused", "AUTH_REQUIRED", DISPLAY_LABEL_UPGRADE, { target });
   if (!connection.sentinelCreds)
     throw new CommandFailure("refused", "AUTH_REQUIRED", "The space's sentinel credential is missing.", { target });
-  const connectOpts = standaloneConnectOpts({ bearer: connection.bearer, sentinelCreds: connection.sentinelCreds, tls: connection.tls });
+  const connectOpts = standaloneConnectOpts({ bearer: connection.bearer, sentinelCreds: connection.sentinelCreds, tls: connection.tls === true });
   const nc = await dialerFor(connection.server)({ servers: connection.server, ...connectOpts, reconnect: false })
     .catch((error: unknown) => {
       if (isAuthRejection(error))
