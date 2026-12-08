@@ -6089,9 +6089,10 @@ fixed at its first issuance, so a renewal of a credential issued without it stay
 An issued credential without that row has no listing generation either. A client reports any
 credential whose `endpoints` request publish the broker refuses as having no listing binding.
 
-For channel display labels (§13.24), an ordinary user-auth credential with `tags` also holds the
-five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and `label-list-many`
-on that listing generation. A credential of an interactive grant with `admin` also holds the sixth
+For channel display labels (§13.24), a user-auth credential that has a ledger row and holds `tags`
+also holds the five `auth` request rows of `label-add`, `label-remove`, `label-set`, `label-list` and
+`label-list-many` on that listing generation. A principal with no ledger row, such as a chat session,
+receives none of these rows. A credential of an interactive grant with `admin` also holds the sixth
 row, `label-purge`, and the `channel-purger` view holds that one row and no other label row. The generation binds the exact actor
 grant and root credential. Reuse requires matching sources as well as an identical ceiling.
 Static credentials and elevated user-auth views other than `channel-purger` do not receive the label request rows.
