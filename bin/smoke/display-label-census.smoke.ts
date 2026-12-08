@@ -41,7 +41,7 @@ const EXPECTED_MINTS = 58;
 /** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
 const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 29;
+const EXPECTED_CELLS = 30;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
@@ -219,6 +219,16 @@ try {
   cell(`no login of ${rows.length} but the static label purger may create, update or publish to ${L} (${rows.length * FAILING.length} verdicts by the broker and by the permission object)`, failing.length === 0, failing);
   cell("the static label purger, which clears labels on a space with no Auth service, is reported apart: it publishes label keys, by object and by broker, and neither creates nor updates the stream",
     apart.length === 1 && apart[0]!.verb === "publish", apart);
+  const purgerPerms = all.find((m) => m.name === STATIC_PURGER)!.permissions;
+  const purgerRows = purgerPerms.pub?.allow ?? [];
+  const touching = purgerRows.filter((row) => row.includes(L) || row.includes(B));
+  const publishing = purgerRows.filter((row) => subjectMatches(row, KEY));
+  const pinned = `$KV.${B}.channel.>`;
+  cell(`the static label purger's only publish row that reaches a label key is ${pinned}, taken from the shipped builder's output; every other row touching the stream is a read, and it holds no deny row and no create or update subject`,
+    JSON.stringify(publishing) === JSON.stringify([pinned]) && purgerPerms.pub?.deny === undefined &&
+      JSON.stringify([...touching].sort()) === JSON.stringify([`$JS.API.STREAM.INFO.${L}`, `$JS.API.STREAM.MSG.GET.${L}`, pinned].sort()) &&
+      !purgerRows.some((row) => SUBJECTS.create.concat(SUBJECTS.update).some((subject) => subjectMatches(row, subject))),
+    { publishing, touching, deny: purgerPerms.pub?.deny });
   const disagree = rows.flatMap((r) => r.disagree.map((s) => ({ login: r.name, subject: s })));
   cell(`the permission object and the broker agree on all ${rows.length * (allSubjects.length - OBJECT_ONLY.size)} probed subjects`, disagree.length === 0, disagree);
 
