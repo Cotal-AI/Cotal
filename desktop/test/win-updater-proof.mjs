@@ -26,6 +26,9 @@ const inflightRecord = join(process.env.APPDATA, 'ai.cotal.desktop', 'desktop-up
 const listingArm = join(dirname(inflightRecord), 'desktop-hold-listing');
 const listingArmed = join(dirname(inflightRecord), 'desktop-listing-armed');
 const listingHeld = join(dirname(inflightRecord), 'desktop-listing-held');
+const serviceArm = join(dirname(inflightRecord), 'desktop-hold-service');
+const serviceHeld = join(dirname(inflightRecord), 'desktop-service-held');
+const serviceReleased = join(dirname(inflightRecord), 'desktop-service-released');
 const readJobsExited = join(dirname(inflightRecord), 'desktop-read-jobs-exited');
 const appExe = join(installDir, 'cotal-desktop.exe');
 const node = join(installDir, 'node.exe');
@@ -698,9 +701,14 @@ proof: try {
     record('listing latch state on failure', { 'desktop-listing-armed': existsSync(listingArmed) });
     throw error;
   }
+  rmSync(serviceHeld, { force: true });
+  rmSync(serviceReleased, { force: true });
+  writeFileSync(serviceArm, '');
   await ui('settings');
+  await until('service portrait held before Restart to update', () => existsSync(serviceHeld), Boolean, 30_000);
   const beforeOccupied = receiptStartCount();
   await ui('click', 'restart-update');
+  assert.equal(existsSync(serviceReleased), false, 'The service portrait must still be held at the Restart press');
 
   const occupiedSetup = await until('NSIS setup refuses occupied seat with code 20', async () => readSetupResult(), value => value && value.toVersion === '0.164.9' && value.outcome === 'refused' && value.code === 20);
   assert.ok(existsSync(readJobsExited), 'read jobs were confirmed empty before installer handoff');

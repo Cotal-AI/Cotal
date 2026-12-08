@@ -18,6 +18,7 @@ import "./style.css";
 import "./components.css";
 import { beginActionProgress, hasPressedControl, progressCopy, showActionProgress, trackActionControls } from "./action-progress";
 import { desktopOwnershipReader } from "./desktop-ownership";
+import { daemonRequests, type RequestOrigin } from "./daemon-requests";
 
 trackActionControls();
 
@@ -78,8 +79,10 @@ let settingsOpen = false;
 let appsOpen = false;
 let appsLoadedAt = 0;
 let appsOwnerRetry: ReturnType<typeof setTimeout> | undefined;
+const daemon = daemonRequests(() => appPlatform);
 const agentApps = new AgentApps({
   platform: () => appPlatform,
+  request: daemon.send,
   announce: message => announce(message),
   openUrl: url => void openBrowser(url).catch(refusal),
   changed: () => { appsLoadedAt = Date.now(); renderSettings(); },
@@ -215,7 +218,7 @@ function occupiedUpdateReadyToRetry(): AppUpdateReceipt | undefined {
   // Match native admission: every listed seat counts, and unreadable inventory is not empty.
   if (Array.isArray(rows) && rows.every(row => row?.state === "read" && Array.isArray(row.agents) && row.agents.length === 0)) return receipt;
 }
-async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
+async function applyAppUpdate(explicit = false, tick = false, pressed = false): Promise<void> {
   const earlyRetry = explicit ? undefined : occupiedUpdateReadyToRetry();
   if (tick && !earlyRetry && Date.now() < nextAppApplyTick) return;
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !["darwin", "win32"].includes(appPlatform) || (!explicit && autoUpdates !== true) || !appUpdate?.version || appUpdate.moveRequired) return;
@@ -226,12 +229,16 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
   const endProgress = explicit && hasPressedControl() ? beginActionProgress(progressCopy.applyUpdate, holdsLabel ? "settings-update-summary" : undefined) : undefined;
   if (endProgress && holdsLabel) pressedLabel = el("restart-update").textContent ?? undefined;
   appApplyRunning = true; appRetryRunning = retry;
-  if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
-  renderSettings();
+  const waitForRequests = pressed && appPlatform === "win32";
+  let requests: ReturnType<typeof daemon.holdBackground> | undefined;
   // A choice made from the main-screen banner (Settings closed) gets its refusal on the main screen too.
   const fromBanner = explicit && !settingsOpen;
   try {
+    if (explicit) { appliedUpdate = undefined; text("settings-message", ""); }
+    renderSettings(waitForRequests);
+    if (waitForRequests) requests = daemon.holdBackground();
     if (earlyRetry) retriedOccupiedUpdate = earlyRetry;
+    if (requests?.settled) await requests.settled;
     appUpdate = await invoke<AppUpdate>("app_update_apply", { explicit });
     if (fromBanner && appUpdate.reason && ["available", "ready", "failed"].includes(appUpdate.phase)) notice(appUpdate.phase === "failed" ? `${appUpdateFailure(appUpdate.reason)} Choose Try again.` : appUpdate.reason, true);
   } catch (error) {
@@ -239,6 +246,7 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
     if (previous.reasonCode === "status-timeout" && appUpdate === previous) appUpdate = { ...previous, reason: message, reasonCode: undefined };
     text("settings-message", message); if (fromBanner) notice(message, true);
   } finally {
+    requests?.release();
     endProgress?.();
     pressedLabel = undefined;
     if (!explicit) nextAppApplyTick = Date.now() + 600_000;
@@ -249,7 +257,7 @@ async function applyAppUpdate(explicit = false, tick = false): Promise<void> {
 }
 async function chooseAppUpdate(): Promise<void> {
   if (appUpdate?.phase !== "download-failed" && (appUpdate?.phase !== "available" || updateStillClosing(appliedUpdate) || updateStoppedPartway(appliedUpdate))) {
-    await applyAppUpdate(true);
+    await applyAppUpdate(true, false, true);
     return;
   }
   if (appApplyRunning || appCheckRunning || manualCheckRunning || appMoveRunning || busy || loginActive || setupActive || !appUpdate.version || appUpdate.moveRequired) return;
@@ -267,7 +275,7 @@ async function chooseAppUpdate(): Promise<void> {
 /** Install again after setup stopped partway. Checks for an update when the updater holds none (right
  *  after launch, or before the first check), then applies whatever verified version it offers: the
  *  stopped one or a newer one. The card shows the progress until the app is replaced. */
-async function reinstallAfterStop(): Promise<void> {
+async function reinstallAfterStop(pressed = false): Promise<void> {
   if (reinstallRunning) return;
   const endProgress = beginActionProgress(progressCopy.applyUpdate);
   reinstallRunning = true;
@@ -282,7 +290,7 @@ async function reinstallAfterStop(): Promise<void> {
     if (appUpdate?.version && ["available", "ready", "failed"].includes(appUpdate.phase)) {
       // The check may have overlapped a status read that holds `busy`; wait it out again before applying.
       for (let waited = 0; (appCheckRunning || manualCheckRunning || appApplyRunning || busy || loginActive || setupActive) && waited < 60_000; waited += 250) await new Promise(resolve => setTimeout(resolve, 250));
-      await applyAppUpdate(true);
+      await applyAppUpdate(true, false, pressed);
       // Still here with nothing installing: the apply did not start or was refused. Say so; never a silent press.
       if (!["installing"].includes(appUpdate?.phase ?? "")) notice(appUpdate?.reason ?? "The update could not start. Choose Install again.", true);
     }
@@ -291,9 +299,9 @@ async function reinstallAfterStop(): Promise<void> {
   } catch (error) { notice(error instanceof Error ? error.message : String(error), true); }
   finally { endProgress(); reinstallRunning = false; showStage(stage); }
 }
-async function readUpdatePolicy(): Promise<void> {
+async function readUpdatePolicy(background = false): Promise<void> {
   try {
-    const policy = await request({ op: "update-policy" });
+    const policy = await request({ op: "update-policy" }, background);
     if (typeof policy.auto !== "boolean") throw new Error("The automatic update preference is unavailable.");
     autoUpdates = policy.auto;
     notifyUpdates = typeof policy.notify === "boolean" ? policy.notify : undefined;
@@ -420,7 +428,7 @@ function renderServiceControls(): void {
   el<HTMLButtonElement>("service-cancel").disabled = disabled;
   el("service-stop-result").hidden = servicePowerUnknown !== "stop";
 }
-function renderSettings(): void {
+function renderSettings(skipPortraitLoad = false): void {
   void renderCommandLineNote(canShowCommandLineNote);
   const configured = stage === "finished" && !setupActive;
   el("settings-panel").hidden = !settingsOpen || appsOpen;
@@ -429,7 +437,7 @@ function renderSettings(): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  renderServiceManagement(settingsOpen, serviceStatus);
+  renderServiceManagement(settingsOpen, serviceStatus, skipPortraitLoad);
   const offered = offeredVersion();
   const release = currentReleaseCheck();
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
@@ -1254,7 +1262,7 @@ el("copy-link").addEventListener("click", () => {
   };
   showCopied("copy-link", () => navigator.clipboard.writeText(url), () => report("Approval link copied."), () => report("The link could not be copied. Select the link and copy it manually."));
 });
-async function request(body: Request | { op: "about"; ownership: true }): Promise<Record<string, unknown>> {
+async function request(body: Request | { op: "about"; ownership: true }, origin: RequestOrigin = false): Promise<Record<string, unknown>> {
   const visit = homeVisit;
   const events = new Channel<Frame>();
   events.onmessage = (frame) => {
@@ -1285,7 +1293,7 @@ async function request(body: Request | { op: "about"; ownership: true }): Promis
       void openApprovalPage();
     } catch (error) { refusal(error); }
   };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request: body, onEvent: events }), body.op === "start" || body.op === "stop");
+  const result = requireResult(await daemon.send(body, events, origin), body.op === "start" || body.op === "stop");
   if (initialized && ["install", "setup", "repair-apply"].includes(body.op)) void refreshOwnership();
   if (body.op === "status" || body.op === "setup" || body.op === "repair-apply") void refreshPresence(connected()).catch(error => notice(String(error), true));
   return result;
@@ -1471,8 +1479,8 @@ async function actOnLocalAgent(agent: LocalAgent, op: AgentAction): Promise<void
     if (op === "agent-stop") void refresh();
   }
 }
-async function applyStatus(status: Record<string, unknown>, current: () => boolean): Promise<void> {
-  await showStatus(status, current);
+async function applyStatus(status: Record<string, unknown>, current: () => boolean, background = false): Promise<void> {
+  await showStatus(status, current, background);
   if (!current()) return;
   updateService();
   if (occupiedUpdateReadyToRetry()) void applyAppUpdate(false, true);
@@ -1506,7 +1514,7 @@ function waitForAgents(names: readonly string[], count = names.length): void {
   if (!serviceUpdateWaiting || el("notice").textContent !== message || el("notice").hidden) notice(message);
   serviceUpdateWaiting = true;
 }
-async function showStatus(status: Record<string, unknown>, current: () => boolean): Promise<void> {
+async function showStatus(status: Record<string, unknown>, current: () => boolean, background: boolean): Promise<void> {
   if (!current()) return;
   selectionPending = false;
   serviceStatus = status;
@@ -1536,7 +1544,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   const frameAccount = activeComputerAccount(status.account as ComputerAccount & { accounts?: ComputerAccount[] } | undefined, signedInProvider ?? providers.get(space));
   const reconnect = Array.isArray(status.reconnectNotSaved) ? status.reconnectNotSaved.filter((name): name is string => typeof name === "string") : [];
   const refusedSpaces = new Set([...reconnect, ...(frameAccount ? computerSpaces(frameAccount) : []).filter(spaceConnectionRefused).map(row => row.space)]);
-  const recovered = ready && !upgradeNeeded && !setupActive && !loginActive && !refusedSpaces.has(space) && applicationRefusals.has(space) ? await checkConnectorRecovery(space, current) : undefined;
+  const recovered = ready && !upgradeNeeded && !setupActive && !loginActive && !refusedSpaces.has(space) && applicationRefusals.has(space) ? await checkConnectorRecovery(space, current, background) : undefined;
   if (!current()) return;
   observedReadySpaces = Array.isArray(status.managers) ? status.managers.filter(launchReady).map(item => String(item.space)).filter(name => !applicationRefusals.has(name)) : [];
   if (recovered && !observedReadySpaces.includes(space)) observedReadySpaces.push(space);
@@ -1577,7 +1585,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
   for (const name of observedReadySpaces) connections.set(name, "launch-ready");
   for (const [name, value] of connections) if (value === "launch-ready" && !observedReadySpaces.includes(name)) connections.delete(name);
   const otherSpaces = [...accountSpaces.keys()].filter(name => name !== space && !reconnect.includes(name) && !observedReadySpaces.includes(name));
-  if (otherSpaces.length) void checkOtherSpaces(otherSpaces, current);
+  if (otherSpaces.length) void checkOtherSpaces(otherSpaces, current, background);
   if (connections.size && !editing && !linked) listOpened = true;
   if (!space && !editing && !setupActive && Array.isArray(status.managers) && status.managers.some(item => item.state === "starting")) { listOpened = true; showStage("finished"); buttons(); return; }
   if (upgradeNeeded) {
@@ -1596,7 +1604,7 @@ async function showStatus(status: Record<string, unknown>, current: () => boolea
       buttons(); return;
     }
     const recoveryState = applicationRefusals.get(space);
-    const service = recoveryState ? undefined : await request({ op: "service-status", space });
+    const service = recoveryState ? undefined : await request({ op: "service-status", space }, background);
     if (!current()) return;
     state(recoveryState === "missing" ? "no-application" : recoveryState ?? (service?.state === "connected" ? "ready" : String(service?.state)), space);
     // A Manager's reason and next step are written for a terminal: Details keeps the reason, the card says it plainly (rule 0).
@@ -1623,10 +1631,10 @@ function showUnsavedReconnect(space: string): void {
   computerRows.set(space, { space, desired: true, observed: "reconnect-not-saved" });
   connections.set(space, "reconnect-not-saved");
 }
-async function checkOtherSpaces(names: readonly string[], current: () => boolean): Promise<void> {
+async function checkOtherSpaces(names: readonly string[], current: () => boolean, background: boolean): Promise<void> {
   for (const name of names) {
     if (!current()) return;
-    const service = await request({ op: "service-status", space: name }).catch(() => undefined);
+    const service = await request({ op: "service-status", space: name }, background).catch(() => undefined);
     if (!current()) return;
     if (service?.state === "approval-pending") connections.set(name, "approval-pending");
     else if (service) connections.delete(name);
@@ -1635,8 +1643,8 @@ async function checkOtherSpaces(names: readonly string[], current: () => boolean
   }
 }
 /** Only scoped service and Manager evidence clears a connector refusal. This never repeats Setup. */
-async function checkConnectorRecovery(space: string, current: () => boolean): Promise<string | undefined> {
-  const service = await request({ op: "service-status", space }).catch(() => undefined);
+async function checkConnectorRecovery(space: string, current: () => boolean, background: boolean): Promise<string | undefined> {
+  const service = await request({ op: "service-status", space }, background).catch(() => undefined);
   if (!current() || service?.space !== space) return;
   const manager = service.manager as { space?: string; instanceId: string; state?: string; connectors?: unknown[] } | undefined;
   const previous = applicationRefusals.get(space);
@@ -1720,13 +1728,13 @@ function startStatusWatch(): void {
     const space = selectedSpace();
     const generation = ++refreshGeneration;
     const current = () => generation === refreshGeneration && space === selectedSpace();
-    void applyStatus(frame.result, current).then(async () => {
+    void applyStatus(frame.result, current, true).then(async () => {
       if (!current()) return;
       void refreshPresence(connected()).catch(error => notice(String(error), true));
       void checkAppUpdates(); void applyAppUpdate(false, true);
     }).catch(error => { if (current()) refusal(error, true); });
   };
-  void invoke<Frame>("daemon_request", { request: { op: "status-watch" }, onEvent: events }).then((frame) => {
+  void daemon.send({ op: "status-watch" }, events).then((frame) => {
     watchStarting = false;
     watchActive = false;
     const result = requireResult(frame);
@@ -1734,7 +1742,7 @@ function startStatusWatch(): void {
       if (watchReconnect) clearTimeout(watchReconnect);
       watchReconnect = setTimeout(() => {
         watchReconnect = undefined;
-        if (!watchActive && !watchStarting && !tickRunning && !busy && !rowOperation && !appApplyRunning) void refresh();
+        if (!watchActive && !watchStarting && !tickRunning && !busy && !rowOperation && !appApplyRunning) void refresh(false, true);
       }, 1000);
     }
   }).catch((error: unknown) => {
@@ -1755,7 +1763,7 @@ function startStatusWatch(): void {
       if (statusObj && typeof statusObj === "object" && !Array.isArray(statusObj)) {
         const space = selectedSpace();
         const generation = ++refreshGeneration;
-        await applyStatus(statusObj as Record<string, unknown>, () => generation === refreshGeneration && space === selectedSpace());
+        await applyStatus(statusObj as Record<string, unknown>, () => generation === refreshGeneration && space === selectedSpace(), true);
       } else {
         upgradeNeeded = true;
         if (typeof error.detail?.daemonVersion === "string") daemonVersion = error.detail.daemonVersion;
@@ -1779,14 +1787,14 @@ function startStatusWatch(): void {
     }
   }
 }
-async function refresh(afterPowerCheck = false): Promise<boolean | void> {
+async function refresh(afterPowerCheck = false, background = false): Promise<boolean | void> {
   const space = selectedSpace();
   const generation = ++refreshGeneration;
   const current = () => generation === refreshGeneration && space === selectedSpace();
   try {
-    const status = await request({ op: "status" });
+    const status = await request({ op: "status" }, background);
     if (current()) deferredStatus = undefined;
-    await applyStatus(status, current);
+    await applyStatus(status, current, background);
     if (!current()) return;
     if (initialized && ready && !upgradeNeeded && !watchActive && !watchStarting) startStatusWatch();
     buttons();
@@ -1850,7 +1858,7 @@ function applyPendingStatus(read: boolean, after?: () => void): void {
   const generation = refreshGeneration;
   const space = selectedSpace();
   const current = () => generation === refreshGeneration && space === selectedSpace();
-  const pending = read ? refresh() : applyStatus(status!, current);
+  const pending = read ? refresh() : applyStatus(status!, current, true);
   void pending.then(after).catch(error => { if (current()) refusal(error, true); });
 }
 async function action(message: string, fn: () => Promise<unknown>, anchor?: string, onProgress?: (end: () => void) => void): Promise<void> {
@@ -1935,7 +1943,7 @@ el("recover").addEventListener("click", () => {
   else if (recovery === "repair") void action(progressCopy.planRepair, () => openRepair(problem === "SAVED_SERVICE_IDENTITY" ? selectedSpace() : undefined));
   else if (recovery === "installer") void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal);
   // Setup stopped partway: check for an update if none is held, then apply the verified version offered.
-  else if (recovery === "reinstall") void reinstallAfterStop();
+  else if (recovery === "reinstall") void reinstallAfterStop(true);
   else if (recovery === "connect") el<HTMLButtonElement>("connect").click();
   else if (recovery === "spaces") void action(progressCopy.refreshSpaces, async () => { await spaces(true); nextAfterSignIn(); });
   else if (recovery === "disk") void action(progressCopy.checkDisk, async () => { clearDetails(); await refresh(); });
@@ -2223,8 +2231,8 @@ function selectView(id: typeof viewTabs[number], showAppsProgress = false): void
   renderSettings();
   if (changed) document.querySelector("main")!.scrollTop = 0;
   if (appsOpen && !agentApps.busy) void (showAppsProgress ? showActionProgress(progressCopy.readApps, () => agentApps.load()) : agentApps.load());
-  if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh();
-  if (settingsOpen && appUpdaterConfigured()) void readUpdatePolicy().then(renderSettings);
+  if (changed && id === "view-connection" && !busy && (problem === "NO_AVAILABLE_CONNECTOR" || applicationRefusals.has(selectedSpace()))) void refresh(false, true);
+  if (settingsOpen && appUpdaterConfigured()) void readUpdatePolicy(true).then(() => renderSettings());
 }
 async function stopBackgroundService(lines?: readonly ServiceLine[]): Promise<void> {
   if (busy || loginActive || setupActive || appApplyRunning || servicePowerUnknown === "stop" || !lines && serviceStatus?.state !== "ready") return;
@@ -2380,7 +2388,7 @@ el("restart-update").addEventListener("click", () => void chooseAppUpdate());
 el("update-restart").addEventListener("click", () => void chooseAppUpdate());
 el("applied-update-retry").addEventListener("click", () => {
   if (el<HTMLButtonElement>("applied-update-retry").disabled) return;
-  if (el("applied-update-retry").dataset.action === "retry") void applyAppUpdate(true);
+  if (el("applied-update-retry").dataset.action === "retry") void applyAppUpdate(true, false, true);
   else void openBrowser(el<HTMLAnchorElement>("setup-installer").href).catch(refusal);
 });
 el("move-update").addEventListener("click", () => void moveForUpdate("move-update"));
@@ -2469,7 +2477,7 @@ async function start(): Promise<void> {
     try {
       if (!busy && !appApplyRunning) {
         lastTickAt = Date.now();
-        if (!watchActive) await refresh();
+        if (!watchActive) await refresh(false, true);
         void checkAppUpdates(); void applyAppUpdate(false, true);
       }
     } finally {
