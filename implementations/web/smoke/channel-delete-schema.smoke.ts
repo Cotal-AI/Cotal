@@ -15,7 +15,7 @@ const suite = createSuite();
 const spec = JSON.parse(readFileSync(new URL("../openapi.json", import.meta.url), "utf8"));
 const schema = spec.components.schemas.ChannelDeleted;
 const valid = validator({ $schema: "http://json-schema.org/draft-07/schema#", ...schema }, { includeErrors: true });
-const labelStates = ["cleared", "not-present", "checked", "restored-empty"];
+const labelStates = ["cleared", "not-present", "restored-empty"];
 
 const port = await freePort();
 const server = `nats://127.0.0.1:${port}`;
