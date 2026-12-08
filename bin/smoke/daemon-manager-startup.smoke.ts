@@ -12,6 +12,7 @@ import { recordMesh } from "@cotal-ai/workspace";
 import { saveIdpSession } from "@cotal-ai/auth";
 import { createHostedManagers } from "../daemon/manager.js";
 import { daemonManagerIntentFile } from "../daemon/manager-withdrawal.js";
+import { createServer, type AddressInfo } from "node:net";
 
 const home = realpathSync(mkdtempSync(join(tmpdir(), "manager-startup-")));
 const oldConfig = process.env.XDG_CONFIG_HOME;
@@ -24,10 +25,24 @@ process.env.COTAL_HOME = home;
 process.argv[1] = resolve("bin/cotal.ts");
 const control = join(home, "startup-mode");
 writeFileSync(control, "crash");
-const payload = `import { readFileSync } from 'node:fs';
+const launches = join(home, "exit-launches");
+// Two spaces whose host exits at every start. `mixed-proof` cycles three different endings; `timeout-proof`
+// ends every start the same way: a typed failure frame, then the authority timeout line.
+const payload = `import { appendFileSync, readFileSync } from 'node:fs';
 if (process.argv.includes('__machine-manager')) {
   const mode = () => readFileSync(${JSON.stringify(control)}, 'utf8');
-  if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
+  const space = process.argv[process.argv.indexOf('--space') + 1];
+  if (space === 'mixed-proof' || space === 'timeout-proof') {
+    const file = ${JSON.stringify(launches)} + '-' + space;
+    let n = 0;
+    try { n = readFileSync(file, 'utf8').length; } catch {}
+    appendFileSync(file, 'x');
+    const refused = 'manager startup: requesting remote authority for fixture\\n✗ remote supervision for space "' + space + '" was refused: timeout.\\n';
+    const step = space === 'timeout-proof' ? 1 : n % 3;
+    if (step === 0) process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n', () => process.exit(3));
+    else if (step === 1) process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.stderr.write(refused, () => process.exit(1)));
+    else process.stderr.write(refused, () => process.exit(1));
+  } else if (mode() === 'outage') process.send({ kind: 'manager-start-failure', code: 'space-unavailable' }, () => process.exit(1));
   else {
     process.stderr.write('Error: Cannot find module node-pty (synthetic crash)\\n');
     const timer = setInterval(() => { if (mode() === 'crash') { clearInterval(timer); process.exit(3); } }, 50);
@@ -37,6 +52,7 @@ if (process.argv.includes('__machine-manager')) {
 }`;
 process.execArgv.push("--import", `data:text/javascript,${encodeURIComponent(payload)}`);
 const managers = createHostedManagers(home);
+let closeBroker = () => {};
 const lookup = dns.lookup, promiseLookup = dns.promises.lookup;
 const missing = "startup-proof.invalid";
 const dnsFailure = () => Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" });
@@ -77,6 +93,51 @@ try {
   assert.match(crashed.lastExit ?? "", /^Manager exited \(code 3\)/);
   assert.equal(crashed.connection, undefined, "a non-network crash does not restore the previous outage");
   console.log("PASS hosted outage is cleared on relaunch and a later crash cannot restore it");
+
+  // A host that exits at every start. The row says how many exits in a row, never a reason that belongs
+  // to only some of them, and the agent list says the host is not running yet, not "could not read".
+  // The broker answers its greeting, so the service sees it up and the failure is the host's alone.
+  const broker = createServer(socket => { socket.on("error", () => {}); socket.write("INFO {}\r\n"); });
+  closeBroker = () => broker.close();
+  await new Promise<void>(done => broker.listen(0, "127.0.0.1", done));
+  for (const space of ["mixed-proof", "timeout-proof"])
+    recordMesh({ space, server: `nats://127.0.0.1:${(broker.address() as AddressInfo).port}`, root: home, mode: "user", origin: "manual", ts: new Date().toISOString(), userAuth: { provider: "cotal", remote: true, idp: { url: idp, issuer: idp, audience: idp }, endpoints: { url: idp } } });
+  const exited = async (space: string) => {
+    writeFileSync(`${launches}-${space}`, "");
+    await managers.start(space);
+    const until = Date.now() + 30_000;
+    while (Date.now() < until && (readFileSync(`${launches}-${space}`, "utf8").length < 3 || managers.status(space).restarts < 3)) await pause(25);
+    assert.ok(readFileSync(`${launches}-${space}`, "utf8").length >= 3, `${space}: the host exited at start at least three times`);
+    const row = managers.status(space) as unknown as Record<string, unknown>;
+    assert.ok(row.state === "starting" || row.state === "restarting", `${space}: still retried, not refused: ${String(row.state)}`);
+    assert.equal(row.connection, undefined, `${space}: the broker is up, so this is not a connection loss`);
+    return row;
+  };
+  // The setup above is asserted. The claims below are collected, so one run names every one that fails.
+  const unmet: string[] = [];
+  const claim = (ok: boolean, what: string, got: unknown) => { if (!ok) unmet.push(`${what} (got ${JSON.stringify(got) ?? "undefined"})`); };
+  const counted = (space: string, row: Record<string, unknown>) => {
+    const count = row.exitsInARow;
+    claim(typeof count === "number" && count >= 3 && count <= readFileSync(`${launches}-${space}`, "utf8").length, `${space}: the row counts the exits in a row`, count);
+  };
+
+  const mixed = await exited("mixed-proof");
+  counted("mixed-proof", mixed);
+  claim(mixed.startupFailure === undefined, "mixed-proof: exits for three different reasons carry no single reason", mixed.startupFailure);
+  const listed = (await managers.agents()).find(entry => entry.space === "mixed-proof") as unknown as Record<string, unknown>;
+  claim(listed.state === "unreadable", "mixed-proof: an old app still reads the agent row as unreadable", listed.state);
+  claim(listed.starting === true, "mixed-proof: the agent row says the host is not running yet", listed.starting);
+
+  const same = await exited("timeout-proof");
+  assert.match(String(same.lastExit), /remote supervision for space "timeout-proof" was refused: timeout/, "the raw line stays in lastExit");
+  counted("timeout-proof", same);
+  claim(same.startupFailure === "space-unavailable", "timeout-proof: every counted exit gave one code, so the row carries it while the host is retried", same.startupFailure);
+
+  assert.deepEqual(unmet, [], "a host that exits at every start must report its exits in a row");
+  console.log("PASS a host that exits at every start reports the count, a reason only when every counted exit had it, and a not-running-yet agent list");
+  // Both spaces are still being retried. Stop them here, so a retry cannot fire into the installed-app cells below.
+  await managers.close();
+  closeBroker(); closeBroker = () => {};
 
   if (process.platform === "linux" || process.platform === "darwin") {
     process.execArgv.splice(0, process.execArgv.length, ...oldExec);
@@ -154,6 +215,7 @@ try {
   }
 } finally {
   await managers.close();
+  closeBroker();
   dns.lookup = lookup;
   dns.promises.lookup = promiseLookup;
   syncBuiltinESMExports();

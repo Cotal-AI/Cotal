@@ -56,7 +56,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
@@ -127,6 +127,11 @@ export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean 
 }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 const STARTING_SPACE = `Starting this space. ${KEEPS_TRYING}`;
+const KEEPS_STOPPING = `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`;
+/** The service is already trying again, so this row offers nothing to check. A lost connection names itself instead. */
+function keepsStopping(row: ComputerSpace): boolean {
+  return (row.exitsInARow ?? 0) >= 2 && row.desired && row.observed !== "removed on this computer" && !networkState(row.observed);
+}
 const REMOVAL_COPY = {
   running: "Removing this space…",
   failed: { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" },
@@ -151,7 +156,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") return check(STARTING_SPACE);
+  if (saved === "Manager is not answering") return keepsStopping(row) ? { text: KEEPS_STOPPING, action: "remove", label: "Remove" } : check(STARTING_SPACE);
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return check(`Can't reach this space. ${KEEPS_TRYING}`);
   if (saved.startsWith("disconnect refused")) return check(`Couldn't remove this space from this computer. ${KEEPS_TRYING}`);
   if (saved.startsWith("local removal could not stop")) return check("Couldn't remove this space from this computer.");
@@ -161,6 +166,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
   if (row.lastRefusal || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (keepsStopping(row)) return KEEPS_STOPPING;
   if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${APPROVAL_REQUESTED}`;
   if (row.observed === "approval-pending" || row.machineService === "approval-pending") return APPROVAL_REQUESTED;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
@@ -218,7 +224,7 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.service === "not-set-up") return { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   if (input.updating) return { word: "Updating", dot: "waiting", title: "Cotal is updating", description: "It finishes by itself. Agents keep running." };
   // A row the list words as starting is starting here too, so the headline and the row cannot disagree.
-  const starting = (row: ComputerSpace) => spaceConnectionRefused(row) && spaceRowRefusal(row).text === STARTING_SPACE;
+  const starting = (row: ComputerSpace) => spaceConnectionRefused(row) && [STARTING_SPACE, KEEPS_STOPPING].includes(spaceRowRefusal(row).text);
   const refused = desired.filter(row => (spaceConnectionRefused(row) && !starting(row)) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed));
   if (refused.length || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) {
     // With a space connected, the headline says how many are not; "your spaces" would deny the rows under it.
@@ -235,6 +241,11 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
     ? { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." }
     : { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   return { word: "Connected", dot: "ok", title: input.verified ? "This computer is connected" : input.rows.length ? "No space is using this computer" : "This computer is connected to your account", description: input.verified ? "Your spaces can use the agent applications on this computer." : "Turn on the spaces that can use it in the dashboard." };
+}
+/** The row with the count of exits at start in a row that the service reports for that space's agent host, when it reports one. */
+export function withExitsInARow(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown }[]): ComputerSpace {
+  const exitsInARow = managers.find(manager => manager.space === row.space)?.exitsInARow;
+  return typeof exitsInARow === "number" ? { ...row, exitsInARow } : row;
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
   return account.spaces.filter(row => row.desired || row.removal || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
