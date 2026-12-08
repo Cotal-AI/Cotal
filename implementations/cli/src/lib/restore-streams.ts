@@ -416,6 +416,42 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
+/** The label stream of a stopped target is not exactly the sealed empty one. `rows` is what the broker
+ *  reported it holds. */
+export class DriftedDisplayLabels extends Error {
+  constructor(readonly stream: string, readonly rows: number, readonly reason: string, cause: unknown) {
+    super(`${stream}: the target holds a stream that is not exactly the sealed empty display label stream (${reason}); nothing was started`, { cause });
+  }
+}
+
+async function labelStreamInfo(broker: IsolatedBroker, name: string): Promise<StreamInfo | undefined> {
+  const nc = await connectIsolatedBroker(broker, broker.initialLogin);
+  try {
+    return await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
+  } catch (error) {
+    if (!isStreamNotFound(error)) throw error;
+    return undefined;
+  } finally { await drainAndClose(nc).catch(() => {}); }
+}
+
+/** Whether a stream under the label name is the sealed empty one or the unsealed empty one a crash left;
+ *  anything else throws {@link DriftedDisplayLabels}. */
+async function assertEmptyDisplayLabels(broker: IsolatedBroker, space: string, found: StreamInfo): Promise<"sealed" | "unsealed"> {
+  const name = displayLabelStream(space);
+  try {
+    if (found.config.sealed === true) { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); return "sealed"; }
+    validateCanonicalBackupStreamConfig(space, name, { ...found.config });
+    if (found.state.consumer_count !== 0) throw new Error(`the unsealed stream has ${found.state.consumer_count} consumers`);
+    assertRestoredState(name, { ...displayLabelSeal(space, null, undefined).expected }, { ...found.state });
+    return "unsealed";
+  } catch (error) { throw new DriftedDisplayLabels(name, found.state.messages, (error as Error).message, error); }
+}
+
+function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean): void {
+  if (!found && labelFiles)
+    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was started`);
+}
+
 /** The stopped target of an interrupted restore that an earlier release began holds no label stream,
  *  the unsealed empty one this seal step created before a crash, or exactly the sealed empty one a crash
  *  left between the seal and the journal write. The first is created and sealed empty here and the second
@@ -424,23 +460,33 @@ async function sealRestoredDisplayLabels(broker: IsolatedBroker, space: string, 
  *  The caller holds the stopped store. */
 export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<void> {
   const name = displayLabelStream(space);
-  const nc = await connectIsolatedBroker(broker, broker.initialLogin);
-  let found: StreamInfo | undefined;
-  try {
-    found = await (await jetstreamManager(nc, { checkAPI: false })).streams.info(name);
-  } catch (error) {
-    if (!isStreamNotFound(error)) throw error;
-  } finally { await drainAndClose(nc).catch(() => {}); }
-  if (!found && labelFiles)
-    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was started`);
+  const found = await labelStreamInfo(broker, name);
+  assertLabelFilesListed(name, found, labelFiles);
   if (!found) return sealRestoredDisplayLabels(broker, space, null, undefined);
-  try {
-    if (found.config.sealed === true) return await assertPersistedDisplayLabelSeal(broker, space, null, undefined);
-    validateCanonicalBackupStreamConfig(space, name, { ...found.config });
-    if (found.state.consumer_count !== 0) throw new Error(`the unsealed stream has ${found.state.consumer_count} consumers`);
-    assertRestoredState(name, { ...displayLabelSeal(space, null, undefined).expected }, { ...found.state });
-  } catch (error) { throw new Error(`${name}: the target holds a stream that is not exactly the sealed empty display label stream (${(error as Error).message}); nothing was started`, { cause: error }); }
+  if (await assertEmptyDisplayLabels(broker, space, found) === "sealed") return;
   return sealRestoredDisplayLabels(broker, space, null, undefined, false);
+}
+
+/** The step `cotal backup recover` takes for such a target: a label stream that fails the sealed empty
+ *  check is deleted, announced first with its name and rows. A stream that is absent or passes the check
+ *  is left alone and the result is undefined. The caller holds the stopped store. */
+export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
+  const name = displayLabelStream(space);
+  const found = await labelStreamInfo(broker, name);
+  assertLabelFilesListed(name, found, labelFiles);
+  if (!found) return undefined;
+  try { await assertEmptyDisplayLabels(broker, space, found); return undefined; }
+  catch (error) { if (!(error instanceof DriftedDisplayLabels)) throw error; }
+  announce(name, found.state.messages);
+  const login = await broker.addLogin({ profile: "infrastructure", streams: [], removeStreams: [name] });
+  const nc = await connectIsolatedBroker(broker, login);
+  try {
+    const manager = await jetstreamManager(nc, { checkAPI: false });
+    if (!(await manager.streams.delete(name))) throw new Error(`${name}: the broker did not confirm the deletion`);
+    if (await manager.streams.info(name).then(() => true, (error) => { if (!isStreamNotFound(error)) throw error; return false; }))
+      throw new Error(`${name}: the broker still lists the stream after its deletion`);
+  } finally { await drainAndClose(nc).catch(() => {}); }
+  return { stream: name, rows: found.state.messages };
 }
 
 export async function restoreAndValidate(

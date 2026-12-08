@@ -190,6 +190,13 @@ process and every recorded watchdog and broker are proven dead, and either every
 started is proven gone or the claim's deadline has passed. Commit intent forbids rollback. The
 receipt names `cotal up`, which resumes the space from its preserved state, and
 `cotal backup restore <directory>`, which tries the restore again, as its next steps.
+For an interrupted restore that an earlier release began, whose commit intent recorded no label cut and
+whose stopped target holds a display label stream, `backup recover` takes one other step. `--dry-run` reads
+the journal and the stream's folder, names the stream and opens nothing. `--yes` opens the stopped target
+privately under the lock, prints the stream name and the rows it holds, and removes that one stream only if it
+is not the sealed empty display label stream. Its result kind is `backup-label-stream-removed`. It changes no
+other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
+continues the attempt. In every other state `recover` answers as before.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does
 not take `--store-dir`. It requires the matching healthy active restore and
 removes only its unchanged retained old-store identity; it never removes the restored target.

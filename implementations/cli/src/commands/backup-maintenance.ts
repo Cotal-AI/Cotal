@@ -17,6 +17,7 @@ import { localDiagnostic } from "../telemetry.js";
 import { foreignEntriesRefusal, listEntries, oldStoreForeignEntries } from "../lib/store-dir.js";
 import { cotalRoot } from "../lib/paths.js";
 import { canPrompt } from "./meshes-wizard.js";
+import { recoverLabelStep, takesLabelStep } from "./backup-label-removal.js";
 
 type RecoveryRecord = NonNullable<ReturnType<typeof readMaintenanceJournal>> & { state: "restore-ready" | "active" };
 
@@ -30,7 +31,8 @@ export async function backupMaintenance(args: ParsedArgs): Promise<void> {
   catch (error) { throw new CommandFailure("refused", isMaintenanceError(error) && error.code === "journal-missing" ? "TARGET_NOT_FOUND" : "LIFECYCLE_BLOCKED", "the local root has no safely readable single-space maintenance record; no recovery or cleanup was attempted", { target: { root, attemptId } }); }
   if (attemptId.startsWith("backup-")) return recoverBackupAttempt(args, root, recorded, attemptId);
   if (!recorded || !("restore" in recorded) || recorded.restore.attemptId !== attemptId) throw new CommandFailure("refused", "TARGET_NOT_FOUND", "no maintenance record at this root names that full restore attempt; no source manifest or prefix was used", { target: { root, attemptId }, remedy: recorded && "restore" in recorded ? `this root holds restore attempt ${recorded.restore.attemptId} (state ${recorded.state}); ${restoreNextStep(recorded.state, recorded.restore.attemptId, recorded, { previewDiscard: discardHistory })}` : mode === "cleanup-fallback" ? "this root holds no restore attempt. Check that you are in the original project folder before retrying" : "this root holds no restore attempt; `cotal status` shows its maintenance state" });
-  if (mode === "recover" && recorded.state !== "restore-ready") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "pre-commit recovery requires restore-ready; a committed, active or degraded restore must recover forward instead of rolling back", { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
+  if (mode === "recover" && takesLabelStep(recorded) && await recoverLabelStep(args, root, recorded, attemptId, presentation)) return;
+  if (mode === "recover" && recorded.state !== "restore-ready") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "pre-commit recovery requires restore-ready; a committed, active or degraded restore must recover forward instead of rolling back", { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded, { forwardOnly: true }) });
   if (mode === "cleanup-fallback" && recorded.state !== "active") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "fallback cleanup requires the matching healthy active restore; no stopped or degraded state was promoted", { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
   if (mode === "cleanup-fallback" && "launch" in recorded && recorded.launch.displayLabelSealOwed === true) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { target: { root, space: recorded.space, attemptId, state: recorded.state }, remedy: restoreNextStep(recorded.state, attemptId, recorded) });
   const snapshot = recorded as RecoveryRecord;
