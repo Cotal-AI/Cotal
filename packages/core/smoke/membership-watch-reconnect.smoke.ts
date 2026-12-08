@@ -705,6 +705,39 @@ try {
     await ep.stop();
   }
 
+  // A consumer retired with every delete refused is deleted by the loop itself once deletes work, with no further trigger: a
+  // rebuild that arms the watch while retired entries remain asks the loop for another pass.
+  {
+    const space = await newSpace("selfclean");
+    const stream = `KV_${membershipBucket(space)}`;
+    const control = { refuse: false, missing: false, refused: [] as string[] };
+    const { ep, transportUp, nc } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (control.missing && subject.startsWith(`$JS.API.CONSUMER.INFO.${stream}.`)) throw new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.ConsumerNotFound, description: "consumer not found" });
+        if (control.refuse && subject.startsWith(`$JS.API.CONSUMER.DELETE.${stream}.`)) { control.refused.push(subject.split(".").pop() as string); throw new TimeoutError(); }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const first = await consumersOf(space);
+    control.refuse = true;
+    control.missing = true;
+    await nc().reconnect();
+    await until(() => !transportUp(), 5_000);
+    await until(() => transportUp(), 10_000);
+    await until(() => control.refused.includes(first[0]), 10_000);
+    control.missing = false;
+    await ep.reconnect();
+    control.refuse = false;
+    const cleaned = await until(() => true, 0) && await (async () => { for (let i = 0; i < 400; i++) { if (!(await consumersOf(space)).includes(first[0])) return true; await wait(100); } return false; })();
+    check("selfclean: with no further trigger the loop deletes the consumer once deletes work again", cleaned, { first, left: await consumersOf(space) });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // The client library recreates an ordered consumer under a new name after a gap, and tells the endpoint only when the
   // broker has answered the create. A reconnect check that lands in between sees the old name missing on the broker. It must
   // not replace a consumer the library is recreating on the same store: the broker would be left with two consumers.
