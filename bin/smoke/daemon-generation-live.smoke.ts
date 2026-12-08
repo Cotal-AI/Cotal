@@ -8,10 +8,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { releaseWatcherActivation, waitForLegacySeats } from "../daemon/update-watcher-admission.js";
 
 const args = process.argv.slice(2);
+const overlap = args.find(arg => arg.startsWith("--update-service-overlap-"));
+if (overlap) console.log(`${overlap}: two synthetic versions from this workspace; no released binaries`);
 const connectorsOnly = args.includes("--retained-app-connectors-only");
 if (process.platform !== "linux" && !(process.platform === "darwin" && connectorsOnly)) skipSuite("daemon-generation-live: Linux only outside the retained app connector cell");
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -20,6 +22,7 @@ const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "daemon-generation-ci-")));
 const fixture = join(root, "packages");
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+if (overlap) Object.assign(env, smokeTelemetryOff);
 async function run(args: string[], childEnv = env, cpuQuota?: string): Promise<void> {
   const child = cpuQuota
     ? spawn("systemd-run", ["--user", "--scope", "--quiet", "-p", `CPUQuota=${cpuQuota}`, process.execPath, ...args], { cwd: repo, env: childEnv, stdio: "inherit" })
