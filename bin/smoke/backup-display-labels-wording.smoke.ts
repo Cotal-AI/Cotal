@@ -3,7 +3,7 @@
  *  a process of its own. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isReachable } from "@cotal-ai/core";
@@ -112,7 +112,7 @@ const warningsOf = (output: string) => (JSON.parse(output) as { warnings?: Warni
 const codesOf = (output: string) => warningsOf(output).map(({ code }) => code);
 
 /** A restore whose label stream cannot be read in the store it replaces, or that finds the same rows it brings back. */
-type Previous = "uninspectable" | "identical";
+type Previous = "uninspectable" | "identical" | "rows";
 
 async function restoreOver(previous: Previous, flags: string[], format: "--json" | "--plain", skew = 1_000): Promise<{ output: string; attempt: string; store: string }> {
   const absent = absentArtifact();
@@ -193,6 +193,98 @@ async function warningCodes(newer: boolean, format: "--json" | "--plain"): Promi
   } else assert.match(restored.output.replace(/\s+/g, " "), /Display label history in the previous store at .* was not restored/, `${label}: the human receipt does not say label history was not restored\n${restored.output}`);
   pass(`a ${label} restore over a previous store with uninspectable labels carries ${first} and DISPLAY_LABEL_HISTORY_NOT_RESTORED in the ${format === "--json" ? "JSON" : "human receipt"}`);
   retire();
+  stop();
+}
+
+/** The artifact as a release made before full backups held workflow runs: no runs, no records, no labels. */
+function noRunsArtifact(absent: string): string {
+  const copy = join(root, "no-runs-artifact");
+  cpSync(absent, copy, { recursive: true });
+  const manifest = manifestAt(copy);
+  delete manifest.displayLabels;
+  delete manifest.sourceCutAt;
+  delete manifest.displayLabelCutAt;
+  manifest.format = "cotal-space-backup/v1";
+  const expected = new Set([`KV_cotal_channels_${space}`, `CHAT_${space}`, `DM_${space}`, `TASK_${space}`, `INBOX_${space}`, `DLV_${space}`, `KV_cotal_acl_${space}`, `KV_cotal_members_${space}`]);
+  for (const file of manifest.files) if (file.stream && !expected.has(file.stream)) rmSync(join(copy, file.path));
+  manifest.streams = manifest.streams.filter((entry) => expected.has(entry.stream));
+  manifest.files = manifest.files.filter((entry) => !entry.stream || expected.has(entry.stream));
+  writeFileSync(join(copy, "manifest.json"), JSON.stringify(manifest));
+  return copy;
+}
+
+/** What the previous store holds: label rows nobody can read, none at all, or rows that were inspected. */
+type Labels = "unreadable" | "empty" | "rows";
+
+/** A restore over a stopped store, and the warning codes `backup restore --json` printed, in order. */
+async function restoredCodes(variant: { artifact: "full" | "no-runs"; labels: Labels; accounts?: boolean; flags?: string[]; skew?: number }): Promise<{ codes: string[]; attempt: string; store: string }> {
+  const absent = absentArtifact();
+  must("up", "--detach");
+  await seed(variant.labels === "rows" || variant.labels === "unreadable");
+  stop();
+  const ready = readMaintenanceJournal(root);
+  assert.ok(ready?.state === "ready");
+  if (variant.accounts) mkdirSync(join(ready.source.path, "jetstream", "ACOTHER", "streams", "KV_other"), { recursive: true });
+  const artifact = variant.artifact === "no-runs" ? noRunsArtifact(absent) : absent;
+  laterThanCut(artifact, variant.skew);
+  if (variant.labels === "unreadable") corruptPreviousLabels();
+  const result = invoke(["backup", "restore", artifact, ...(variant.flags ?? []), "--json"]);
+  assert.equal(result.status, 0, text(result));
+  const journal = active();
+  return { codes: codesOf(result.stdout), attempt: journal.restore.attemptId, store: journal.restore.previousSource!.identity.path };
+}
+
+const MAIN_CODES: Record<string, [Parameters<typeof restoredCodes>[0], string[]]> = {
+  "--no-runs": [{ artifact: "no-runs", labels: "unreadable" }, ["AGENT_READINESS_NOT_CHECKED", "RUNS_NOT_RESTORED", "DISPLAY_LABEL_HISTORY_NOT_RESTORED"]],
+  "--accounts": [{ artifact: "full", labels: "unreadable", accounts: true }, ["AGENT_READINESS_NOT_CHECKED", "OTHER_ACCOUNTS_NOT_RESTORED", "DISPLAY_LABEL_HISTORY_NOT_RESTORED"]],
+  "--registry": [{ artifact: "full", labels: "unreadable", flags: ["--only", "registry"] }, ["HISTORY_NOT_RESTORED", "DISPLAY_LABEL_HISTORY_NOT_RESTORED"]],
+  "--newer-cut": [{ artifact: "full", labels: "unreadable", skew: -60_000 }, ["AGENT_READINESS_NOT_CHECKED", "NEWER_HISTORY_NOT_RESTORED", "DISPLAY_LABEL_HISTORY_NOT_RESTORED"]],
+  "--labels-only": [{ artifact: "full", labels: "unreadable" }, ["AGENT_READINESS_NOT_CHECKED", "DISPLAY_LABEL_HISTORY_NOT_RESTORED"]],
+  "--no-labels": [{ artifact: "no-runs", labels: "empty" }, ["AGENT_READINESS_NOT_CHECKED", "RUNS_NOT_RESTORED"]],
+};
+
+/** The codes of one restore, compared as the whole ordered list. Main picks the first code of a restore that
+ *  left something out; label history that may be left out is a code beside it. */
+async function mainCodes(flag: string): Promise<void> {
+  const [variant, expected] = MAIN_CODES[flag]!;
+  const { codes } = await restoredCodes(variant);
+  console.log(`  · ${flag}: ${JSON.stringify(codes)}`);
+  assert.deepEqual(codes, expected, `${flag}: the codes of the restore`);
+  pass(`the warning codes of a restore (${flag.slice(2)}) are ${expected.join(", ")}`);
+  retire();
+  stop();
+}
+
+/** A restore that brought no label history back over a store whose label stream was inspected and holds rows:
+ *  the journal records that the rows are there, so every sentence says the store holds the only copy. */
+async function knownHolds(registry: boolean): Promise<void> {
+  const restored = await restoreOver(registry ? "identical" : "rows", registry ? ["--only", "registry"] : [], "--json");
+  const known = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
+  const failures: string[] = [];
+  const say = (place: string, output: string) => {
+    console.log(`  · ${place}: ${output.replace(/\s+/g, " ").slice(0, 900)}`);
+    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || !known.test(output.replace(/\s+/g, " "))) failures.push(place);
+  };
+  const receipt = warningsOf(restored.output).find(({ target }) => target?.previousStore === restored.store);
+  assert.ok(receipt, restored.output);
+  say("receipt (--json)", receipt.message);
+  const preview = invoke(["backup", "cleanup-fallback", restored.attempt, "--dry-run", "--plain"]);
+  say("cleanup preview", text(preview));
+  const refused = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--json"]);
+  assert.notEqual(refused.status, 0);
+  say("cleanup refusal", text(refused));
+  const clean = invoke(["clean", "restore-fallback", "--attempt", restored.attempt, "--force"]);
+  assert.notEqual(clean.status, 0, text(clean));
+  say("clean restore-fallback refusal", text(clean));
+  say("status next step", text(invoke(["status", "--space", space])));
+  const discarded = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--discard-history", "--json"]);
+  assert.equal(discarded.status, 0, text(discarded));
+  const done = JSON.parse(discarded.stdout) as { result: { historyDiscarded?: boolean }; warnings?: Warning[] };
+  console.log(`  · --discard-history --json: historyDiscarded ${JSON.stringify(done.result.historyDiscarded)}, warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
+  if (done.result.historyDiscarded !== true) failures.push("historyDiscarded is not true");
+  if ((done.warnings ?? []).length) failures.push(`warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
+  assert.deepEqual(failures, [], "these say may, or leave out what the journal records");
+  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the store holds the only copy in every sentence`);
   stop();
 }
 
@@ -425,6 +517,8 @@ try {
   else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 3 * RELEASES.length); }
   else if (mode("--receipt-reader-only")) { await receiptReader(mode("--dropped-stream") ? "dropped-stream" : mode("--state-on-empty") ? "state-on-empty" : "noncanonical"); assert.equal(cells, 1); }
   else if (mode("--words-lists-only")) { await wordsAndLists(mode("--earlier-release") ? "earlier-release" : "invalid-cut"); assert.equal(cells, 1); }
+  else if (Object.keys(MAIN_CODES).some(mode) && mode("--main-codes-only")) { await mainCodes(Object.keys(MAIN_CODES).find(mode)!); assert.equal(cells, 1); }
+  else if (mode("--known-only")) { await knownHolds(mode("--registry")); assert.equal(cells, 1); }
   else throw new Error("name one focused mode");
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

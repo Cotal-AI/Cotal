@@ -91,6 +91,7 @@ import {
   journaledRestoredStreams,
   leftOutNotes,
   restoreComposition,
+  displayLabelSealOwedNote,
   restoreDisplayLabelReceipt,
   restoreHistory,
   restoreNextStep,
@@ -115,6 +116,8 @@ export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: str
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
   for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
+  const owedNote = displayLabelSealOwedNote(restored.root, restored.attemptId);
+  if (owedNote) console.log(c.yellow(owedNote));
   const cleanupRoot = invokedRoot && invokedRoot !== canonicalRoot(restored.root) ? restored.root : undefined;
   const cmd = displayCmd();
   const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(restored.root, restored.attemptId);
@@ -157,7 +160,7 @@ export function restoredBrokerRuns(root: string, attempt: string, pid: number, m
  *  out, cleanup deletes that store only with `--discard-history`. */
 function retireRestore(attempt: string, parts: ReturnType<typeof restoreLeftOutParts> | undefined): string {
   return parts && (parts.sure || parts.maybe)
-    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? ["any display label history, of which the previous store may hold the only copy"] : [])].join(", and ")} (deletion requires --discard-history)`
+    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? [`any display label history, of which the previous store ${parts.known ? "holds" : "may hold"} the only copy`] : [])].join(", and ")} (deletion requires --discard-history)`
     : `\`cotal backup cleanup-fallback ${attempt} --yes\``;
 }
 

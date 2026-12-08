@@ -16,6 +16,7 @@ import {
   assertSingleSpaceBroker,
   authDir,
   cleanupRestoreFallback,
+  DISPLAY_LABEL_SEAL_OWED_REFUSAL,
   codeSpan,
   deleteSpaceAuth,
   localProcessPath,
@@ -218,6 +219,8 @@ export async function clean(args: ParsedArgs): Promise<void> {
           target: { root, attemptId: values.attempt, state: journal.state },
           remedy: restoreNextStep(journal.state, values.attempt),
         });
+      if (journal.state === "active" && journal.launch.displayLabelSealOwed === true)
+        throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", DISPLAY_LABEL_SEAL_OWED_REFUSAL, { target: { root, attemptId: values.attempt, state: journal.state }, remedy: restoreNextStep(journal.state, values.attempt, journal) });
       const active = journal.state === "active" && journal.restore.attemptId === values.attempt && !journal.restore.cleanup ? journal : undefined;
       const leftOut = active ? restoreLeftOut(active) : undefined;
       const onlyCopy = leftOut ? active?.restore.previousSource?.identity.path : undefined;
