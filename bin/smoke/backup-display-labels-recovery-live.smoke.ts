@@ -73,7 +73,12 @@ function absentArtifact(): string {
 /** The label stream directory as an unsealed empty source store holds it, with `drift` set on its config. */
 async function unsealedStream(saved: string, drift: Partial<StreamConfig> = {}): Promise<void> {
   must("up", "--detach");
-  await broker((manager) => manager.streams.add({ ...displayLabelStreamConfig(space), ...drift } as StreamConfig));
+  await broker(async (manager) => {
+    await manager.streams.add({ ...displayLabelStreamConfig(space), ...drift } as StreamConfig);
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, false, "the fixture stream is not sealed");
+    assert.deepEqual([state.messages, state.last_seq, state.consumer_count], [0, 0, 0], "the fixture stream is empty and has no consumers");
+  });
   stop();
   const ready = readMaintenanceJournal(root);
   assert.ok(ready?.state === "ready");
@@ -299,6 +304,37 @@ async function adoptedOwesSeal(): Promise<void> {
   assert.equal(launchOf(sealed)!.displayLabelSealOwed, undefined);
   await assertSealedEmptyAndRecorded();
   pass("the next cold start of that store seals it empty, proves it, records it, and refuses a store that is not exactly absent or sealed empty");
+}
+
+/** An earlier release's attempt left a live bound listener whose store holds the canonical unsealed empty
+ *  label stream, as a crash between creating and sealing it leaves it. The next cold start seals it. */
+async function adoptedUnsealedEmpty(): Promise<void> {
+  const artifact = absentArtifact();
+  const unsealed = join(root, "label-stream-unsealed.saved");
+  await unsealedStream(unsealed);
+  const first = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(first.status, 86, output(first));
+  asEarlierRelease();
+  const adopted = invoke(["up"]);
+  assert.equal(adopted.status, 0, output(adopted));
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active");
+  assert.equal(launchOf(active)!.displayLabelSealOwed, true, "the journal records that the store still owes its seal");
+  assert.equal(await isReachable(server), true, "the adopted listener keeps serving");
+  pass("an earlier release's live bound listener is adopted and the journal records the seal its store owes");
+
+  must("down", "--yes");
+  const labelDir = labelDirOf(active);
+  rmSync(labelDir, { recursive: true });
+  cpSync(unsealed, labelDir, { recursive: true });
+  const started = invoke(["up", "--detach"]);
+  assert.equal(started.status, 0, output(started));
+  assert.equal(await isReachable(server), true, "the listener is reachable");
+  const sealed = readMaintenanceJournal(root);
+  assert.ok(sealed?.state === "active");
+  assert.equal(launchOf(sealed)!.displayLabelSealOwed, undefined, "the mark is gone");
+  await assertSealedEmptyAndRecorded();
+  pass("the next cold start seals the unsealed empty canonical label stream, proves it, records it and clears the mark");
 }
 
 /** Cleanup of the previous store after an earlier release's restore was recovered asks for no
@@ -858,6 +894,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--named-failures-only": [namedFailures, 2],
   "--adoption-receipt-only": [adoptionReceipt, 1],
   "--adopted-owes-seal-only": [adoptedOwesSeal, 2],
+  "--adopted-unsealed-empty-only": [adoptedUnsealedEmpty, 2],
   "--degraded-cleanup-only": [degradedCleanup, 1],
   "--owed-cleanup-only": [owedCleanup, 1],
   "--degraded-replaced-only": [degradedReplaced, 1],
