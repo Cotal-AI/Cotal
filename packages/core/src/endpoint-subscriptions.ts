@@ -804,7 +804,8 @@ export class EndpointSubscriptions {
       if (!(await this.membershipWatchIntact(watch))) await this.replaceMembershipWatch(watch);
       if (leftover !== undefined) throw leftover;
       if (watch.retired?.length) throw new Error("a retired membership consumer could not be deleted yet");
-      if (watch.recreatingSince !== undefined) watch.recheckAt = watch.recreatingSince + MEMBERSHIP_RECREATE_GRACE_MS;
+      const graceEnd = watch.recreatingSince === undefined ? undefined : watch.recreatingSince + MEMBERSHIP_RECREATE_GRACE_MS;
+      if (graceEnd !== undefined && graceEnd > Date.now()) watch.recheckAt = graceEnd;
     });
     return watch.arm;
   }
@@ -825,6 +826,10 @@ export class EndpointSubscriptions {
     else {
       if (watch.recreatingName !== consumerName) { watch.recreatingSince = Date.now(); watch.recreatingName = consumerName; }
       if (Date.now() - (watch.recreatingSince ?? Date.now()) < MEMBERSHIP_RECREATE_GRACE_MS) return true;
+      // The library has already moved its subscription to the new name, so a consumer that still exists under the recorded
+      // name delivers to nobody, and its presence says nothing about the watch. It stays where the library's own delete of
+      // it is refused, which is what a profile without the delete grant gets. The watch is replaced.
+      return false;
     }
     try { await (await jetstreamManager(this.conn.nc, { checkAPI: false })).consumers.info(consumerStream, consumerName); return true; }
     catch (err) {
@@ -834,10 +839,21 @@ export class EndpointSubscriptions {
   }
 
   /** Arm a replacement, then retire the old consumer. A failed arm puts the old one back and keeps the
-   *  identity of any consumer it could not delete for a later pass. */
+   *  identity of any consumer it could not delete for a later pass.
+   *
+   *  What this does not delete: the client library creates its next consumer under a new name and records that name only when
+   *  the broker has answered. A create that the library had already sent when the watch is replaced can land under that name
+   *  after the replacement, and the retire step deletes the name this code recorded, not that one. The late consumer has no
+   *  subscriber, because the library moved its subscription before it sent the create and the replacement stopped it. The
+   *  broker removes it after its inactive threshold, 300 s as the broker reports it for these consumers. How many can exist
+   *  at once is not bounded by one: the library calls `reset()` after a failed create, after two missed idle heartbeats and
+   *  after a gap in delivery sequence, and the last two do not wait for a create that is still in flight. Each replacement can leave
+   *  one such consumer per create the library had in flight at that moment, each for 300 s. Replacements of one watch are
+   *  paced by the loop, but the number of creates in flight at one is not bounded by this code. */
   private async replaceMembershipWatch(watch: MembershipFeedWatch): Promise<void> {
     const previous = { iter: watch.iter, consumer: watch.consumer, consumerStream: watch.consumerStream, consumerName: watch.consumerName };
     watch.iter = watch.consumer = watch.consumerStream = watch.consumerName = undefined;
+    watch.recreatingSince = watch.recreatingName = watch.recheckAt = undefined;
     try { await this.armMembershipWatch(watch); }
     catch (err) {
       this.keepRetiredIdentity(watch, watch);
