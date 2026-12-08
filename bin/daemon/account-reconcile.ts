@@ -287,6 +287,15 @@ function withdrawn(home: string, space: string, owner: string, id: string, bindi
     bindingRevision === row.binding.revision && row.binding.session === session);
 }
 
+/** What a space reads while its connection is not reported lost: connected once its agent host answers, starting while the
+ *  service brings that host up whatever the machine service's registration says (that state is reported beside it), and
+ *  otherwise the registration's state, or the host's own for a space that only hosts a Manager. */
+function hostedObserved(host: string | undefined, service: string, managerOnly: boolean): string {
+  if (host === "answering") return "connected";
+  if (managerOnly) return host ?? service;
+  return host === "starting" || host === "restarting" ? "starting" : service;
+}
+
 function locallyRemovedSpace(home: string, space: string, prior: ManagedSpace | undefined): boolean {
   const owner = prior && knownMachineAccounts(home).find(account => account.ownerKey === prior.owner);
   const login = owner && loadIdpSession(home, owner.idpUrl);
@@ -432,7 +441,7 @@ export function createAccountReconciler(home: string, services: ServiceConnectio
     const hosted = removed ? undefined : managers.status(space), service = services.status(space);
     // An answering Manager lets the account launch here; one that lost its connection names why.
     const statusScopeRefused = isManagerStatusScopeRefused(hosted);
-    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? (hosted?.state === "answering" ? "connected" : managerOnlyHere ? hosted?.state ?? service.state : service.state);
+    const observed = removed ? "removed on this computer" : statusScopeRefused ? "refused" : hosted?.connection?.state ?? hostedObserved(hosted?.state, service.state, managerOnlyHere);
     const deferred = desired && !conflicts.has(space) && hosted?.windowsActivationDeferred === true;
     const removal = !desired && !removed && hosted?.hostingIntent === false && prior?.removalAttempt;
     const progress = removal ? removing.has(space) ? { state: "running" as const } : { state: "failed" as const, reason: removal.failure ?? INTERRUPTED_REMOVAL } : undefined;

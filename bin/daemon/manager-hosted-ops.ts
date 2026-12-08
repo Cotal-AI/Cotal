@@ -73,6 +73,8 @@ export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: 
     if (cachedOnly && l.agents && l.child && !l.stopping) return l.agents;
     const child = l.child;
     const space = l.view.space;
+    // A host that is being started has no inventory to read yet, which is not the same as a running host that did not answer.
+    const notRunning = (l.view.state === "starting" || l.view.state === "restarting") && (!child || l.starting !== undefined);
     try {
       // The launch already reads inventory after readiness. A booting child does not
       // answer this IPC, so status must not wait for its inventory timeout.
@@ -83,7 +85,7 @@ export async function hostedAgentInventory(cachedOnly: boolean, attachingUnits: 
       l.agents = row;
       return row;
     } catch {
-      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space." };
+      const row: HostedAgents = { space, observedAt: new Date().toISOString(), state: "unreadable" as const, message: "Could not read agents for this space.", ...(notRunning ? { starting: true as const } : {}) };
       l.agents = row;
       return row;
     }

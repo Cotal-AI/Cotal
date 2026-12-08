@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { computerServiceIssue, computerSpaces, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
+import { computerServiceIssue, computerSpaces, withExitsInARow, computerSpaceState, computerSummary, spaceRowRefusal, SERVICE_START, spaceStateKnown, surfaceInputs, surfaceState, type SurfaceWord, forTerminal } from "../src/model.ts";
 
 test("computer status can pause or recover without replacing launch readiness", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
@@ -162,6 +162,28 @@ test("every space state the daemon can report has a decided label", () => {
   assert.equal(spaceStateKnown("a state added later"), false);
 });
 
+test("the headline leaves a starting space out and counts the refused ones (#12689)", () => {
+  const connected = (space: string) => ({ space, desired: true, observed: "connected" });
+  const refused = (space: string) => ({ space, desired: true, observed: "connected", lastRefusal: "The connector could not start." });
+  // What the service reports while an agent host has not answered yet: the list words this row "Starting this space".
+  const starting = { space: "slow", desired: true, observed: "approval-pending", lastRefusal: "Manager is not answering" };
+  assert.equal(spaceRowRefusal(starting).text, "Starting this space. Cotal keeps trying by itself.");
+  const headline = (rows: Parameters<typeof surfaceState>[0]["rows"]) => {
+    const state = surfaceState(surfaceInputs({ account: { spaces: [...rows] } }, rows, true));
+    return [state.word, state.dot, state.title, state.description];
+  };
+  assert.deepEqual(headline([connected("one"), connected("two"), starting]),
+    ["Starting", "waiting", "This computer is starting", "It connects by itself once the spaces are ready."], "a space that is only starting is not Can't connect");
+  assert.deepEqual(headline([connected("one"), refused("two")]),
+    ["Can't connect", "problem", "Can't connect to one of your spaces", "Each space below shows what happened."], "one refused beside a connected space");
+  assert.deepEqual(headline([connected("one"), refused("two"), refused("three"), starting]),
+    ["Can't connect", "problem", "Can't connect to 2 of your spaces", "Each space below shows what happened."], "a starting space is not counted as refused");
+  assert.deepEqual(headline([refused("one"), refused("two")]),
+    ["Can't connect", "problem", "Can't connect to your spaces", "Each space below shows what happened."], "nothing connected keeps today's headline");
+  assert.deepEqual(headline([starting]),
+    ["Starting", "waiting", "This computer is starting", "It connects by itself once the spaces are ready."], "a lone starting space is Starting");
+});
+
 test("one state feeds the window, the pill, the dot and the tray", () => {
   const row = { space: "mine", desired: true, observed: "connected" };
   const words: SurfaceWord[] = ["Connected", "Starting", "Offline", "Can't connect", "Sign in required", "Service stopped", "Updating", "Not set up", "Disk full", "Repair needed"];
@@ -208,4 +230,67 @@ test("one state feeds the window, the pill, the dot and the tray", () => {
   assert.equal(refused.anyConnected, false, "answering Managers do not connect refused rows");
   assert.equal(surfaceState(refused).title, "Can't connect to your spaces");
   assert.deepEqual(SERVICE_START, { op: "start" }, "the stopped card and the tray send one Start request");
+});
+
+const KEEPS_STOPPING = "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.";
+const STARTING = "Starting this space. Cotal keeps trying by itself.";
+// The row the service reports for a host that is started again after each exit: the machine status
+// service waits for an approval nobody can give, and the service saved "Manager is not answering".
+const afterExits = (exitsInARow?: number) =>
+  ({ space: "slow", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering", ...(exitsInARow === undefined ? {} : { exitsInARow }) });
+
+test("a space whose agent host exited at start twice in a row says it keeps stopping, with no Check again", () => {
+  for (const count of [undefined, 0, 1]) {
+    assert.equal(computerSpaceState(afterExits(count)), STARTING, `${count} exits keep today's sentence`);
+    assert.deepEqual(spaceRowRefusal(afterExits(count)), { text: STARTING, action: "check", label: "Check again" });
+  }
+  for (const count of [2, 3, 12]) {
+    assert.equal(computerSpaceState(afterExits(count)), KEEPS_STOPPING, `${count} exits in a row`);
+    // The service is already retrying, so Check again changes nothing. Every row keeps its own Remove.
+    assert.deepEqual(spaceRowRefusal(afterExits(count)), { text: KEEPS_STOPPING, action: "remove", label: "Remove" });
+  }
+});
+
+test("the keeps-stopping sentence comes ahead of the approval sentence, and fewer than two exits change nothing", () => {
+  const waiting = (exitsInARow: number, observed = "starting") => ({ space: "slow", desired: true, observed, machineService: "approval-pending", exitsInARow });
+  const APPROVAL = "Approval requested. Waiting for the space owner to approve this computer.";
+  for (const count of [0, 1]) {
+    assert.equal(computerSpaceState(waiting(count)), APPROVAL, `${count} exits: a pending approval still says so`);
+    assert.equal(computerSpaceState(waiting(count, "approval-pending")), APPROVAL);
+  }
+  assert.equal(computerSpaceState(waiting(2)), KEEPS_STOPPING);
+  assert.equal(computerSpaceState(waiting(2, "approval-pending")), KEEPS_STOPPING);
+  // A space taken off this computer, or one whose connection was lost, keeps naming that.
+  const plain = (observed: string, desired = true) => ({ space: "slow", desired, observed, exitsInARow: 3 });
+  assert.equal(computerSpaceState(plain("removed on this computer")), "Removed on this computer");
+  assert.equal(computerSpaceState(plain("unreachable")), "Can't reach this space");
+  assert.equal(computerSpaceState(plain("offline")), "No internet connection");
+  assert.equal(computerSpaceState(plain("starting", false)), "Starting", "a space that is not wanted here does not say its host keeps stopping");
+  // Only a row that would read as starting changes: another saved refusal keeps its own sentence and button.
+  const signedOut = { space: "slow", desired: true, observed: "starting", lastRefusal: "not-signed-in", exitsInARow: 3 };
+  assert.equal(computerSpaceState(signedOut), "Sign in again to use this space.");
+  assert.equal(spaceRowRefusal(signedOut).label, "Sign in");
+});
+
+test("the headline still counts a space whose agent host keeps stopping as starting, so it is not a second refusal", () => {
+  const connected = { space: "one", desired: true, observed: "connected" };
+  const headline = (rows: Parameters<typeof surfaceState>[0]["rows"]) => {
+    const state = surfaceState(surfaceInputs({ account: { spaces: [...rows] } }, rows, true));
+    return [state.word, state.dot, state.title];
+  };
+  for (const count of [1, 2, 6]) {
+    assert.deepEqual(headline([connected, afterExits(count)]), ["Starting", "waiting", "This computer is starting"], `${count} exits`);
+    assert.deepEqual(headline([afterExits(count)]), ["Starting", "waiting", "This computer is starting"], `${count} exits, alone`);
+  }
+});
+
+test("a space row takes the count of exits in a row from its own agent host and from nothing else", () => {
+  const row = { space: "slow", desired: true, observed: "starting" };
+  assert.deepEqual(withExitsInARow(row, [{ space: "slow", exitsInARow: 3 }]), { ...row, exitsInARow: 3 });
+  assert.deepEqual(withExitsInARow(row, [{ space: "slow", exitsInARow: 0 }]), { ...row, exitsInARow: 0 }, "zero is a count");
+  assert.equal(withExitsInARow(row, [{ space: "other", exitsInARow: 3 }]), row, "another space's host gives nothing");
+  assert.equal(withExitsInARow(row, [{ space: "slow" }]), row, "a host that reports no count gives nothing");
+  assert.equal(withExitsInARow(row, [{ space: "slow", exitsInARow: "3" }]), row, "only a number counts");
+  assert.equal(withExitsInARow(row, []), row);
+  assert.equal(computerSpaceState(withExitsInARow({ ...row, lastRefusal: "Manager is not answering" }, [{ space: "slow", exitsInARow: 2 }])), "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.");
 });

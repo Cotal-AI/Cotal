@@ -179,7 +179,9 @@ export interface HostedAgent {
 
 export type HostedAgents = { readonly space: string; readonly observedAt: string } & (
   | { readonly state: "read"; readonly agents: readonly HostedAgent[] }
-  | { readonly state: "unreadable"; readonly message: string }
+  | { readonly state: "unreadable"; readonly message: string;
+      /** The agent host is not running yet and the service is starting it again, so there is nothing to read. Absent when a running host did not answer. */
+      readonly starting?: true }
 );
 
 /** A hosted Manager whose connection to its space is down. `offline`: this computer cannot look up the
@@ -204,6 +206,8 @@ export interface HostedManager {
   readonly hostingIntent?: boolean;
   readonly pid?: number;
   readonly restarts: number;
+  /** How many times in a row the agent host exited at start since it last answered. Present only while it is starting or restarting. */
+  readonly exitsInARow?: number;
   readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
   readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
   readonly reason?: string;
@@ -214,7 +218,8 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
-  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs. */
+  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs.
+   *  While it is starting or restarting it is present only when every exit counted in `exitsInARow` had this code. */
   readonly startupFailure?: ManagerStartFailureCode;
   /** Local recovery guidance only, never part of the Cloud failure report. */
   readonly windowsActivationDeferred?: true;

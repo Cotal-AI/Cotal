@@ -2730,3 +2730,32 @@ for (const [code, label] of [["not-signed-in", "Sign in"], ["local-state-error",
     } finally { a.dom.window.close(); }
   });
 }
+
+test("a space whose agent host exited at start twice in a row says so on its row, with no Check again, and reads Starting after one exit", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [
+    { space: "team", desired: true, observed: "starting", machineService: "approval-pending", lastRefusal: "Manager is not answering" },
+  ] };
+  for (const [exitsInARow, text, buttons] of [
+    [1, "Starting this space. Cotal keeps trying by itself.", ["Check again", "Remove"]],
+    [2, "This space's agent host keeps stopping while it starts. Cotal keeps trying by itself.", ["Remove"]],
+  ] as const) {
+    const a = await app({ installed: true, account }, [{ space: "team", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow, lastExit: "Manager exited (code 1)" }]);
+    try {
+      const row = a.doc.querySelector('#connected-spaces [data-space="team"]');
+      assert.ok(row);
+      assert.equal(row.querySelector("small")?.textContent, text, `${exitsInARow} exits in a row`);
+      assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), buttons);
+      assert.doesNotMatch(row.textContent ?? "", /code 1|Manager|restarts/, "the service's own words stay off the row");
+    } finally { a.dom.window.close(); }
+  }
+});
+
+test("the agent list says a starting space shows its agents once it has started and counts what was read so far", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "starting" }, { space: "slow", desired: true, observed: "starting" }] };
+  const agents = [{ space: "team", state: "read", agents: [{ name: "writer", application: "codex", cwd: "/work", startedAt: "2026-12-01T00:00:00Z", state: "running" }] }, { space: "slow", state: "unreadable", starting: true }];
+  const a = await app({ installed: true, appVersion: "0.197.1", homeStatus: { state: "ready", version: "0.197.1", managers: [{ space: "slow", state: "restarting", restarts: 4, hostingIntent: true, exitsInARow: 3 }], account: { idpUrl: COTAL_CLOUD_IDP, sub: "user-1", ...account }, agents } });
+  try {
+    assert.equal(a.node("agents-heading").textContent, "Running on this computer (1 so far)");
+    assert.equal(a.node("agents-unavailable").textContent, "Agents in slow show here once it has started.");
+  } finally { a.dom.window.close(); }
+});
