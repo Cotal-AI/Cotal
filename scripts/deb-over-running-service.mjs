@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
@@ -45,6 +45,19 @@ function replyOutcome(parsed) {
     code: enumValue(code, ['USAGE_INVALID', 'TARGET_NOT_FOUND', 'TARGET_UNAVAILABLE', 'OPERATION_FAILED', 'OPERATION_UNKNOWN',
       'OPERATION_PARTIAL', 'LIFECYCLE_BLOCKED', 'DEPENDENCY_UNAVAILABLE', 'PERMISSION_DENIED', 'SCHEMA_INVALID', 'UNSUPPORTED', 'CONFLICT', 'INTERNAL']),
   };
+}
+
+const errorNames = ['Error', 'AssertionError', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'RehearsalCommandError'];
+const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENOSPC', 'EADDRINUSE', 'ECONNREFUSED', 'ECONNRESET',
+  'ETIMEDOUT', 'EPIPE', 'ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE'];
+const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
+  'PEER_NOT_LOCK_OWNER', 'DAEMON_LOST', 'UNAVAILABLE', 'CONFLICT', 'DEPENDENCY_UNAVAILABLE', 'LIFECYCLE_BLOCKED', 'PERMISSION_DENIED'];
+
+function safeFailure(stage, error) {
+  const command = error instanceof RehearsalCommandError ? error.command : undefined;
+  return { stage, errorName: command?.errorName ?? enumValue(error?.name, errorNames) ?? 'Error',
+    errorCode: enumValue(error?.code, errorCodes) ?? command?.code ?? null, ...(command ? { command } : {}),
+    ...(error instanceof RehearsalCommandError && !command ? { reason: error.message } : {}) };
 }
 
 function readStatus(socket, op = 'status-watch') {
@@ -162,65 +175,91 @@ async function waitFor(read, ready, budgetMs) {
   return value;
 }
 
-async function rehearse({ root, call, invoke, record, env, project }) {
+async function rehearse({ root, call, invoke, record, setStage, env, project }) {
   const cotalHome = env.COTAL_HOME;
   const fixtureReport = {};
   let closeParticipant, attachment;
   const socket = join(env.XDG_RUNTIME_DIR, 'cotal/daemon.sock');
   try {
-    const initial = await call('systemctl', ['--user', 'show', unit, '--property=LoadState']);
+    setStage('check unused user unit');
+    const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
     assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'rehearsal requires an unused user unit');
+    setStage('install source package');
     record(await installPackage(call, versions[0]));
-    verifyDesktopRuntime(desktop);
+    setStage('verify installed source runtime manifest');
+    verifyDesktopRuntime(desktop, versions[0]);
+    setStage('prepare loopback participant');
     closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report: fixtureReport, label: 'deb-proof' });
     const { space } = fixtureReport.participant;
     assert.match(space, /^[A-Za-z0-9_-]{1,64}$/);
+    setStage('register fixture connector');
     await requireCall('register fixture connector', invoke(['ext', 'add', installConnector(root, env)]));
+    setStage('disable service telemetry');
     await requireCall('disable telemetry in the service profile', invoke(['telemetry', 'off', '--json']));
+    setStage('plan desktop native unit');
     const plan = parseJson((await requireCall('plan desktop native unit', invoke(['daemon', 'install', '--dry-run', '--json']))).stdout)?.result;
     assertRehearsal(plan?.unit === unit && plan.state === 'would-install' && plan.unitPath === join(env.XDG_CONFIG_HOME, 'systemd/user', unit), 'unexpected desktop unit plan');
     mkdirSync(`${plan.unitPath}.d`, { mode: 0o700, recursive: true });
     writeFileSync(join(`${plan.unitPath}.d`, 'rehearsal.conf'), '[Service]\nEnvironment=DO_NOT_TRACK=1 COTAL_TELEMETRY=off\n', { flag: 'wx' });
     // Send the install request the desktop sends over its one-request stdio bridge.
-    const installed = await requireCall('install desktop native unit', call('sh', ['-c',
-      'printf \'%s\\n\' \'{"op":"install"}\' | "$1" daemon desktop', 'desktop-install', cli], 175_000));
+    setStage('install desktop native unit');
+    const installed = await call('sh', ['-c',
+      'printf \'%s\\n\' \'{"op":"install"}\' | "$1" daemon desktop', 'desktop-install', cli], 175_000);
     const installResult = installed.stdout.split('\n').map(parseJson).find(row => row?.event === 'result');
-    assertRehearsal(installResult?.ok === true, `desktop install request did not succeed: ${JSON.stringify(replyOutcome(installResult))}`);
+    const bridgeCode = enumValue(installResult?.error?.code, bridgeCodes) ?? replyOutcome(installResult).code;
+    if (installed.exit !== 0 || installed.timeout || installed.truncated || installResult?.ok !== true) {
+      throw commandFailure('desktop bridge install request', { ...installed, program: 'cotal', typedCode: bridgeCode });
+    }
     const source = readFileSync(plan.unitPath, 'utf8');
     assertRehearsal(source.includes('/usr/bin/cotal-node') && source.includes(`${desktop}/dist/cotal.js`), 'user unit must launch the installed desktop runtime');
+    setStage('start hosted Manager');
     const setup = parseJson((await requireCall('start hosted Manager', invoke(hostedManagerCommand(space)))).stdout)?.result;
     const instanceId = uid(setup?.manager?.instanceId);
     assertRehearsal(setup?.manager?.state === 'answering' && instanceId, 'initial hosted Manager did not answer');
     const spawnSeat = name => invoke(['spawn', '--harness', harness, '--on', instanceId, '--name', name, '--detach', '--no-events', '--space', space, '--json']);
+    setStage('start first fake seat');
     const first = await requireCall('start first fake seat', spawnSeat(firstSeat));
     const originalSeat = uid(parseJson(first.stdout)?.result?.lifecycleUid);
+    setStage('attach to first fake seat');
     attachment = attachFirstSeat(env, project, space, instanceId);
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
-    await observeReplacement({ call, invoke, record, socket, space, instanceId, originalSeat, attachment, spawnSeat });
+    await observeReplacement({ call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, spawnSeat });
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
   }
 }
 
-class RehearsalCommandError extends Error {}
+class RehearsalCommandError extends Error {
+  name = 'RehearsalCommandError';
+}
+
+function commandFailure(label, result) {
+  const error = new RehearsalCommandError(label);
+  error.command = { program: result.program, label, ...outcome(result),
+    exitSignal: enumValue(result.signal, ['SIGTERM', 'SIGKILL', 'SIGABRT', 'SIGINT', 'SIGHUP', 'SIGSEGV', 'SIGPIPE']),
+    errorName: enumValue(result.errorName, errorNames),
+    code: result.typedCode ?? enumValue(result.errorCode, errorCodes) ?? outcome(result).code };
+  return error;
+}
 
 async function requireCall(label, pending) {
   const result = await pending;
-  if (result.exit !== 0 || result.timeout || result.truncated) throw new RehearsalCommandError(`${label}: ${JSON.stringify(outcome(result))}`);
+  if (result.exit !== 0 || result.timeout || result.truncated) throw commandFailure(label, result);
   return result;
 }
 
 async function installPackage(call, target) {
   const result = await requireCall(`install desktop ${target}`, call('sudo', ['-n', 'env', 'DO_NOT_TRACK=1', 'COTAL_TELEMETRY=off', 'dpkg', '--install',
-    join(process.env.DEB_REHEARSAL_DOWNLOADS, `Cotal_${target}_amd64.deb`)], 120_000));
+    join(process.env.DEB_REHEARSAL_DOWNLOADS, `Cotal_${target}_amd64.deb`)], 120_000).then(row => ({ ...row, program: 'dpkg' })));
   return { stage: `dpkg install ${target}`, startedAt: result.startedAt, finishedAt: result.finishedAt, ...outcome(result) };
 }
 
-async function observeReplacement({ call, invoke, record, socket, space, instanceId, originalSeat, attachment, spawnSeat }) {
+async function observeReplacement({ call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, spawnSeat }) {
   let cursor, original;
   async function snapshot(stage) {
+    setStage(stage);
     const [native, cached, journal] = await Promise.all([
       call('systemctl', ['--user', 'show', unit, '--property=MainPID,ActiveState,ExecMainStartTimestampMonotonic']),
       readStatus(socket), observeJournal(call, cursor),
@@ -244,6 +283,7 @@ async function observeReplacement({ call, invoke, record, socket, space, instanc
   }
   const before = await snapshot('before dpkg');
   assertRehearsal(before.reportedVersion === versions[0] && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
+  setStage('install replacement package');
   const installed = await installPackage(call, versions[1]);
   record(installed);
   const replacedAt = Date.parse(installed.finishedAt);
@@ -252,19 +292,24 @@ async function observeReplacement({ call, invoke, record, socket, space, instanc
   await snapshot('two minutes after dpkg');
   // Use the ordinary live status operation directly. The CLI status wrapper can repair a unit
   // whose executable is missing, which would add a service change to this observation.
+  setStage('probe live daemon status');
   const status = await readStatus(socket, 'status');
   record({ stage: 'live daemon status read', serviceAnswers: status.serviceAnswers, serviceError: status.error ?? null,
     reportedVersion: version(status.status?.version), managerState: state(status.status?.managers?.find(row => row.space === space)?.state) });
+  setStage('probe live Manager models');
   const models = await invoke(['models', '--harness', harness, '--refresh', '--on', instanceId, '--space', space, '--json']);
   record({ stage: 'live Manager models read', ...outcome(models), fixtureModel: parseJson(models.stdout)?.result?.items?.some(item => item.models?.some(model => model.id === 'rehearsal-model')) ?? false });
+  setStage('probe live Manager second spawn');
   const launched = await spawnSeat('deb_proof_second');
   record({ stage: 'live Manager second spawn', ...outcome(launched) });
+  setStage('restart desktop native unit');
   const restarted = await call('systemctl', ['--user', 'restart', unit], 180_000);
   record({ stage: 'explicit unit restart', ...outcome(restarted) });
   if (restarted.exit === 0) {
     await waitFor(() => readStatus(socket), row => row.status?.managers?.some(manager => manager.space === space && manager.state === 'answering'), 90_000);
   }
   await snapshot('after explicit restart');
+  setStage('restart desktop native unit');
   await requireCall('restart desktop native unit', Promise.resolve(restarted));
 }
 
@@ -280,16 +325,19 @@ async function main() {
   delete env.GITHUB_TOKEN;
   mkdirSync(join(project, '.cotal'), { mode: 0o700, recursive: true });
   mkdirSync(output, { mode: 0o700, recursive: true });
-  const call = (file, argv, timeoutMs = 20_000) => runDiagnosticCommand(file, argv, { cwd: project, env, timeoutMs });
+  const call = async (file, argv, timeoutMs = 20_000) => ({
+    ...await runDiagnosticCommand(file, argv, { cwd: project, env, timeoutMs }), program: basename(file),
+  });
   const rows = [];
   const record = row => rows.push(row);
+  let stage = 'initialize rehearsal';
+  const setStage = name => { stage = name; };
   try {
-    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, env, project });
+    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project });
   } catch (error) {
     // Write only our fixed labels and numeric/enum command evidence. Fixture exception text and
     // process output stay out of the evidence even when the runner fails before observations.
-    const detail = error instanceof RehearsalCommandError ? error.message : 'Rehearsal setup or execution failed; raw process diagnostics were withheld.';
-    writeFileSync(join(output, 'failure.txt'), `${detail}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
     writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ versions, rows }, null, 2)}\n`, { mode: 0o600 });

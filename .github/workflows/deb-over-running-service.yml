@@ -82,6 +82,21 @@ jobs:
           status=0
           node --import tsx scripts/deb-over-running-service.mjs >"$DEB_REHEARSAL_DOWNLOADS/private-run.log" 2>&1 || status=$?
           evidence="$RUNNER_TEMP/deb-rehearsal-evidence"
+          if [[ ! -d "$evidence" ]]; then
+            mkdir -m 700 "$evidence"
+            printf '{"stage":"initialize rehearsal", "program":"node", "exit":%s, "outputBytes":%s}\n' \
+              "$status" "$(wc -c < "$DEB_REHEARSAL_DOWNLOADS/private-run.log")" > "$evidence/failure.txt"
+          fi
+          test ! -L "$evidence"
+          members=()
+          for name in observations.json observations.md failure.txt; do
+            if [[ -e "$evidence/$name" || -L "$evidence/$name" ]]; then
+              test -f "$evidence/$name" && test ! -L "$evidence/$name" || exit 1
+              members+=("$name")
+            fi
+          done
+          test "${#members[@]}" -gt 0
+          tar -czf "$RUNNER_TEMP/deb-rehearsal-results.tar.gz" -C "$evidence" -- "${members[@]}"
           if [[ -f "$evidence/observations.md" ]]; then cat "$evidence/observations.md"; fi
           if [[ -f "$evidence/failure.txt" ]]; then cat "$evidence/failure.txt" >&2; fi
           exit "$status"
@@ -89,5 +104,5 @@ jobs:
         if: always()
         with:
           name: deb-over-running-service
-          path: ${{ runner.temp }}/deb-rehearsal-evidence/
+          path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
           if-no-files-found: warn
