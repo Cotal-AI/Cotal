@@ -563,7 +563,7 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   assert.equal(existsSync(label), false, "the stream's folder is gone");
   assert.notEqual(treeHash(label), labelBefore);
   console.log(`removing step: ${spawns(trace)} broker starts counted`);
-  assert.ok(spawns(trace) >= 1, `the step that opens the target and removes the stream was counted as starting a broker (counted ${spawns(trace)})`);
+  assert.equal(spawns(trace), 1, "the step that opens the target and removes the stream starts exactly one private broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring, label), before, "journal bytes, every other part of the target and the previous store are identical by hash");
   const json = invoke(["backup", "recover", fixture.attemptId, "--yes", "--json"]);
   const again = scrub(json.stdout, fixture);
