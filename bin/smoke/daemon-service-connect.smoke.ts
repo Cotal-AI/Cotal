@@ -4017,13 +4017,22 @@ process.stdin.once('data', () => {
               await waitAccount(s => accountPolls > pollsBefore && accountHeartbeatPuts > putsBefore && accountRow(s)?.machineService === "approval-pending",
                 "the negotiated legacy path keeps polling and the legacy proposal stays open", detail);
               assert.ok(accountRegisters.some(row => row.status === 202), "the worker opens a legacy registration proposal");
-              const { stdout } = await promisify(execFile)("/usr/bin/journalctl", ["--user", "-u", fixtureDaemonUnit, "--no-pager", "-o", "cat"], { env: realNativeEnv });
-              const protocols = [...stdout.matchAll(/^smoke worker protocol (.+)$/gm)].map(([, row]) => JSON.parse(row!) as { version: number; offered: number[] });
-              const methods = [...stdout.matchAll(/^smoke worker method (.+)$/gm)].map(([, method]) => JSON.parse(method!) as string);
-              assert.ok(protocols.some(row => row.version === 2), "the worker must negotiate protocol 2 with the legacy owner");
+              const capture = (file: string, label: string): unknown[] => {
+                const path = join(home, file);
+                assert.ok(existsSync(path), `missing fixture capture: ${label}`);
+                const lines = readFileSync(path, "utf8").trim().split("\n").filter(Boolean);
+                assert.ok(lines.length > 0, `empty fixture capture: ${label}`);
+                return lines.map(line => JSON.parse(line) as unknown);
+              };
+              const offers = capture("fixture-worker-offers.jsonl", "owner and worker protocol offers");
+              const ownerSelections = capture("fixture-owner-selection.jsonl", "owner welcome protocol");
+              const workerSelections = capture("fixture-worker-selection.jsonl", "worker selected protocol");
+              const methods = capture("fixture-owner-methods.jsonl", "owner RPC method names");
+              for (const offer of offers) assert.deepEqual(offer, { owner: [1, 2], worker: [1, 2, 3] });
+              for (const version of ownerSelections) assert.equal(version, 2, "the owner welcome selects protocol 2");
+              for (const version of workerSelections) assert.equal(version, 2, "the worker selects protocol 2");
               assert.ok(methods.includes("register"), "the fixture must observe real owner registration calls");
-              assert.equal(methods.filter(method => method.startsWith("computer-assertion")).length, 0, "the worker must not attempt an assertion hand-off on protocol 2");
-              assert.ok(protocols.some(row => row.offered.some(version => version > 2)), "the worker must offer its new protocol alongside the legacy versions");
+              assert.equal(methods.filter(method => typeof method === "string" && method.startsWith("computer-assertion")).length, 0, "the worker must not attempt an assertion hand-off on protocol 2");
               return;
             }
             if (closedProposal || assertedProposal) {

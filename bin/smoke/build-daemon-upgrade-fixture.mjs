@@ -215,11 +215,22 @@ for (const version of versions) {
     const owner = join(build, 'dist/daemon/worker-owner.js');
     const ownerSource = readFileSync(owner, 'utf8');
     const negotiation = 'const version = negotiateDaemonWorkerProtocol(DAEMON_OWNER_PROTOCOLS, workerProtocolVersions(message.protocols));';
+    const welcome = 'send({ kind: "welcome", version, services: options.services.snapshot?.() ?? [] });';
     const dispatch = 'return async (peer, method, args) => {';
-    if (!ownerSource.includes(negotiation) || !ownerSource.includes(dispatch)) throw new Error('The legacy owner fixture could not locate its worker dispatch');
-    writeFileSync(owner, ownerSource
-      .replace(negotiation, `${negotiation}\n        process.stderr.write("smoke worker protocol " + JSON.stringify({ version, offered: message.protocols }) + "\\n");`)
-      .replace(dispatch, `${dispatch}\n        process.stderr.write("smoke worker method " + JSON.stringify(method) + "\\n");`));
+    if (![negotiation, welcome, dispatch].every(line => ownerSource.includes(line))) throw new Error('The legacy owner fixture could not locate its worker dispatch');
+    const capture = (name, value) => `appendFileSync(fixtureJoin(process.env.COTAL_HOME, ${JSON.stringify(name)}), JSON.stringify(${value}) + "\\n", { mode: 0o600 });`;
+    const fsImport = 'import { appendFileSync } from "node:fs";\n';
+    const captureImports = fsImport + 'import { join as fixtureJoin } from "node:path";\n';
+    writeFileSync(owner, captureImports + ownerSource
+      .replace(negotiation, `${negotiation}\n        ${capture('fixture-worker-offers.jsonl', '{ owner: DAEMON_OWNER_PROTOCOLS, worker: message.protocols }')}`)
+      .replace(welcome, `${welcome}\n        ${capture('fixture-owner-selection.jsonl', 'version')}`)
+      .replace(dispatch, `${dispatch}\n        ${capture('fixture-owner-methods.jsonl', 'method')}`));
+    const worker = join(build, 'dist/daemon/worker-process.js');
+    const workerSource = readFileSync(worker, 'utf8');
+    const selection = 'chosen = negotiateDaemonWorkerProtocol(offered, DAEMON_WORKER_PROTOCOLS);';
+    if (!workerSource.includes(selection)) throw new Error('The legacy owner fixture could not locate worker protocol selection');
+    writeFileSync(worker, captureImports + workerSource.replace(selection,
+      `${selection}\n        ${capture('fixture-worker-selection.jsonl', 'chosen')}`));
   }
   if (version === versions[0] && process.env.COTAL_SMOKE_HEARTBEAT_OUTCOMES === '1') {
     const heartbeat = join(build, 'dist/daemon/worker-heartbeat.js');
