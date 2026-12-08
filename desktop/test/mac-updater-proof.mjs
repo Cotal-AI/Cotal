@@ -9,6 +9,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { closedWindowCase } from './mac-updater-closed-case.mjs';
+import { closedPreferenceCase } from './mac-updater-preference-case.mjs';
 
 const execute = promisify(execFile);
 assert.equal(process.platform, 'darwin');
@@ -17,6 +18,7 @@ assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
 const root = join(process.env.RUNNER_TEMP, 'mac-updater-build');
 const hiddenApply = process.argv[2] === 'hidden';
 const closedWindow = process.argv[2] === 'closed-window';
+const closedPreference = process.argv[2] === 'closed-window-preference';
 const out = join(process.env.RUNNER_TEMP, 'mac-updater-result');
 mkdirSync(out, { mode: 0o700, recursive: true });
 const build = JSON.parse(readFileSync(join(root, 'build-result.json'), 'utf8'));
@@ -146,9 +148,9 @@ try {
   await until('cotal command N in a new login shell', terminalCotal, text => text.includes('0.164.8'), 30_000);
   await ax('settings');
   await until('initial publication gap', () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
-  if (closedWindow) {
-    seat = undefined; // No agent runs in this case, so cleanup has no seat to stop.
-    await closedWindowCase({ requests, record, ax, run, until, diagnostic, setMode: value => { mode = value; }, installed, target: '0.164.9', out, source: build.source, node, cli, app, firstApp });
+  if (closedWindow || closedPreference) {
+    seat = undefined; // No agent runs in these cases, so cleanup has no seat to stop.
+    await (closedPreference ? closedPreferenceCase : closedWindowCase)({ requests, record, ax, run, call, env, until, diagnostic, setMode: value => { mode = value; }, installed, target: '0.164.9', out, source: build.source, node, cli, app, firstApp, cotalHome: workspace.homeCotalDir() });
   } else {
   mode = 'valid';
   await ax('click', 'check-updates');
