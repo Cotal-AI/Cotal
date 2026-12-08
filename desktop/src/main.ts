@@ -12,7 +12,7 @@ import { forTerminal, setupDetailLine, unavailableLinkNotice, canonicalProvider,
 import { icon, type Icon } from "./icons";
 import { approvedAlready, consents, failedDetail, moveNeeded, readPlan, reinstallNeeded, renderRepair, renderRepairResult, repairApplyRequest, repairPlanRequest, resultScreen, signInStep, updateNeeded, type RepairPlanView, type RepairResultView, type RepairRowAction } from "./repair";
 import { reportFirstPaint } from "./first-paint";
-import { cancelledWatchRecovery, computerServiceIssue, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
+import { cancelledWatchRecovery, computerServiceIssue, keepsStopping, reportReadFailure, servicePowerUnconfirmed, silentManagerRefusal, stopOutcomeView } from "./model";
 import { bindServiceManagement, clearServiceReview, readServiceLines, renderServiceManagement, restartServiceFromSpace, servicePowerShown, type ServiceLine } from "./service-manage";
 import "./style.css";
 import "./components.css";
@@ -1098,8 +1098,8 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const restore = accountRow?.observed === "removed on this computer";
   const recovery = accountRow?.custodyRecovery;
   const needsRepair = accountRow && (accountRow.observed === "reconnect-not-saved" || accountRow.removalNeedsRepair || accountRow.withdrawalNeeded || accountRow.hostingNeedsRepair || accountRow.serviceIdentityNeedsRepair || accountRow.removal?.state === "failed" || accountRow.windowsActivationDeferred === true || recovery || incompleteRemovalRows.has(space));
-  const fix = failedApproval ?? (accountRow && needsRepair ? spaceRowRefusal(accountRow)
-    : machineIssue?.recovery ?? (accountRow?.lastRefusal && !machineIssue ? spaceRowRefusal(accountRow) : undefined));
+  const fix = failedApproval ?? (accountRow && (needsRepair || spaceConnectionRefused(accountRow) || closedApproval(accountRow)) ? spaceRowRefusal(accountRow)
+    : accountRow && !keepsStopping(accountRow) ? machineIssue?.recovery : undefined);
   const label = fix?.label ?? (restore ? "Add" : REMOVE_SPACE_LABEL);
   const button = document.createElement("button"); button.type = "button"; button.className = "text-button"; button.textContent = label; button.disabled = busy || !!rowOperation; button.setAttribute("aria-label", fix && fix.action !== "remove" ? `${label} for ${name.textContent}` : `${label} ${name.textContent}`);
   button.addEventListener("click", () => {

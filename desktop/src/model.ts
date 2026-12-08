@@ -98,20 +98,17 @@ export function spaceStateKnown(observed: string): boolean {
 }
 /** Display machine-service issues separately from launch readiness. */
 export function computerServiceIssue(row: ComputerSpace): { text: string; recovery?: SpaceRowRefusal } | undefined {
-  if (row.machineService === "paused-offline") return { text: "Computer status paused: offline" };
+  if (row.machineService === "paused-offline") return { text: `Can't reach your account, so this space is not getting this computer's status. ${KEEPS_TRYING}` };
   return computerServiceRefusal(row.lastRefusal);
 }
-function computerServiceRefusal(reason: string | undefined): { text: string; recovery: SpaceRowRefusal } | undefined {
-  if (reason === "computer-possession-invalid" || reason === "computer-assertion-required") {
-    const text = "Sign in again on this computer to restore computer status.";
-    return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
-  }
+function computerServiceRefusal(reason: string | undefined): { text: string; recovery?: SpaceRowRefusal } | undefined {
   if (reason === "computer-assertion-mismatch") {
-    const text = "This computer's registration does not match the space.";
-    return { text, recovery: { text, action: "sign-in", label: "Sign in" } };
+    return { text: "This computer's registration does not match this space, so this space is not getting this computer's status." };
   }
-  if (reason && ["computer-assertion-unknown-key", "computer-assertion-bad-signature", "computer-assertion-expired", "computer-assertion-unsupported", "computer-assertion-invalid"].includes(reason)) {
-    const text = reason === "computer-assertion-expired" ? "This computer's status update expired." : "This space could not verify the computer's status update.";
+  if (reason === "computer-assertion-unsupported") return { text: "This space is not set up to get this computer's status." };
+  if (reason && ["computer-possession-invalid", "computer-assertion-required", "computer-assertion-unknown-key", "computer-assertion-bad-signature", "computer-assertion-expired", "computer-assertion-invalid"].includes(reason)) {
+    const problem = reason === "computer-assertion-expired" ? "This computer's status update expired." : "This space could not confirm this computer, so it is not getting this computer's status.";
+    const text = `${problem} ${KEEPS_TRYING}`;
     return { text, recovery: { text, action: "check-computer", label: "Check again" } };
   }
 }
@@ -142,13 +139,16 @@ export function closedApproval(row: ComputerSpace): boolean {
   return row.lastRefusal === "proposal-expired" || row.lastRefusal === "proposal-refused";
 }
 export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean {
-  return Boolean(row?.lastRefusal) && row !== undefined && !computerServiceRefusal(row.lastRefusal) && !(row.observed === "connected" && closedApproval(row));
+  return row !== undefined && hasSpaceRefusal(row) && !(row.observed === "connected" && closedApproval(row));
+}
+function hasSpaceRefusal(row: ComputerSpace): boolean {
+  return Boolean(row.lastRefusal) && !computerServiceRefusal(row.lastRefusal);
 }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
 const STARTING_SPACE = `Starting this space. ${KEEPS_TRYING}`;
 const KEEPS_STOPPING = `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`;
 /** The service is already trying again, so this row offers nothing to check. A lost connection names itself instead. */
-function keepsStopping(row: ComputerSpace): boolean {
+export function keepsStopping(row: ComputerSpace): boolean {
   return (row.exitsInARow ?? 0) >= 2 && row.desired && row.observed !== "removed on this computer" && !networkState(row.observed);
 }
 const REMOVAL_COPY = {
@@ -184,7 +184,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 }
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
-  if ((row.lastRefusal && !computerServiceRefusal(row.lastRefusal)) || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (hasSpaceRefusal(row) || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
   if (keepsStopping(row)) return KEEPS_STOPPING;
   if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${APPROVAL_REQUESTED}`;
   if (row.observed === "approval-pending" || row.machineService === "approval-pending") return APPROVAL_REQUESTED;
@@ -200,7 +200,7 @@ export function computerSummary(rows: readonly ComputerSpace[], anyConnected: bo
   if (desired.some(row => networkState(row.observed) === "offline")) return "offline";
   if (desired.some(row => networkState(row.observed) === "unreachable")) return "unreachable";
   if (!desired.length) return "idle";
-  return desired.every(row => Boolean(row.lastRefusal) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed)) ? "attention" : "starting";
+  return desired.every(row => hasSpaceRefusal(row) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed)) ? "attention" : "starting";
 }
 
 /** The ten words the window, pill, dot, tray menu and tooltip share. A problem names itself; there is no
