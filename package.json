@@ -572,6 +572,8 @@
     "smoke:tool-result-consent-acl": "tsx implementations/auth/smoke/tool-result-consent-acl.smoke.ts",
     "smoke:tool-result-human-proof": "tsx implementations/auth/smoke/tool-result-human-proof.smoke.ts",
     "smoke:manager-service-authority": "tsx implementations/auth/smoke/manager-service-authority.smoke.ts",
+    "smoke:manager-prepare-foreign-owner": "tsx implementations/auth/smoke/manager-prepare-foreign-owner.smoke.ts",
+    "smoke:manager-prepare-foreign-owner-broker": "tsx implementations/auth/smoke/manager-prepare-foreign-owner-broker.smoke.ts",
     "probe:remote-manager-executor-authority": "tsx implementations/auth/smoke/remote-manager-executor-authority.probe.ts",
     "smoke:owned-child-cleanup": "tsx implementations/auth/smoke/owned-child-cleanup.smoke.ts",
     "smoke:manager-goal-index": "tsx implementations/auth/smoke/manager-goal-index.smoke.ts",

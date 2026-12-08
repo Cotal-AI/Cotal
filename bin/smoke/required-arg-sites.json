@@ -36,6 +36,7 @@
   "implementations/auth/smoke/local-no-execution-state.smoke.ts": 1,
   "implementations/auth/smoke/local-no-execution.smoke.ts": 4,
   "implementations/auth/smoke/managed-run-issuance.smoke.ts": 3,
+  "implementations/auth/smoke/manager-prepare-foreign-owner-broker.smoke.ts": 1,
   "implementations/auth/smoke/manager-standing-renewal.smoke.ts": 1,
   "implementations/auth/smoke/native-issuance-composed.smoke.ts": 1,
   "implementations/auth/smoke/native-issuance-lifecycle.smoke.ts": 1,
