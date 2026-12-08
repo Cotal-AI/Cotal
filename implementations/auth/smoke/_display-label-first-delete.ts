@@ -10,7 +10,7 @@ type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
 
 const run = promisify(execFile);
-const storeExists = "This space has a display label store, so the purge must be run with the space's signing material. Nothing was removed.";
+const storeExists = "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material. Nothing was removed.";
 
 /** On a user-auth space with no label store: the first signed-in purge of a channel that exists creates the store, and from then on a
  *  channel-purger credentials file, run from a folder and home that do not know the space, is refused with the store-exists sentence and removes nothing. */
