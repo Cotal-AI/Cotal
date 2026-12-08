@@ -39,7 +39,7 @@ const EXPECTED_PROFILES = 50;
 /** One mint per profile, two for remote-manager (supervisor and executor), and the six scoped logins of this stream. */
 const EXPECTED_MINTS = 57;
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 28;
+const EXPECTED_CELLS = 29;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
