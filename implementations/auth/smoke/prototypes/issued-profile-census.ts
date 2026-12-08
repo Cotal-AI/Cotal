@@ -9,7 +9,7 @@ import {
   eptStreamName, eptReqStreamName, epwStreamName,
   channelBucket, presenceBucket, membershipBucket, deliveryBucket, managerBucket,
   membersBucket, aclBucket, epAuthBucket, recordsBucket, sessionsBucket, anycastBucket, transferBucket, objectStoreStream,
-  artifactBucket, artifactIndexBuckets,
+  artifactBucket, artifactIndexBuckets, displayLabelStream, displayLabelBucket,
   type Profile, type MintOpts, type MintPrincipal, type EpCapability,
 } from "@cotal-ai/core";
 import { calloutPermissions } from "../../src/permissions.js";
@@ -196,6 +196,7 @@ export function streamSubjects(space: string): Record<string, string> {
     [`KV_${aclBucket(space)}`]: kv(aclBucket(space)),
     [`KV_${epAuthBucket(space)}`]: kv(epAuthBucket(space)),
     [`KV_${recordsBucket(space)}`]: kv(recordsBucket(space)),
+    [displayLabelStream(space)]: kv(displayLabelBucket(space)),
     // The issued-authority stores (SPEC 13.15) and the run admission store (SPEC 14.8): the
     // `issuer` and `run-admitter` profiles write them, so a ceiling carrying those grants is
     // checked for the write-plus-raw-read overlap like any other.
