@@ -1,4 +1,4 @@
-/** What `cotal backup recover <attempt> [--dry-run|--yes|--yes --json]` printed on the commit 4348ea5f94 in each state a root can hold,
+/** What `cotal backup recover <attempt> [--dry-run|--yes|--yes --json]` printed on main at the commit 70f3deffc6 in each state a root can hold,
  *  with the attempt id, folders, times, process id, revision and server replaced the same way as the smoke scrubs them. */
 export type Printed = { status: number; stdout: string; stderr: string };
 export const BASE_RECOVER: Record<string, Record<string, Printed>> = {
