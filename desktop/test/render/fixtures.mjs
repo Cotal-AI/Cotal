@@ -2372,6 +2372,27 @@ export const scenarios = [
     }
     assert.deepEqual(await applies(), [apply, apply]);
   } })),
+  { name: "windows-automatic-update-waits-for-post-refusal-inventory", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: true, startedHidden: true, fixedDateNow: true,
+    appUpdate: { phase: "available", version: "0.161.0" }, applyHold: true,
+    automaticApplyWaiting: { phase: "available", version: "0.161.0", reasonCode: "agents-running" },
+    agents: [{ ...auditAgents[0], agents: [] }],
+  }, expect: async page => {
+    await page.waitForFunction(() => window.__releaseApply && window.__pushStatus);
+    await page.evaluate(() => {
+      window.__pushStatus();
+      window.__renderState.applyHold = false;
+      window.__releaseApply();
+    });
+    const retried = () => window.__renderState.appApplies.length > 1;
+    assert.equal(await page.waitForFunction(retried, null, { timeout: 500 }).then(() => true, error => {
+      if (error.name !== "TimeoutError") throw error;
+      return false;
+    }), false, "empty inventory received before the refusal must not spend the early retry");
+    await page.evaluate(() => window.__pushStatus());
+    await page.waitForFunction(retried, null, { timeout: 5000 });
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: false }, { explicit: false }]);
+  } },
   ...[false, true].map(failed => ({ name: `update-starting-spaces${failed ? "-failed" : ""}`, state: {
     installed: true, signedIn: true, autoUpdates: true,
     appReceipt: { schema: 1, from: "0.155.0", target: "0.156.0", phase: "installed", reopen: true },
