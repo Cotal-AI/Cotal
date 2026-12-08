@@ -7,6 +7,7 @@ import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSe
 import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
+import { LaunchFolders } from "./launch-folders.js";
 import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -65,6 +66,9 @@ export function seatCustodyDeps(m: Manager): SeatCustodyDeps {
 
 /** Seat custody references, successor records, and identity-checked recovery for one manager. */
 export class SeatCustody {
+  /** The folders this instance started seats in, kept only by a Manager that serves file reads. */
+  readonly launchFolders = new LaunchFolders(() => ({ root: this.config.workspaceRoot, space: this.config.space, instanceId: this.managerInstanceId }));
+
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatCustodyDeps, private readonly state: ManagerStartState) {}
   private get managerInstanceId(): string { return this.state.managerInstanceId!; }
 
@@ -129,6 +133,7 @@ export class SeatCustody {
   async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
     let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
     try {
+      if (this.config.remoteAuthority?.owner !== undefined && !runtime.spawnDelegated) this.launchFolders.record(cwd);
       holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
     } catch (error) {
       removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
