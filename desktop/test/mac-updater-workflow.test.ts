@@ -53,9 +53,15 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   assert.equal(closed.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window");
   assert.equal(closed.needs, undefined);
   for (const name of ['render', 'native-build']) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window/);
+  const preference = workflow.jobs['updater-closed-window-preference'];
+  assert.equal(workflow.on.workflow_dispatch.inputs.updater_closed_window_preference.default, false);
+  assert.equal(preference.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window_preference");
+  assert.equal(preference.needs, undefined);
+  assert.equal(preference.with.mode, 'closed-window-preference');
+  for (const name of ['render', 'native-build']) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window_preference/);
   assert.match(workflow.jobs.release.if, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
   assert.deepEqual(workflow.jobs['promote-release'].needs, ['native-build', 'release']);
-  assert.ok(Object.entries(workflow.jobs).every(([name, job]) => name === 'updater-closed-window' || !JSON.stringify((job as { needs?: unknown }).needs ?? []).includes('updater-closed-window')));
+  assert.ok(Object.entries(workflow.jobs).every(([name, job]) => !JSON.stringify((job as { needs?: unknown }).needs ?? []).includes('updater-closed-window')));
   assert.equal(workflow.jobs['updater-windows']['runs-on'], 'windows-2022');
   assert.equal(proof.on.workflow_call.inputs.fixture_head.required, true);
   assert.ok(proof.jobs.native.steps.some((step: { run?: string }) => step.run?.includes('git fetch origin "$FIXTURE_HEAD"')));
