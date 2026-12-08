@@ -268,6 +268,15 @@ async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Pro
   }
 }
 
+/** Refuse an IdP answer that is a redirect, naming its status and Location. The routes that call
+ *  this carry a session token, a device code or a client id, so none of them follows one. `fail`
+ *  builds the error the route's caller already handles. */
+async function refuseRedirect(res: Response, url: string, fail: (message: string) => Error = (message) => new Error(message)): Promise<void> {
+  if (res.status < 300 || res.status >= 400) return;
+  await res.body?.cancel().catch(() => {});
+  throw fail(`idp request to ${url} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the request cannot be walked onto another host`);
+}
+
 /** Reachability and signing-key check of an IdP's JWKS. Used at the FIRST `--user-auth` enable
  *  so the CLI can refuse an unreachable IdP or a set without an importable Ed25519 verification
  *  key before it provisions a space. Checks the same `<base>/jwks` URL the space pins and does
@@ -313,9 +322,11 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   const base = normalizeIdpUrl(opts.idpUrl);
   const res = await idpFetch(`${base}/device/code`, {
     method: "POST",
+    redirect: "manual",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
+  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message));
   if (res.status >= 500) {
     await res.body?.cancel().catch(() => {});
     throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
@@ -388,6 +399,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     try {
       poll = await idpFetch(`${base}/device/token`, {
         method: "POST",
+        redirect: "manual",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           grant_type: "urn:ietf:params:oauth:grant-type:device_code",
@@ -402,6 +414,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
+    await refuseRedirect(poll, `${base}/device/token`);
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
       throwIfCancelled(opts.signal);
@@ -514,7 +527,8 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
     const remaining = deadline - Date.now();
     throwIfCancelled(cancel);
     if (remaining <= 0) throw new IdpUnreachableError(`idp request to ${base}/token timed out before the retry`);
-    const res = await idpFetch(`${base}/token`, { headers: { authorization: `Bearer ${sessionToken}` } }, cancel, remaining);
+    const res = await idpFetch(`${base}/token`, { redirect: "manual", headers: { authorization: `Bearer ${sessionToken}` } }, cancel, remaining);
+    await refuseRedirect(res, `${base}/token`, (message) => Object.assign(new Error(message), { httpStatus: res.status }));
     if (res.status === 429) {
       const delays = ["retry-after", "x-retry-after"].map((name) => {
         const value = res.headers.get(name)?.trim();
