@@ -117,10 +117,10 @@ type Restoring = Extract<Journal, { restore: unknown }>;
 type Fixture = { attemptId: string; artifact: string; journal: Restoring };
 
 /** (i) An interrupted restore of an earlier release whose target holds an unsealed label stream that drifted. */
-async function earlierReleaseFixture(rows = 0): Promise<Fixture> {
+async function earlierReleaseFixture(rows = 0, drift: Partial<StreamConfig> = { max_msg_size: 200 }): Promise<Fixture> {
   const artifact = absentArtifact();
   const drifted = join(root, "label-stream-drifted.saved");
-  await unsealedStream(drifted, { max_msg_size: 200 }, rows);
+  await unsealedStream(drifted, drift, rows);
   const intent = interruptAtCommitIntent(artifact);
   const dir = labelDirOf(intent);
   rmSync(dir, { recursive: true, force: true });
@@ -349,8 +349,9 @@ async function refusedEarlierRelease(): Promise<void> {
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by the refusals");
   const commands = [...new Set(refusals.flatMap((refusal) => named(output(refusal))))];
   console.log(`COLLECTED ${commands.length}: ${commands.map((command) => `\`${command}\``).join(", ")}`);
-  assert.deepEqual(commands, [RECOVER_STEP(attemptId)], "the commands the refusals name");
-  const ran = commands.map((command) => transcript(command.split(" ").slice(1)));
+  assert.deepEqual([...commands].sort(), [RECOVER_STEP(attemptId), "cotal up"].sort(), "the commands the refusals name");
+  for (const refusal of others.filter((other) => /Next/.test(output(other)))) assert.match(output(refusal).replace(/\s+/g, " "), /remove the target's display label stream, unless it is an empty one that `(?:pnpm )?cotal up` accepts, with `(?:pnpm )?cotal backup recover \S+ --yes`; preview it first with --dry-run\. Bare (?:pnpm )?cotal up then continues attempt/, "the next step names what the removal leaves alone");
+  const ran = [RECOVER_STEP(attemptId)].map((command) => transcript(command.split(" ").slice(1)));
   assert.deepEqual(ran.filter((result) => result.status !== 0), [], "a command a refusal names refuses too");
   pass("every command a refusal names in the earlier release's drifted label state runs without refusing");
 }
@@ -381,6 +382,8 @@ async function deadEndActive(): Promise<void> {
   pass("backup cleanup-fallback, run on purpose in that state, behaves as before");
 }
 
+const LEAVES_ALONE = "an empty display label stream that `cotal up` accepts (sealed, or left unsealed and empty by a crash)";
+
 /** What a dry run must not touch, with the answer it gave. */
 async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   const { preload, trace } = spawnTrace();
@@ -391,7 +394,7 @@ async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); }
   finally { releaseMaintenanceLock(held); }
   assert.equal(result.status, 0, `a dry run answers while another process holds the maintenance lock\n${output(result)}`);
-  assert.match(output(result).replace(/\s+/g, " "), new RegExp(`removes ${name} only if it is not the sealed empty display label stream\\. Nothing was changed`));
+  assert.ok(output(result).replace(/\s+/g, " ").includes(`If the target is stopped, apply opens it privately and removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses, removes nothing, and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`), output(result));
   assert.doesNotMatch(output(result), /\brows?\b/i, "a dry run prints no row count");
   assert.equal(spawns(trace), 0, "the dry run started no broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by hash");
@@ -448,6 +451,32 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   pass(`recover --yes removes the drifted stream (${rows} rows) and only it, then plain up seals it empty and records the seal`);
 }
 
+/** An earlier release's commit intent whose target holds the unsealed empty canonical stream a crash left: the step
+ *  previews, refuses with the answer the sealed empty stream gets, removes nothing, and `up` seals and continues. */
+async function unsealedEmptyIsLeftAlone(): Promise<void> {
+  const fixture = await earlierReleaseFixture(0, {});
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const base = BASE_RECOVER["earlier-sealed-empty"]!;
+  const dry = invoke(["backup", "recover", fixture.attemptId, "--dry-run"]);
+  assert.equal(dry.status, 0, output(dry));
+  assert.ok(output(dry).replace(/\s+/g, " ").includes(`removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses`), output(dry));
+  for (const form of [["--yes"], ["--yes", "--json"]]) {
+    const result = invoke(["backup", "recover", fixture.attemptId, ...form]);
+    assert.deepEqual({ status: result.status, stdout: scrub(result.stdout, fixture), stderr: scrub(result.stderr, fixture) }, base[form.join(" ")], `unsealed empty ${form.join(" ")} answers as the sealed empty stream does`);
+  }
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are identical by hash");
+  must("up", "--detach");
+  await broker(async (manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, true);
+    assert.equal(state.messages, 0);
+  });
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  pass("an unsealed empty label stream is previewed, left alone with the usual refusal, and sealed by plain up");
+}
+
 async function sameAsBase(state: State): Promise<void> {
   const fixture = await stateFixture(state);
   const before = state === "pre-commit" || state === "active" ? undefined : storage(fixture.journal);
@@ -494,6 +523,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--removes-only": [() => removesOnlyTheStream(process.argv.includes("--rows") ? 3 : 0), 1],
   "--same-as-base-only": [() => sameAsBase(stateArg()), 1],
   "--permissions-only": [permissionsUnchanged, 1],
+  "--unsealed-only": [unsealedEmptyIsLeftAlone, 1],
   "--seal-read-only": [unreadableSealIsNotDrift, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],

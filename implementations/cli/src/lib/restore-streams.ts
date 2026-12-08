@@ -474,8 +474,8 @@ export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, spa
   return sealRestoredDisplayLabels(broker, space, null, undefined, false);
 }
 
-/** The step `cotal backup recover` takes for such a target: a label stream that fails the sealed empty
- *  check is deleted, announced first with its name and rows. A stream that is absent or passes the check
+/** The step `cotal backup recover` takes for such a target: a label stream that is not an empty one
+ *  `cotal up` accepts (sealed, or left unsealed and empty by a crash) is deleted, announced first with its name and rows. A stream that is absent or passes the check
  *  is left alone and the result is undefined. The caller holds the stopped store. */
 export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
   const name = displayLabelStream(space);

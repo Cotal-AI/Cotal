@@ -7,7 +7,8 @@ import { displayCmd } from "./self-exec.js";
 
 /** With the root's maintenance lock held by the caller, opens the stopped target of an earlier release's
  *  commit intent after `assertRestoreStoreOpenable`, the very checks `cotal up` makes before it opens it,
- *  and removes the label stream only if it is not the sealed empty one. A running listener is not opened
+ *  and removes the label stream only if it is not an empty one that `cotal up` accepts (sealed, or left
+ *  unsealed and empty by a crash). A running listener is not opened
  *  behind: `cotal up` adopts it, so that is a refusal. The result is undefined when nothing was removed. */
 export async function removeLabelStreamOfStoppedTarget(root: string, journal: CommitIntentRecord, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
   const prepared = resumeInterruptedRestore(root, journal);

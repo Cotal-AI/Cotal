@@ -711,14 +711,15 @@ export function restoreNextStep(state: string, attemptId: string, journal?: Para
     return `the restore completed: retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
   }
   if (!forwardOnly && state === "commit-intent" && journal && earlierReleaseLabelFiles(journal))
-    return `remove the target's display label stream if it is not the sealed empty one with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
+    return `remove the target's display label stream, unless it is an empty one that ${codeSpan(`${cmd} up`)} accepts, with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
   return `recover forward with bare ${codeSpan(`${cmd} up`)} from this root, which continues attempt ${attemptId}; fallback cleanup follows once it is active`;
 }
 
 type LabelRecord = { launch?: { displayLabelCut?: unknown }; restore?: { targetPath?: string }; space?: string };
 
 /** An earlier release's commit intent whose stopped target holds label stream files: `cotal up` refuses it
- *  unless the stream is the sealed empty one, and `backup recover` removes the stream that is not. */
+ *  unless the stream is an empty one it accepts (sealed, or left unsealed and empty by a crash), and
+ *  `backup recover` removes the stream that is not. */
 function earlierReleaseLabelFiles(journal: object): boolean {
   const { launch, restore, space } = journal as LabelRecord;
   return launch !== undefined && launch.displayLabelCut === undefined && restore?.targetPath !== undefined && space !== undefined && labelFilesListed(restore.targetPath, space);
