@@ -6,7 +6,7 @@ Update the auth service before the clients. Until then `cotal channel remove --p
 
 An embedder that calls the channel clear (`clearChannel`) on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`. A purge with only the channel-purger bearer refuses by name before anything is removed.
 
-Every user-auth space gets a label store at its first signed-in channel delete, tags used or not, and from then on a credentials-file purge without signing material refuses there. Mint the credentials file again, or run the purge on the machine that holds the space's signing material.
+Every user-auth space gets a label store at its first signed-in channel delete, tags used or not, and from then on a credentials-file purge without signing material refuses there. Run the purge on the machine that holds the space's signing material.
 
 `cotal actor grant --full` now includes `tags` for people.
 
