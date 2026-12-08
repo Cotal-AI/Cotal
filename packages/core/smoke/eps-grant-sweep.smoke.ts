@@ -31,6 +31,7 @@
 import {
   permissionsFor, epsSubject, CREDENTIAL_LIFETIMES,
   acceptedReadGrant, epCallerReplyFilter, epRequestGrantRows, mintGeneration, DISPLAY_LABEL_PURGE,
+  calloutReaderId, createSpaceAuth, credsClaims, mintCreds, newIdentity, DEV_OWNER,
   artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames,
   type Profile,
 } from "@cotal-ai/core";
@@ -224,6 +225,29 @@ console.log("F. a user-view channel-purger holds exactly the accepted-row read, 
     pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`, `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`,
       `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`, `$JS.API.STREAM.PURGE.CHAT_${SPACE}`], sub: [`_INBOX_${pr.connId}.>`] }), plain);
   c("the user-view purger's exact rows (the list below is the whole credential)", JSON.stringify({ pub: perm.pub.allow, sub: perm.sub.allow }) === JSON.stringify(expected), { got: { pub: perm.pub.allow, sub: perm.sub.allow }, expected });
+
+  // The three purgers the label stream can see: the callout's with and without a listing, and one a static mint makes.
+  const LABELS = `cotal_display_labels_${SPACE}`, LABEL_STREAM = `KV_${LABELS}`;
+  const labelRows = (p: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }) => rowsOf(p).filter((r) => r.includes(LABELS));
+  const reachesLabels = (p: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }) => rowsOf(p).filter((r) =>
+    [`$JS.API.STREAM.INFO.${LABEL_STREAM}`, `$JS.API.STREAM.MSG.GET.${LABEL_STREAM}`, `$JS.API.DIRECT.GET.${LABEL_STREAM}.x`,
+      `$JS.API.STREAM.PURGE.${LABEL_STREAM}`, `$JS.API.CONSUMER.CREATE.${LABEL_STREAM}.x`, `$KV.${LABELS}.x`].some((subject) => subjectMatches(r, subject)));
+  const callout = { ...pr, readerId: calloutReaderId(`N${"A".repeat(55)}`, 1) };
+  const calloutPlain = permissionsFor("channel-purger", SPACE, callout, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c(`the purger the callout mints without a listing holds no row on the label stream (looked at ${rowsOf(calloutPlain).length} rows)`,
+    rowsOf(calloutPlain).length === 7 && labelRows(calloutPlain).length === 0 && reachesLabels(calloutPlain).length === 0, { rows: rowsOf(calloutPlain), labelRows: labelRows(calloutPlain) });
+  const calloutListed = permissionsFor("channel-purger", SPACE, callout, { listing, pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c(`the purger the callout mints with a listing holds no row on the label stream (looked at ${rowsOf(calloutListed).length} rows)`,
+    rowsOf(calloutListed).length === 10 && labelRows(calloutListed).length === 0 && reachesLabels(calloutListed).length === 0, { rows: rowsOf(calloutListed), labelRows: labelRows(calloutListed) });
+  const staticAuth = await createSpaceAuth(SPACE), staticId = newIdentity();
+  const staticCreds = await mintCreds(staticAuth, staticId, "channel-purger", { expiresInSeconds: 300 });
+  const claimed = credsClaims(staticCreds).nats as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const built = permissionsFor("channel-purger", SPACE, { owner: DEV_OWNER, actor: staticId.id, connId: staticId.id }, {}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const only = [`$JS.API.STREAM.INFO.${LABEL_STREAM}`];
+  c(`a purger minted from signing material holds exactly the one INFO row on the label stream, in the credential and in the builder (looked at ${rowsOf(claimed).length} and ${rowsOf(built).length} rows)`,
+    rowsOf(claimed).length === 8 && rowsOf(built).length === 8 && JSON.stringify(labelRows(claimed)) === JSON.stringify(only) && JSON.stringify(labelRows(built)) === JSON.stringify(only)
+      && JSON.stringify(reachesLabels(claimed)) === JSON.stringify(only) && JSON.stringify(reachesLabels(built)) === JSON.stringify(only),
+    { claimed: rowsOf(claimed), built: rowsOf(built) });
 }
 
 if (recording) for (const [name, rows] of Object.entries(observedBytes)) writeSync(1, `OFF_CHANNEL_PROFILE=${JSON.stringify([name, rows])}\n`);
