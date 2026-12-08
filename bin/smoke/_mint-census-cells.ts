@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { USER_TOKEN_VIEWS } from "@cotal-ai/auth";
 import { credsClaims, mintCreds, mintPublicUserJwt, newIdentity, permissionsFor, type SpaceAuth } from "@cotal-ai/core";
+import { smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { DAEMON_ENDPOINT_BOOTSTRAPS, REMINTABLE_DAEMON_CREDS } from "@cotal-ai/workspace";
 import {
   BIN_EXCLUDED, argumentsAt, binScripts, binSources, collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, loginsWithKey, namesIn, nonLiteralSites, objectsWithKeys, paramType,
@@ -257,7 +258,7 @@ function mintCommand(args: readonly string[]): Run {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_")));
     const r = spawnSync("node", [BIN, "auth", "mint", "census", ...args, "--json"], {
       cwd: root, encoding: "utf8", timeout: 120_000,
-      env: { ...env, COTAL_HOME: home, XDG_CONFIG_HOME: cfg, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" },
+      env: { ...env, ...smokeTelemetryOff, COTAL_HOME: home, XDG_CONFIG_HOME: cfg, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" },
     });
     let out: Run["out"];
     try { out = JSON.parse(r.stdout.split("\n").filter(Boolean)[0] ?? "") as Run["out"]; } catch { out = undefined; }
