@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable, isStreamNotFound } from "@cotal-ai/core";
@@ -991,6 +991,66 @@ async function orphanRecordJson(): Promise<void> {
   pass("backup recover --yes --json over an old empty record prints one JSON document on stdout, the notice once on stderr, removes the record, and ends as it does with no record");
 }
 
+const FUTURE = () => new Date(Date.now() + 3_600_000);
+const futureSentence = (record: string) =>
+  new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty and its time lies in the future, so its age cannot be told; nothing was started; remove that file once no broker of this root runs, or wait: this ends by itself once this computer's clock passes the record's time`);
+
+/** `args` over the broker record at `record`: it refuses with `sentence`, prints nothing of `forbidden`, and the
+ *  attempts folder, the record (or the link and what it points at), the journal bytes and the listener are as they were. */
+async function refusedAsFound(record: string, args: string[], sentence: RegExp, forbidden: RegExp): Promise<number> {
+  const isLink = lstatSync(record).isSymbolicLink();
+  const before = { listing: readdirSync(attemptsDir).sort(), stat: lstatSync(record), aim: isLink ? readlinkSync(record) : undefined, pointed: isLink ? statSync(record) : undefined, journal: readFileSync(journalPath, "utf8") };
+  const refused = invoke(args);
+  const printed = output(refused).replace(/\s+/g, " ");
+  assert.notEqual(refused.status, 0, printed);
+  assert.match(printed, sentence, args.join(" "));
+  assert.doesNotMatch(printed, forbidden, args.join(" "));
+  const after = lstatSync(record);
+  assert.deepEqual([after.ino, after.mtimeMs, after.size, after.isSymbolicLink()], [before.stat.ino, before.stat.mtimeMs, before.stat.size, isLink], `${args.join(" ")}: the record is as it was`);
+  if (isLink) {
+    assert.equal(readlinkSync(record), before.aim);
+    assert.deepEqual([statSync(record).ino, statSync(record).mtimeMs, statSync(record).size], [before.pointed!.ino, before.pointed!.mtimeMs, before.pointed!.size], `${args.join(" ")}: what the link points at is as it was`);
+  }
+  assert.deepEqual(readdirSync(attemptsDir).sort(), before.listing, `${args.join(" ")}: no record, log or file was added or removed`);
+  assert.equal(readFileSync(journalPath, "utf8"), before.journal, `${args.join(" ")}: the journal bytes are unchanged`);
+  assert.equal(await isReachable(server), false, `${args.join(" ")}: no listener was started`);
+  return 1;
+}
+
+/** An empty record whose time lies ahead of this computer's clock cannot be told young from old: `up` and the
+ *  recover step refuse in words that are true for it, and the code never removes it. */
+async function orphanRecordFuture(): Promise<void> {
+  const intent = interruptAtCommitIntent(absentArtifact());
+  assert.ok(intent.state === "commit-intent");
+  asEarlierRelease();
+  const record = leave("restore-future.pids", "", false);
+  utimesSync(record, FUTURE(), FUTURE());
+  assert.ok(lstatSync(record).isFile() && lstatSync(record).size === 0 && lstatSync(record).mtimeMs > Date.now() + 3_000_000, "the record is empty and an hour ahead");
+  let checked = 0;
+  for (const args of [["up", "--detach"], ["backup", "recover", intent.restore.attemptId, "--yes"]])
+    checked += await refusedAsFound(record, args, futureSentence(record), /half a minute|less than 30 seconds|the leftover record of an interrupted start/);
+  assert.equal(checked, 2, "up and backup recover --yes were both checked");
+  pass("an empty record whose time lies in the future is refused by up and by backup recover --yes with the sentence that says so, and nothing is removed or started");
+}
+
+/** A symbolic link at a record's path, pointing at an empty regular file with a future time, is not a regular file. */
+async function orphanRecordFutureLink(): Promise<void> {
+  const intent = interruptAtCommitIntent(absentArtifact());
+  assert.ok(intent.state === "commit-intent");
+  asEarlierRelease();
+  const aim = leave("restore-link-target", "", false);
+  utimesSync(aim, FUTURE(), FUTURE());
+  const link = join(attemptsDir, "restore-link.pids");
+  symlinkSync(aim, link);
+  assert.ok(lstatSync(link).isSymbolicLink() && statSync(link).size === 0 && statSync(link).mtimeMs > Date.now() + 3_000_000, "the link points at an empty file an hour ahead");
+  const notRegular = new RegExp(`${name}: the entry at ${escaped(link)} is not a regular file, so it cannot be shown that no maintenance broker holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; this release has no command that clears it`);
+  let checked = 0;
+  for (const args of [["up", "--detach"], ["backup", "recover", intent.restore.attemptId, "--yes"]])
+    checked += await refusedAsFound(link, args, notRegular, /remove that file|half a minute|in the future|the leftover record of an interrupted start/);
+  assert.equal(checked, 2, "up and backup recover --yes were both checked");
+  pass("a symbolic link at a record's path is refused as not a regular file, with no instruction to remove it, and nothing is removed");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -1010,6 +1070,8 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--orphan-record-cleared-only": [orphanRecordCleared, 9],
   "--state-without-cut-only": [stateWithoutCut, 2],
   "--orphan-record-json-only": [orphanRecordJson, 1],
+  "--orphan-future-only": [orphanRecordFuture, 1],
+  "--orphan-future-link-only": [orphanRecordFutureLink, 1],
   "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 

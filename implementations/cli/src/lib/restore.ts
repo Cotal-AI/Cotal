@@ -241,7 +241,7 @@ async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord
  *  250 ms, then 3 s before it is killed), and a start waits at most 15 s for its broker. 30 s leaves margin. */
 const INTERRUPTED_START_AGE_MS = 30_000;
 
-interface BrokerRecord { path: string; shape: "names" | "young" | "leftover" | "evidence" | "other" | "folder" | "special" }
+interface BrokerRecord { path: string; shape: "names" | "young" | "future" | "leftover" | "evidence" | "other" | "folder" | "special" }
 
 const isPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
 const pidGone = (pid: number): boolean => {
@@ -258,8 +258,9 @@ function brokerLogWritten(record: string): boolean {
 /** The handshake records that keep `attemptProcessesGone` from answering true, each with what it is: one
  *  that names a process not proven gone, or one that is empty, unreadable or names no process. A
  *  `leftover` is an empty regular file older than the bound with no broker log beside it; `evidence` is
- *  the same with a broker log, so a broker may run unwatched. `special` is an entry that is not a regular
- *  file, `folder` the attempts folder itself when it cannot be listed: neither is ever offered for removal. */
+ *  the same with a broker log, so a broker may run unwatched; `future` is an empty regular file whose time
+ *  is later than now, so its age cannot be told. `special` is an entry that is not a regular file, `folder`
+ *  the attempts folder itself when it cannot be listed: none of these three is ever offered for removal. */
 function blockingBrokerRecords(root: string): BrokerRecord[] {
   const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
   let names: string[];
@@ -277,8 +278,8 @@ function blockingBrokerRecords(root: string): BrokerRecord[] {
       continue;
     }
     const stat = lstatSync(path);
-    const empty = stat.size === 0, old = Date.now() - stat.mtimeMs > INTERRUPTED_START_AGE_MS;
-    blocking.push({ path, shape: !stat.isFile() ? "special" : !empty ? "other" : !old ? "young" : brokerLogWritten(path) ? "evidence" : "leftover" });
+    const empty = stat.size === 0, future = stat.mtimeMs > Date.now(), old = Date.now() - stat.mtimeMs > INTERRUPTED_START_AGE_MS;
+    blocking.push({ path, shape: !stat.isFile() ? "special" : !empty ? "other" : future ? "future" : !old ? "young" : brokerLogWritten(path) ? "evidence" : "leftover" });
   }
   return blocking;
 }
@@ -302,6 +303,7 @@ export function assertNoMaintenanceBroker(root: string, journal: RecoverableRest
   const unreadable = blocking.find((record) => record.shape !== "names");
   if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
   if (unreadable?.shape === "special") throw new Error(`${stream}: the entry at ${unreadable.path} is not a regular file, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
+  if (unreadable?.shape === "future") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty and its time lies in the future, so its age cannot be told; nothing was started; remove that file once no broker of this root runs, or wait: this ends by itself once this computer's clock passes the record's time`);
   if (unreadable?.shape === "young") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty; it was written less than ${INTERRUPTED_START_AGE_MS / 1000} seconds ago, so a start may still be under way; run \`${displayCmd()} up\` again in half a minute; nothing was started`);
   if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; remove that file once no broker of this root runs`);
   throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
