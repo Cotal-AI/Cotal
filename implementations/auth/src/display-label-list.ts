@@ -51,25 +51,26 @@ function denied(): EpEnvelopeError {
   return new EpEnvelopeError("permission-denied", labelPermissionDenied, undefined, "not-executed");
 }
 
-async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channel: string): Promise<boolean> {
+async function mayRead(deps: DisplayLabelAuthorityDeps, ctx: EpServeContext, caller: IssuedCaller, channel: string, seen?: { pluginChannelsEnabled?: boolean }): Promise<boolean> {
   const access = await readDisplayLabelAuthority(deps, caller, { subject: ctx.requestSubject, channel }).catch(error => {
     if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
   });
   if (!access.authenticated || !access.tags) throw denied();
   if (access.read !== null) assertLabelsOn(deps);
+  if (seen && access.read !== null) seen.pluginChannelsEnabled = access.read.pluginChannelsEnabled;
   return access.read !== null && access.read.lifecycleUid === caller.uid &&
     channelInAllow(access.read.current, channel, access.read.pluginChannelsEnabled) &&
     channelInAllow(access.read.issued, channel, access.read.pluginChannelsEnabled);
 }
 
-function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[]) {
+function assertReadAtRelease(deps: DisplayLabelAuthorityDeps, caller: IssuedCaller, channels: readonly string[], pluginChannelsEnabled: boolean | undefined) {
   try {
     deps.refuse();
     const current = findActorUnified(deps.dir, caller.owner, caller.actor);
     if (current?.lifecycleUid !== caller.uid || !current.scope.includes(TAGS_CAPABILITY) ||
       !isIndependentDelegationRoot(current) || !captureGrantOccurrence(deps.dir, caller) ||
-      !channels.every(name => channelInAllow(current.allowSubscribe, name))) throw denied();
+      !channels.every(name => channelInAllow(current.allowSubscribe, name, pluginChannelsEnabled))) throw denied();
   } catch (error) {
     if (error instanceof EpEnvelopeError && error.code === "permission-denied") throw denied();
     throw new EpEnvelopeError("unavailable", "Display label authority could not be checked.", undefined, "not-executed");
@@ -124,12 +125,13 @@ export function labelListHandler(deps: DisplayLabelAuthorityDeps, store: Store, 
     beforeReply(async () => {
       const releaseNames = many ? rows.map(row => row.channel) : [channel];
       if (many && failed) releaseNames.push(failed.channel);
-      const checked = await Promise.all((releaseNames.length ? releaseNames : [names[0]!]).map(name => mayRead(deps, ctx, caller, name)));
+      const seen: { pluginChannelsEnabled?: boolean } = {};
+      const checked = await Promise.all((releaseNames.length ? releaseNames : [names[0]!]).map(name => mayRead(deps, ctx, caller, name, seen)));
       if (releaseNames.length && checked.includes(false)) throw denied();
       return () => {
         // An earlier native check can finish while a later check is still pending. Prove the
         // whole live ledger again in the publish turn, including for a size or read refusal.
-        assertReadAtRelease(deps, caller, releaseNames);
+        assertReadAtRelease(deps, caller, releaseNames, seen.pluginChannelsEnabled);
         if (storeFailure) throw storeFailure;
         if (failed) throw failed.error;
         if (!data) throw labelChannelNotFound();
