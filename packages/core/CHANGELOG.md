@@ -1,5 +1,11 @@
 # @cotal-ai/core
 
+## 0.199.6
+
+### Patch Changes
+
+- b6152ec: Keep CAS-loss handling in one place, with no behavior change.
+
 ## 0.199.5
 
 ### Patch Changes
