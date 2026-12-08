@@ -13,7 +13,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, deviceAuthorization, jwt } from "better-auth/plugins";
 import { decodeJwt } from "jose";
 import { jetstream, jetstreamManager } from "@nats-io/jetstream";
-import { channelBucket, chatStream, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
+import { channelBucket, chatStream, clearChannel, chatSubject, createSpaceAuth, describeEndpoint, dialerFor, DISPLAY_LABEL_CONTRACTS, DISPLAY_LABEL_KIND, invokeCommand, isPublishPermissionDenied, mintLifecycleUid, newIdentity, registryListingCaller, standaloneConnectOpts, type EpCaller } from "@cotal-ai/core";
 import { authDir, recordMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
@@ -25,6 +25,7 @@ import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 import { checkDisplayLabelClientRefusals } from "./_display-label-client-checks.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
+import { checkPurgerPath } from "./_display-label-purger-path.js";
 import { brokerDenied, callLabelPurge, checkLabelPurgeCommand } from "./_display-label-purge.js";
 
 const suite = createSuite();
@@ -108,7 +109,7 @@ async function connectIssued(caller: EpCaller, proof: Record<string, string>) {
   const service = { endpoint: "auth", owner: answer.descriptor.owner, caller, responder,
     commands: new Map(commands.map(command => [command, { command, contract: DISPLAY_LABEL_CONTRACTS[command as keyof typeof DISPLAY_LABEL_CONTRACTS],
       class: "ephemeral", capability: "tags", modes: [], targeted: false }])) };
-  return { nc, issued, service, advertised: answer.descriptor.clusters.flatMap(cluster => cluster.commands), call: (command: string, args: Record<string, unknown>, useIssued = true) =>
+  return { nc, issued, service, bearer: token, advertised: answer.descriptor.clusters.flatMap(cluster => cluster.commands), call: (command: string, args: Record<string, unknown>, useIssued = true) =>
     invokeCommand(nc, space, service, command, args, { deadlineMs, noInstanceRepair: true, ...(useIssued ? { caller: issued } : {}) }) };
 }
 
@@ -159,7 +160,7 @@ async function checkPrivateNamespace(nc: Awaited<ReturnType<typeof connectAs>>["
   }
 }
 
-async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: () => void) {
+async function purgerView(person: Person, caller: EpCaller) {
   const info = loadAuthServiceInfo(dir)!;
   const exchange = await fetch(`${info.url}/exchange`, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
@@ -168,7 +169,11 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
   assert.equal(exchange.status, 200);
   const { token } = await exchange.json() as { token: string };
   assert.deepEqual(decodeJwt<{ act: { scope: string[] } }>(token).act.scope, ["admin"]);
-  const sentinelCreds = (await loadCalloutAuth(store, space))!.sentinelCreds;
+  return { token, sentinelCreds: (await loadCalloutAuth(store, space))!.sentinelCreds };
+}
+
+async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: () => void) {
+  const { token, sentinelCreds } = await purgerView(person, caller);
   const opts = standaloneConnectOpts({ bearer: token, sentinelCreds, tls: false });
   const nc = await dialerFor(server)({ ...opts, servers: server, reconnect: false });
   try {
@@ -196,21 +201,17 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
       const after = (await jsm.streams.info(stream)).state;
       suite.check("the real purger lacks all three label stream mutation verbs", denied.length === 3 && denied.every(Boolean) &&
         state.messages === after.messages && state.bytes === after.bytes && state.last_seq === after.last_seq, { denied, state, after });
-      const issued = await registryListingCaller(nc, space, caller, { connId: String(opts.name), exp: decodeJwt(token).exp });
-      assert.ok(issued);
-      const { answer, responder } = await describeEndpoint(nc, space, "auth", issued, { deadlineMs });
-      const c = { nc, issued, service: { endpoint: "auth", owner: answer.descriptor.owner, caller, responder, commands: new Map() } };
+      const discoveryBearer = (await connectAs(person, caller)).bearer;
       const name = "purge.permission-cell";
       const subject = `$KV.${bucket}.channel.${name}`;
-      const success = await callLabelPurge(space, c, name);
+      const target = { servers: server, space, channel: name, bearer: token, sentinelCreds, labelDiscoveryBearer: discoveryBearer };
+      const success = await clearChannel(target);
       const entry = await jsm.streams.getMessage(stream, { last_by_subj: subject });
       withdraw();
-      const refusal = await callLabelPurge(space, c, name);
+      const refusal = await clearChannel(target).then(() => undefined, (error: unknown) => error as Error);
       const unchanged = await jsm.streams.getMessage(stream, { last_by_subj: subject });
-      suite.check("the same channel-purger credential clears one channel under live admin and is refused after withdrawal", success.ok &&
-        JSON.stringify(success.data) === JSON.stringify({ channel: name, result: "cleared" }) && !refusal.ok &&
-        JSON.stringify(refusal.error) === JSON.stringify({ code: "permission-denied", message: "You are not authorized to purge that channel.", outcome: "not-executed" }) &&
-        !!entry && unchanged?.seq === entry.seq && Buffer.from(unchanged.data).equals(Buffer.from(entry.data)), { success, refusal });
+      suite.check("the same channel-purger credential clears one channel through clearChannel under live admin and the broker refuses it after withdrawal", success.displayLabels === "cleared" &&
+        refusal?.name === "AuthorizationError" && !!entry && unchanged?.seq === entry.seq && Buffer.from(unchanged.data).equals(Buffer.from(entry.data)), { success, refusal });
     } finally { await reader.close(); }
   } finally { await nc.close(); }
 }
@@ -419,7 +420,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 15 : backupCase ? 4 : 187;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 15 : backupCase ? 4 : 189;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -496,6 +497,10 @@ async function checkOrdinaryLabels(alpha: Person, beta: Person, grant: Grant) {
   await checkPurge();
   await checkPurgeAfterPlainRemoval();
   await checkPartialPurge(a);
+  const pathCaller = grant(beta, "purge_path", ["admin"], ["elsewhere"]);
+  const pathView = await purgerView(beta, pathCaller);
+  await checkPurgerPath({ server, space, dataAccount: (await loadServiceKeys(store, space))!.dataAccount, owner: a.owner, actor: a.actor, cli,
+    check: suite.check, bearer: pathView.token, sentinelCreds: pathView.sentinelCreds, discoveryBearer: (await connectAs(beta, pathCaller)).bearer });
   await checkPurgeEndpoint(first, await connectAs(beta, grant(beta, "purge_reader", ["tags"], ["purge.endpoint"])),
     await connectAs(beta, grant(beta, "purge_no_read", ["admin"], ["elsewhere"])));
   await checkManagedPurge(first);

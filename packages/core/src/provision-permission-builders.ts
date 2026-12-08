@@ -462,7 +462,6 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages
         ...(caller && listing ? [acceptedReadGrant(space, listing.acceptedToken),
-          ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: "describe" }, caller),
           ...epRequestGrantRows(space, { endpoint: AUTH_ENDPOINT, command: DISPLAY_LABEL_PURGE }, caller)] : []),
       ],
     },

@@ -53,19 +53,16 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
   const caller = purgeCaller(bearer);
   let invoked = false;
   try {
-    let discovery = nc;
-    if (opts.labelDiscoveryBearer) {
-      discovery = await connectOperation(opts.servers, { ...opts, bearer: opts.labelDiscoveryBearer }, { reconnect: false });
-    }
+    if (!opts.labelDiscoveryBearer)
+      throw new EpEnvelopeError("failed-precondition", "A display label purge needs the signed-in session to find the auth service.");
+    const discovery = await connectOperation(opts.servers, { ...opts, bearer: opts.labelDiscoveryBearer }, { reconnect: false });
     let issued;
     let service;
     try {
       issued = await registryListingCaller(nc, space, caller, { connId, exp: bearerExpiryMs(bearer) / 1000 });
-      if (discovery === nc && !issued)
-        throw new EpEnvelopeError("unimplemented", "The auth service does not offer display labels.");
-      service = await resolveService(discovery, space, AUTH_ENDPOINT, discovery === nc ? issued! : caller,
+      service = await resolveService(discovery, space, AUTH_ENDPOINT, caller,
         { commands: [DISPLAY_LABEL_PURGE], optionalCommands: [DISPLAY_LABEL_PURGE] });
-    } finally { if (discovery !== nc) await discovery.close(); }
+    } finally { await discovery.close(); }
     const declared = service.commands.get(DISPLAY_LABEL_PURGE);
     if (!declared)
       throw new EpEnvelopeError("unimplemented", "The auth service does not offer display labels.");

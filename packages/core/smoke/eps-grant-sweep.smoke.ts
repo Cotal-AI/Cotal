@@ -30,6 +30,7 @@
  */
 import {
   permissionsFor, epServeGrantRows, epsSubject, CREDENTIAL_LIFETIMES, DEV_OWNER,
+  acceptedReadGrant, epCallerReplyFilter, epRequestGrantRows, mintGeneration, DISPLAY_LABEL_PURGE,
   artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames,
   type Profile,
 } from "@cotal-ai/core";
@@ -276,6 +277,23 @@ console.log("E. only the artifacts service's two credentials reach the artifact 
     leaks.length === 0, leaks);
   c("the two owners DO reach the stores (the check is not vacuous)",
     PRODUCERS["artifact-data"]().some(reaches) && PRODUCERS["artifact-sweeper"]().some(reaches));
+}
+
+console.log("F. a user-view channel-purger holds exactly the accepted-row read, label-purge and the reply filter");
+{
+  const listing = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 3600), acceptedToken: "a".repeat(32) };
+  const issued = { owner: pr.owner, actor: pr.actor, uid: UID, generation: listing.generation };
+  const perm = permissionsFor("channel-purger", SPACE, pr, { listing, pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const registry = `KV_cotal_channels_${SPACE}`;
+  const purgeRows = epRequestGrantRows(SPACE, { endpoint: "auth", command: DISPLAY_LABEL_PURGE }, issued);
+  const expected = {
+    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`,
+      `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`, `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`,
+      `$JS.API.STREAM.PURGE.CHAT_${SPACE}`, acceptedReadGrant(SPACE, listing.acceptedToken), ...purgeRows],
+    sub: [`_INBOX_${pr.connId}.>`, epCallerReplyFilter(SPACE, issued)],
+  };
+  c("the user-view purger's exact request rows are the accepted-row read and one label-purge row on its own generation", purgeRows.length === 1 && purgeRows[0]!.includes(`.auth.label-purge.`) && purgeRows[0]!.includes(listing.generation), purgeRows);
+  c("the user-view purger's exact rows (the list below is the whole credential)", JSON.stringify({ pub: perm.pub.allow, sub: perm.sub.allow }) === JSON.stringify(expected), { got: { pub: perm.pub.allow, sub: perm.sub.allow }, expected });
 }
 
 if (recording) for (const [name, rows] of Object.entries(observedBytes)) writeSync(1, `OFF_CHANNEL_PROFILE=${JSON.stringify([name, rows])}\n`);

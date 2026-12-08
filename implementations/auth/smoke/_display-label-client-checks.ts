@@ -3,11 +3,11 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acceptedBucket, acceptedKey, buildClusterArtifacts, ChannelLabelPurgeError, contractArtifactCanonicalBytes, contractStoreContext,
-  ensureContractStore, epInstanceServeFilter, epReplySubject, isReachable, listingAcceptedToken, mintGeneration, mintLifecycleUid, parseEpSubject,
+  createSpaceAuth, ensureContractStore, epInstanceServeFilter, epReplySubject, isReachable, listingAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity, parseEpSubject,
   publishContractArtifact, purgeDisplayLabelsOnAuth, spacePrefix } from "@cotal-ai/core";
 import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { jetstreamManager } from "@nats-io/jetstream";
-import { connect, type NatsConnection } from "@nats-io/transport-node";
+import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { authClusterArtifacts, authContractArtifactValues } from "../src/auth-service-contract.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
@@ -22,13 +22,15 @@ async function checkPurgeContract(check: Check) {
   const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
   const port = await freePort();
   const server = `nats://127.0.0.1:${port}`;
-  writeFileSync(join(dir, "server.conf"), `host: 127.0.0.1\nport: ${port}\njetstream { store_dir: ${JSON.stringify(dir)} }\n`);
+  const identity = newIdentity();
+  const sentinelCreds = await mintCreds(await createSpaceAuth(space), identity, "observer");
+  writeFileSync(join(dir, "server.conf"), `host: 127.0.0.1\nport: ${port}\nmax_control_line: 65536\njetstream { store_dir: ${JSON.stringify(dir)} }\nauthorization { users: [{ nkey: ${identity.id} }] }\n`);
   const broker = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
   const release = teardownOnSignal(broker, dir);
   let nc: NatsConnection | undefined;
   try {
     await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
-    nc = await connect({ servers: server });
+    nc = await connect({ servers: server, authenticator: credsAuthenticator(enc.encode(sentinelCreds)) });
     const current = authClusterArtifacts();
     const divergent = buildClusterArtifacts({ ...current.document, commands: current.document.commands.map(row =>
       row.name === "label-purge" ? { ...row, capability: "fixture.admin" } : row) });
@@ -69,7 +71,7 @@ async function checkPurgeContract(check: Check) {
     const purge = async (actor: string) => {
       const who = caller(actor);
       const { connId, bearer } = await accept(who);
-      return purgeDisplayLabelsOnAuth(nc!, { servers: server, space, channel, bearer }, connId).then(result => result, (error: unknown) => error);
+      return purgeDisplayLabelsOnAuth(nc!, { servers: server, space, channel, bearer, sentinelCreds, labelDiscoveryBearer: bearer }, connId).then(result => result, (error: unknown) => error);
     };
     const same = await purge("same");
     check("a responder serving the client's registered auth document is asked to purge and its result is returned", same === "cleared" &&
