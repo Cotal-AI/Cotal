@@ -20,6 +20,7 @@ const unreadable = { code: "unavailable", message: "The display label state coul
 const readOnly = { code: "failed-precondition", message: "Display labels are read-only in this restored space.",
   details: [{ kind: "ai.cotal.tags.channel-label-restored-read-only" }], outcome: "not-executed" };
 const healthy = "purge.healthy", lossy = "purge.lossy";
+const remedy = "Check the channel state before reusing this name. The display labels cannot be listed while the broker reports lost messages in the label store.";
 const notCleared = "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.";
 
 /** A restored space whose label stream the broker reports as having lost messages: the live store loses a
@@ -130,6 +131,8 @@ export async function checkLostLabels(opts: Options) {
   check("the production purger on the lossy restored store removes history and the card, says the labels were not cleared and writes no label", badPurge.code === 4 &&
     badPurge.out.includes(notCleared) && before.retained === 1 && !!before.card && after.retained === undefined && !after.card && isDeepStrictEqual(afterStore, beforeStore),
     { badPurge, before, after });
+  check("the production purger on the lossy restored store names only what can be done: the channel state, and that the labels cannot be listed", badPurge.out.includes(remedy) &&
+    !badPurge.out.includes("Verify the display labels"), badPurge);
 
   const savedBefore = await observe(channel);
   const savedDirect = await opts.direct("label-purge", { channel });
