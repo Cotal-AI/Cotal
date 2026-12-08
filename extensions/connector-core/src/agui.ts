@@ -60,6 +60,7 @@ import type {
 // `packages/core/src/agui-kind.ts`.
 export { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart } from "@cotal-ai/core";
 import { AGUI_FRAME_KIND, AGUI_EVENT_TYPE, isAguiFramePart, toolViewDefect, type ToolView } from "@cotal-ai/core";
+import { COMPACTION_EVENT, compactionDefectPath, compactionMarkerDefect } from "./agui-compaction.js";
 
 /**
  * The AG-UI events this plane emits — the MAPPED SUBSET, not the whole protocol.
@@ -183,17 +184,21 @@ export const TOOL_RESULT_EVENT = "cotal.toolResult";
  * member is a decision that touches this declaration, reviewed here, rather than a name invented at
  * a call site where nobody reviews the vocabulary.
  *
- * Its one member is the tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
+ * The tool result marker, {@link TOOL_RESULT_EVENT}. The egress fence suppresses
  * `TOOL_CALL_RESULT` because its `content` is the tool output, and that leaves a viewer unable to
  * tell when a call finished. The marker carries a call id and at most a boolean and nothing else,
  * and the closed schema refuses one that carries more, so the reason the fence suppresses the result
  * still holds.
  *
+ * The context compaction marker, {@link COMPACTION_EVENT}. It says that the app compacted the agent's
+ * context inside this run, and how that ended. Its value is an attempt id, a phase and an optional
+ * reason, and the closed schema refuses a summary, instructions, error text or counts.
+ *
  * Earlier revisions held `cotal.ask.opened` and `cotal.ask.settled`. Both were removed when ask
  * state left this plane, because nothing consumed them: the board answers what is owed, the plane
  * carries what is happening. They do not come back without a consumer.
  */
-export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT];
+export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, COMPACTION_EVENT];
 
 /** The envelope version. One frame declares the AG-UI vocabulary version it was built against. */
 export const AGUI_PROTOCOL = "ag-ui/0.0.57";
@@ -416,6 +421,10 @@ export class AguiBrackets {
           const id = (e.value as { toolCallId: string }).toolCallId;
           if (this.tools.has(id))
             throw new AguiVocabularyError(`${TOOL_RESULT_EVENT} for "${id}" while its call is still open`);
+        }
+        if (e.name === COMPACTION_EVENT) {
+          const defect = compactionMarkerDefect(e as { value?: unknown; rawEvent?: unknown });
+          if (defect !== undefined) throw new AguiVocabularyError(`${COMPACTION_EVENT} ${defect}`);
         }
         return;
 
@@ -1235,6 +1244,8 @@ export function toolResultValue(value: unknown): { toolCallId: string; isError?:
  * 3. The `value` of a `CUSTOM` named {@link TOOL_RESULT_EVENT}, which must be
  *    `{ toolCallId, isError? }` and nothing more, so the marker cannot carry
  *    tool output past the fence that drops the result.
+ * 4. The `value` of a `CUSTOM` named {@link COMPACTION_EVENT}, which must be
+ *    `{ attemptId, phase, reason? }` and nothing more.
  *
  * Returns the dotted path of the first unknown property found, e.g.
  * `"recovery"` for a frame-level extra, `"events[0].leaked"` for an
@@ -1267,6 +1278,10 @@ export function extraPropertyPath(part: Record<string, unknown>): string | undef
       // extra property here. A frozen pre-fix frame carrying one halts rather than republishing.
       if ("rawEvent" in e) return `events[${i}].rawEvent`;
       const defect = toolResultValueDefect(e.value);
+      if (defect !== undefined) return `events[${i}].${defect}`;
+    }
+    if (t === AGUI_EVENT_TYPE.CUSTOM && e.name === COMPACTION_EVENT) {
+      const defect = compactionDefectPath(e);
       if (defect !== undefined) return `events[${i}].${defect}`;
     }
   }

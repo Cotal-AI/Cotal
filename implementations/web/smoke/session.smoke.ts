@@ -709,5 +709,21 @@ ok("call state: idle and offline give no result", state(one(), { status: "idle" 
     t?.live === false && c1.live === true && c2.live === false && toolsOf(w.items)[0]?.live === false, { turn: t?.live, c1: c1.live, c2: c2.live });
 }
 
+// ── 13. foldWork: a compaction marker ────────────────────────────────────────────────────────────
+{
+  const marker = (attemptId: string, phase: string) => ({ type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId, phase, reason: "auto" } });
+  const w = foldWork([frame("f1", [started(), marker("a", "started"), marker("a", "skipped")]), frame("f2", [marker("a", "completed"), finished()])], []);
+  const labels = work(w.items);
+  const unknown = w.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: a compaction is its start and one end across frames, and a completed takes over an earlier skipped in place",
+    unknown.join("|") === "context compaction started|context compacted", { unknown, labels });
+  const twice = foldWork([frame("f1", [started(), marker("b", "completed")]), frame("f2", [marker("b", "failed"), marker("b", "skipped"), finished()])], []);
+  const ends = twice.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label);
+  ok("work: a second end for one attempt draws nothing, and the first completed or failed stays", ends.join("|") === "context compacted", ends);
+  const malformed = foldWork([frame("f1", [started(), { type: "CUSTOM", name: "cotal.context.compaction", value: { attemptId: "c", phase: "completed" }, rawEvent: { x: 1 } }, finished()])], []);
+  ok("work: a marker that fails the closed shape stays the unknown custom event",
+    malformed.items.flatMap((i) => (i.kind === "turn" ? i.steps : [i])).filter((x) => x.kind === "unknown").map((x) => (x as { label: string }).label).join("|") === 'Custom event "cotal.context.compaction"');
+}
+
 console.log(`\nsession: ${cells - failed} of ${cells} cells green`);
 if (failed > 0) process.exit(1);

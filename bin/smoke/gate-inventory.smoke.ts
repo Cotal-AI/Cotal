@@ -92,7 +92,9 @@ type UngatedExemption = { reason: string; recheckBy: string };
 // 34 → 35 on 2026-12-05: the Linux updater timeout suite starts real transient systemd user units and
 // refuses to run without --real-systemd, which no CI job passes.
 // 35 → 34 on 2026-12-06: a live suite that called a vendor API left with the package it tested.
-const EXPECTED_EXEMPTIONS = 34;
+// 34 → 35 on 2026-12-07: the released-reader suite installs the published 0.198.0 reading packages from
+// the npm registry into a scratch folder, which no CI job's suites do.
+const EXPECTED_EXEMPTIONS = 35;
 // Reviewed 2026-12-01, when every date below fell due and reddened this gate. The entries written with
 // `standing` each name a tool, a login or an argument that no CI job supplies: the workflows install
 // no codex, pi, orca, jcode, opencode or hermes CLI and hold no model login, and none passes an
@@ -145,6 +147,7 @@ const UNGATED: Record<string, UngatedExemption> = {
   // TODAY's harness rather than a snapshot, so a new `origin.kind` shows up here as a throw before
   // it shows up in production; and it shares no assumption with the redactor, which itself encodes
   // a belief about which fields matter and could be wrong in the same direction as the mapper.
+  "smoke:agui-compaction-released:live": standing("runs `npm install` of the published 0.198.0 connector-core, core, owner-session, workspace, acp and web from the npm registry into a scratch folder (or reads COTAL_RELEASED_READER_DIR); no CI suite installs from the registry"),
   "smoke:agui-map:real": standing("names an operator's own uncommittable session JSONL (COTAL_AGUI_SESSION); the fixture arm is gated as smoke:agui-map"),
   "smoke:seed-tarball:live": rerunOwed("failed in both runs alone in a private home: the first ran 2501 s and its `update --self` from published 0.183.0 hit the suite's 300 s limit while the machine was loaded, the second ran 1403 s and an `update` refused because another process's Manager was visible; every check before those passed"),
   // `smoke:user-spawn:live` left this list when it was gated: it had thrown at section B1e on a

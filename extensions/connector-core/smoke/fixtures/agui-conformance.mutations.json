@@ -116,7 +116,7 @@
     {
       "name": "M24 the table is emptied again, so the brackets refuse the result marker the Claude mapper emits after every call",
       "file": "extensions/connector-core/src/agui.ts",
-      "find": "export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT];",
+      "find": "export const COTAL_CUSTOM_EVENTS: readonly string[] = [TOOL_RESULT_EVENT, COMPACTION_EVENT];",
       "replace": "export const COTAL_CUSTOM_EVENTS: readonly string[] = [];",
       "expectRed": "the brackets accept a marker after its call's TOOL_CALL_END",
       "cell": "the brackets accept a marker after its call's TOOL_CALL_END"

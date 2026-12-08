@@ -159,6 +159,30 @@ const CORPUS: { name: string; part: unknown }[] = [
     { type: T.CUSTOM, name: "cotal.toolResult", value: { toolCallId: "c12", isError: false, content: "x" } },
     { type: T.CUSTOM, name: "cotal.toolResult", value: { isError: false } }) },
 
+  // THE COMPACTION MARKER. Each phase draws as its own line on both sides, and a value outside the
+  // closed shape draws as the plain custom line.
+  { name: "a compaction that started and completed", part: frame(
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a1", phase: "started", reason: "auto" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a1", phase: "completed", reason: "auto" } }) },
+
+  { name: "a compaction that failed, with no reason", part: frame(
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a2", phase: "started" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a2", phase: "failed" } }) },
+
+  { name: "a compaction that was skipped", part: frame(
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a5", phase: "started", reason: "auto" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a5", phase: "skipped", reason: "auto" } }) },
+
+  { name: "malformed compaction markers (an unknown phase, an extra key, no attempt id, an unknown reason)", part: frame(
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "a3", phase: "interrupted" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "a3", phase: "completed", summary: "x" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { phase: "completed" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "a3", phase: "completed", reason: "plugin" } }) },
+
+  { name: "a compaction marker that carries rawEvent beside a well-formed one", part: frame(
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a6", phase: "completed" }, rawEvent: { summary: "x" } },
+    { type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a7", phase: "completed" } }) },
+
   { name: "CUSTOM, named and unnamed", part: frame(
     { type: T.CUSTOM, name: "checkpoint" }, { type: T.CUSTOM }) },
 
@@ -277,6 +301,15 @@ ok("CONTROL: the divergence detector finds a real difference at the right offset
 ok("CONTROL: the divergence report carries NO content from either string",
   !JSON.stringify(d).includes("abc") && !JSON.stringify(d).includes("abd"), Object.keys(d));
 
+// SPEC 13.19: a marker that fails the closed shape, `rawEvent` included, is an unknown custom event. Parity says
+// the two renderers agree; this says what they agree on.
+{
+  const raw = frame({ type: T.CUSTOM, name: "cotal.context.compaction", value: { attemptId: "msg_a6", phase: "completed" }, rawEvent: { summary: "x" } });
+  const drawn = renderAguiFrame(raw);
+  ok("a compaction marker that carries rawEvent is drawn by the browser as an unknown custom event, and by the console the same way",
+    drawn === "• custom cotal.context.compaction" && aguiFramePartRenderer.render(raw as never) === drawn, { browser: drawn, node: aguiFramePartRenderer.render(raw as never) });
+}
+
 // ── THE FOLD AGAINST THE NODE RENDERER, BY PROJECTION ────────────────────────────────────────────
 // `foldWork` draws turns and steps, not lines, so both sides are projected to one fact list, written once
 // here. A tool fact is the name up to its first "(", from the name's first line, on both sides: the
@@ -297,6 +330,9 @@ function factsFromLines(rendered: string): string[] {
     else if (l.startsWith("✗ ")) facts.push("error");
     else if (l.startsWith("▸ ")) facts.push("turn");
     else if (l.startsWith("• unrecognised event") || l.startsWith("• custom")) facts.push("unknown");
+    // The renderers print a compaction marker as a plain line. The fold draws no compaction row in
+    // this slice, so it keeps the marker as the unknown step it was before the name was declared.
+    else if (l.startsWith("• context compact")) facts.push("unknown");
     else if (l.startsWith("(thinking) ")) facts.push("reasoning");
     // A result line is the deliberate difference, the marker's `  ↳ done` and `  ↳ failed` included;
     // a `  · ` line continues the fact before it.

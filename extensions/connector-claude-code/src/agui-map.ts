@@ -99,6 +99,7 @@ import {
   toolCallEnd,
   toolCallResult,
   toolResultMarker,
+  CompactionAttempts,
   reasoningMessageStart,
   reasoningMessageContent,
   reasoningMessageEnd,
@@ -380,6 +381,8 @@ interface ClaudeMapperOptions {
   /** Streamed reply text: the numbering that ties a saved text block to what streamed under it, and
    *  the parts open on the wire. Without it, every text block maps whole from its saved entry. */
   stream?: ClaudeStreamState;
+  /** Whether the connector lost this compaction attempt's end, so how it ended is not known. */
+  lostCompactionEnd?: (attemptId: string) => boolean;
   /**
    * Told each time a prompt carries a provenance neither table lists, with the value and the table
    * it belongs in. The run still opens, as `turnSource: "unknown"` with its text withheld, so the
@@ -410,6 +413,9 @@ export interface ClaudeMapper {
    * send. A run that is not the one named is left exactly as it is.
    */
   forgetOpenRun: (runId: string) => void;
+  /** The `skipped` markers for the compactions still open in the run the holder is about to close out of
+   *  band. Leaves the state as it is; {@link forgetOpenRun} lets go once the close went through. */
+  pendingEnds: (runId: string, timestamp: number) => AguiEvent[];
   /**
    * The run open now with the id of the prompt whose record opened it: what `steer` checks a named
    * run against, and the guard it hands the command mod (`steer.ts`). Undefined with no run open,
@@ -459,6 +465,33 @@ function mapWork(opts: ClaudeMapperOptions, state: RunState, events: AguiEvent[]
 }
 
 /**
+ * A user interrupt ends the open run as an interrupt, and ends a compaction still open in it as
+ * `skipped` first. No hook reports an interrupt, so no later terminal closes this run, and a record
+ * with no run open begins nothing.
+ */
+function interruptedRun(
+  state: RunState, attempts: CompactionAttempts, interrupt: string,
+  at: { uuid: string; ts: number; arrivalMeta: { tsSource: "arrival" } | undefined; threadId: string },
+): { runId: string; events: AguiEvent[] } | null {
+  if (state.open === null) return null;
+  const runId = state.open;
+  state.open = null;
+  return {
+    runId,
+    events: [
+      ...attempts.skipOpen(at.ts),
+      runFinished({
+        threadId: at.threadId,
+        runId,
+        timestamp: at.ts,
+        outcome: { type: "interrupt", interrupts: [{ id: at.uuid || runId, reason: interrupt.slice(1, -1) }] },
+        ...(at.arrivalMeta ? { cotal: at.arrivalMeta } : {}),
+      }),
+    ],
+  };
+}
+
+/**
  * The owner's words for the running turn (`steer`, SPEC 13.22), which the command mod appends as
  * this plugin's row `cotal.steer` (hooks/commands.js), as a user message; no event for any other
  * entry. MEASURED on 2.1.333: the row is saved as an `attachment` entry of type `plugin_note` with
@@ -483,6 +516,7 @@ function steerWords(entry: ClaudeEntry, uuid: string, ts: number, arrivalMeta: {
 export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   const now = opts.now ?? (() => Date.now());
   const state: RunState = { open: opts.resumeRunId ?? null, notified: false };
+  const attempts = new CompactionAttempts(opts.lostCompactionEnd);
   let opener: { runId: string; promptId: string } | undefined; // the prompt whose record opened `state.open`
   const unmeasured = opts.onUnmeasured ?? (() => undefined);
 
@@ -499,23 +533,8 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       // closes this run, and a record with no run open begins nothing.
       const interrupt = userInterrupt(entry);
       if (interrupt !== undefined) {
-        if (state.open === null) return null;
-        const runId = state.open;
-        state.open = null;
         opener = undefined;
-        const reason = interrupt.slice(1, -1);
-        return {
-          runId,
-          events: [
-            runFinished({
-              threadId: opts.threadId,
-              runId,
-              timestamp: ts,
-              outcome: { type: "interrupt", interrupts: [{ id: uuid || runId, reason }] },
-              ...(arrivalMeta ? { cotal: arrivalMeta } : {}),
-            }),
-          ],
-        };
+        return interruptedRun(state, attempts, interrupt, { uuid, ts, arrivalMeta, threadId: opts.threadId });
       }
 
       const content = entry.message?.content;
@@ -645,7 +664,7 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
       return {
         runId,
         events: [
-          ...(prior === null ? [] : [runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts })]),
+          ...(prior === null ? [] : [...attempts.skipOpen(ts), runFinished({ threadId: opts.threadId, runId: prior, timestamp: ts })]),
           runStarted({
             threadId: opts.threadId,
             runId,
@@ -712,15 +731,19 @@ export function createClaudeMapper(opts: ClaudeMapperOptions): ClaudeMapper {
   };
 
   const forgetOpenRun = (runId: string): void => {
-    if (state.open === runId) state.open = null;
+    if (state.open !== runId) return;
+    state.open = null;
+    attempts.reset();
   };
   const openTurn = (): { runId: string; promptId: string } | undefined => (state.open !== null && opener?.runId === state.open ? opener : undefined);
 
   const mapMerged: RecordMapper<Merged<ClaudeEntry>> = (record) => {
-    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record) : null;
+    if (!("harness" in record)) return opts.stream ? mapStreamLine(opts.stream, state.open, record, attempts) : null;
     opts.stream?.order.observe(record.harness);
     return map(record.harness);
   };
 
-  return { map, mapMerged, forgetOpenRun, openTurn };
+  const pendingEnds = (runId: string, timestamp: number): AguiEvent[] => (state.open === runId ? attempts.pendingEnds(timestamp) : []);
+
+  return { map, mapMerged, forgetOpenRun, openTurn, pendingEnds };
 }
