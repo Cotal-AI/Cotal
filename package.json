@@ -919,6 +919,7 @@
     "smoke:manager-fresh-root-identity": "tsx implementations/manager/smoke/manager-fresh-root-identity.smoke.ts",
     "smoke:goal-sibling-race": "tsx implementations/manager/smoke/goal-sibling-race.smoke.ts",
     "smoke:manager-reconcile-ownership": "tsx implementations/manager/smoke/manager-reconcile-ownership.smoke.ts",
+    "smoke:manager-goal-walk": "tsx implementations/manager/smoke/manager-goal-walk.smoke.ts",
     "smoke:manager-reconcile-startup": "tsx implementations/manager/smoke/manager-reconcile-startup.smoke.ts",
     "smoke:manager-reconcile-redrive": "tsx implementations/manager/smoke/manager-reconcile-redrive.smoke.ts",
     "smoke:manager-name-claim": "tsx implementations/manager/smoke/manager-name-claim.smoke.ts",
