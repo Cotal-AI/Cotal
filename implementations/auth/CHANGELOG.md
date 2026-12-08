@@ -1,5 +1,15 @@
 # @cotal-ai/auth
 
+## 0.199.2
+
+### Patch Changes
+
+- 7567943: The auth service now refuses a Manager prepare request for an instance registered by another member.
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/lang@0.199.2
+
 ## 0.199.1
 
 ### Patch Changes

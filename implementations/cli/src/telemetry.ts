@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
+import { LockReclaimError, LockTimeoutError, findSubcommand, type Command, type FlagSpec, type Registry } from "@cotal-ai/core";
 import {
   CommandFailure,
   claimTelemetryInstallEvent,
@@ -145,6 +145,11 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
     if ((subcommand === "status" && ["NOT_REGISTERED", "NOT_REQUESTED", "ACCOUNT_DESIRED", "UNAVAILABLE"].includes(String(native))) ||
         ((subcommand === "service-status" || subcommand === "service-connect") && error.code === "TARGET_NOT_FOUND" && native === "NOT_REGISTERED"))
       return { message: null, stack: null };
+  }
+  // A catalog lock refusal names a process, and its next step names the lock file.
+  if (error instanceof Error && error.name === "CatalogLockRefusal") {
+    if (error.cause instanceof LockTimeoutError) return { message: "another process held the space catalog sync past the wait", stack: null };
+    if (error.cause instanceof LockReclaimError) return { message: "an interrupted reclaim left the space catalog sync lock's .reclaim file", stack: null };
   }
   // A roster deadline can echo the selected Manager's full instance ID.
   if (command === "ps" && isCommandFailure(error) && error.code === "TARGET_UNAVAILABLE" && error.native?.code === "deadline-exceeded" &&
