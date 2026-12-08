@@ -221,6 +221,10 @@ async function degradedRestores(): Promise<void> {
   const refused = invoke(["up"]);
   assert.notEqual(refused.status, 0, output(refused));
   assert.match(output(refused), new RegExp(`${name}: could not establish read-only restore storage: cold reopen failed`));
+  const sentence = /could not establish read-only restore storage[^\n]*/.exec(output(refused))?.[0];
+  assert.ok(sentence, "the cold-reopen sentence was found");
+  console.log(`cold-reopen sentence: ${name}: ${sentence}`);
+  assert.equal(sentence.split(`${name}:`).length - 1, 0, `the sentence names the stream once, at its start: ${sentence}`);
   assert.equal(await isReachable(server), false, "no listener opened");
   assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(degraded));
   cpSync(saved, labelDir, { recursive: true });

@@ -225,10 +225,12 @@ export async function onTargetBroker(root: string, journal: RecoverableRestoreRe
 
 const LABEL_STORAGE_MISSING = "the restored display label storage is missing from this root's store, and this release has no command that repairs it. The other restored data and the backup archive are untouched";
 
+const withoutStreamName = (message: string, stream: string): string => message.startsWith(`${stream}: `) ? message.slice(stream.length + 2) : message;
+
 async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
   await onTargetBroker(root, journal, "started", async (broker, labelFiles) => {
     try { await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state); }
-    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}${journal.state === "active" && !labelFiles ? `; ${LABEL_STORAGE_MISSING}` : ""}; nothing was started`, { cause: error }); }
+    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${withoutStreamName((error as Error).message, displayLabelStream(journal.space))}${journal.state === "active" && !labelFiles ? `; ${LABEL_STORAGE_MISSING}` : ""}; nothing was started`, { cause: error }); }
   });
 }
 
@@ -1280,7 +1282,7 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       broker = await startTarget("validate", label);
       await assertPersistedDisplayLabelSeal(broker, journal.space, labelCut, labelState);
     } catch (error) {
-      throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}`, { cause: error });
+      throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${withoutStreamName((error as Error).message, label)}`, { cause: error });
     }
     await broker.stop();
     broker = undefined;
