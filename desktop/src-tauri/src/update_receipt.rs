@@ -216,10 +216,16 @@ fn read_setup_fields(receipt: &mut Receipt, result: &serde_json::Value) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgentInventoryWait {
+    Unreadable(&'static str),
+    Occupied(String),
+}
+
 /// Checks the daemon's own status frame for held seats before an automatic Windows update handoff.
 /// `status.agents` projects `Manager.hostedAgents()` (`[...this.agents.values()]`), the same `this.agents`
 /// map counted by `Manager.hostedSeatCount()` (`this.agents.size`) in `managers-prepare-restart`.
-pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>, String> {
+pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<AgentInventoryWait>, String> {
     if frame["ok"].as_bool() == Some(false) {
         if frame["error"]["code"].as_str() == Some("NOT_RUNNING") { return Ok(None); }
         return Err(frame["error"]["message"].as_str().unwrap_or("The background service status could not be read.").to_string());
@@ -231,7 +237,7 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     let mut names = Vec::new();
     for row in rows {
         if row["state"].as_str() != Some("read") {
-            return Ok(Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.".into()));
+            return Ok(Some(AgentInventoryWait::Unreadable("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.")));
         }
         let agents = row["agents"].as_array().ok_or("The background service agent list is invalid.")?;
         for agent in agents {
@@ -242,11 +248,11 @@ pub fn active_agents_reason(frame: &serde_json::Value) -> Result<Option<String>,
     if names.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(if names.len() == 1 {
+        Ok(Some(AgentInventoryWait::Occupied(if names.len() == 1 {
             format!("{} still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.", names[0])
         } else {
             format!("{} agents ({}) still use files that this update replaces, so the update installs when they finish. Nothing is stopped.", names.len(), names.join(", "))
-        }))
+        })))
     }
 }
 pub fn write(path: &Path, receipt: &Receipt) -> Result<(), String> {
@@ -524,10 +530,10 @@ mod tests {
         let idle = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[]}]}});
         assert_eq!(active_agents_reason(&idle).unwrap(), None);
         let exited_still_held = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"held_seat","state":"exited"}]}]}});
-        assert_eq!(active_agents_reason(&exited_still_held).unwrap().as_deref(), Some("held_seat still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&exited_still_held).unwrap(), Some(AgentInventoryWait::Occupied("held_seat still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.".into())));
         let busy = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"read","agents":[{"name":"upgrade_fixture","state":"running"}]}]}});
-        assert_eq!(active_agents_reason(&busy).unwrap().as_deref(), Some("upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&busy).unwrap(), Some(AgentInventoryWait::Occupied("upgrade_fixture still uses files that this update replaces, so the update installs when it finishes. Nothing is stopped.".into())));
         let unreadable = serde_json::json!({"ok":true,"result":{"agents":[{"space":"team","state":"unreadable"}]}});
-        assert_eq!(active_agents_reason(&unreadable).unwrap().as_deref(), Some("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped."));
+        assert_eq!(active_agents_reason(&unreadable).unwrap(), Some(AgentInventoryWait::Unreadable("This update is waiting because Cotal couldn't check which agents are running. Nothing is stopped.")));
     }
 }

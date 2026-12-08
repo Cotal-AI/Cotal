@@ -9,7 +9,7 @@ export interface AppUpdate {
   downloaded?: number;
   total?: number;
   reason?: string;
-  reasonCode?: "status-timeout";
+  reasonCode?: "status-timeout" | "agents-running";
   moveRequired?: boolean;
 }
 
@@ -26,6 +26,16 @@ export interface AppUpdateReceipt {
   continuity?: { state: "pending" | "preserved" | "unconfirmed" | "lost"; before?: unknown; lost?: readonly { kind: "agent" | "manager"; name: string; space: string; now: "absent" | "restarted" }[]; serviceStoppedAt?: number; serviceReadyAt?: number };
   /** Epoch ms until which an installed update may still be handing the service over; set by the native session, absent when its time was unusable. */
   handoverUntil?: number;
+}
+
+export function occupiedUpdateReceipt(receipt: AppUpdateReceipt | undefined, retried: AppUpdateReceipt | undefined, version: string | undefined): AppUpdateReceipt | undefined {
+  if (receipt?.phase === "failed" && receipt.code === 20 && receipt !== retried && receipt.target === version) return receipt;
+}
+
+export function hasReadableEmptyInventory(status: Record<string, unknown> | undefined): boolean {
+  const rows = status?.agents;
+  // Match native admission: every listed seat counts, and unreadable inventory is not empty.
+  return status?.state === "ready" && Array.isArray(rows) && rows.every(row => row?.state === "read" && Array.isArray(row.agents) && row.agents.length === 0);
 }
 
 /** What the native update session recorded about the service it started: the target and the two fields the window keys on. */
