@@ -614,13 +614,13 @@ async function orphanHandshake(): Promise<void> {
   assert.ok(intent.state === "commit-intent");
   const labelDir = labelDirOf(intent);
   const orphan = join(attemptsDir, "restore-orphan.pids");
-  const unreadable = new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${intent.restore.target.path.replaceAll(".", "\\.")}; nothing was started; this release has no command that clears it`);
-  for (const [what, content] of [["empty", ""], ["unparsable", "{\"broker\":"]] as const) {
+  const unreadable = (ending: string) => new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${intent.restore.target.path.replaceAll(".", "\\.")}; nothing was started; ${ending}`);
+  for (const [what, content, ending] of [["empty", "", "this release has no command that clears it"], ["unparsable", "{\"broker\":", "remove that file once no broker of this root runs"]] as const) {
     writeFileSync(orphan, content);
     for (let time = 1; time <= 3; time++) {
       const refused = invoke(["up"]);
       assert.notEqual(refused.status, 0, `${what} ${time}: ${output(refused)}`);
-      assert.match(output(refused), unreadable, `${what} ${time}: the sentence says what is true for this record`);
+      assert.match(output(refused), unreadable(ending), `${what} ${time}: the sentence says what is true for this record`);
       assert.doesNotMatch(output(refused), /its watchdog stops it within seconds/, `${what} ${time}`);
       assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(intent));
     }
@@ -726,14 +726,14 @@ async function orphanRecordCleared(): Promise<void> {
   pass("a record that names a live process keeps the old sentence and stays, however old it is");
 
   const unparsable = leave("restore-unparsable.pids", "{\"broker\":", true);
-  refusedKeeping("unparsable", "restore-unparsable.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  refusedKeeping("unparsable", "restore-unparsable.pids", (record) => brokerRecordSentence(record, HAND_STEP));
   rmSync(unparsable);
-  pass("an old record that is not empty and cannot be read keeps the existing sentence and stays");
+  pass("a record that is not empty and cannot be read is refused with the hand step and stays");
 
   const aim = leave("restore-link-target", "", true);
   const link = join(attemptsDir, "restore-link.pids");
   symlinkSync(aim, link);
-  refusedKeeping("symbolic link", "restore-link.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  refusedKeeping("symbolic link", "restore-link.pids", (record) => brokerRecordSentence(record, HAND_STEP));
   assert.equal(lstatSync(aim).size, 0);
   rmSync(link);
   rmSync(aim);

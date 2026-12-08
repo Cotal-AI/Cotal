@@ -296,7 +296,7 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
   }
   const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
   const unreadable = blocking.find((record) => record.shape !== "names");
-  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; ${unreadable.shape === "evidence" ? "remove that file once no broker of this root runs" : "this release has no command that clears it"}`);
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; ${unreadable.shape === "young" ? "this release has no command that clears it" : "remove that file once no broker of this root runs"}`);
   throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
 
