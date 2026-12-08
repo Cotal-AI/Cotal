@@ -624,6 +624,9 @@ try {
       new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" }),
       new TimeoutError(),
       new TimeoutError(),
+      new Error("a retired membership consumer could not be deleted yet"),
+      new Error("membership watch needs the @nats-io/kv Bucket implementation"),
+      new Error("membership watch needs the @nats-io/kv Bucket implementation"),
     ];
     let calls = 0;
     subs.reviveMembershipWatch = async (...args) => {
@@ -633,16 +636,21 @@ try {
       return revive(...args);
     };
     subs.rearmMembershipWatchesAfterReconnect();
-    await until(() => calls >= 5, 20_000);
-    await wait(300);
+    while (script.length > 0 || calls < 8) {
+      const seen = calls;
+      if (!(await until(() => calls > seen, 3_000))) subs.rearmMembershipWatchesAfterReconnect();
+      if (calls >= 20) break;
+    }
+    await wait(500);
     const reports = warnings.filter((w) => w.includes("not fully re-armed"));
-    check("report: four failures of two kinds in a row are reported twice, once per kind", reports.length === 2 && /stream not found/.test(reports[0]) && /timeout/i.test(reports[1]), reports);
+    check("report: seven failures of four kinds in a row, two of them plain errors with different messages, are reported four times, once per kind", reports.length === 4 && /stream not found/.test(reports[0]) && /timeout/i.test(reports[1]) && /could not be deleted/.test(reports[2]) && /Bucket implementation/.test(reports[3]), reports);
     script.push(new JetStreamApiError({ code: 404, err_code: JetStreamApiCodes.StreamNotFound, description: "stream not found" }));
     subs.rearmMembershipWatchesAfterReconnect();
-    await until(() => calls >= 7, 10_000);
+    await until(() => calls >= 10, 10_000);
+    if (calls < 10) subs.rearmMembershipWatchesAfterReconnect();
     await wait(300);
     const afterSuccess = warnings.filter((w) => w.includes("not fully re-armed"));
-    check("report: a failure after a success starts a new run and is reported again", afterSuccess.length === 3, afterSuccess);
+    check("report: a failure after a success starts a new run and is reported again", afterSuccess.length === 5, afterSuccess);
     subs.reviveMembershipWatch = revive;
     await handle.stop();
     await ep.stop();
@@ -771,6 +779,40 @@ try {
     check("recreate: the library's recreate was in flight when the reconnect check ran", held, { held: gate.held });
     check("recreate: the check does not replace the consumer the library is recreating, so the broker holds one consumer and one replay was delivered", consumers.length === 1 && replays(rows) === 1, { consumers, replays: replays(rows) });
     check("recreate: the watch delivers a later change", seen, { seen });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
+  // The old consumer's callback is muted from the moment the replacement starts, so a change the old consumer would deliver
+  // while the replacement is being armed reaches the caller only through the replacement's replay. A change written during
+  // the arm must reach the caller exactly once, as an update or in the replay.
+  {
+    const space = await newSpace("overlap");
+    const { ep } = await newEndpoint(space);
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    type Subs = { armMembershipWatch: (...a: unknown[]) => Promise<void>; membershipWatchIntact: (...a: unknown[]) => Promise<boolean>; rearmMembershipWatchesAfterReconnect: () => void };
+    const subs = (ep as unknown as { subscriptions: Subs }).subscriptions;
+    const arm = subs.armMembershipWatch.bind(subs);
+    const intact = subs.membershipWatchIntact.bind(subs);
+    const key = memberKey();
+    let armsSeen = 0;
+    subs.membershipWatchIntact = async (...args) => { subs.membershipWatchIntact = intact; return false; };
+    subs.armMembershipWatch = async (...args) => {
+      subs.armMembershipWatch = arm;
+      armsSeen++;
+      await putMember(space, key);
+      await wait(700);
+      return arm(...args);
+    };
+    subs.rearmMembershipWatchesAfterReconnect();
+    await until(() => armsSeen > 0, 5_000);
+    await wait(3_000);
+    const updates = rows.filter((c) => c.type === "member" && c.id === key && c.operation === "PUT" && c.update).length;
+    const replayed = rows.filter((c) => c.type === "member" && c.id === key && c.operation === "PUT" && !c.update).length;
+    check("overlap: the change written while the replacement was being armed reached the caller", updates + replayed >= 1, { updates, replayed });
+    check("overlap: that change reached the caller once, as an update or in the replay, not both", updates + replayed === 1, { updates, replayed });
     await handle.stop().catch(() => {});
     await ep.stop();
   }
