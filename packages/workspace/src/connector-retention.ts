@@ -700,10 +700,11 @@ export function connectorConfigDir(): string {
   return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
 }
 
-/** Prove that this installation selected its running release, or allow layouts without retention. */
-export function hasCurrentConnectorSelection({ allowUnretained = false } = {}): boolean {
+/** Prove that this installation selected its running release, or allow layouts without retention.
+ *  `restored` also asks that no aside copy waits to be restored, which `inheritConnectorConfig` would write back. */
+export function hasCurrentConnectorSelection({ allowUnretained = false, restored = false } = {}): boolean {
   const id = identity();
-  return id === undefined ? allowUnretained : currentConfig(id) !== undefined;
+  return id === undefined ? allowUnretained : currentConfig(id) !== undefined && !(restored && lstatSync(retiredCanonical(id.path), { throwIfNoEntry: false }));
 }
 
 /** Describe a retained installation's read-only inventory when its current set is absent. */
