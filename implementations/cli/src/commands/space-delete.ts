@@ -47,8 +47,8 @@ async function assertPluginDeletionState(entry: MeshEntry, space: string, auth: 
 }
 
 /** The refusal for a display label stream that appeared or disappeared after the impact was read. */
-function labelStreamChanged(label: string, appeared: boolean, target: { space: string }): CommandFailure {
-  return new CommandFailure("refused", "CONFLICT", `the display label stream ${codeSpan(label)} ${appeared ? "appeared" : "disappeared"} since the impact read; no delete request was submitted`, { target });
+function labelStreamChanged(label: string, appeared: boolean, target: { space: string }, remedy?: string): CommandFailure {
+  return new CommandFailure("refused", "CONFLICT", `the display label stream ${codeSpan(label)} ${appeared ? "appeared" : "disappeared"} since the impact read; no delete request was submitted`, { target, ...(remedy ? { remedy } : {}) });
 }
 
 /** Positional names beginning with a dash go after the command's options. */
@@ -484,7 +484,7 @@ export async function spaceDelete(args: ParsedArgs): Promise<void> {
   });
   const label = displayLabelStream(name);
   const labelPresent = (observation: DeletionObservation) => observation.result.streams.some((stream) => stream.name === label && stream.state === "present");
-  if (fingerprint(initial) !== fingerprint(refreshed) && labelPresent(initial) !== labelPresent(refreshed)) throw labelStreamChanged(label, labelPresent(refreshed), { space: name });
+  if (fingerprint(initial) !== fingerprint(refreshed) && labelPresent(initial) !== labelPresent(refreshed)) throw labelStreamChanged(label, labelPresent(refreshed), { space: name }, "inspect the new impact with space delete <name> --dry-run before confirming again");
   if (fingerprint(initial) !== fingerprint(refreshed))
     throw new CommandFailure("refused", "CONFLICT", "the native streams or presence identities changed since the reviewed impact; no delete request was submitted", { target: { space: name }, remedy: "inspect the new impact with space delete <name> --dry-run before confirming again" });
   // A typed confirmation was given for the message counts it showed, so a message stored or removed

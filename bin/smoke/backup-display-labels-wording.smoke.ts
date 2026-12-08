@@ -276,6 +276,8 @@ async function knownHolds(registry: boolean): Promise<void> {
   const clean = invoke(["clean", "restore-fallback", "--attempt", restored.attempt, "--force"]);
   assert.notEqual(clean.status, 0, text(clean));
   say("clean restore-fallback refusal", text(clean));
+  if (!registry) for (const [place, result] of [["cleanup refusal", refused], ["clean restore-fallback refusal", clean]] as const)
+    assert.ok(text(result).replace(/\s+/g, " ").includes("did not restore display labels and the previous store's display label stream was written to"), `${place} says what was seen, not that it holds rows:\n${text(result)}`);
   say("status next step", text(invoke(["status", "--space", space])));
   const discarded = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--discard-history", "--json"]);
   assert.equal(discarded.status, 0, text(discarded));
