@@ -1,6 +1,7 @@
 import { jetstreamManager } from "@nats-io/jetstream";
 import type { NatsConnection } from "@nats-io/transport-node";
 import { deleteChannel } from "@cotal-ai/workspace/control";
+import { registryDeleteFault } from "./_display-label-registry-fault.js";
 import { chatStream, chatSubject, displayLabelBucket, displayLabelStream, type EpCaller } from "@cotal-ai/core";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -9,7 +10,8 @@ import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Fixture = { space: string; server: string; dataAccount: { pub: string; signingSeed: string }; caller: EpCaller; writer: NatsConnection;
-  home: string; setAdmin(enabled: boolean): void; check: Check; cli: (...args: string[]) => Promise<{ code: number; out: string }> };
+  home: string; directory: string; setAdmin(enabled: boolean): void; check: Check; cli: (...args: string[]) => Promise<{ code: number; out: string }>;
+  cliWith: (extra: Record<string, string>, ...args: string[]) => Promise<{ code: number; out: string }> };
 
 function hold() {
   let release!: () => void, entered!: () => void;
@@ -19,6 +21,7 @@ function hold() {
 }
 
 const KINDS = ["console", "web", "cli"] as const;
+const SHARED_PARTIAL = "Display labels: cleared. History: 1 retained messages purged. Channel metadata removal was not confirmed.";
 const receipts = (count: number) => `Confirmed changes\n  ${count} change receipt(s) retained. Choose structured output before the operation to retain their data; do not repeat a mutation merely to view its receipt.\n`;
 /** The command line's whole output for each outcome, as it printed before the web and the console shared its text. */
 const GOLDEN: Record<string, (name: string, space: string) => string> = {
@@ -35,7 +38,7 @@ export async function checkPurgeCallers(f: Fixture) {
   const get = `$JS.API.STREAM.MSG.GET.${stream}`;
   const key = (name: string) => `$KV.${displayLabelBucket(space)}.channel.${name}`;
   const history = (name: string) => chatSubject(space, f.caller.owner, f.caller.actor, name);
-  const names = ["callers.refused", "callers.unknown", "callers.partial", "callers.final"].flatMap(name => KINDS.map(kind => `${name}-${kind}`));
+  const names = ["callers.refused", "callers.unknown", "callers.partial", "callers.final", "callers.registry"].flatMap(name => KINDS.map(kind => `${name}-${kind}`));
   const client = await openAuthorityClient({ server: f.server, space, dataAccount: f.dataAccount, log: console.error, label: "smoke:purge-callers",
     grants: id => ({ publish: ["$JS.API.INFO", `$JS.API.STREAM.INFO.${chatStream(space)}`, `$JS.API.STREAM.MSG.GET.${stream}`, ...names.map(history)], subscribe: [`_INBOX_${id}.>`] }) });
   const reader = await jetstreamManager(client.nc);
@@ -46,8 +49,9 @@ export async function checkPurgeCallers(f: Fixture) {
     await client.nc.request(history(name), new TextEncoder().encode("{}"), { timeout: 3000 });
   };
   const port = await freePort();
+  const fault = registryDeleteFault(f.directory, space);
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_"))),
-    HOME: f.home, COTAL_HOME: f.home, XDG_CONFIG_HOME: `${f.home}/xdg`, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+    HOME: f.home, COTAL_HOME: f.home, XDG_CONFIG_HOME: `${f.home}/xdg`, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ...fault.env };
   const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", join(import.meta.dirname, "_run-web-with-auth.ts"), "--space", space, "--port", String(port), "--no-open"],
     { env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
@@ -64,8 +68,11 @@ export async function checkPurgeCallers(f: Fixture) {
   const original = writer.request;
   const answers: Record<string, string> = {};
   const call = async (kind: typeof KINDS[number], name: string) => {
-    if (kind === "cli") { const r = await f.cli("channel", "remove", name, "--space", space, "--purge", "--yes", "--plain"); return `exit ${r.code}\n${r.out}`; }
-    if (kind === "console") { const r = await deleteChannel({ space }, name); return r.ok ? "ok" : r.error; }
+    if (kind === "cli") { const r = await f.cliWith(fault.env, "channel", "remove", name, "--space", space, "--purge", "--yes", "--plain"); return `exit ${r.code}\n${r.out}`; }
+    if (kind === "console") {
+      const restore = name.startsWith("callers.registry") ? fault.inProcess(name) : undefined;
+      try { const r = await deleteChannel({ space }, name); return r.ok ? "ok" : r.error; } finally { restore?.(); }
+    }
     const response = await fetch(`http://127.0.0.1:${web.port}/api/channel/delete`, { method: "POST",
       headers: { cookie: web.cookie!, "content-type": "application/json" }, body: JSON.stringify({ channel: name }) });
     const body = await response.json() as { error?: string };
@@ -120,9 +127,15 @@ export async function checkPurgeCallers(f: Fixture) {
       check(`${kind}: an unconfirmed final label clearing says history and metadata were removed and names the readback command`,
         (kind === "cli" ? final.answer === GOLDEN.final!(final.name, space) : final.answer === `History and any saved channel metadata were removed. The final display label clearing was not confirmed. ${look(final.name)}`) && await retained(final.name) === 0,
         { answer: final.answer });
+      const registry = await run("registry", async name => { fault.arm(name); return async () => fault.disarm(); });
+      check(`${kind}: labels cleared, history purged and the registry delete failing say so in the command line's words`,
+        (kind === "cli" ? registry.answer.startsWith("exit 4\n") && registry.answer.includes(SHARED_PARTIAL) : registry.answer === SHARED_PARTIAL) &&
+        await retained(registry.name) === 0 && (await row(registry.name))?.labels.length === 0 &&
+        (await f.cliWith({}, "channel", "show", registry.name, "--space", space, "--json")).out.includes("Caller fixture"), { answer: registry.answer });
     }
     console.log("Caller answers:", JSON.stringify(answers, null, 1));
   } finally {
+    fault.disarm();
     writer.request = original; f.setAdmin(true);
     await killAndAwaitExit(web.child, "SIGTERM");
     await client.close();

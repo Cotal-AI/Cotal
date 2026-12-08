@@ -182,8 +182,7 @@ export async function channels(args: ParsedArgs): Promise<void> {
     if (error instanceof ChannelLabelPurgeError) throw labelPurgeFailure(error, { space: connection.space, channel: name! }, values.server);
     if (error instanceof ChannelHistoryRemovalFailed || (error instanceof ChannelRegistryRemovalFailed && error.labelsCleared)) {
       const history = error instanceof ChannelRegistryRemovalFailed ? error.purged : undefined;
-      throw new CommandFailure("partial", "OPERATION_PARTIAL", history === undefined ? error.message :
-        `Display labels: cleared. History: ${history} retained messages purged. Channel metadata removal was not confirmed.`, { target,
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target,
         changed: [{ kind: "display-labels", channel: name, status: "cleared" }, ...(history === undefined ? [] : [{ kind: "channel-history", channel: name, purged: history }])] });
     }
     if (error instanceof ChannelLabelStoreUnavailable)

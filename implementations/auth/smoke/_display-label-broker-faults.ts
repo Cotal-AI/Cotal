@@ -395,7 +395,7 @@ export async function checkDisplayLabelBrokerFaults(idpOrigin: string, alphaToke
         setAdmin: (enabled: boolean) => { grant(alphaToken, enabled ? ["admin", "tags"] : ["tags"], alpha.uid, [">"]); } };
       await checkEditHeldAcrossPurge(purge);
       await checkAdminLostAfterClear(purge);
-      await checkPurgeCallers({ ...purge, home, cli });
+      await checkPurgeCallers({ ...purge, home, cli, cliWith, directory: fixture.dir });
       grant(alphaToken, ["tags"], alpha.uid);
     } finally {
       removeMesh(a.space);

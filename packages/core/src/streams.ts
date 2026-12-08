@@ -1071,12 +1071,14 @@ async function purgePluginHistoryFilter(jsm: JetStreamManager, space: string, fi
 
 /** {@link clearChannel} purged the channel's history but did not remove its registry entry: the
  *  registry read or delete was refused or failed, so the channel may still be listed. `purged` is
- *  the count the purge already removed, and `cause` is the registry step's error. */
+ *  the count the purge already removed, and `cause` is the registry step's error. When the labels were
+ *  cleared first the message is the whole outcome the command line, the console and the dashboard print. */
 export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
   constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared = false) {
-    super(`purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    super(labelsCleared ? `Display labels: cleared. History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
+      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.channel = channel;
     this.purged = purged;
   }
