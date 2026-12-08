@@ -29,8 +29,8 @@
       "name": "interrupt joins the spawn capability's owner lifecycle set",
       "file": "packages/core/src/endpoint-grants.ts",
       "command": "npx tsx packages/core/smoke/endpoint-grants.smoke.ts",
-      "find": "export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze([\"despawn\", \"attach\"] as const);",
-      "replace": "export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze([\"despawn\", \"attach\", \"interrupt\"] as const);",
+      "find": "export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze([\"despawn\", \"attach\", \"sleep\", \"wake\"] as const);",
+      "replace": "export const SPAWN_OWNER_LIFECYCLE_COMMANDS = Object.freeze([\"despawn\", \"attach\", \"sleep\", \"wake\", \"interrupt\"] as const);",
       "expectRed": "the spawn capability grants NO `interrupt` row: writing a seat's interrupt key is operator-only like input"
     }
   ]

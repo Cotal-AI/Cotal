@@ -26,6 +26,8 @@ export interface SleepCaller {
   caller: string;
   admin: boolean;
   epCaller?: EpCaller;
+  /** Recheck a wire target under the seat's mutation lock before using its name. */
+  confirmTarget?: () => void;
 }
 
 export interface AsleepSeatEntry {
@@ -234,7 +236,10 @@ export class ManagerSleep {
     const release = this.m["beginLifecycle"]();
     if (!release) return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: this.m["maintenanceError"]() };
     try {
-      return await this.serializeSeat(name, () => this.sleepSerialized(name, callerOpts));
+      return await this.serializeSeat(name, () => {
+        callerOpts?.confirmTarget?.();
+        return this.sleepSerialized(name, callerOpts);
+      });
     } finally {
       release();
     }
@@ -248,7 +253,10 @@ export class ManagerSleep {
     const release = this.m["beginLifecycle"]();
     if (!release) return { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: this.m["maintenanceError"]() };
     try {
-      return await this.serializeSeat(name, () => this.wakeSerialized(name, callerOpts));
+      return await this.serializeSeat(name, () => {
+        callerOpts?.confirmTarget?.();
+        return this.wakeSerialized(name, callerOpts);
+      });
     } finally {
       release();
     }
@@ -288,6 +296,9 @@ export class ManagerSleep {
       const checked = await checkUserSleepExpiry(this.m, this.config, a);
       if (!checked.ok) return checked.reply;
       wakeBy = checked.wakeBy;
+    }
+    if (this.m["agents"].get(name) !== a || a.terminalizing || a.handle.status() !== "running") {
+      return { ok: false, code: "LIFECYCLE_BLOCKED", error: `${name} is not running, so there is nothing to put to sleep`, outcome: "not-executed" };
     }
     if (!a.control) {
       return { ok: false, code: "UNSUPPORTED", error: `${name} has no authenticated control socket for cooperative sleep`, outcome: "not-executed" };

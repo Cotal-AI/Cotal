@@ -590,6 +590,8 @@ interrupted. Ctrl-C ends it at once with exit 130, as it ends the commands above
 | Agents | [`app-identity`](cli-auth-reference.mdx#plumbing) | Plumbing for a Claude app conversation's identity on a local mesh; you never run it directly |
 | Agents | [`start`](cli-agents-reference.mdx#spawn) | Removed: migrate to `cotal spawn`, with `--foreground` for `--live-only` |
 | Agents | [`stop`](cli-agent-control.mdx#managed-seats) | Ask the manager to stop a managed agent |
+| Agents | [`sleep`](cli-agents.mdx#sleep-and-wake) | Put an idle managed agent to sleep and keep its messages |
+| Agents | [`wake`](cli-agents.mdx#sleep-and-wake) | Wake a sleeping managed agent |
 | Agents | [`ps`](cli-agent-control.mdx#managed-seats) | List managed agents and their mesh status |
 | Agents | [`attach`](cli-agent-control.mdx#managed-seats) | Stream and drive a managed agent's terminal (pty runtime) |
 | Agents | [`input`](cli-agent-control.mdx#input) | Type one line into a managed agent's terminal without attaching |

@@ -29,8 +29,8 @@
     {
       "name": "the host result reflects the retained actor token",
       "file": "implementations/auth/src/retained-manager-validation.ts",
-      "find": "    authority,\n  };",
-      "replace": "    authority,\n    actorToken: r.actorToken,\n  } as RemoteRetainedAgentValidationResult;",
+      "find": "    authority: r.includeRootExpiresAt && rootExpiresAt !== undefined ? { ...authority, rootExpiresAt } : authority,\n  };",
+      "replace": "    authority: r.includeRootExpiresAt && rootExpiresAt !== undefined ? { ...authority, rootExpiresAt } : authority,\n    actorToken: r.actorToken,\n  } as RemoteRetainedAgentValidationResult;",
       "command": "pnpm exec tsx implementations/auth/smoke/retained-manager-validation.smoke.ts",
       "completionMarker": "manager retained validation smoke failed: 19/21 passed, 2 failed",
       "expectRed": "FAIL: valid host validation returns only bound coordinates and non-secret authority",

@@ -63,6 +63,7 @@ export interface EndpointIdentity {
   dmOnly?: DmOnlyOptions;
   ackWaitMs: number;
   inactiveThresholdMs: number;
+  initialDmBatch?: number;
   onConnection?: (nc: NatsConnection) => void;
   overlapOnConnectionRenewal: boolean;
   beforeBind?: () => Promise<void>;

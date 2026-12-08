@@ -19,7 +19,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { connect as connectSocket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager, type JetStreamManager } from "@nats-io/jetstream";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
   CotalEndpoint,
@@ -29,6 +29,7 @@ import {
   isReachable,
   mintLifecycleUid,
   presenceBucket,
+  type CotalMessage,
   type ControlEndpoint,
 } from "@cotal-ai/core";
 import {
@@ -39,12 +40,12 @@ import {
   killAndAwaitExit,
   teardownOnSignal,
 } from "@cotal-ai/smoke-kit";
-import { MeshAgent, type InboxItem } from "../src/agent.js";
+import { MAX_INBOX, MeshAgent, type InboxItem } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { startControlServer, type ControlServerOpts } from "../src/control.js";
 import { controlEndpoint } from "../src/runtime.js";
 
-const { check, finish } = createSuite();
+const { check, finish, passed, failed } = createSuite();
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 const listening = (server: ReturnType<typeof startControlServer>): Promise<void> =>
   new Promise((resolve) => (server.listening ? resolve() : server.once("listening", () => resolve())));
@@ -462,7 +463,37 @@ try {
     { hookCalls, hookAfterUnquiesce },
   );
 
-  finish();
+  // Hold one more real delivery than the inbox cap, then simulate the successor's pull.
+  const texts = Array.from({ length: MAX_INBOX + 1 }, (_, index) => `dm-while-quiesced-${index}`);
+  const held = new Set<string>();
+  receiver.ep.on("message", (message: CotalMessage) => {
+    const text = message.parts.find((part) => part.kind === "text")?.text;
+    if (text?.startsWith("dm-while-quiesced-")) held.add(text);
+  });
+  receiver.quiesce();
+  const sentAt = Date.now();
+  for (const text of texts) await sender.unicast(receiver.id, text);
+  while (held.size < texts.length && Date.now() - sentAt < 15_000) await sleep(20);
+  assert.equal(held.size, texts.length, "the old connector must see more DMs than the cap before stopping");
+  await receiver.stop();
+  const consumer = await jetstream(observer).consumers.get(dmStream(space), durableName);
+  const returned = new Set<string>();
+  const returnedIds = new Set<string>();
+  let returnedCount = 0;
+  const batch = await consumer.fetch({ max_messages: texts.length, expires: 2_000 });
+  for await (const copy of batch) {
+    const message = copy.json<CotalMessage>();
+    const text = message.parts.find((part) => part.kind === "text")?.text;
+    if (text !== undefined && held.has(text)) returned.add(text);
+    returnedIds.add(message.id);
+    returnedCount++;
+    copy.ack();
+  }
+  const ackWait = (await consumer.info()).config.ack_wait!;
+  check("clean quiesced stop hands back every held DM above the inbox cap before ack wait",
+    returned.size === texts.length && returnedCount === texts.length && returnedIds.size === returnedCount &&
+    (Date.now() - sentAt) * 1_000_000 < ackWait,
+    { held: held.size, returnedCount, uniqueIds: returnedIds.size, missing: texts.filter((text) => !returned.has(text)) });
 } finally {
   for (const extra of extraServers) extra.close();
   unconfiguredServer?.close();
@@ -475,3 +506,5 @@ try {
   rmSync(dir, { recursive: true, force: true });
   for (const artifact of artifacts) rmSync(artifact, { recursive: true, force: true });
 }
+assert.equal(passed() + failed(), 29, "control-quiesce check count");
+finish();

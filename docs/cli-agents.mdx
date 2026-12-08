@@ -60,6 +60,33 @@ cotal stop --self [--force] [--json|--plain]
 | `input` | none | Write raw terminal input to a managed agent without attaching. Pass `--no-enter` to omit the trailing newline. |
 | `stop` | none | Stop one managed agent by name, or stop the current seat with `--self`. Pass `--force` to force termination. |
 
+### Put an agent to sleep [#sleep-and-wake]
+
+```bash
+cotal sleep <agent> [--on <instance>] [--json|--plain]
+cotal wake <agent> [--on <instance>] [--json|--plain]
+```
+
+Both commands also accept `--name <agent>` in place of the positional name.
+
+On an authenticated mesh, `sleep` stops an idle managed Pi process and keeps its lifecycle,
+name, session and waiting direct messages. Peers see `asleep` while the Manager keeps the
+presence record. A sleeping seat uses no live-agent slot. `wake` starts it on the same Manager,
+and Pi buffers up to 32 waiting direct messages for its first turn, including messages handed back
+by the old process during a clean sleep. After a hard exit or a failed flush, any unacknowledged
+copies that were not handed back become available again after the broker's acknowledgement wait
+(60 seconds by default). `cotal stop` ends the sleeping lifecycle.
+
+Sleep refuses while the agent is in a turn or holds a workflow turn. It also names a harness that
+cannot continue its session. On a user-auth mesh, sleep prints the latest wake time: the earlier
+of the configured maximum sleep time and one hour before the agent's root credential expires.
+Wake refuses if the live-agent limit is full or the wake deadline has passed.
+
+Success, including an agent already in the requested state, exits 0. Invalid usage exits 1.
+A refusal before the operation runs exits 2. An unconfirmed result exits 3; a confirmed failure exits 5. JSON carries
+the Manager's [sleep](mesh-commands.mdx#manager-sleep) or [wake](mesh-commands.mdx#manager-wake)
+result or the CLI error code and message.
+
 ## Personas
 
 ### `cotal persona`

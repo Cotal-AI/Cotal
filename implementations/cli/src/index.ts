@@ -23,6 +23,7 @@ import { refuseRemovedStart } from "./commands/removed-start.js";
 import { appIdentity, appIdentityFlags } from "./commands/app-identity.js";
 import { registerConversationSignOut } from "./lib/conversation-sign-out.js";
 import { attach, attachFlags, input, inputFlags, inputArguments, managedAgentComplete, managedTarget, ps, psFlags, stop, stopFlags, validateStopArguments } from "./commands/agents.js";
+import { sleepWake, sleepWakeFlags, validateSleepWake } from "./commands/sleep-wake.js";
 import { models, modelsComplete, modelsFlags, validateModelsArguments } from "./commands/models.js";
 import { watch, watchComplete, watchFlags, validateWatchArguments } from "./commands/watch.js";
 import { persona, personaComplete, personaFlags, validatePersonaArguments } from "./commands/persona.js";
@@ -697,6 +698,21 @@ const baseCommands: Command[] = [
     run: stop,
     complete: managedAgentComplete,
   },
+  ...(["sleep", "wake"] as const).map((verb): Command => ({
+    kind: "command",
+    name: verb,
+    group: "Agents",
+    summary: verb === "sleep" ? "put a managed agent to sleep and keep its messages" : "wake a managed agent in its saved conversation",
+    examples: [{ command: `cotal ${verb} <name>`, note: `${verb} one managed agent` }, { command: `cotal ${verb} --name=<name> --on <instance>`, note: "target a named agent on one Manager" }],
+    usage: `cotal ${verb} (<name> | --name <name>) [--on <instance>] [--json|--plain]`,
+    positionals: "<name>",
+    flags: sleepWakeFlags,
+    outputs: ["json", "plain"],
+    prepareMeshTarget: false,
+    validate: (args) => validateSleepWake(args, verb),
+    run: (args) => sleepWake(args, verb),
+    complete: (argv) => managedAgentComplete(argv, sleepWakeFlags),
+  })),
   {
     kind: "command",
     name: "ps",

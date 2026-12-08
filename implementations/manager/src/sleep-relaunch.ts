@@ -541,7 +541,7 @@ async function prepareWakeStart(
     const built = await resolveWakeLaunchSpec(deps, record, wakeEntry, origSource, persistedSession);
     if (!built.ok) return wakeDidNotStart(wakeEntry.name, built.error);
     spec = built.spec;
-    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname() };
+    spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: deps.state.managerInstanceId!, ...modelPolicyEnv(built.config, built.launchOpts.role), COTAL_HOST: hostname(), COTAL_WAKE_BACKLOG: "1" };
     const principal = principalKey(seatOwnerOf(record), seatActorOf(record)).key;
     const joinedAfter = deps.m["ep"].getRoster()
       .filter((p) => p.card.id === principal && p.lifecycleUid === wakeEntry.identity.lifecycleUid)

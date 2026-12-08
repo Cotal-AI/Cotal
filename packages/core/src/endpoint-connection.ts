@@ -916,7 +916,7 @@ export class EndpointConnection {
     return true;
   }
 
-  async stopOnce(): Promise<void> {
+  async stopOnce(beforeClose?: () => void): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
     this.conn.retiringConnection?.stop.abort();
@@ -960,11 +960,14 @@ export class EndpointConnection {
       watch.rejectStop = undefined;
     }
     this.conn.membershipFeedWatches.clear();
-    for (const msgs of this.delivery.streamMsgs) {
-      try {
-        msgs.stop();
-      } catch {
-        /* already closed */
+    if (beforeClose) {
+      // The library queues its close marker behind locally buffered deliveries. Let the pumps
+      // pass those copies to the quiesce gate before it returns them and we flush their NAKs.
+      await withDeadline(Promise.allSettled(this.delivery.streamMsgs.map((msgs) => msgs.close())), 1_000,
+        () => new Error("endpoint consumer close timed out")).catch(() => {});
+    } else {
+      for (const msgs of this.delivery.streamMsgs) {
+        try { msgs.stop(); } catch { /* already closed */ }
       }
     }
     this.parts.presence.retireWatch();
@@ -988,7 +991,20 @@ export class EndpointConnection {
       dmOnlyUnsettled = await withDeadline(this.delivery.dmOnlyInFlight.then(() => false), settleMs, () => new Error("unsettled"))
         .catch(() => true);
     }
-    await this.parts.credentials.closeWithoutLibraryReconnect(this.conn.nc);
+    const nc = this.conn.nc;
+    let beforeCloseFailed = false;
+    let beforeCloseError: unknown;
+    if (beforeClose) {
+      try {
+        beforeClose();
+      } catch (error) {
+        beforeCloseFailed = true;
+        beforeCloseError = error;
+      }
+      // The old connection may already be gone. A failed flush leaves copies for broker redelivery.
+      if (nc && !nc.isClosed()) await withDeadline(nc.flush(), 1_000, () => new Error("endpoint stop flush timed out")).catch(() => {});
+    }
+    await this.parts.credentials.closeWithoutLibraryReconnect(nc);
     // #1356: stop() does its own teardown and never runs clearConnectionScoped, so clear here too —
     // AFTER the best-effort offline publish above, which would otherwise re-record a refusal on its
     // way out. A stopped endpoint has no live basis for "this bucket is refusing writes", and the
@@ -1006,6 +1022,7 @@ export class EndpointConnection {
       throw new Error(`endpoint stop closed the connection but the DM-only handler did not settle within ${this.identity.dmOnly?.settleTimeoutMs ?? 30_000}ms; its copy stays unacked and handler custody must be retained`);
     const membershipFailure = membershipStops.find((result) => result.status === "rejected");
     if (membershipFailure) throw membershipFailure.reason;
+    if (beforeCloseFailed) throw beforeCloseError;
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

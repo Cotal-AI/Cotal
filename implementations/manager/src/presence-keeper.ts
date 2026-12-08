@@ -5,6 +5,7 @@ import type { KV } from "@nats-io/kv";
 import {
   DEFAULT_SERVER,
   DEV_OWNER,
+  RetainedRootExpiryUnavailableError,
   assertPresenceRow,
   commitSiblingIssuance,
   controlCall,
@@ -419,6 +420,7 @@ export async function checkUserSleepExpiry(
           lifecycleUid: entry.identity.lifecycleUid,
           actorToken,
           sentinelCreds,
+          includeRootExpiresAt: true,
         })
       : await resolveAuthProvider().validateRetainedAgent({
           store: config.secrets,
@@ -446,23 +448,34 @@ export async function checkUserSleepExpiry(
       };
     }
     const now = Date.now();
-    const wakeBy = Math.min(now + config.sleepMaxDurationMs, adopted.rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS);
+    const configuredWakeBy = now + config.sleepMaxDurationMs;
+    const credentialWakeBy = adopted.rootExpiresAt - USER_SLEEP_WAKE_BY_MARGIN_MS;
+    const wakeBy = Math.min(configuredWakeBy, credentialWakeBy);
     if (wakeBy - now < MIN_SLEEP_DURATION_MS) {
       return {
         ok: false,
         reply: {
           ok: false,
           code: "LIFECYCLE_BLOCKED",
-          error: `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()}, and nothing renews it while it sleeps; stop it and start a new agent instead`,
+          error: configuredWakeBy <= credentialWakeBy
+            ? `${a.name} cannot sleep: this Manager's configured maximum sleep time is less than five minutes`
+            : `${a.name} cannot sleep: its credential expires at ${new Date(adopted.rootExpiresAt).toISOString()}, and nothing renews it while it sleeps; stop it and start a new agent instead`,
           outcome: "not-executed",
         },
       };
     }
     return { ok: true, wakeBy };
   } catch (error) {
+    const reason = rejectionText(error);
+    if (error instanceof RetainedRootExpiryUnavailableError || reason.includes('unknown field "includeRootExpiresAt"')) {
+      return {
+        ok: false,
+        reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `this Manager cannot tell when ${a.name}'s credential expires, so it cannot sleep it safely; update the auth service`, outcome: "not-executed" },
+      };
+    }
     return {
       ok: false,
-      reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not verify ${a.name}'s credential expiry: ${rejectionText(error)}`, outcome: "not-executed" },
+      reply: { ok: false, code: "DEPENDENCY_UNAVAILABLE", error: `could not verify ${a.name}'s credential expiry: ${reason}`, outcome: "not-executed" },
     };
   }
 }

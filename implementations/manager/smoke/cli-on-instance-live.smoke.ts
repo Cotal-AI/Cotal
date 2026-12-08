@@ -676,8 +676,7 @@ try {
     remoteListed.status === 0 && /cotal p show <name>\s/.test(remoteListing) && !remoteListing.includes("cotal p show <name> --on"),
     { status: remoteListed.status, out: remoteListing.slice(-600) });
 
-  // One compiled manager build serves a different ps output contract. Copying the compiled build
-  // into the disposable root keeps this variant isolated from the normal manager and CLI imports.
+  // The isolated build models an older command catalog and different ps and slots schemas.
   console.log("\n8. a mixed-contract class census is incomplete, not a successful seat list");
   const variant = join(dir, "variant");
   writeFileSync(join(dir, "package.json"), '{"type":"module"}');
@@ -688,7 +687,9 @@ try {
   const oldSchema = 'const PS_OUTPUT_SCHEMA = { type: "array", items: AGENT_ROW_SCHEMA };';
   const oldSlotsSchema = 'const SLOTS_OUTPUT_SCHEMA = { type: "array", items: SLOT_ROW_SCHEMA };';
   if (source.split(oldSchema).length !== 2 || source.split(oldSlotsSchema).length !== 2) throw new Error("fixture requires the compiled ps and slots schemas in manager/dist; build before running");
-  writeFileSync(contractFile, source.replace(oldSchema,
+  const legacyRows = /^    \{ name: "(?:sleep|wake)", capability: "manager\.lifecycle"[^\n]*\n/gm;
+  if ([...source.matchAll(legacyRows)].length !== 2) throw new Error("fixture requires the compiled sleep and wake rows");
+  writeFileSync(contractFile, source.replace(legacyRows, "").replace(oldSchema,
     'const PS_OUTPUT_SCHEMA = { type: "array", items: { ...AGENT_ROW_SCHEMA, properties: { ...AGENT_ROW_SCHEMA.properties, fixtureVariant: { type: "string" } } } };').replace(oldSlotsSchema,
     'const SLOTS_OUTPUT_SCHEMA = { type: "array", items: { ...SLOT_ROW_SCHEMA, properties: { ...SLOT_ROW_SCHEMA.properties, fixtureVariant: { type: "string" } } } };'));
   const { Manager: VariantManager } = await import(join(variant, "manager.js"));
@@ -710,6 +711,12 @@ try {
   m2 = mixedManager;
   await mixedManager.start();
   const mixedManagerId = (mixedManager as unknown as MgrPriv).managerInstanceId;
+  for (const [verb, purpose] of [["sleep", "put agents to sleep"], ["wake", "wake agents"]] as const) {
+    const r = await cotal([verb, "legacy-seat", "--on", mixedManagerId, "--space", space, "--json"], root3);
+    mustHaveRun(r, `${verb} on the older Manager`);
+    check(`${verb} names the older Manager without submitting the request`, r.status === 2 &&
+      envelopeOf(r)?.error?.message === `the Manager ${mixedManagerId} runs a release without \`${verb}\`; nothing was sent. Update that Manager to ${purpose}`, r.out);
+  }
   const seatA = await m1.startAgent({ name: "census-a", agent: "ps-census-stub", cwd: repoRoot, events: false });
   const seatB = await mixedManager.startAgent({ name: "census-b", agent: "ps-census-stub", cwd: repoRoot, events: false });
   check("both real managers started a seat", seatA.ok === true && seatB.ok === true, { seatA, seatB });
@@ -1158,7 +1165,7 @@ try {
   rmSync(dir, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
-const EXPECTED_CELLS = 110;
+const EXPECTED_CELLS = 112;
 if (pass + fail !== EXPECTED_CELLS) {
   console.log(`SUITE INCOMPLETE — ran ${pass + fail} of ${EXPECTED_CELLS} cells; a partial run is not a pass`);
   fail += 1;

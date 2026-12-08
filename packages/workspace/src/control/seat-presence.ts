@@ -4,9 +4,9 @@ import type { ManagerPin } from "./manager.js";
 
 /** Resolve a live presence address before submitting any manager request. The hint grants no
  * authority. Keep its canonical name and incarnation with the instance selected for the mint. */
-export function presenceSeat(roster: readonly Presence[], name: string, opts: { freshRelay?: boolean; space?: string } = {}): { instanceId: string; expectedSeat: NonNullable<ManagerPin["expectedSeat"]> } {
+export function presenceSeat(roster: readonly Presence[], name: string, opts: { freshRelay?: boolean; includeAsleep?: boolean; space?: string } = {}): { instanceId: string; expectedSeat: NonNullable<ManagerPin["expectedSeat"]> } {
   const target = { agent: name };
-  const live = roster.filter(p => p.status !== "offline" && (opts.freshRelay || p.status !== "asleep"));
+  const live = roster.filter(p => p.status !== "offline" && (opts.freshRelay || opts.includeAsleep || p.status !== "asleep"));
   // Static/open manager rows expose the bare actor, while presence keys include its owner.
   const address = live.some(p => p.card.id === `${DEV_OWNER}.${name}`) ? `${DEV_OWNER}.${name}` : name;
   let peer: Presence | undefined;

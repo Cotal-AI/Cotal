@@ -53,6 +53,8 @@ export function buildMeta(config: AgentConfig, processCwd: boolean, eventsArmed?
 
 /** Connector-owned construction options, never read from an agent file. */
 export interface MeshAgentOptions {
+  /** Pending direct messages to buffer before the first mesh connection reports ready. */
+  initialDmBatch?: number;
   /** Trusted issuer lookup, never supplied by the tool caller. Return only an active approved
    * binding whose retirement advances the indicated broker marker before releasing the name. */
   ownDmAddress?: (query: { space: string; owner: string; name: string }) => Promise<{

@@ -6,6 +6,7 @@ import { InboxTurn } from "./inbox-turn.js";
 
 const CUSTOM_TYPE = "cotal-inbox";
 const BATCH_LIMIT = 32;
+export const WAKE_DM_BATCH_LIMIT = BATCH_LIMIT;
 const DEFAULT_START_TIMEOUT_MS = 5_000;
 // A non-terminal agent_end with a batch pending is retried this many times, with this fixed
 // backoff, before the driver holds for operator intervention instead (issue #726: the hold's
@@ -110,6 +111,7 @@ export class PiDriver {
   constructor(
     private readonly mesh: MeshAgent,
     private readonly startTimeoutMs = DEFAULT_START_TIMEOUT_MS,
+    private awaitingWakeBacklog = false,
   ) {
     this.inbox = new InboxTurn(mesh);
   }
@@ -174,6 +176,12 @@ export class PiDriver {
   }
 
   onIncoming(): void {
+    this.pump();
+  }
+
+  onConnected(): void {
+    if (!this.awaitingWakeBacklog) return;
+    this.awaitingWakeBacklog = false;
     this.pump();
   }
 
@@ -448,7 +456,7 @@ export class PiDriver {
   /** Dispatch the next batch. `taken` is a batch whose role requests were just taken for it, which
    *  goes out ahead of anything else so nothing taken waits behind a later choice. */
   private pump(force = false, taken?: InboxItem[]): void {
-    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking || this.mesh.quiesced) return;
+    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking || this.mesh.quiesced || this.awaitingWakeBacklog) return;
     if (this.mesh.queuedCommands > 0 && this.commandDue(this.inbox.preview())) return this.startCommand(this.context);
     if (this._state === "held") return;
     if (this.batches.some((batch) => !batch.confirmed)) return;

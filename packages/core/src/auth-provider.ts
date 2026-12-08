@@ -560,7 +560,7 @@ export interface AuthProvider extends Extension {
     actor: string;
     actorToken: string;
     sentinelCreds: string;
-    /** Include the current root's expiry from the local auth service, when supported. */
+    /** Require the current root's expiry from the local auth service. Throw {@link RetainedRootExpiryUnavailableError} if the service cannot supply it. */
     includeRootExpiry?: boolean;
   }): Promise<RetainedAgentAuthority>;
   /**
@@ -704,6 +704,14 @@ export interface RetainedAgentAuthority {
   parent?: string;
   /** Epoch milliseconds of this incarnation's root credential. Absent when that credential does not exist yet. */
   rootExpiresAt?: number;
+}
+
+/** Local retained authority was validated, but the provider could not supply its root expiry. */
+export class RetainedRootExpiryUnavailableError extends Error {
+  constructor(message = "the auth service cannot provide the retained credential expiry") {
+    super(message);
+    this.name = "RetainedRootExpiryUnavailableError";
+  }
 }
 
 /** The ONE registered auth provider, or a thrown sentence naming the fix. More than one registered

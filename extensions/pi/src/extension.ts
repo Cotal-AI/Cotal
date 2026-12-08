@@ -17,7 +17,7 @@ import {
   registerOnceExit,
 } from "@cotal-ai/connector-core";
 import type { ExtensionAPI, ExtensionContext, ProjectTrustEventResult } from "@earendil-works/pi-coding-agent";
-import { PiDriver, type CotalBatchDetails, type PiContextLike } from "./driver.js";
+import { PiDriver, WAKE_DM_BATCH_LIMIT, type CotalBatchDetails, type PiContextLike } from "./driver.js";
 import { registerCotalTools } from "./tools.js";
 import { wrapped } from "./wrap.js";
 import { PiEvents } from "./events.js";
@@ -151,6 +151,7 @@ function createRuntime(
   custody?: { id: string; cwd: string },
   /** The directory a supervised launch started this seat in; only such a seat serves a live fork. */
   supervisedCwd?: string,
+  waking = false,
 ): PiRuntime {
   let runtime: PiRuntime | undefined;
   // The seat's one session setting, asking before tools (options.ts), held across reloads.
@@ -173,8 +174,11 @@ function createRuntime(
   }) : undefined;
   const listModelChoices = custody && piModelCatalogVersion(piVersion)
     ? (signal: AbortSignal) => listPiModelChoices(() => runtime?.session, custody, signal) : undefined;
-  const mesh = new MeshAgent(config, undefined, { commands: { ...commands, options, native, ...(listModelChoices ? { listModelChoices } : {}) } });
-  const driver = new PiDriver(mesh);
+  const mesh = new MeshAgent(config, undefined, {
+    commands: { ...commands, options, native, ...(listModelChoices ? { listModelChoices } : {}) },
+    initialDmBatch: waking ? WAKE_DM_BATCH_LIMIT : undefined,
+  });
+  const driver = new PiDriver(mesh, undefined, waking);
   runtime = {
     config,
     mesh,
@@ -185,6 +189,7 @@ function createRuntime(
   };
 
   mesh.on("incoming", () => driver.onIncoming());
+  if (waking) mesh.on("connection", ({ connected }: { connected: boolean }) => { if (connected) driver.onConnected(); });
   mesh.on("wake", () => driver.onWake());
   mesh.on("command", () => driver.onCommand());
   mesh.on("mention-wake", (item: InboxItem) => driver.onMentionWake(item));
@@ -249,10 +254,12 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
   const startupSessionId = process.env.PI_SESSION_ID?.trim() || undefined;
   const expectedSessionId = process.env.COTAL_PI_EXPECTED_SESSION?.trim() || undefined;
   const freshManagedSession = process.env.COTAL_PI_FRESH_SESSION === "1";
+  const waking = process.env.COTAL_WAKE_BACKLOG === "1";
   const supervisedCwd = process.env.COTAL_PI_SUPERVISED_CWD?.trim() || undefined;
   delete process.env.COTAL_PI_FRESH_SESSION;
   delete process.env.COTAL_PI_EXPECTED_SESSION;
   delete process.env.COTAL_PI_SUPERVISED_CWD;
+  delete process.env.COTAL_WAKE_BACKLOG;
   // Only a new runtime needs the one-shot control key and version. A reload retains its existing listener.
   const control = runtime ? undefined : controlFromEnv();
   // Both readers are done, so the pointer to the launch material has none left. Dropping it here is
@@ -268,7 +275,7 @@ export default async function cotalMesh(pi: ExtensionAPI): Promise<void> {
     const { VERSION } = await import("@earendil-works/pi-coding-agent");
     const custody = config.lifecycleUid && control && expectedSessionId && supervisedCwd
       ? { id: expectedSessionId, cwd: supervisedCwd } : undefined;
-    runtime = createRuntime(config, control, VERSION, custody, supervisedCwd);
+    runtime = createRuntime(config, control, VERSION, custody, supervisedCwd, waking);
     runtimes.set(key, runtime);
   }
   if (eventsEnabled) {
