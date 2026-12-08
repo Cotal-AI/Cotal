@@ -301,6 +301,10 @@ async function userAuthCells(): Promise<void> {
       await cell("user-auth: a ledger-authorized channel wait completes on another member's post", async () => {
         assertWaitCompleted(await run(allowed), allowed);
       });
+      await cell("user-auth: a three-character actor can start the same allowed wait", async () => {
+        const row = grantActor(stateDir, { owner, actor: "dev", scope: ["run"], allowSubscribe: [allowed], allowPublish: [] });
+        assertWaitCompleted(await run(allowed, await dialMember(row)), allowed);
+      });
       await cell("user-auth: the manager's read reach does not admit a channel denied to the starter", async () => {
         assertWaitDenied(await run(forbidden), forbidden);
       });

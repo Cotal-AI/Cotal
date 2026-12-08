@@ -19,7 +19,7 @@ try {
   grant([">"]);
   // The same builder the callout uses. Routed permissions express native denies even though
   // enabled routing is currently refused by the space-state reader.
-  const permissions = importNativeSubjectPermissions(permissionsFor("manager-caller", space, { owner, actor, connId: actor, lifecycleUid: uid }, {
+  const permissions = importNativeSubjectPermissions(permissionsFor("manager-caller", space, { owner, actor, connId: uid, lifecycleUid: uid }, {
     capabilities: ["run"], managerInstanceId: mintLifecycleUid(), issued: { generation: caller.generation, acceptedToken: mintAcceptedToken() },
     ledgerKind: "interactive", pluginChannelsEnabled: true,
   }));
