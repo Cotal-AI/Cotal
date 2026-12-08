@@ -93,9 +93,9 @@ try {
 
   const plain = await purge(await purger(auth, true));
   const afterPlain = await state();
-  suite.check("a space with no display label store purges as before and says it has none", plain.code === 0 &&
+  suite.check("a space with no display label store purges as before and says there were no labels to clear", plain.code === 0 &&
     /History:\s+1 retained messages purged/.test(plain.out) && /Metadata:\s+removed/.test(plain.out) &&
-    plain.out.includes("Display labels: none to clear (this space has no display label store).") &&
+    plain.out.includes("Display labels: none to clear.") && !plain.out.includes("no display label store") &&
     afterPlain.retained === 0 && !afterPlain.saved && afterPlain.store === undefined, { plain, afterPlain });
 
   await seed();
