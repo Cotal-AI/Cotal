@@ -292,7 +292,7 @@ try {
     while (sampling) {
       const snapshot = await ax('dump').catch(() => undefined);
       if (snapshot && snapshot.pid !== preApplyApp.pid) {
-        const sidebar = snapshot.nodes.find(item => item.id === 'sidebar-status-word')?.text;
+        const sidebar = snapshot.nodes.find(item => item.id === 'connection-status')?.text;
         const title = snapshot.nodes.find(item => item.id === 'connection-title')?.text;
         const description = snapshot.nodes.find(item => item.id === 'connection-description')?.text;
         const updated = snapshot.nodes.find(item => item.id === 'applied-update')?.text;
