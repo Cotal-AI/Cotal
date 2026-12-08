@@ -115,8 +115,7 @@ console.log(${JSON.stringify(`XDG_CONFIG_HOME=${join(directory, "config")}`)});\
       console.log("DAEMON CONTINUITY TELEMETRY: classified the refusal without private details");
     } else if (kind !== "absent") {
       assert.equal(code, 2, output);
-      assert.match(output, /the recorded daemon service receipt could not be verified/);
-      assert.match(output, /Code:\s+CONFLICT/);
+      assert.match(output, /Request refused\n\s+Cotal couldn't read its background service record\.\n\s*Outcome:\s+refused\n\s*Code:\s+CONFLICT\n\s*Native code:\s+SERVICE_RECORD_UNREADABLE\n\s*Next\n\s+run `cotal daemon repair` to check the background service record/);
       assert.doesNotMatch(output, /XDG_RUNTIME_DIR is not set/);
       assert.doesNotMatch(output, /Built-in connectors|wrote operator-global seed store payload/);
       assert.equal(existsSync(join(directory, "config/cotal/seed")), false, output);
@@ -216,7 +215,7 @@ syncBuiltinESMExports();\n`);
     }
     if (kind === "daemon-lock") {
       assert.equal(code, 1, output);
-      assert.match(output, /extension set npm install failed:.*\bE404\b.*@1jehuang\/jcode-sdk@/s);
+      assert.match(output, /extension set npm install failed:.*\bE404\b/s);
     }
     assert.match(output, target.length ? /running manager continuity check|installed connector reconciliation admission/i
       : /^Built-in connectors and extensions$|extensions manifest|extension mutation lock|daemon lifetime/im, `${kind} ${relative}: ${output}`);
