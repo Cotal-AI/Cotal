@@ -198,7 +198,7 @@ is not an empty display label stream that `cotal up` accepts (sealed, or left un
 For such a stream it refuses, removes nothing, and the next step is `cotal up`. Its result kind is `backup-label-stream-removed`. It changes no
 other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
 continues the attempt. In every other state `recover` answers as before.
-When `cotal up` resumes a restore, and when this step opens the stopped target, a record of a maintenance broker start that was interrupted is removed: an empty record older than 30 seconds with no broker log written beside it. The command prints `removed the leftover record of an interrupted start: <path>` on stderr. A younger empty record refuses and stays, and so does an empty record whose time lies in the future, which no command removes and which clears once the computer's clock passes that time.
+When `cotal up` resumes a restore, and when this step opens the stopped target, a record of a maintenance broker start that was interrupted is removed: an empty record older than 30 seconds with no broker log written beside it. The command prints `removed the leftover record of an interrupted start: <path>` on stderr. A younger empty record refuses and stays, and so does an empty record whose time lies in the future. No command removes it while its time is ahead of the computer's clock. After that it is treated like any other empty record.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does
 not take `--store-dir`. It requires the matching healthy active restore and
 removes only its unchanged retained old-store identity; it never removes the restored target.
