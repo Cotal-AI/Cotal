@@ -411,7 +411,7 @@ try {
       finally { await person.nc.close(); }
     }, async (command, args) => {
       const person = await connectAs(alpha, caller);
-      try { return (await person.call(command, args)).reply; }
+      try { return (command === "label-purge" ? await callLabelPurge(space, person, String(args.channel)) : (await person.call(command, args)).reply) as Awaited<ReturnType<NonNullable<Parameters<typeof checkBackupCase>[3]>>>; }
       finally { await person.nc.close(); }
     });
   } else await checkOrdinaryLabels(alpha, beta, grant);
@@ -424,7 +424,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 16 : backupCase ? 4 : 189;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 189;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

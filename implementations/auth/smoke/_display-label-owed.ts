@@ -77,6 +77,10 @@ export async function checkOwedLabels(opts: Options) {
   const purge = await refusals("purge", "channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
   check("a purge by a person with the right is refused before it removes anything, in the restored-space form", purge.result.code === 2 &&
     purge.result.out.includes(`${off} Nothing was removed.`) && purge.same, purge);
+  const wire = await opts.direct("label-purge", { channel });
+  check("a direct label-purge call while the seal is owed answers the bare sentence on the wire, without the client's Nothing was removed, and removes nothing", !wire.ok &&
+    JSON.stringify(wire.error) === JSON.stringify({ code: "failed-precondition", message: off, details: [{ kind: "ai.cotal.tags.channel-label-seal-owed" }], outcome: "not-executed" }) &&
+    JSON.stringify(await observe()) === JSON.stringify(before), wire);
   const unmarked = journal();
   check("the journal still holds the mark after the refusals", unmarked !== undefined && launch()?.displayLabelSealOwed === true, { unmarked });
 
