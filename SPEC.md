@@ -8227,7 +8227,8 @@ Deleting a space removes its display label store, including its purge fences.
 
 The ordinary user-auth callout grants the five request subjects of `label-add`, `label-remove`,
 `label-set`, `label-list` and `label-list-many` on the credential's issued
-listing generation (§13.15) when its signed scope includes `tags`. It grants the sixth, `label-purge`,
+listing generation (§13.15) when the principal has a ledger row and its signed scope includes `tags`.
+It grants the sixth, `label-purge`,
 when the credential belongs to an interactive grant whose signed scope includes `admin`; the
 `channel-purger` view holds only that one. The handler checks that the
 broker-authenticated caller is a proved interactive delegation root with a live user-auth grant and `tags`.
