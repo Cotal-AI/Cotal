@@ -4,12 +4,29 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  actorLedgerSource, chatSubject, importNativeSubjectPermissions, issuedPermitsPattern, legacyPluginChannelFilters,
+  actorLedgerSource, channelCeiling, chatSubject, importNativeSubjectPermissions, issuedPermitsPattern, legacyPluginChannelFilters,
   mintAcceptedToken, mintGeneration, mintLifecycleUid, permissionsFor, type IssuedCaller, type IssuedEvidence,
+  type IssuedSubjectPermission,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { grantActor } from "../src/ledger.js";
 import { snapshotRunChannelRead } from "../src/run-channel-admission.js";
+
+/** Independently measure the rows a channel list adds at a fixed caller and chosen nonce. */
+function nativeChannelDelta(space: string, caller: IssuedCaller, connId: string, read: string[], post: string[], routed: boolean) {
+  const principal = { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid, connId };
+  const empty = importNativeSubjectPermissions(permissionsFor("agent", space, principal, { pluginChannelsEnabled: routed }));
+  const named = importNativeSubjectPermissions(permissionsFor("agent", space, principal, { allowSubscribe: read, allowPublish: post, pluginChannelsEnabled: routed }));
+  const diff = (configured: IssuedSubjectPermission, base: IssuedSubjectPermission): IssuedSubjectPermission => {
+    assert.equal(configured.allow.mode, "patterns");
+    assert.equal(base.allow.mode, "patterns");
+    if (configured.allow.mode !== "patterns" || base.allow.mode !== "patterns") throw new Error("agent mint must use pattern allows");
+    const baseline = new Set(base.allow.patterns);
+    const patterns = configured.allow.patterns.filter(subject => !baseline.has(subject));
+    return { allow: patterns.length ? { mode: "patterns", patterns } : { mode: "none" }, deny: routed ? configured.deny : [] };
+  };
+  return { publish: diff(named.publish, empty.publish), subscribe: diff(named.subscribe, empty.subscribe) };
+}
 
 const dir = mkdtempSync(join(tmpdir(), "run-channel-read-projection-"));
 try {
@@ -40,7 +57,16 @@ try {
   await projected.assertCurrent();
   grant(["team.>"]);
   await assert.rejects(projected.assertCurrent(), { code: "permission-denied" });
-  emitSentinel({ passed: 1, failed: 0 });
+
+  const longCaller = { ...caller, actor: "cli_run_01234567" };
+  const read = ["team.>"], post = ["team.build"];
+  for (const routed of [false, true]) {
+    const main = nativeChannelDelta(space, longCaller, longCaller.actor, read, post, routed);
+    const uid = nativeChannelDelta(space, longCaller, longCaller.uid, read, post, routed);
+    assert.deepEqual(uid, main, "the channel delta must be identical under two valid nonces");
+    assert.deepEqual(channelCeiling(space, longCaller, read, post, routed), main, "a CLI-shaped actor keeps main's ceiling");
+  }
+  emitSentinel({ passed: 2, failed: 0 });
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
