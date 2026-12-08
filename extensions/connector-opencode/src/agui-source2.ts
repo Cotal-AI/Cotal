@@ -92,7 +92,13 @@ function compareIds(a: string, b: string): number {
 
 /** The message OpenCode's fork hook writes into a fork under the id `msg_fork_notice_<fork session id>`. Its id
  *  sorts above every id written after it, so it can be no position. No other message is skipped. */
-const isForkNotice = (m: OpenCode2Message): boolean => m.type === "synthetic" && m.id.startsWith("msg_fork_notice_");
+const FORK_NOTICE_PREFIX = "msg_fork_notice_";
+
+/** The log line for a read position on a fork's notice. It says what is true of that position, so that it is not
+ *  taken for a revert. */
+export const stuckPositionLine = (cursor: string): string =>
+  `AG-UI: the resume cursor is on the notice OpenCode wrote when this session was forked, not on a removed message, so nothing after it is read: ${cursor}`;
+const isForkNotice = (m: OpenCode2Message): boolean => m.type === "synthetic" && m.id.startsWith(FORK_NOTICE_PREFIX);
 
 /** A position before this assistant step's parts but after the prompt that started its run. */
 export const stepAnchor2 = (messageId: string): string => `${messageId}:-2`;
@@ -156,17 +162,24 @@ interface OpenCode2SessionSourceOptions {
   /** Called once per cursor whose record is no longer in the session, which is what a revert does.
    *  The read stays correct without it, because the cursor is compared as an order. */
   onVanished?: (cursor: string) => void;
+  /** Called once per cursor that names a fork's notice (`msg_fork_notice_<id>:-1`, the form the cursor of a message
+   *  with no content takes): the position of a seat that saved it before the notice was skipped. No read moves on
+   *  from it, and it is not a revert. The id is the one OpenCode's fork hook writes, so it is told by the id and
+   *  the form of the cursor, not by finding the message, which a read stops short of. */
+  onStuck?: (cursor: string) => void;
 }
 
 export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
   readonly kind = "opencode2-session";
   private readonly page: FetchMessagePage;
   private readonly onVanished?: (cursor: string) => void;
+  private readonly onStuck?: (cursor: string) => void;
   private reportedVanished?: string;
 
   constructor(opts: OpenCode2SessionSourceOptions) {
     this.page = opts.page;
     this.onVanished = opts.onVanished;
+    this.onStuck = opts.onStuck;
   }
 
   /** Every message at or after `from`, or the whole session when `from` is absent. Pages run newest
@@ -228,10 +241,10 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     if (cursor === undefined) return { records: [], cursor: await this.end() };
     const at = cursor === "" ? undefined : parseCursor(cursor);
     const ordered = await this.ordered(at?.messageId);
-    if (at !== undefined && this.onVanished && this.reportedVanished !== cursor
-        && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
+    if (at !== undefined && this.reportedVanished !== cursor && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
       this.reportedVanished = cursor;
-      this.onVanished(cursor);
+      if (at.messageId.startsWith(FORK_NOTICE_PREFIX) && at.index === -1 && !at.call) this.onStuck?.(cursor);
+      else this.onVanished?.(cursor);
     }
     // The settled run from the front, stopping at the first record that is not: emitting around one
     // would publish out of order, and advancing past it would drop it for good.
