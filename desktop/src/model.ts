@@ -213,6 +213,11 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
     repairNeeded: frame?.recovery !== undefined && frame?.recovery !== null,
   };
 }
+/** Points the headline's description at the rows below that ask for a registration repair. Only a row with no saved refusal counts: one with a refusal takes the Can't connect path before this. */
+function repairRowsNote(rows: readonly ComputerSpace[]): string | undefined {
+  const count = rows.filter(row => row.serviceIdentityNeedsRepair && !spaceConnectionRefused(row)).length;
+  return count === 0 ? undefined : count === 1 ? "One space below needs a repair." : `${count} spaces below need a repair.`;
+}
 export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnected: boolean; readySpaces?: ReadonlySet<string>; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean }): SurfaceState {
   const desired = input.rows.filter(row => row.desired && row.observed !== "removed on this computer");
   const lost = desired.some(row => row.observed === "offline") ? "offline" : desired.some(row => row.observed === "unreachable") ? "unreachable" : undefined;
@@ -234,7 +239,7 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   }
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
   if (desired.some(row => starting(row) || row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
-  if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
+  if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: repairRowsNote(desired) ?? "Your spaces can use the agent applications on this computer." };
   if (input.signedOut && !input.verified) return { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." };
   // No account and no verified Manager. A Manager that is starting stays Starting. Anything else was never set up.
   if (!input.verified && !input.accountKnown && !input.rows.length) return input.managerStarting
@@ -246,6 +251,11 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
 export function withExitsInARow(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown }[]): ComputerSpace {
   const exitsInARow = managers.find(manager => manager.space === row.space)?.exitsInARow;
   return typeof exitsInARow === "number" ? { ...row, exitsInARow } : row;
+}
+/** The row with the registration repair that the window found for it. The headline reads the service's own rows, which do not carry it. */
+export function withRepairFlag(row: ComputerSpace, shown: ReadonlyMap<string, ComputerSpace>): ComputerSpace {
+  const serviceIdentityNeedsRepair = shown.get(row.space)?.serviceIdentityNeedsRepair;
+  return serviceIdentityNeedsRepair ? { ...row, serviceIdentityNeedsRepair } : row;
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
   return account.spaces.filter(row => row.desired || row.removal || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
