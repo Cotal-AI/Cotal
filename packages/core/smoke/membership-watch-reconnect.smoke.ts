@@ -738,6 +738,43 @@ try {
     await ep.stop();
   }
 
+  // The client library recreates an ordered consumer under a new name after a gap, and tells the endpoint only when the
+  // broker has answered the create. A reconnect check that lands in between sees the old name missing on the broker. It must
+  // not replace a consumer the library is recreating on the same store: the broker would be left with two consumers.
+  {
+    const space = await newSpace("recreate");
+    const stream = `KV_${membershipBucket(space)}`;
+    const gate = { on: false, held: 0, release: () => {} };
+    const released = new Promise<void>((resolve) => { gate.release = resolve; });
+    const { ep } = await newEndpoint(space, (conn) => {
+      const request = conn.request.bind(conn);
+      conn.request = (async (subject: string, ...rest: unknown[]) => {
+        if (gate.on && subject.startsWith(`$JS.API.CONSUMER.CREATE.${stream}`)) { gate.on = false; gate.held++; await released; }
+        return (request as (...a: unknown[]) => Promise<unknown>)(subject, ...rest);
+      }) as typeof conn.request;
+    });
+    const rows: MembershipChange[] = [];
+    const handle = await ep.watchMembership((change) => { rows.push(change); });
+    await until(() => replays(rows) > 0, 5_000);
+    const intents = () => [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void } }> } }).conn.membershipFeedWatches];
+    gate.on = true;
+    intents()[0].iter?.reset();
+    const held = await until(() => gate.held > 0, 5_000);
+    (ep as unknown as { subscriptions: { rearmMembershipWatchesAfterReconnect: () => void } }).subscriptions.rearmMembershipWatchesAfterReconnect();
+    await wait(1_000);
+    gate.release();
+    await wait(2_000);
+    const consumers = await consumersOf(space);
+    const key = memberKey();
+    await putMember(space, key);
+    const seen = await until(() => sawPut(rows, key), 10_000);
+    check("recreate: the library's recreate was in flight when the reconnect check ran", held, { held: gate.held });
+    check("recreate: the check does not replace the consumer the library is recreating, so the broker holds one consumer and one replay was delivered", consumers.length === 1 && replays(rows) === 1, { consumers, replays: replays(rows) });
+    check("recreate: the watch delivers a later change", seen, { seen });
+    await handle.stop().catch(() => {});
+    await ep.stop();
+  }
+
   // An endpoint with no "error" listener whose rebuild fails while the membership store is absent must still
   // re-arm its watch: an emit must not be able to stop the retry from being armed.
   {
