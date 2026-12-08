@@ -75,9 +75,15 @@ second upload of that version. The patch in `patches/` makes Changesets treat th
 already published version. A re-run of a failed publish job therefore skips what npm already holds
 and publishes the rest.
 
-A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload, and the same
-upload passes on a re-run. For that reason, `pnpm release:cut` re-runs a failed publish job up to
-twice. If the job still fails, inspect the registry before you retry again.
+A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload before npm
+receives the package, and the same upload passes on a second try. For that reason, the publish job
+publishes a package again, up to twice and 20 seconds apart, when its transparency log entry could
+not be created. Each try signs the same packed file again, and the packages of later tiers go on
+once it succeeds. Any other failure, such as a refusal by the registry, fails the job without a
+retry.
+
+`pnpm release:cut` also re-runs a failed publish job up to twice. If the job still fails, inspect
+the registry before you retry again.
 
 To publish again from a dispatch, run:
 
