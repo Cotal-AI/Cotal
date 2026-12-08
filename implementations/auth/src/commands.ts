@@ -28,7 +28,7 @@ import {
   normalizeIdpUrl,
 } from "./login.js";
 import { refreshServiceSessions } from "./service-sessions.js";
-import { conversationLogoutWarnings, previousAccountConversationsNotice, signOutIdpSession } from "./logout.js";
+import { conversationLogoutWarnings, previousAccountConversationsNotice, retryConversationCleanup, signOutIdpSession } from "./logout.js";
 import { inspectHandleFile } from "./handle-inspect.js";
 import { inspectHandleFileOnline } from "./handle-verification.js";
 import { checkedEviction } from "./barrier-evict.js";
@@ -99,6 +99,7 @@ async function retireInteractiveActorLifecycle(
   try {
     response = await fetch(`${service.url}${INTERACTIVE_RETIRE_PATH}`, {
       method: "POST",
+      redirect: "manual",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${service.cap}`,
@@ -113,6 +114,8 @@ async function retireInteractiveActorLifecycle(
       throw notRun("DEPENDENCY_UNAVAILABLE", `the auth service at ${service.url} refused the connection`, "restart the stack with `cotal up`, then retry");
     throw mayHaveRun(`its lifecycle retirement request failed (${error instanceof Error ? error.message : String(error)})`);
   }
+  if (response.status >= 300 && response.status < 400)
+    throw mayHaveRun(`the auth service's lifecycle retirement endpoint answered ${response.status} with redirect Location ${JSON.stringify(response.headers.get("location") ?? "")} - redirects are refused`);
   const body = await readAuthResponseJson(response, `the auth service's lifecycle retirement endpoint at ${service.url}${INTERACTIVE_RETIRE_PATH}`)
     .catch((error: unknown) => { throw mayHaveRun(error instanceof Error ? error.message : String(error)); }) as { error?: string; outcome?: unknown; retired?: unknown; lifecycleUid?: unknown; alreadyRetired?: unknown };
   if (!response.ok) {
@@ -282,6 +285,7 @@ async function runLogin(args: ParsedArgs): Promise<void> {
       throw error;
     });
     const skippedServices: string[] = [];
+    await retryConversationCleanup(homeCotalDir(), idp, session);
     const refreshedServices = refreshServiceSessions(homeCotalDir(), idp, session, skippedServices);
     const provider = resolveAuthProvider();
     let credentialsKept: ReturnType<typeof removeCatalogAccount>["credentialsKept"] = [];
@@ -363,18 +367,20 @@ export function renderLogoutResult(
     writeResult(presentation, { command: "logout", target: { idp }, result, noOp: !result.disconnectedSpaces?.length && !result.skippedServices?.length }, () => ({ sections: [{ title: "No cached sign-in", blocks: [{ kind: "fields", rows: [["Provider", idp], ...(result.disconnectedSpaces?.length ? [["Spaces disconnected", result.disconnectedSpaces.join(", ")] as [string, string]] : [])] }, { kind: "lines", lines: [{ text: "No local session was found. Other server sessions were not checked or revoked.", tone: "hint" }] }] }, ...(result.skippedServices?.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: [...result.skippedServices] }] }] : [])] }));
     return;
   }
+  const { localLoginCleared } = result;
+  const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
   const conversationWarnings = conversationLogoutWarnings(result);
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
-    { title: local ? "Signed out on this computer" : "Signed out", blocks: [{ kind: "fields", rows: [
+    { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
-      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: "revoked", tone: "ok" }],
-      ["Local login", "cleared"],
+      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
+      ["Local login", localLoginCleared ? "cleared" : "kept"],
       ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
-      ["Discovered spaces removed", String(data.removedRegistrations.length)],
-    ] }, { kind: "lines", lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" }] }] },
+      ["Spaces removed from this computer", String(data.removedRegistrations.length)],
+    ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
-    { title: "Next", blocks: [{ kind: "commands", items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] },
+    ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
   ] }));
 }
 

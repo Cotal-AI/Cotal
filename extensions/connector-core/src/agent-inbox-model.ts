@@ -16,6 +16,7 @@ export interface AgentInboxDeps {
   emit: (event: "incoming" | "mention-wake", item: InboxItem) => void;
   warning: (error: Error) => void;
   noteDirected: (item: InboxItem) => void;
+  replyExcerpt: (message: CotalMessage, kind: InboxItem["kind"]) => InboxItem["replyExcerpt"];
   inOrder: (write: () => Promise<void>) => Promise<void>;
   requireConnected: () => Promise<void>;
 }
@@ -51,6 +52,8 @@ export interface InboxItem {
   /** Text parts only when the full rendering also contains structured parts or artifact handles. */
   previewText?: string;
   replyTo?: string;
+  /** A bounded quote from this session's own sends, never from the wire or a history read. */
+  replyExcerpt?: { ts: number; text: string };
   contextId?: string;
   /** How many times the broker has delivered this copy, 1 on the first; absent on a live copy.
    *  Broker-derived, never read from the payload: above 1, an earlier delivery of this message went
@@ -198,6 +201,8 @@ export type InboxScope = "all" | "automatic" | "pull-only";
 export interface ExactDrainResult {
   items: InboxItem[];
   missingKeys: string[];
+  /** Receive keys whose acknowledgments failed and are awaiting broker redelivery. */
+  failedAckKeys?: string[];
 }
 
 /** What a delivery daemon's notice is about. */

@@ -83,7 +83,7 @@ class Client:
     def delta_end(self, key):
         self.frames.append({"t": "delta_end", "key": key})
 
-    def busy(self, count):
+    def busy(self, count, *, checkpoints_changed=False):
         pass
 
     def refusal(self):

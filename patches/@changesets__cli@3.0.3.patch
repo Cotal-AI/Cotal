@@ -1,5 +1,5 @@
 diff --git a/dist/getPublishPlan.mjs b/dist/getPublishPlan.mjs
-index dc6ca95c3c26de55b3355d1f339b97ab79ba3d20..dea1cbb999a82cc73a1e325586fa8cd5b96572ac 100644
+index dc6ca95c3c26de55b3355d1f339b97ab79ba3d20..bd2eb5472dc2257ff2d51ab318e05c8112d0323d 100644
 --- a/dist/getPublishPlan.mjs
 +++ b/dist/getPublishPlan.mjs
 @@ -63,7 +63,7 @@ function createPromiseQueue(concurrency) {
@@ -11,3 +11,30 @@ index dc6ca95c3c26de55b3355d1f339b97ab79ba3d20..dea1cbb999a82cc73a1e325586fa8cd5
  }
  const isPublishSuccessful = (result) => result.result === "published";
  const isPublishFailure = (result) => result.result.startsWith("failed");
+@@ -284,6 +284,17 @@ function getPnpmError(stderr, stdout) {
+ 		message: typeof error.message === "string" ? error.message : void 0
+ 	};
+ }
++const TLOG_RETRIES = 2;
++const TLOG_RETRY_WAIT_MS = 20000;
++async function retryTlogFailure(publish) {
++	let result = await publish();
++	for (let retry = 1; retry <= TLOG_RETRIES && result.result === "failed" && result.code === "TLOG_CREATE_ENTRY_ERROR"; retry++) {
++		log.warn(`${result.name}@${result.version}: the transparency log entry was not created, publishing again (${retry}/${TLOG_RETRIES})`);
++		await new Promise((resolve) => setTimeout(resolve, TLOG_RETRY_WAIT_MS));
++		result = await publish();
++	}
++	return result;
++}
+ const name$1 = "pnpm";
+ function parseInfoResult({ exitCode, stdout, stderr }) {
+ 	if (exitCode !== 0) return { error: getPnpmError(stderr, stdout) };
+@@ -580,7 +591,7 @@ async function getPublishTool(packages) {
+ 			getOtpCode: getOtpCode$1,
+ 			info: (args) => info$1(args, { major }),
+ 			pack: (args) => pack$1(args, { major }),
+-			publish: (args) => publish$1(args, { major })
++			publish: (args) => retryTlogFailure(() => publish$1(args, { major }))
+ 		};
+ 	}
+ 	if (packageManager === "yarn") {

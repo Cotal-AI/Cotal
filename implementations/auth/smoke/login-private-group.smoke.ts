@@ -1,4 +1,5 @@
 /** Real public logout with physical service ancestors. No OS services or network. */
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";

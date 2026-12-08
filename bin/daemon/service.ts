@@ -40,12 +40,13 @@ import {
   type EpServeGrant, type EpServeHandle, type SecretStore, type ServiceEndpointRenewal, type ServiceRegistrationWitness,
 } from "@cotal-ai/core";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { SERVICE_REGISTRATION_ACTIVE, SERVICE_REGISTRATION_UNCONFIRMED } from "@cotal-ai/auth";
 import { codeSpan, FsSecretStore, findMesh, homeCotalDir, spaceSegment, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
-import { closedProposalReason, computerRegistrationRefusal, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
+import { closeLostServiceRegistration, closedProposalReason, computerRegistrationRefusal, DAEMON_REGISTRATION, daemonWitness, registerDaemon, storedServiceState } from "./register.js";
 import { ACCOUNT_MISMATCH_MESSAGE } from "./connect.js";
 import type { RegisterResult, ServiceConnectionResult, ServiceConnectionState } from "./protocol.js";
 import { daemonCommandCopy } from "./guidance.js";
-import { removeServiceRecords } from "./service-records.js";
+import { serviceIdentityRepairState, removeServiceRecords } from "./service-records.js";
 import { observeAsyncWrite, observeWrite, writeDirectory, type ObserveWrite } from "./write-observation.js";
 import { forgetMachineAssertion, machineAssertionFor } from "./machine-assertion.js";
 
@@ -66,6 +67,7 @@ export function fromRegister(r: RegisterResult): ServiceConnectionState {
 }
 
 const SENTENCE: Record<ServiceConnectionState, string> = {
+  "reconnect-not-saved": "This space won't reconnect by itself after a restart, because Cotal couldn't save that.",
   "not-requested": "this daemon has not requested registration with this space",
   "not-registered": "this space is not registered on this machine; add it with `cotal meshes add`",
   "not-signed-in": "this machine is not signed in to the space's provider",
@@ -141,6 +143,7 @@ interface Live {
   sourceClosing?: Promise<void>;
   endpoint?: CotalEndpoint;
   serving: Map<EpServeHandle, () => Promise<void>>;
+  flush?: () => Promise<void>;
   brokerUp: boolean;
   readying?: Promise<void>;
   closing?: Promise<void>;
@@ -148,15 +151,21 @@ interface Live {
 
 export interface ServiceConnections {
   /** Register without connecting, retaining the outcome for offline status. */
-  register(space: string): Promise<RegisterResult>;
+  register(space: string, repair?: true, again?: boolean): Promise<RegisterResult>;
   connect(space: string): Promise<ServiceConnectionResult>;
   disconnect(space: string): Promise<ServiceConnectionResult>;
   status(space: string): ServiceConnectionResult;
   retryingComputerPossession?(space: string): boolean;
+  snapshot?(): readonly ServiceConnectionResult[];
   /** Connect every space with a recorded intent. Resolves with the spaces that reached `connected`. */
-  resume(): Promise<readonly string[]>;
+  resume(progress?: (completed: number, total: number) => void): Promise<readonly string[]>;
   /** Cancel retries and close every connection, source and endpoint. Used at daemon shutdown. */
   close(): Promise<void>;
+}
+
+export function serviceReconnectStatus(services: ServiceConnections): { reconnectNotSaved?: string[] } {
+  const spaces = services.snapshot?.().filter(row => row.state === "reconnect-not-saved").map(row => row.space).sort();
+  return spaces?.length ? { reconnectNotSaved: spaces } : {};
 }
 
 /** Where a space's connect intent is recorded, beside its register request. */
@@ -181,26 +190,107 @@ function hasDaemonConnectIntent(space: string, home: string): boolean {
   return intentSpace(daemonConnectIntentFile(space, home)) === space;
 }
 
-function connectionResult(space: string, home: string, live: Live | undefined): ServiceConnectionResult {
-  const state = live?.state ?? storedServiceState(space, home);
-  const source = live?.source?.state();
-  const reason = source?.state === "unavailable" ? source.reason ?? live?.reason : live?.reason;
-  const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
-    : state === "not-signed-in" ? live?.remedy : undefined;
-  return { space, state, message: SENTENCE[state], ...(live?.instanceId ? { instanceId: live.instanceId } : {}),
-    ...(remedy !== undefined ? { remedy } : {}),
-    ...((state === "ended" || state === "refused" || computerRegistrationRefusal(reason)) && reason ? { reason } : {}) };
+function cancel(l: Live): void {
+  l.abort.abort();
+  // Source close aborts its own credential pull. Retain that first close promise, because
+  // a second close may return before the first one's pull has settled.
+  l.sourceClosing ??= l.source?.close().catch(() => {});
+}
+
+async function teardown(l: Live): Promise<void> {
+  l.closing ??= (async () => {
+    const ep = l.endpoint;
+    cancel(l);
+    l.endpoint = undefined; l.source = undefined; l.brokerUp = false; l.flush = undefined;
+    const drains = [...l.serving.keys()].map((handle) => handle.stop().catch(() => {}));
+    await ep?.stop().catch(() => {});
+    await Promise.all(drains);
+    l.serving.clear();
+    await l.sourceClosing;
+    await l.readying;
+  })();
+  await l.closing;
+  l.closing = undefined;
+}
+
+/** Ask the space to accept this witness as ready, on a fresh access bearer from the source, under
+ *  one persisted ready request per witness. Sets `connected` only if the broker is still up. */
+async function ready(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
+  const signal = l.abort.signal;
+  signal.throwIfAborted();
+  const provider = resolveAuthProvider();
+  const flush = l.flush;
+  if (!flush) { l.state = "unavailable"; return; }
+  await flush();
+  signal.throwIfAborted();
+  const requestId = await readyRequestId(store, witness);
+  if (requestId === undefined) { l.state = "local-state-error"; return; }
+  let token: string;
+  try { token = await l.source!.bearer(); } catch { return sourceFailed(l); }
+  let answer;
+  try {
+    answer = (await provider.serviceEndpointAuthority!({ store, dir, request: { v: 1, kind: "service-endpoint-authority", operation: "ready", requestId,
+      space, accountPublicKey: witness.accountPublicKey, endpoint: witness.endpoint, instanceId: witness.instanceId, witness },
+      proof: { kind: "service-access", token }, signal })).result;
+  } catch (e) {
+    if (!(e instanceof ServiceAuthorityTransportError)) { /* a local failure: no claim */ }
+    l.state = "unavailable";
+    return;
+  }
+  if (answer.state === "ready") {
+    delete l.reason;
+    if (l.brokerUp && l.endpoint && l.flush === flush && l.serving.size > 0) l.state = "connected";
+    else if (l.state !== "unavailable") l.state = "connecting";
+    return;
+  }
+  if (answer.state === "denied" && answer.reason === "rate-limited") { l.state = "unavailable"; return; }
+  l.state = "ended";
+  l.reason = answer.state === "denied" && ENDED.has(answer.reason) ? answer.reason : "unrecognized";
+  // Do not await teardown from inside the ready promise it must settle.
+  setImmediate(() => void teardown(l));
+}
+
+/** Start a `ready` for the current broker connection, at most one at a time. Never rejects: a
+ *  failure leaves the state not connected. */
+function readyOnce(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
+  l.readying ??= ready(l, space, witness, store, dir)
+    .catch(() => { if (l.state !== "ended") l.state = "unavailable"; })
+    .finally(() => { l.readying = undefined; });
+  return l.readying;
+}
+
+function sourceFailed(l: Live, error?: unknown): void {
+  const s = l.source?.state();
+  if (error instanceof ServiceAccessNotYetValidError) l.state = "credential-not-yet-valid";
+  else if (s?.state === "ended") { l.state = "ended"; l.reason = ENDED.has(s.reason) ? s.reason : "unrecognized"; }
+  else if (s?.state === "unavailable" && s.cause === "store") l.state = "local-state-error";
+  else if (s?.state === "unavailable" && s.cause === "credential-expired") l.state = "credential-expired";
+  else { l.state = "unavailable"; if (s?.state === "unavailable" && computerRegistrationRefusal(s.reason)) l.reason = s.reason; }
 }
 
 export function createServiceConnections(home: string = homeCotalDir(), observe?: ObserveWrite): ServiceConnections {
   const live = new Map<string, Live>();
+  const unsavedIntent = new Set<string>();
   const queue = new Map<string, Promise<unknown>>();
   const retries = new Map<string, ReturnType<typeof setTimeout>>();
   const disconnecting = new Set<string>();
   const registering = new Map<string, AbortController>();
+  const repairUnconfirmed = new Set<string>();
   let closed = false;
 
-  const result = (space: string) => connectionResult(space, home, live.get(space));
+  const result = (space: string): ServiceConnectionResult => {
+    const l = live.get(space);
+    const state = unsavedIntent.has(space) && (l?.state === "connected" || l?.state === "connecting" || l?.state === "unavailable")
+      ? "reconnect-not-saved" : l?.state ?? storedServiceState(space, home);
+    const source = l?.source?.state();
+    const reason = source?.state === "unavailable" ? source.reason ?? l?.reason : l?.reason;
+    const remedy = state === "not-requested" ? `run ${codeSpan(daemonCommandCopy("register", home, [["--space", space]]))} first`
+      : state === "not-signed-in" ? l?.remedy : undefined;
+    return { space, state, message: SENTENCE[state], ...(l?.instanceId ? { instanceId: l.instanceId } : {}),
+      ...(repairUnconfirmed.has(space) ? { registrationRepairUnconfirmed: true as const } : {}),
+      ...(remedy !== undefined ? { remedy } : {}),
+      ...((state === "ended" || state === "refused" || computerRegistrationRefusal(reason)) && reason ? { reason } : {}) };
+  };
   /** One operation per space at a time: concurrent connects share the outcome of the first. */
   const serial = <T>(space: string, op: () => Promise<T>): Promise<T> => {
     const next = (queue.get(space) ?? Promise.resolve()).then(op, op);
@@ -210,84 +300,6 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
 
   /** State changes from endpoint callbacks between awaits; read it fresh. */
   const stateOf = (l: Live): ServiceConnectionState => l.state;
-
-  function cancel(l: Live): void {
-    l.abort.abort();
-    // Source close aborts its own credential pull. Retain that first close promise, because
-    // a second close may return before the first one's pull has settled.
-    l.sourceClosing ??= l.source?.close().catch(() => {});
-  }
-
-  async function teardown(l: Live): Promise<void> {
-    l.closing ??= (async () => {
-      const ep = l.endpoint;
-      cancel(l);
-      l.endpoint = undefined; l.source = undefined; l.brokerUp = false;
-      const drains = [...l.serving.keys()].map((handle) => handle.stop().catch(() => {}));
-      await ep?.stop().catch(() => {});
-      await Promise.all(drains);
-      l.serving.clear();
-      await l.sourceClosing;
-      await l.readying;
-    })();
-    await l.closing;
-    l.closing = undefined;
-  }
-
-  /** Ask the space to accept this witness as ready, on a fresh access bearer from the source, under
-   *  one persisted ready request per witness. Sets `connected` only if the broker is still up. */
-  async function ready(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
-    const signal = l.abort.signal;
-    signal.throwIfAborted();
-    const provider = resolveAuthProvider();
-    const flush = l.serving.values().next().value;
-    if (!flush) { l.state = "unavailable"; return; }
-    await flush();
-    signal.throwIfAborted();
-    const requestId = await readyRequestId(store, witness);
-    if (requestId === undefined) { l.state = "local-state-error"; return; }
-    let token: string;
-    try { token = await l.source!.bearer(); } catch { return sourceFailed(l); }
-    let answer;
-    try {
-      answer = (await provider.serviceEndpointAuthority!({ store, dir, request: { v: 1, kind: "service-endpoint-authority", operation: "ready", requestId,
-        space, accountPublicKey: witness.accountPublicKey, endpoint: witness.endpoint, instanceId: witness.instanceId, witness },
-        proof: { kind: "service-access", token }, signal })).result;
-    } catch (e) {
-      if (!(e instanceof ServiceAuthorityTransportError)) { /* a local failure: no claim */ }
-      l.state = "unavailable";
-      return;
-    }
-    if (answer.state === "ready") {
-      delete l.reason;
-      if (l.brokerUp && l.endpoint && l.serving.values().next().value === flush) l.state = "connected";
-      else if (l.state !== "unavailable") l.state = "connecting";
-      return;
-    }
-    if (answer.state === "denied" && answer.reason === "rate-limited") { l.state = "unavailable"; return; }
-    l.state = "ended";
-    l.reason = answer.state === "denied" && ENDED.has(answer.reason) ? answer.reason : "unrecognized";
-    // Do not await teardown from inside the ready promise it must settle.
-    setImmediate(() => void teardown(l));
-  }
-
-  /** Start a `ready` for the current broker connection, at most one at a time. Never rejects: a
-   *  failure leaves the state not connected. */
-  function readyOnce(l: Live, space: string, witness: ServiceRegistrationWitness, store: SecretStore, dir: string): Promise<void> {
-    l.readying ??= ready(l, space, witness, store, dir)
-      .catch(() => { if (l.state !== "ended") l.state = "unavailable"; })
-      .finally(() => { l.readying = undefined; });
-    return l.readying;
-  }
-
-  function sourceFailed(l: Live, error?: unknown): void {
-    const s = l.source?.state();
-    if (error instanceof ServiceAccessNotYetValidError) l.state = "credential-not-yet-valid";
-    else if (s?.state === "ended") { l.state = "ended"; l.reason = ENDED.has(s.reason) ? s.reason : "unrecognized"; }
-    else if (s?.state === "unavailable" && s.cause === "store") l.state = "local-state-error";
-    else if (s?.state === "unavailable" && s.cause === "credential-expired") l.state = "credential-expired";
-    else { l.state = "unavailable"; if (s?.state === "unavailable" && computerRegistrationRefusal(s.reason)) l.reason = s.reason; }
-  }
 
   /** Any throw inside a connect leaves nothing running: the endpoint and source are torn down and
    *  the answer is a fixed failure classification. */
@@ -359,8 +371,13 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         if (signal.aborted || l.endpoint !== endpoint) return;
         const contract = compileContract({ root: VOID_SCHEMA });
         const handle = serveEndpoint(nc, space, grant, [{ command: "machine-status", contract: { input: contract, output: contract }, handler: () => null }], { public: true });
-        l.serving.set(handle, () => nc.flush());
-        void nc.closed().then(() => handle.stop()).catch(() => {}).finally(() => { l.serving.delete(handle); });
+        const flush = () => nc.flush();
+        l.serving.set(handle, flush);
+        l.flush = flush;
+        void nc.closed().then(() => handle.stop()).catch(() => {}).finally(() => {
+          l.serving.delete(handle);
+          if (l.flush === flush) l.flush = [...l.serving.values()].at(-1);
+        });
       },
       overlapOnConnectionRenewal: true,
       card: { name: "cotal-daemon", kind: "endpoint", owner: witness.principal.owner, actor: witness.principal.actor },
@@ -397,7 +414,6 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     return result(space);
   }
 
-  /** A failed intent write does not change the live connection's state. */
   const remember = (space: string): void => {
     const path = daemonConnectIntentFile(space, home);
     observeWrite(observe, dirname(path), () => {
@@ -429,18 +445,41 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
   }
 
   return {
-    register: (space) => serial(space, async () => {
+    register: (space, repair, again = false) => serial(space, async () => {
       if (closed || disconnecting.has(space)) return { outcome: "refused", space,
         message: "the daemon is stopping or disconnecting this space; no registration request was sent" };
       const abort = new AbortController();
       registering.set(space, abort);
       try {
-        const r = await registerDaemon(space, home, abort.signal, observe);
+        if (repair) {
+          const repairState = serviceIdentityRepairState(space, home);
+          if (!repairState)
+            return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          if (live.get(space)?.endpoint) {
+            repairUnconfirmed.add(space);
+            return { outcome: "refused", space, message: SERVICE_REGISTRATION_ACTIVE };
+          }
+          try { await closeLostServiceRegistration(space, home, abort.signal); }
+          catch (error) {
+            repairUnconfirmed.add(space);
+            return { outcome: "refused", space, message: error instanceof Error && error.message === SERVICE_REGISTRATION_ACTIVE ? SERVICE_REGISTRATION_ACTIVE : SERVICE_REGISTRATION_UNCONFIRMED };
+          }
+          abort.signal.throwIfAborted();
+          if (JSON.stringify(serviceIdentityRepairState(space, home)) !== JSON.stringify(repairState)) return { outcome: "refused", space, message: "The registration changed while Repair was running." };
+          cancelRetry(space);
+          removeServiceRecords(home, space);
+          live.delete(space);
+          repairUnconfirmed.delete(space);
+        }
+        const prior = live.get(space);
+        const fresh = again && prior?.state === "refused" && closedProposalReason(prior.reason);
+        const r = await registerDaemon(space, home, abort.signal, observe, fresh, again || repair === true);
+        if (fresh && r.outcome !== "approval-required") return r;
         const current = live.get(space);
         // Registration alone cannot replace a live transport's state or revive ended authority.
         if (!abort.signal.aborted && !closed && !current?.endpoint && current?.state !== "ended") {
           live.set(space, { abort: new AbortController(), state: r.outcome === "registered" ? "disconnected" : fromRegister(r),
-            ...("reason" in r && closedProposalReason(r.reason) ? { reason: r.reason } : {}),
+            ...("reason" in r && (closedProposalReason(r.reason) || computerRegistrationRefusal(r.reason)) ? { reason: r.reason } : {}),
             brokerUp: false, serving: new Map(), ...("remedy" in r ? { remedy: r.remedy } : {}) });
         }
         return r;
@@ -451,8 +490,13 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     connect: (space) => serial(space, async () => {
       cancelRetry(space);
       const r = hasDaemonConnectIntent(space, home) ? await connectRemembered(space) : await connectOnce(space);
-      if (r.state === "connected") { try { remember(space); } catch { /* the connection is up either way */ } }
-      return r;
+      if (live.get(space)?.state !== "connected" || disconnecting.has(space) || closed) return r;
+      if (!hasDaemonConnectIntent(space, home)) {
+        try { remember(space); }
+        catch { unsavedIntent.add(space); return result(space); }
+      }
+      unsavedIntent.delete(space);
+      return result(space);
     }),
     async disconnect(space) {
       cancelRetry(space);
@@ -466,8 +510,13 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
           cancelRetry(space);
           const l = live.get(space);
           if (l) { await teardown(l); live.delete(space); }
+          unsavedIntent.delete(space);
           let removedRecords: string[];
-          try { forgetMachineAssertion(home, space); removedRecords = removeServiceRecords(home, space, l?.asserted); }
+          try {
+            forgetMachineAssertion(home, space);
+            removedRecords = removeServiceRecords(home, space, l?.asserted);
+            repairUnconfirmed.delete(space);
+          }
           catch (error) {
             observe?.(error, writeDirectory(error, dirname(daemonConnectIntentFile(space, home))));
             live.set(space, { abort: new AbortController(), state: "local-state-error", brokerUp: false, serving: new Map() });
@@ -482,7 +531,8 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
     },
     status: (space) => result(space),
     retryingComputerPossession: (space) => Boolean((live.get(space)?.endpoint || retries.has(space)) && result(space).reason === "computer-possession-invalid"),
-    async resume() {
+    snapshot: () => [...new Set([...live.keys(), ...repairUnconfirmed])].map(result),
+    async resume(progress) {
       let entries: string[];
       try { entries = readdirSync(join(home, "daemon")); } catch { return []; }
       const spaces: string[] = [];
@@ -490,7 +540,11 @@ export function createServiceConnections(home: string = homeCotalDir(), observe?
         const space = intentSpace(join(home, "daemon", entry, "service-connect.json"));
         if (space !== undefined) spaces.push(space);
       }
-      const settled = await Promise.all(spaces.map((space) => serial(space, () => connectRemembered(space))));
+      let completed = 0;
+      const settled = await Promise.all(spaces.map((space) => serial(space, () => connectRemembered(space)).then(result => {
+        progress?.(++completed, spaces.length);
+        return result;
+      })));
       return settled.filter((r) => r.state === "connected").map((r) => r.space);
     },
     async close() {

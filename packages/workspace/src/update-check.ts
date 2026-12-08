@@ -25,7 +25,8 @@ export interface UpdateCheck {
 export function readUpdateCheck(): UpdateCheck | undefined {
   try {
     const value = JSON.parse(readFileSync(join(homeCotalDir(), "update-check.json"), "utf8"));
-    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt) || value.latest !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest)) return undefined;
+    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt)) return undefined;
+    if (value.latest !== undefined && (typeof value.latest !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest))) return undefined;
     return value;
   } catch { return undefined; }
 }

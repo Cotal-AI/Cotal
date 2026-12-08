@@ -8,17 +8,18 @@
  */
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { acquireLock } from "@cotal-ai/core";
 import { lockExclusiveNb } from "@cotal-ai/seat";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor } from "../daemon/endpoint.js";
 import { processBirth } from "../daemon/lifetime.js";
+import { verifyLinuxServiceNode } from "../daemon/service-node.js";
 
 const { check, finish } = createSuite();
 
@@ -60,7 +61,7 @@ if (process.platform !== "linux") {
     Object.assign(env, {
       HOME: context.home, USER: "smoke", LOGNAME: "smoke", COTAL_HOME: cotal,
       XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, XDG_STATE_HOME: join(root, "state"),
-      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, DO_NOT_TRACK: "1", NO_COLOR: "1",
+      PATH: `${join(root, "native")}:/usr/bin:/bin`, DAEMON_UNIT_FIXTURE: contextFile, NO_COLOR: "1", ...smokeTelemetryOff,
     });
     mkdtempReady(join(root, "state"));
     const operations = (): string[] => existsSync(calls)
@@ -80,7 +81,7 @@ if (process.platform !== "linux") {
       });
       const frames = result.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as {
         event?: string; ok?: boolean;
-        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean };
+        result?: { state?: string; unit?: string; agents?: string[]; lines?: { id: string; label: string; kind: string }[]; availability?: string; version?: string | null; kind?: string | null; own?: boolean; identityKnown?: boolean; busy?: boolean; location?: string };
         error?: { code?: string; message?: string; native?: { code?: string } };
       });
       return { status: result.status, frame: frames.at(-1), stdout: result.stdout, stderr: result.stderr };
@@ -107,13 +108,33 @@ if (process.platform !== "linux") {
     const argv = execLines.length === 1 ? systemdArgv(execLines[0]![1]!) : [];
     const daemonAt = argv.indexOf("daemon");
     const entry = daemonAt >= 2 ? argv[daemonAt - 1] : undefined;
+    const runningNode = readFileSync("/proc/self/exe");
+    const privateNode = join(resolvedHome, "service-node", `${createHash("sha256").update(runningNode).digest("hex")}-node`);
     check("install records one unit this CLI can identify", installed.status === 0 && installed.doc?.result?.state === "installed"
       && execLines.length === 1 && execLines[0]![0] === `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`
       && argv.includes("--max-semi-space-size=1") && argv[daemonAt + 1] === "serve" && argv[daemonAt + 2] === "--daemon-home" && argv[daemonAt + 3] === resolvedHome
-      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && realpathSync(argv[0]!) === realpathSync(process.execPath)
+      && entry !== undefined && realpathSync(entry) === realpathSync(daemon) && argv[0] === privateNode
       && unitBytes.includes("Environment=COTAL_DAEMON_NATIVE_SERVICE=1")
       && receipt?.mechanism === "systemd-user" && receipt.unit === unitName && receipt.unitPath === unitPath && receipt.daemonHome === resolvedHome
       && receipt.unitSha256 === createHash("sha256").update(unitBytes).digest("hex"), { status: installed.status, error: installed.doc?.error ?? installed.stderr, stdout: installed.stdout });
+    verifyLinuxServiceNode(resolvedHome, privateNode);
+    check("the verified private Node contains the running Node's exact bytes", readFileSync(privateNode).equals(runningNode));
+
+    const foreignNode = join(root, "foreign-node");
+    copyFileSync("/proc/self/exe", foreignNode);
+    const foreignSource = unitBytes.replace(execLines[0]![0], () => `ExecStart=${[foreignNode, ...argv.slice(1)].map(part => unitValue(part, true)).join(" ")}`);
+    const receiptBytes = readFileSync(receiptPath);
+    const foreignReceipt = `${JSON.stringify({ ...receipt, unitSha256: createHash("sha256").update(foreignSource).digest("hex") })}\n`;
+    try {
+      writeFileSync(unitPath, foreignSource);
+      writeFileSync(receiptPath, foreignReceipt);
+      const refused = run("install", ["--dry-run"]);
+      check("install refuses a byte-identical Node outside the recorded private store", refused.status === 2
+        && refused.doc?.error?.code === "CONFLICT" && refused.doc.error.message?.includes("pins a different Node runtime") === true, refused.doc ?? refused.stderr);
+    } finally {
+      writeFileSync(unitPath, unitBytes);
+      writeFileSync(receiptPath, receiptBytes);
+    }
 
     const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version as string;
     const portrait = desktop({ op: "service" });
@@ -121,6 +142,8 @@ if (process.platform !== "linux") {
       && portrait.frame.result?.availability === "stopped" && portrait.frame.result.version === packageVersion
       && portrait.frame.result.kind === "cli" && portrait.frame.result.own === true && portrait.frame.result.identityKnown === true
       && JSON.stringify(portrait.frame.result.agents) === "[]", portrait.frame ?? portrait.stderr);
+    check("the portrait names the runtime entry recorded by the native registration", entry !== undefined
+      && portrait.frame?.result?.location === entry, portrait.frame ?? portrait.stderr);
 
     const repairLock = join(resolvedHome, "service-repair.lock");
     const repairHeld = acquireLock(repairLock, { waitMs: 0, label: "service-repair" });
@@ -137,13 +160,22 @@ if (process.platform !== "linux") {
     } finally { repairHeld.release(); }
 
     const marker = join(home, "service-stopped-by-you");
+    const confirmedRestart = { op: "restart", confirm: true, agents: [] };
+    for (const op of ["stop", "restart"]) {
+      const before = operations().length;
+      const preview = desktop({ op });
+      const steps = operations().slice(before);
+      check(`bare ${op} with no agents asks for confirmation without changing the registered service`, preview.frame?.ok === true
+        && preview.frame.result?.state === "needs-confirm" && JSON.stringify(preview.frame.result.lines) === "[]"
+        && !steps.some(step => ["enable", "disable", "start", "stop", "restart"].includes(step)), { frame: preview.frame, steps });
+    }
     const patchContext = (patch: Record<string, unknown>) => {
       const current = JSON.parse(readFileSync(contextFile, "utf8")) as Record<string, unknown>;
       writeFileSync(contextFile, `${JSON.stringify({ ...current, ...patch })}\n`);
     };
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     const beforeRestart = operations().length;
-    const restarted = desktop({ op: "restart" });
+    const restarted = desktop(confirmedRestart);
     const restartOps = operations().slice(beforeRestart);
     check("restart with no agents is one restart, and the unit stays", restarted.frame?.ok === true && restarted.frame.result?.state === "restarted"
       && restartOps.includes("restart") && !restartOps.some((op) => op === "disable" || op === "stop" || op === "start")
@@ -153,7 +185,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ restartDelayMs: 35_000, unitFileState: "enabled" });
     const beforeDelay = operations().length;
-    const delayed = desktop({ op: "restart" }, 90_000);
+    const delayed = desktop(confirmedRestart, 90_000);
     const delayOps = operations().slice(beforeDelay);
     patchContext({ restartDelayMs: 0 });
     check("a restart that outlasts the old thirty second wait still restarts and clears the stopped marker", delayed.frame?.ok === true
@@ -163,7 +195,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ slowRestart: true, unitFileState: "enabled" });
     const beforeBound = operations().length;
-    const still = desktop({ op: "restart" }, 200_000);
+    const still = desktop(confirmedRestart, 200_000);
     const boundOps = operations().slice(beforeBound);
     const stillState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string; activatingUntil?: number };
     let lockHeld = false;
@@ -191,7 +223,7 @@ if (process.platform !== "linux") {
     patchContext({ killOnRestart: true, unitFileState: "enabled" });
     const beforeKill = operations().length;
     const killed = spawnSync(process.execPath, [daemon, "daemon", "desktop", "--daemon-home", home], {
-      cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify({ op: "restart" })}\n`,
+      cwd: root, env, encoding: "utf8", timeout: 30_000, input: `${JSON.stringify(confirmedRestart)}\n`,
     });
     const killOps = operations().slice(beforeKill);
     const killedState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
@@ -201,7 +233,7 @@ if (process.platform !== "linux") {
       && !existsSync(marker) && killedState.unitFileState === "enabled", { signal: killed.signal, status: killed.status, killOps, stderr: killed.stderr });
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ failRestart: true });
-    const failedRestart = desktop({ op: "restart" });
+    const failedRestart = desktop(confirmedRestart);
     patchContext({ failRestart: false });
     check("a failed restart says automatic start is still on, keeps the stopped marker, and does not offer a stopped service",
       failedRestart.frame?.ok === false && failedRestart.frame?.error?.native?.code === "RESTART_FAILED"
@@ -210,7 +242,7 @@ if (process.platform !== "linux") {
     rmSync(marker, { force: true });
     patchContext({ failStart: true, failStop: true });
     const beforeIgnored = operations().length;
-    const ignored = desktop({ op: "restart" });
+    const ignored = desktop(confirmedRestart);
     const ignoredOps = operations().slice(beforeIgnored);
     patchContext({ failStart: false, failStop: false });
     check("restart does not call stop or start, so those failures do not apply",
@@ -219,7 +251,7 @@ if (process.platform !== "linux") {
     writeFileSync(marker, "stopped\n", { mode: 0o600 });
     patchContext({ failEnable: true, unitFileState: "disabled" });
     const beforeOff = operations().length;
-    const off = desktop({ op: "restart" });
+    const off = desktop(confirmedRestart);
     const offOps = operations().slice(beforeOff);
     const offState = JSON.parse(readFileSync(contextFile, "utf8")) as { unitFileState?: string };
     patchContext({ failEnable: false, unitFileState: "enabled" });
@@ -234,7 +266,7 @@ if (process.platform !== "linux") {
     let blocked: ReturnType<typeof desktop> | undefined;
     try {
       check("the smoke can hold the agent-app gate", lockExclusiveNb(gate) === true);
-      blocked = desktop({ op: "restart" });
+      blocked = desktop(confirmedRestart);
     } finally { closeSync(gate); }
     const blockedOps = operations().slice(beforeBlocked);
     check("restart during an agent-app change stops nothing", blocked?.frame?.ok === false && blocked.frame.error?.code === "LIFECYCLE_BLOCKED"
@@ -246,20 +278,31 @@ if (process.platform !== "linux") {
     writeFileSync(livePaths.lock, `${JSON.stringify({ v: 1, pid: process.pid, start: processBirth(process.pid), startedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
     let inventoryState = "read";
     let liveGone = false;
+    let addAgentAfter = 0;
+    let lateAgent = false;
+    let admissionHeld = false;
     server = createServer((socket: Socket) => {
       let buffer = "";
       socket.on("data", (chunk) => {
         buffer += chunk.toString("utf8");
         const end = buffer.indexOf("\n");
         if (end < 0) return;
-        const request = JSON.parse(buffer.slice(0, end)) as { id?: string };
+        const request = JSON.parse(buffer.slice(0, end)) as { id?: string; op?: string };
         buffer = buffer.slice(end + 1);
+        if (request.op === "service-hold-admission") {
+          admissionHeld = true;
+          socket.once("close", () => { admissionHeld = false; });
+        }
         const result = {
           state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1,
           managers: liveGone ? [] : [{ space: "s", state: "starting" }, { space: "twin", state: "starting" }, { space: "ghost", state: "starting" }],
-          agents: [{ space: "s", state: inventoryState, observedAt: "t", agents: liveGone ? [] : [{ name: "ada", lifecycleUid: "ada-1", application: "app", cwd: "/", startedAt: "t", state: "running" }] }],
+          agents: [{ space: "s", state: inventoryState, observedAt: "t", agents: liveGone ? [] : [
+            { name: "ada", lifecycleUid: "ada-1", application: "app", cwd: "/", startedAt: "t", state: "running" },
+            ...(lateAgent ? [{ name: "late", lifecycleUid: "late-1", application: "app", cwd: "/", startedAt: "t", state: "running" }] : []),
+          ] }],
         };
         socket.write(`${JSON.stringify({ v: 1, id: request.id ?? null, ok: true, result })}\n`);
+        if (addAgentAfter > 0 && --addAgentAfter === 0 && !admissionHeld) lateAgent = true;
       });
     });
     await new Promise<void>((resolve) => server!.listen(livePaths.socket, resolve));
@@ -308,6 +351,15 @@ if (process.platform !== "linux") {
     check("stop names the agent host and does not stop", askedStop.frame?.ok === true && askedStop.frame.result?.state === "needs-confirm"
       && JSON.stringify(askedStop.frame.result.agents) === JSON.stringify(shown)
       && !operations().slice(beforeStop).some((op) => op === "disable" || op === "stop" || op === "start"), askedStop.frame ?? askedStop.stderr);
+    for (const [op, reads] of [["stop", 3], ["restart", 2]] as const) {
+      addAgentAfter = reads;
+      lateAgent = false;
+      const before = operations().length;
+      const confirmed = await desktopLive({ op, confirm: true, agents: ids });
+      const steps = operations().slice(before);
+      check(`${op} never submits a native action that can stop an agent admitted after the final census`,
+        confirmed.frame?.ok === true && !lateAgent && steps.includes(op), { frame: confirmed.frame, steps, lateAgent });
+    }
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = undefined;
     rmSync(livePaths.socket, { force: true });
@@ -346,6 +398,18 @@ if (process.platform !== "linux") {
       && ["service-connect.json", "service-store", "register-request.json", "service-identity.json"].every((name) => !existsSync(join(recordDir, name)))
       && readFileSync(keptLog, "utf8") === "preserve Manager log"
       && after.frame?.ok === true && after.frame.result?.availability === "absent", { removed: removed.frame, after: after.frame, stderr: removed.stderr || after.stderr });
+
+    check("the service can be installed again for the interrupted removal case", run("install").status === 0);
+    patchContext({ failDaemonReload: true });
+    const interrupted = desktop({ op: "remove-service", confirm: true, agents: [] });
+    const removalIntent = join(home, "service-removal.json");
+    check("an interrupted removal retains the receipt and does not report success", interrupted.frame?.ok === false && !existsSync(unitPath) && existsSync(receiptPath) && existsSync(removalIntent), interrupted.frame);
+    patchContext({ failDaemonReload: false, observeMissingUnit: true });
+    const recovery = desktop({ op: "repair-plan" });
+    check("Repair offers to recover the interrupted removal", recovery.frame?.ok === true && recovery.stdout.includes("Removal of the background service did not finish.") && !recovery.stdout.includes("reinstall"), recovery.frame);
+    const resumed = run("install");
+    check("the next install finishes removal and publishes a matching fresh source and receipt", resumed.status === 0 && existsSync(unitPath) && existsSync(receiptPath) && !existsSync(removalIntent)
+      && JSON.parse(readFileSync(receiptPath, "utf8")).unitSha256 === createHash("sha256").update(readFileSync(unitPath)).digest("hex"), resumed);
   } finally {
     server?.close();
     rmSync(root, { recursive: true, force: true });

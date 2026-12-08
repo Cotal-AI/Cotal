@@ -2,10 +2,18 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { homedir, userInfo } from "node:os";
-import { basename, dirname, join, posix, win32 } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { serviceAgentAppBinDirs } from "./desktop-agent-apps.js";
-import { pinnedPath } from "./install.js";
+import { windowsPowerShellModules } from "./windows-powershell-modules.js";
+
+/** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
+ *  whichever directory the unit happens to start in, so it refuses instead. */
+export function pinnedPath(value = process.env.PATH ?? "", grammar: Pick<typeof posix, "delimiter" | "isAbsolute"> = { delimiter, isAbsolute }): string {
+  const entries = value.split(grammar.delimiter).filter((entry) => entry !== "");
+  if (!entries.length || entries.some((entry) => !grammar.isAbsolute(entry))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
+  return entries.join(grammar.delimiter);
+}
 
 /** The last few lines a failed PATH read printed to stderr, bounded and with tokens and control characters removed.
  *  Its own quote marks become ’ so the caller's quotes hold the whole tail: telemetry masks quoted values. */
@@ -105,14 +113,14 @@ export function filterDesktopApplicationPath(raw: string, nodeDir: string): Disc
 export async function windowsApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<string> {
   const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
   if (!root || !win32.isAbsolute(root)) throw new CommandFailure("refused", "UNSUPPORTED", "the Windows system directory is unavailable; no application PATH was guessed");
-  const script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $ErrorActionPreference = 'Stop'; $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
+  const script = windowsPowerShellModules() + "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $p = @([Environment]::GetEnvironmentVariable('Path','Machine'), [Environment]::GetEnvironmentVariable('Path','User')) | Where-Object { $_ }; [Console]::Write([Environment]::ExpandEnvironmentVariables(($p -join ';')))";
   const value = await run(join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], "PowerShell", "choose Try again, or run `cotal daemon install` in a terminal for diagnostics", "wait a moment and choose Try again", undefined, timeoutMs);
   if (requireAccountEntries) requireAbsoluteAccountEntries(value, win32);
   return pinnedPath(`${value};${dirname(process.execPath)}`, win32);
 }
 
 /** Discover the desktop application PATH and any relative entries left out of it. No renderer-supplied executable, argument, shell or environment is accepted. */
-export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false): Promise<DiscoveredApplicationPath> {
+export async function discoverDesktopApplicationPath(timeoutMs?: number, requireAccountEntries = false, interactive = true): Promise<DiscoveredApplicationPath> {
   if (process.platform === "win32") return { path: await windowsApplicationPath(timeoutMs, requireAccountEntries), omittedRelativeEntries: [] };
   if (process.platform !== "linux" && process.platform !== "darwin") throw new CommandFailure("refused", "UNSUPPORTED", "this OS has no desktop application discovery");
   const shell = userInfo().shell;
@@ -124,7 +132,8 @@ export async function discoverDesktopApplicationPath(timeoutMs?: number, require
   // Elsewhere `-l` comes first because PowerShell honours it only there, and the flags stay separate because
   // nushell before 0.111 refuses `-ilc` as "flag missing string argument".
   const csh = ["tcsh", "csh"].includes(basename(shell));
-  const output = await run(shell, csh ? ["-l"] : ["-l", "-i", "-c", print], `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined, timeoutMs);
+  const args = csh ? ["-l"] : ["-l", ...(interactive ? ["-i"] : []), "-c", print];
+  const output = await run(shell, args, `the login shell ${shell}`, "check that your login shell starts successfully, then choose Check again", undefined, csh ? `${print}\n` : undefined, timeoutMs);
   const parts = output.split(marker);
   if (parts.length !== 3) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "the login shell returned no bounded application PATH; no service was changed");
   if (requireAccountEntries) requireAbsoluteAccountEntries(parts[1]!, posix);

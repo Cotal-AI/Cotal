@@ -17,8 +17,24 @@ export function recordedSourceMarked(receipt: UnitReceipt, mechanism: ServiceMec
 }
 
 /** Compare the verified source's executable and entry with the caller's immutable launch coordinates. */
-export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceMechanism, expected: readonly string[] | (() => readonly string[])): { same: boolean; installed: string; installedEntry: string; current: string } {
-  const bytes = readFileSync(receipt.unitPath);
+export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceMechanism, expected: readonly string[] | (() => readonly string[]), matchingServiceNode?: (executable: string) => boolean): { same: boolean; installed: string; installedEntry: string; current: string } {
+  const installed = recordedServiceProgram(readFileSync(receipt.unitPath), mechanism);
+  const args = typeof expected === "function" ? expected() : expected;
+  const daemon = args.indexOf("daemon");
+  const current = { executable: args[0], entry: daemon >= 2 ? args[daemon - 1]! : args[0]! };
+  if (process.platform === "linux" && mechanism === "systemd-user" && matchingServiceNode) {
+    try {
+      if (matchingServiceNode(installed.executable)) current.executable = installed.executable;
+    } catch (error) {
+      throw new CommandFailure("refused", "CONFLICT", error instanceof Error ? error.message : String(error));
+    }
+  }
+  const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  return { same: canonical(installed.executable) === canonical(current.executable!) && canonical(installed.entry) === canonical(current.entry), installed: `${installed.executable} ${installed.entry}`, installedEntry: installed.entry, current: `${current.executable} ${current.entry}` };
+}
+
+/** Read the program coordinates from the already-verified snapshot of a native service source. */
+export function recordedServiceProgram(bytes: Buffer, mechanism: ServiceMechanism): { executable: string; entry: string } {
   const decode = (value: string) => value.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&apos;", "'").replaceAll("&amp;", "&");
   let argv: string[];
   if (mechanism === "systemd-user") {
@@ -32,15 +48,11 @@ export function recordedSourceIdentity(receipt: UnitReceipt, mechanism: ServiceM
     const args = decode(/<Arguments>([^<]*)<\/Arguments>/.exec(text)?.[1] ?? "");
     argv = [executable, ...[...args.matchAll(/"([^"]*)"|(\S+)/g)].map(match => match[1] ?? match[2]!)];
   }
-  const coordinate = (args: readonly string[]) => {
-    const daemon = args.indexOf("daemon");
-    const entry = daemon >= 2 ? args[daemon - 1]! : args[0]!;
-    return { executable: args[0], entry };
-  };
-  const installed = coordinate(argv), current = coordinate(typeof expected === "function" ? expected() : expected);
-  if (mechanism === "launchd-agent") installed.entry = argv[argv.indexOf("daemon") - 2]!.replace(/daemon-cwd\.js$/, "cotal.js");
-  if (mechanism === "scheduled-task") installed.entry = installed.entry.replace(/daemon-native\.js$/, "cotal.js");
-  if (!installed.executable || !installed.entry) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon installation could not be identified");
-  const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
-  return { same: canonical(installed.executable) === canonical(current.executable!) && canonical(installed.entry) === canonical(current.entry), installed: `${installed.executable} ${installed.entry}`, installedEntry: installed.entry, current: `${current.executable} ${current.entry}` };
+  const daemon = argv.indexOf("daemon");
+  const executable = argv[0];
+  let entry = daemon >= 2 ? argv[daemon - 1] : executable;
+  if (mechanism === "launchd-agent") entry = argv[daemon - 2]?.replace(/daemon-cwd\.js$/, "cotal.js");
+  if (mechanism === "scheduled-task") entry = entry?.replace(/daemon-native\.js$/, "cotal.js");
+  if (!executable || !entry) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon installation could not be identified");
+  return { executable, entry };
 }

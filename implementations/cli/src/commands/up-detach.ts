@@ -200,6 +200,7 @@ export async function startDeliveryWithBroker(
     serve?: readonly string[];
     managerName?: string;
     managerSeatCap?: SeatCap;
+    managerMaxAgents?: number;
     /** #1417 broker-only mode: ensure the delivery daemon and not the manager. */
     noManager?: boolean;
     /** The mesh is open, so no delivery daemon starts, whatever accounts the root holds. */
@@ -376,6 +377,7 @@ export async function serveReadyListener(l: {
   serve?: readonly string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
   maxFileStore?: number;
   publicExchange?: string[];
   resumeAttempt?: string;
@@ -455,6 +457,7 @@ export async function serveReadyListener(l: {
     ...(serve ? { serve } : {}),
     managerName: l.managerName,
     managerSeatCap: l.managerSeatCap,
+    managerMaxAgents: l.managerMaxAgents,
     noManager: l.noManager,
     resumeAttempt: l.resumeAttempt,
     resumeCommit: l.resumeCommit,
@@ -530,6 +533,7 @@ export interface DetachOpts {
   serve?: readonly string[];
   managerName?: string;
   managerSeatCap?: SeatCap;
+  managerMaxAgents?: number;
   /** #1417 broker-only boot (`--no-manager`): no manager starts with this broker. An `up -f` under
    *  the flag boots the broker + channels and launches NO agents from this host — a manifest's
    *  agents are booted by its manager, so a launch spec under `--no-manager` would promise a boot
@@ -639,6 +643,7 @@ export async function startMeshDetached(
     ...(opts.serve ? { serve: opts.serve } : {}),
     managerName: opts.managerName,
     managerSeatCap: opts.managerSeatCap,
+    managerMaxAgents: opts.managerMaxAgents,
     maxFileStore: opts.maxFileStore,
     publicExchange: opts.publicExchange,
     resumeAttempt: opts.resumeAttempt,

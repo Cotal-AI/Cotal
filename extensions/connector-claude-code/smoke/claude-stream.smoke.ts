@@ -20,6 +20,8 @@ import { AGUI_EVENT_TYPE, JsonlFileSource, StreamedParts, type AguiEvent, type M
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createClaudeMapper, type ClaudeEntry } from "../src/agui-map.js";
 import { ClaudeStreamOrder, ClaudeStreamPrimer, claudeStreamKey } from "../src/claude-stream.js";
+import { ClaudeStructuredTransport, STRUCTURED_FRAME_BYTES } from "../src/structured-transport.js";
+import { StructuredRunEvents } from "../src/structured-events.js";
 // @ts-expect-error the mod is plain JavaScript with no declarations
 import { register, streamTo } from "../hooks/stream.js";
 
@@ -210,7 +212,7 @@ console.log("\nthe mod's relay");
     process: { run: async (argv: string[], init: { stdin: string }) => { relayed.push({ argv, frame: JSON.parse(init.stdin) }); return { exitCode: 0 }; } },
   };
   const flush = (e: Record<string, unknown>) => handler!($, e, async () => ({}));
-  streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" });
+  streamTo({ route: "/tmp/cotal-claude-cmd-1000/1-2.sock", id: "abcdefghijklmnopqrstuvwxyz" }, "/bundled runtime/cotal-node");
   await flush({ prompt_id: P, message_id: "m-a", index: 0, final: false, delta: "one\n" });
   await flush({ prompt_id: P, message_id: "s-a", agent_id: "agent-1", index: 0, final: true, delta: "subagent\n" });
   await flush({ prompt_id: P, message_id: "m-a", index: 1, final: true, delta: "two" });
@@ -225,8 +227,54 @@ console.log("\nthe mod's relay");
   check("...skips a subagent's flush", ![...joined.values()].some((t) => t.includes("subagent")), Object.fromEntries(joined));
   check("...numbers the next prompt from one", joined.get(claudeStreamKey(Q, 1)) === "four", Object.fromEntries(joined));
   check("...answers under the seat's stream id through the reader helper, at most one relay per 250 ms",
-    relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
+    relayed.length >= 2 && relayed.every((r) => r.frame.id === "abcdefghijklmnopqrstuvwxyz" && r.frame.op === "deltas" && same(r.argv, ["/bundled runtime/cotal-node", "/plugin/dist/command-reader.cjs", "answer", "/tmp/cotal-claude-cmd-1000/1-2.sock"])),
     relayed.map((r) => r.argv));
+}
+
+console.log("\nthe structured Claude stream");
+{
+  const emitted: AguiEvent[] = [];
+  const run = new StructuredRunEvents("native-thread", "native-run", (frames) => emitted.push(...frames));
+  const frame = (value: Record<string, unknown>) => run.frame(value, false);
+  const partial = (event: Record<string, unknown>) => frame({ type: "stream_event", event });
+  run.start();
+  partial({ type: "message_start", message: { id: "message" } });
+  partial({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "one" } });
+  partial({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "private reasoning" } });
+  const final = { type: "assistant", message: { id: "message", content: [{ type: "text", text: "one two" }, { type: "thinking", thinking: "private reasoning" }] } };
+  frame(final);
+  frame(final);
+  frame({ ...final, parent_tool_use_id: "child", message: { id: "child", content: [{ type: "text", text: "child output" }] } });
+  frame({ type: "assistant", message: { id: "tool-message", content: [{ type: "tool_use", id: "private-tool", name: "mcp__cotal__cotal_inbox", input: { private: "hidden argument" } }] } });
+  frame({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "private-tool", content: "hidden result" }] } });
+  run.close("success");
+  run.close("failed");
+  check("structured stream and canonical assistant text merge exactly once", emitted.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") === "one two", emitted);
+  check("structured subagents, unarmed reasoning and duplicate terminals publish nothing", !JSON.stringify(emitted).includes("private reasoning") && !JSON.stringify(emitted).includes("child output") && emitted.filter((e) => e.type === "RUN_FINISHED").length === 1, emitted);
+  check("the structured journal keeps Cotal tool markers but no private payload", emitted.some((e) => e.type === "TOOL_CALL_START") && !JSON.stringify(emitted).includes("hidden"), emitted);
+}
+
+{
+  const frames: unknown[] = [];
+  const errors: Error[] = [];
+  const script = `const rl = require('node:readline').createInterface({input:process.stdin});
+    rl.on('line', line => {
+      const request = JSON.parse(line);
+      const id = request.request_id;
+      const emit = v => process.stdout.write(JSON.stringify(v) + '\\n');
+      if (request.request.subtype === 'large') { process.stdout.write('x'.repeat(${STRUCTURED_FRAME_BYTES + 1})); return; }
+      emit({type:'control_response', response:{subtype:'success', request_id:'unrelated', response:{wrong:true}}});
+      emit({type:'system', subtype:'marker'});
+      emit({type:'control_response', response:{subtype:'success', request_id:id, response:{reply:request.request.subtype}}});
+      emit({type:'control_response', response:{subtype:'success', request_id:id, response:{wrong:true}}});
+    });`;
+  const transport = new ClaudeStructuredTransport(process.execPath, ["-e", script], process.env, (frame) => frames.push(frame), (e) => errors.push(e));
+  try {
+    const replies = await Promise.all([transport.ask({ subtype: "first" }), transport.ask({ subtype: "second" })]);
+    check("concurrent structured control replies complete only their own correlations", replies.map((v) => v.reply).join(",") === "first,second" && frames.length === 2, replies);
+    const oversized = await transport.ask({ subtype: "large" }).then(() => "accepted", (e: Error) => e.message);
+    check("a structured output line over the cap ends the transport without a synthetic reply", /frame limit/.test(oversized) && errors.length === 1, oversized);
+  } finally { await transport.close(); }
 }
 
 finish();

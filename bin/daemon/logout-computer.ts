@@ -7,15 +7,14 @@
  * 4. End the session (`signOutIdpSession`) and record the signed-out computer state.
  */
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, existsSync, fchmodSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
   clearSharedServiceSessions,
   deleteIdpSpaceCatalog,
   loadIdpSession,
   normalizeIdpUrl,
-  retireConversations,
   signOutIdpSession,
   withIdpSessionDir,
   type ConversationCleanupResult,
@@ -34,17 +33,23 @@ import {
   type MeshEntry,
 } from "@cotal-ai/workspace";
 import { saveSignedOutIdp, type createAccountComputer } from "./account.js";
-import { createAccountReconciler } from "./account-reconcile.js";
+import { recordLogoutCleanup } from "./logout-cleanup.js";
+import { createAccountReconciler, DamagedAccountSpaceState, holdOfflineAccountWithdrawal, readSavedSpaces } from "./account-reconcile.js";
 import { openVerified } from "./client.js";
+import { registerConversationSignOut } from "@cotal-ai/cli/app-user-identity";
 import { EndpointRefusal, ensureStateDir, type DaemonPaths } from "./endpoint.js";
 import { installedGenerationVersion } from "./generation.js";
 import { otherRuntimeRefusal } from "./guidance.js";
 import { installedDaemonActivity, preflightInstalledDaemon } from "./install.js";
 import { excludeLifetime } from "./lifetime.js";
 import { createHostedManagers, HostedManagerRefusal } from "./manager.js";
+import { managerLogin, matchesManagerInvocation, readManagerWithdrawal, writeManagerWithdrawal } from "./manager-withdrawal.js";
 import { managerCleanupFile, readManagerCleanup } from "./manager-cleanup.js";
 import type { LogoutChange, LogoutResult, LogoutRunningAgent } from "./protocol.js";
+import { fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 import { createServiceConnections } from "./service.js";
+
+export { canFixOwnedEntryModeOnPlatform, fixSingleOwnedEntryMode } from "./logout-entry-permissions.js";
 
 export type LogoutErrorEnvelope = {
   readonly code: "AGENTS_RUNNING" | "MANAGER_UNAVAILABLE" | "DEPENDENCY_UNAVAILABLE" | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL";
@@ -158,104 +163,6 @@ export function classifyLogoutSessionReadError(home: string, error: unknown): {
     detail: { file: "session", fix: perm ? "permissions" : "damaged" },
     targetPath,
   };
-}
-
-function verifyAncestorsInsideHome(resolvedHome: string, resolvedTarget: string): boolean {
-  const rel = relative(resolvedHome, resolvedTarget);
-  if (rel === ".." || rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) || isAbsolute(rel)) return false;
-  const uid = process.platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
-  const chain: string[] = [resolvedHome];
-  if (rel) {
-    let cur = resolvedHome;
-    for (const part of rel.split(/[\\/]+/).filter(Boolean)) {
-      cur = join(cur, part);
-      chain.push(cur);
-    }
-  }
-  for (let i = 0; i < chain.length - 1; i++) {
-    let st: ReturnType<typeof lstatSync>;
-    try { st = lstatSync(chain[i]!); } catch { return false; }
-    if (st.isSymbolicLink() || !st.isDirectory()) return false;
-    if (uid !== undefined && st.uid !== uid) return false;
-  }
-  return true;
-}
-
-const LINUX_O_PATH = 0x200000;
-const DARWIN_O_SYMLINK = 0x200000;
-const DARWIN_O_EVTONLY = 0x8000;
-
-export function canFixOwnedEntryModeOnPlatform(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === "linux" || platform === "darwin";
-}
-
-export function fixSingleOwnedEntryMode(
-  home: string,
-  targetPath: string,
-  addBits: number,
-  expectDir: boolean,
-  platform: NodeJS.Platform = process.platform,
-): boolean {
-  if (!canFixOwnedEntryModeOnPlatform(platform)) return false;
-  const resolvedHome = resolve(home);
-  const resolvedTarget = resolve(targetPath);
-  if (!verifyAncestorsInsideHome(resolvedHome, resolvedTarget)) return false;
-  const uid = platform !== "win32" && typeof process.getuid === "function" ? process.getuid() : undefined;
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(resolvedTarget);
-  } catch {
-    return false;
-  }
-  if (st.isSymbolicLink()) return false;
-  if (expectDir ? !st.isDirectory() : !st.isFile()) return false;
-  if (uid !== undefined && st.uid !== uid) return false;
-  const newMode = (st.mode & 0o777) | (addBits & 0o700);
-  if (platform === "linux") {
-    let fd: number;
-    try {
-      fd = openSync(resolvedTarget, LINUX_O_PATH | (fsConstants.O_NOFOLLOW ?? 0));
-    } catch {
-      return false;
-    }
-    try {
-      const fst = fstatSync(fd);
-      if (fst.isSymbolicLink() || fst.dev !== st.dev || fst.ino !== st.ino) return false;
-      if (expectDir ? !fst.isDirectory() : !fst.isFile()) return false;
-      if (uid !== undefined && fst.uid !== uid) return false;
-      chmodSync(`/proc/self/fd/${fd}`, newMode);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      closeSync(fd);
-    }
-  }
-  if (platform === "darwin") {
-    let fd: number | undefined;
-    try {
-      fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | DARWIN_O_EVTONLY);
-    } catch {
-      try {
-        fd = openSync(resolvedTarget, DARWIN_O_SYMLINK | (fsConstants.O_RDONLY ?? 0));
-      } catch {}
-    }
-    if (fd !== undefined) {
-      try {
-        const fst = fstatSync(fd);
-        if (fst.isSymbolicLink() || fst.dev !== st.dev || fst.ino !== st.ino) return false;
-        if (expectDir ? !fst.isDirectory() : !fst.isFile()) return false;
-        if (uid !== undefined && fst.uid !== uid) return false;
-        fchmodSync(fd, newMode);
-        return true;
-      } catch {
-        return false;
-      } finally {
-        closeSync(fd);
-      }
-    }
-  }
-  return false;
 }
 
 function probeCurrentLogoutLocalStateFailure(home: string, normalized: string): {
@@ -988,10 +895,10 @@ function collectLocalOnlyAccountSpaces(opts: {
   const held = new Set(owner && reconciler ? reconciler.spacesForOwner(owner) : []);
   const saved = new Map<string, string>();
   try {
-    const { spaces } = JSON.parse(readFileSync(join(home, "daemon", "account-spaces.json"), "utf8")) as { spaces?: SavedAccountSpaceMap };
-    for (const [space, row] of Object.entries(spaces ?? {})) if (typeof row?.owner === "string") saved.set(space, row.owner);
+    const { spaces } = readSavedSpaces(join(home, "daemon", "account-spaces.json"));
+    for (const [space, row] of Object.entries(spaces)) saved.set(space, row.owner);
   } catch (error) {
-    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (!(error instanceof DamagedAccountSpaceState)) throw error;
   }
   const { entries } = withScopedCotalHome(home, () => readMeshRegistry());
   const registered = new Map(entries.map(entry => [entry.space, entry]));
@@ -1092,7 +999,8 @@ async function performLocalOnlyLogoutSteps(opts: {
   const skippedServices: string[] = [];
   let targetSpaces: string[] = [];
   try {
-    targetSpaces = collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler });
+    const verifiedSpaces = await managers.managerSpaces(session && sub ? managerLogin(normalized, sub, session.token) : undefined);
+    targetSpaces = [...new Set([...collectLocalOnlyAccountSpaces({ home, normalized, sub, reconciler }), ...verifiedSpaces])];
     if (!stopAgents) {
       const refusal = await checkRunningAgentsForLogout(normalized, targetSpaces, managers);
       if (refusal) return { ok: false, error: refusal };
@@ -1101,7 +1009,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   } catch {
     return localOnlyFailure("Cotal couldn't finish disconnecting your spaces, so it kept your saved sign-in.", disconnectedSpaces);
   }
-  const conversations = session ? await retireConversations(home, normalized, session) : {};
+  const conversations = session ? { conversationCheck: "unavailable" as const } : {};
   let cleared = false;
   let serviceStores: string[] = [];
   const owner = sub ? ownerKeyFor(normalized, sub) : undefined;
@@ -1124,7 +1032,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   } catch {
     const prior = [
       serviceStores.length ? "Cotal cleared shared Manager service sign-ins." : "",
-      removedRegistrations.length ? `Cotal removed catalog spaces: ${removedRegistrations.join(", ")}.` : "",
+      removedRegistrations.length ? `Cotal removed these spaces from this computer: ${removedRegistrations.join(", ")}.` : "",
     ].filter(Boolean).join(" ");
     return localOnlyFailure(`${prior ? `${prior} ` : ""}Cotal couldn't confirm that local sign-out finished.`, disconnectedSpaces, session !== undefined);
   }
@@ -1176,6 +1084,8 @@ async function finalizeDaemonIdpSignOut(opts: {
   normalized: string;
   local: boolean;
   owner: string | undefined;
+  sub?: string;
+  onConversationCleanup?: () => void;
   disconnectedSpaces: readonly string[];
   stoppedAgents: readonly LogoutRunningAgent[];
   skippedManagerServices: readonly string[];
@@ -1185,9 +1095,13 @@ async function finalizeDaemonIdpSignOut(opts: {
 }): Promise<DaemonLogoutOutcome> {
   const { home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers } = opts;
   try {
-    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local }));
-    if ("localLoginCleared" in result && owner) reconciler.logoutOwner(owner);
-    account.signedIn("localLoginCleared" in result ? normalized : undefined);
+    if (!local) registerConversationSignOut();
+    const result = await withScopedCotalHome(home, () => signOutIdpSession({ dir: home, idp: normalized, local, onConversationCleanup: opts.onConversationCleanup }));
+    if ("localLogin" in result) account.signedIn();
+    else if (result.localLoginCleared) {
+      if (owner) reconciler.logoutOwner(owner);
+      account.signedIn(normalized);
+    }
     notifyStatusWatchers();
     if ("skippedServices" in result) {
       return {
@@ -1217,6 +1131,10 @@ async function finalizeDaemonIdpSignOut(opts: {
         else if (change.kind === "idp-session" && "revoked" in change && change.revoked === true) changed.push({ kind: "idp-session", idp: normalized, revoked: true });
       }
       if (changed.some(change => change.kind === "local-login")) {
+        if (opts.sub) {
+          try { recordLogoutCleanup(home, { idp: normalized, sub: opts.sub }); }
+          catch { /* The sign-in is already cleared even if the repair record cannot be written. */ }
+        }
         if (owner) reconciler.logoutOwner(owner);
         account.signedIn(normalized);
       }
@@ -1251,6 +1169,7 @@ export async function runDaemonLogout(opts: {
   fixPermissions?: boolean;
   localOnly?: boolean;
   serviceStopped?: boolean;
+  onConversationCleanup?: () => void;
   managers: ReturnType<typeof createHostedManagers>;
   services: ReturnType<typeof createServiceConnections>;
   reconciler: ReturnType<typeof createAccountReconciler>;
@@ -1280,6 +1199,7 @@ export async function runDaemonLogout(opts: {
     let spaces: string[];
     try {
       spaces = targetSpacesForLogout(home, normalized, session?.sub, reconciler, managers, services);
+      if (local) spaces = [...new Set([...spaces, ...await managers.managerSpaces(session?.sub ? managerLogin(normalized, session.sub, session.token) : undefined)])];
     } catch (error) {
       if (error instanceof LogoutLocalStateError) {
         return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: error.message, remedy: error.remedy, detail: error.detail } };
@@ -1313,7 +1233,7 @@ export async function runDaemonLogout(opts: {
       if (disconnectError) return { ok: false, error: disconnectError };
     }
     const owner = session?.sub ? ownerKeyFor(normalized, session.sub) : undefined;
-    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers });
+    return await finalizeDaemonIdpSignOut({ home, normalized, local, owner, sub: session?.sub, disconnectedSpaces, stoppedAgents, skippedManagerServices, reconciler, account, notifyStatusWatchers, onConversationCleanup: opts.onConversationCleanup });
   } finally {
     releaseAccountLogout();
   }
@@ -1355,13 +1275,46 @@ async function verifyStoppedDaemonQuiescence(paths: DaemonPaths, daemonHome: str
   return undefined;
 }
 
-async function executeStoppedLocalOnlyLogout(home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
-  const services = createServiceConnections(home);
+async function offlineLogoutManagers(paths: DaemonPaths, home: string, version: string, daemonHome: string | undefined) {
+  const { offlineManagerInventory, stopIndependentManager, finishIndependentWithdrawal } = await import("./manager-unit-offline.js");
+  const { recordedManagerInvocation } = await import("./manager-unit.js");
+  const inventory = await offlineManagerInventory(paths, home);
   const managers = createHostedManagers(home, version, daemonHome);
+  let selectedSpaces: Set<string> | undefined;
+  return { ...managers,
+    hasLiveChild: (space: string) => inventory.some(row => row.space === space) || managers.hasLiveChild(space),
+    agents: async () => inventory.map(row => row.agents),
+    async managerSpaces(login: { owner: string } | undefined) {
+      if (inventory.some(row => !row.target) || (!login && inventory.length)) throw new Error("Cannot verify the retained Managers' sign-ins");
+      selectedSpaces = new Set(inventory.filter(row => row.target?.binding.owner === login?.owner).map(row => row.space));
+      return [...selectedSpaces];
+    },
+    async disconnect(space: string, options?: { account?: boolean; local?: boolean }) {
+      const living = inventory.find(row => row.space === space);
+      if (living && (!living.target || (selectedSpaces && !selectedSpaces.has(space)))) throw new Error("Cannot verify the retained Manager belongs to this sign-in");
+      const saved = readManagerWithdrawal(home, space);
+      const recorded = living?.target ?? (saved && !saved.completed ? recordedManagerInvocation(home, space, paths) : undefined);
+      const pending = saved && recorded && matchesManagerInvocation(saved, recorded) ? saved : undefined;
+      const local = options?.local === true || pending?.local === true;
+      if (living?.target) {
+        if (!local) holdOfflineAccountWithdrawal(home, space);
+        await stopIndependentManager(paths, home, space, local, living.target);
+      } else if (pending && local && !pending.local) writeManagerWithdrawal(home, space, pending, true);
+      const result = await managers.disconnect(space, { ...options, local });
+      if (living || pending) finishIndependentWithdrawal(home, space);
+      return result;
+    },
+  };
+}
+
+async function executeStoppedLocalOnlyLogout(paths: DaemonPaths, home: string, normalized: string, version: string, daemonHome: string | undefined): Promise<DaemonLogoutOutcome> {
+  const services = createServiceConnections(home);
+  const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+  if (!managers) return localOnlyFailure("Cotal couldn't verify the retained Managers, so it kept your saved sign-in.", []);
   let reconciler: ReturnType<typeof createAccountReconciler> | undefined;
   try {
     try { reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers)); }
-    catch (error) { if (!(error instanceof SyntaxError)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
+    catch (error) { if (!(error instanceof DamagedAccountSpaceState)) return localOnlyFailure("Cotal couldn't inspect its saved space ownership.", []); }
     const step = await performLocalOnlyLogoutSteps({ home, normalized, stopAgents: true, managers, services, reconciler });
     if (!step.ok) return step;
     try {
@@ -1395,6 +1348,7 @@ export async function runStoppedDaemonLogout(opts: {
   stopAgents?: boolean;
   fixPermissions?: boolean;
   localOnly?: boolean;
+  onConversationCleanup?: () => void;
 }): Promise<DaemonLogoutOutcome> {
   const { paths, home, daemonHome, version = installedGenerationVersion(), idp, local = false, stopAgents = false, fixPermissions = false, localOnly = false } = opts;
   const normalized = normalizeIdpUrl(idp);
@@ -1463,17 +1417,18 @@ export async function runStoppedDaemonLogout(opts: {
     }
     if (localOnly) {
       if (!exclusion) return stoppedLocalOnlyLockFailure(paths.lock);
-      return await executeStoppedLocalOnlyLogout(home, normalized, version, daemonHome);
+      return await executeStoppedLocalOnlyLogout(paths, home, normalized, version, daemonHome);
     }
     const services = createServiceConnections(home);
-    const managers = createHostedManagers(home, version, daemonHome);
+    const managers = await offlineLogoutManagers(paths, home, version, daemonHome).catch(() => undefined);
+    if (!managers) return { ok: false, error: { code: "DEPENDENCY_UNAVAILABLE", outcome: "refused", message: "Cotal couldn't verify the retained Managers, so it kept your saved sign-in." } };
     try {
       const reconciler = withScopedCotalHome(home, () => createAccountReconciler(home, services, managers));
       const offlineAccount: Pick<ReturnType<typeof createAccountComputer>, "beginLogout" | "signedIn"> = {
         beginLogout: async () => () => {},
         signedIn: (signedOutIdp?: string) => { if (signedOutIdp) { try { saveSignedOutIdp(home, signedOutIdp); } catch {} } },
       };
-      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {} });
+      return await runDaemonLogout({ home, idp: normalized, local, stopAgents, serviceStopped: true, managers, services, reconciler, account: offlineAccount, notifyStatusWatchers: () => {}, onConversationCleanup: opts.onConversationCleanup });
     } finally {
       await managers.close();
       await services.close();

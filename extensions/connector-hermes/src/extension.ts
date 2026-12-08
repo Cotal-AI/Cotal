@@ -1,12 +1,23 @@
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { discardLaunchArtifacts, registry, type Connector, type LaunchOpts, type LaunchSpec } from "@cotal-ai/core";
+import {
+  discardLaunchArtifacts,
+  LOCAL_FORK_SNAPSHOT_MAX_BYTES,
+  registry,
+  writeLaunchArtifact,
+  type Connector,
+  type ControlEndpoint,
+  type LaunchOpts,
+  type LaunchSpec,
+} from "@cotal-ai/core";
 import { aclEnv, nameEnv, controlEndpoint, eventChannel, launchArmsEvents, launchEnv, materialEnv } from "@cotal-ai/connector-core";
 import { findWindowsUv } from "./binary.js";
 import { HERMES_PROVIDER_KEYS, listHermesModels } from "./models.js";
-import { HERMES_FORK_RECORD, hermesSeatHome } from "./seat-home.js";
+import { hermesSourceHome, listHermesSavedSessions } from "./saved-sessions.js";
+import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef } from "./seat-home.js";
 
 // Part of the package's public exports, through index.ts.
 export { HERMES_PROVIDER_KEYS };
@@ -24,6 +35,33 @@ const LAUNCH_COMMAND = FROM_BUILD || process.platform === "win32"
 /** A Hermes session id as its own store mints them (`20261003_010101_ab12cd`), with room for older
  *  shapes. It reaches a SQL parameter only, but a path or a flag is never a session. */
 const HERMES_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
+const SOURCE_DIGEST = /^[a-f0-9]{64}$/;
+/** The Manager's store name for a source read from a running seat. */
+const LIVE_STORE = /^live:[\x21-\x7e]{1,200}$/;
+/** The format of a running seat's export (plugin/cotal/native.py fork_source). */
+const LIVE_FORMAT = "cotal-hermes-live-session/1";
+
+function checkResumeSource(opts: LaunchOpts): void {
+  const source = opts.resumeSource;
+  if (source === undefined && opts.resumeFromHandle !== true) return;
+  if (process.platform !== "linux" || !source || !opts.resume || opts.resumeFromHandle !== true ||
+      source.cwd !== opts.cwd || !isAbsolute(source.cwd) || !(source.snapshot ? LIVE_STORE : SOURCE_DIGEST).test(source.store) || !SOURCE_DIGEST.test(source.revision))
+    throw new Error("a Hermes saved-session fork needs the approved local directory, store and revision");
+}
+
+/** A running seat's export, as the Manager captured it from that seat at the approved revision,
+ *  checked against this launch: its digest, its format, its directory and its session. */
+export function approvedHermesSnapshot(snapshot: Uint8Array, revision: string, cwd: string, session: string): string {
+  const bytes = Buffer.from(snapshot);
+  const text = bytes.toString("utf8");
+  let exported: Record<string, unknown> | undefined;
+  try { exported = JSON.parse(text) as Record<string, unknown>; } catch { exported = undefined; }
+  if (!bytes.length || bytes.length > LOCAL_FORK_SNAPSHOT_MAX_BYTES || createHash("sha256").update(bytes).digest("hex") !== revision ||
+      !Buffer.from(text, "utf8").equals(bytes) || exported?.format !== LIVE_FORMAT || exported.cwd !== cwd || exported.session !== session ||
+      !Array.isArray(exported.messages) || exported.messages.length === 0)
+    throw new Error("the approved live Hermes session does not match this launch");
+  return text;
+}
 
 export function hermesLaunchUnavailable(opts: Pick<LaunchOpts, "cwd" | "resume"> = {}): string | undefined {
   if (process.platform !== "win32") return undefined;
@@ -49,6 +87,9 @@ export const hermesConnector: Connector = {
   name: "hermes",
   supportsFreshStart: true,
   supportsResume: true,
+  sessions: { list: listHermesSavedSessions },
+  // A running seat exports its operator session to the Manager's live fork (src/fork-source.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   supportsPrompt: true,
   // `uv` is the external harness. It provisions the project-pinned `hermes` command below, so a
   // separately installed `hermes` on PATH is neither required nor sufficient to launch this seat.
@@ -82,6 +123,13 @@ export const hermesConnector: Connector = {
     const unavailable = hermesLaunchUnavailable(opts);
     if (unavailable) throw new Error(unavailable);
     if (opts.continueSession) throw new Error("the Hermes connector does not support exact-session continuation");
+    checkResumeSource(opts);
+    const liveSource = opts.resumeSource?.snapshot
+      ? approvedHermesSnapshot(opts.resumeSource.snapshot, opts.resumeSource.revision, opts.cwd!, opts.resume!)
+      : undefined;
+    const retainedFork = isHermesForkRef(opts.resume);
+    if (retainedFork && (process.platform !== "linux" || !opts.cwd || !isAbsolute(opts.cwd) || opts.resumeSource))
+      throw new Error("a retained Hermes fork needs its original local launch directory");
     // Resume forks: the launcher copies the named session out of the operator's Hermes profile into
     // the seat's own before the seat joins the mesh, and refuses there, by name, a session it cannot
     // find (see plugin/cotal/resume.py). The adopted profile already holds the session, so it is
@@ -141,9 +189,10 @@ export const hermesConnector: Connector = {
     // The fork's provenance is the seat's own record of it, which the launcher writes into the seat's
     // profile when it forks. The launcher refuses a profile that is not where this names it.
     const resumeRecordPath = opts.resume !== undefined ? join(hermesSeatHome(opts.space, opts.name).home, HERMES_FORK_RECORD) : undefined;
+    const resumeRecordSource = opts.resumeSource ? `hfr1_${randomBytes(18).toString("base64url")}` : undefined;
     if (opts.resume !== undefined) {
       env.COTAL_HERMES_RESUME = opts.resume;
-      env.COTAL_HERMES_RESUME_HOME = process.env.HERMES_HOME?.trim() || join(homedir(), ".hermes");
+      if (!retainedFork && liveSource === undefined) env.COTAL_HERMES_RESUME_HOME = hermesSourceHome();
       env.COTAL_HERMES_RESUME_RECORD = resumeRecordPath!;
     }
     if (opts.role) env.COTAL_ROLE = opts.role;
@@ -164,11 +213,21 @@ export const hermesConnector: Connector = {
     // The launcher writes it as the managed profile's reasoning effort.
     if (opts.variant) env.COTAL_VARIANT = opts.variant;
     const artifacts: string[] = [];
+    let control: ControlEndpoint;
     try {
       // The exit watcher owns the socket directory and the single carrier even on a forced stop.
-      const control = controlEndpoint(opts.space, opts.name, artifacts);
+      control = controlEndpoint(opts.space, opts.name, artifacts);
       env.COTAL_CONTROL_SOCKET = control.path;
       Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
+      // The approval crosses as coordinates. A live export is too large for the environment, so it
+      // rides a private file removed with the launch's other artifacts.
+      if (opts.resumeSource) {
+        const { cwd, store, revision } = opts.resumeSource;
+        env.COTAL_HERMES_RESUME_SOURCE = JSON.stringify({
+          cwd, store, revision, reference: resumeRecordSource,
+          ...(liveSource !== undefined && { snapshot: writeLaunchArtifact(artifacts, "cotal-hermes-fork-", "source.json", liveSource) }),
+        });
+      }
       const seat = hermesSeatHome(opts.space, opts.name);
       if (!adoptHome && !opts.resume && (process.platform === "win32" || !existsSync(join(seat.home, HERMES_FORK_RECORD)))) {
         const root = mkdtempSync(join(tmpdir(), "cotal-hermes-"));
@@ -183,7 +242,10 @@ export const hermesConnector: Connector = {
       command: LAUNCH_COMMAND,
       args: [LAUNCH_ENTRY],
       env,
+      // The Manager reads a live fork source through it (src/fork-source.ts).
+      control,
       ...(resumeRecordPath ? { resumeRecordPath } : {}),
+      ...(resumeRecordSource ? { resumeRecordSource } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },

@@ -10,16 +10,16 @@
 #include <sys/file.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <limits.h>
-#include <stdlib.h>
 #include <sys/sysctl.h>
 #include <sys/ucred.h>
 #include <sys/un.h>
-#include <unistd.h>
 #endif
 
 static napi_value Peercred(napi_env env, napi_callback_info info) {
@@ -270,6 +270,42 @@ static napi_value LaunchdJob(napi_env env, napi_callback_info info) {
 }
 #endif
 
+#ifdef __linux__
+/* Replace the current native service image before it acquires a public lifetime. */
+static napi_value ExecCurrentProcess(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value input;
+  uint32_t count = 0;
+  if (napi_get_cb_info(env, info, &argc, &input, NULL, NULL) != napi_ok || argc != 1 ||
+      napi_get_array_length(env, input, &count) != napi_ok || count == 0 || count > 256) {
+    napi_throw_type_error(env, NULL, "expected an executable and argument vector");
+    return NULL;
+  }
+  char *args[257] = {0};
+  const char *failure = NULL;
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value value;
+    size_t size;
+    if (napi_get_element(env, input, i, &value) != napi_ok ||
+        napi_get_value_string_utf8(env, value, NULL, 0, &size) != napi_ok || size > 65536) {
+      failure = "invalid native argument";
+      break;
+    }
+    args[i] = malloc(size + 1);
+    if (!args[i]) { failure = "could not allocate native argument"; break; }
+    if (napi_get_value_string_utf8(env, value, args[i], size + 1, NULL) != napi_ok || strlen(args[i]) != size) {
+      failure = "invalid native argument";
+      break;
+    }
+  }
+  if (!failure && args[0][0] != '/') failure = "native executable must be absolute";
+  if (!failure) { execv(args[0], args); failure = strerror(errno); }
+  for (uint32_t i = 0; i < count; i++) free(args[i]);
+  napi_throw_error(env, NULL, failure);
+  return NULL;
+}
+#endif
+
 static void Export(napi_env env, napi_value exports, const char* name, napi_callback cb) {
   napi_value fn;
   napi_create_function(env, name, NAPI_AUTO_LENGTH, cb, NULL, &fn);
@@ -279,6 +315,9 @@ static void Export(napi_env env, napi_value exports, const char* name, napi_call
 static napi_value Init(napi_env env, napi_value exports) {
   Export(env, exports, "peercred", Peercred);
   Export(env, exports, "flockExclusiveNb", FlockExclusiveNb);
+#ifdef __linux__
+  Export(env, exports, "execCurrentProcess", ExecCurrentProcess);
+#endif
 #ifdef __APPLE__
   Export(env, exports, "processStartTime", ProcessStartTime);
   Export(env, exports, "userCacheDir", UserCacheDir);

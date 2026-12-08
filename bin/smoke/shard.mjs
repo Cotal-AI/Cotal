@@ -35,6 +35,7 @@ import { reapRunCustodians, reportCustodians } from "./reap-seat-custodians.mjs"
 import { neverRanBlock } from "./shard-never-ran.mjs";
 import { hasPostTallyAssertions, parseSentinel } from "./sentinel.mjs";
 import { poolSelection, runPool } from "./shard-pool.mjs";
+import { smokeTelemetryEnv } from "../../packages/smoke-kit/src/telemetry-env.mjs";
 
 const REPO = process.cwd();
 
@@ -124,7 +125,7 @@ const isWin = process.platform === "win32";
 function runSuite(bin, args) {
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
-      stdio: ["inherit", "pipe", "pipe"], shell: isWin,
+      stdio: ["inherit", "pipe", "pipe"], shell: isWin, env: smokeTelemetryEnv(),
     });
     let out = "";
     const take = (buf, write) => {

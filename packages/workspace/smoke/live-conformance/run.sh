@@ -3,7 +3,7 @@
 #
 #   packages/workspace/smoke/live-conformance/run.sh
 #
-# It builds the tree, then runs every harness found on PATH through the 15-cell checklist and writes
+# It builds the tree, then runs every harness found on PATH through the checklist and writes
 # results.json and results.md to $COTAL_LIVE_OUT (default ./live-conformance-results).
 #
 #   COTAL_LIVE_INSTALL=1      first install the pinned harnesses into a private prefix
@@ -12,6 +12,8 @@
 #                             provider; name the models with COTAL_LIVE_MODEL_<HARNESS> (and _2).
 #   COTAL_LIVE_HARNESSES=codex,pi   COTAL_LIVE_CELLS=1,3,15   pick harnesses and cells.
 #   COTAL_LIVE_SKIP_BUILD=1   use the tree as built.
+#   COTAL_LIVE_STATIC_AUTH=1  use a private static-auth mesh for native control cells.
+#   COTAL_LIVE_OPEN_MESH=1    verify refusals on an open mesh instead of using static auth.
 set -euo pipefail
 cd "$(dirname "$0")/../../../.."
 

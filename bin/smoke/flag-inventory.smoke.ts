@@ -98,7 +98,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   up: {
     flags: [
       "channels:string", "detach:boolean:d", "dry-run:boolean", "file:string:f", "host:string",
-      "idp:string", "manager-name:string", "max-sessions:string", "open:boolean", "runtime:string", "seat-cap:string", "server:string", "space:string",
+      "idp:string", "manager-name:string", "max-agents:string", "max-sessions:string", "open:boolean", "runtime:string", "seat-cap:string", "server:string", "space:string",
       // `up` starts in the background by default; `--foreground` keeps the stack in this terminal
       // and `--root` names the prepared project.
       "foreground:boolean", "root:string", "json:boolean:j", "plain:boolean",
@@ -280,6 +280,8 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     ],
     positionals: true,
   },
+  // `artifacts store` (2026-12): show the space's artifact store binding, or unbind it back to the default.
+  artifacts: { flags: ["json:boolean:j", "plain:boolean", "space:string:s", "yes:boolean:y"], positionals: true },
   // Saved references, discovery and every control-surface verb. `--refresh` on describe refuses
   // because no contract is cached; `--handle`, `--since`, `--lease` and `--result` refuse until
   // their native adapters exist.
@@ -341,18 +343,18 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   // The manager's lifecycle verbs and guarded maintenance over the hidden `reconcile-gate` and `seats`
   // command objects below. The CLI runs `manager <verb>` as `service <verb> manager`, with the service
   // flags and the manager preset's options, so the group itself declares only maintenance flags.
-  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "plain:boolean", "server:string", "space:string:s", "yes:boolean:y"], positionals: true },
+  manager: { flags: ["drain:boolean", "dry-run:boolean", "endpoint:string", "instance:string", "json:boolean:j", "max-agents:string", "plain:boolean", "server:string", "space:string:s", "yes:boolean:y"], positionals: true },
 
   // ---- Hidden entries the design keeps --------------------------------------------------------
   // The four deprecated daemon entries keep their pre-cut parsers for persisted callers (OS units,
   // scripts, containers) and warn on each run. `up` launches the twins, which share each entry's
   // declaration without the warning.
   supervise: {
-    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
+    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
     positionals: false,
   },
   "__daemon-manager": {
-    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
+    flags: ["console-host:string", "console-port:string", "execution:string", "launch:string", "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string", "resume-commit-token:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "space:string", "spawn:string", "ws-port:string"],
     positionals: false,
   },
   deliver: {
@@ -422,7 +424,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   },
   // `app-identity` (2026-10, #4082): hidden plumbing the Claude connector's local server runs to
   // open (`provision`) or retire one Claude app conversation's identity on a local mesh.
-  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "require-approval:boolean", "selection:string", "session:string", "space:string"], positionals: true },
+  "app-identity": { flags: ["dir:string", "events:boolean", "name:string", "require-approval:boolean", "selection:string", "session:string", "space:string", "watch-approval:boolean"], positionals: true },
   // The children `service start` execs under controller custody, the owned user-unit entry and the
   // startup child `setup --start` execs. Each takes only the arguments its launcher writes.
   "__service-auth": {
@@ -458,7 +460,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
   "__service-manager": {
     flags: [
       "console-host:string", "console-port:string", "idle-exit:string", "launch:string", "launch-request:string", "launch-sha256:string",
-      "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string",
+      "max-agents:string", "max-sessions:string", "name:string", "resume-attempt:string", "resume-commit-file:string", "resume-commit-sha256:string",
       "root:string", "roster:string", "runtime:string", "seat-cap:string", "server:string", "service-instance:string", "space:string",
       "state-directory:string", "ws-port:string",
     ],

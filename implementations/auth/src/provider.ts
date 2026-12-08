@@ -26,6 +26,9 @@ import { parseServiceAuthorityEnvelope, parseServiceAuthorityRequest } from "@co
 import { parseRemoteEndpointDeregisterRequest, parseRemoteEndpointDeregisterResult } from "@cotal-ai/core";
 import { CommandFailure, type ConversationAccount } from "@cotal-ai/workspace";
 import { readRemoteServiceAuthorityInfo, postRemoteServiceAuthority, serviceAuthorityUrl, withServiceAuthorityBudget, assertServiceViewFreshness } from "./service-authority-client.js";
+import { closeServiceRegistrationProposal } from "./service-registration-repair.js";
+import { parseOptionalRootExpiresAt } from "@cotal-ai/core";
+import { LOCAL_RETAINED_EXPIRY_PATH } from "./retained-manager-validation.js";
 import { conversationAccountKey, deleteIdpSpaceCatalog, fetchIdpJwt, hasIdpSessions, hasIdpSpaceCatalog, IdpSessionRejectedError, IdpTokenServerError, IdpUnreachableError, loadIdpSession, normalizeIdpUrl, prepareIdpSpaceCatalogs, probeIdpJwks, requireIdpSession } from "./login.js";
 import { deriveOwnerForIdpSubject } from "./derive.js";
 import { findActorUnified, findInteractiveActor, hashActorToken, newActorToken, notGrantedReason, withManagedGrantTransaction } from "./ledger.js";
@@ -345,6 +348,7 @@ export const cotalAuthProvider: AuthProvider = {
     try {
       res = await fetch(`${info.url}/exchange`, {
         method: "POST",
+        redirect: "manual",
         headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
         body: exchangeBody(idpJwt, request),
         signal: AbortSignal.timeout(15_000),
@@ -355,6 +359,8 @@ export const cotalAuthProvider: AuthProvider = {
         `the user-auth service for space "${space}" did not answer at ${info.url} (${e instanceof Error ? e.message : String(e)}) - restart it with \`cotal up\``,
       );
     }
+    if (res.status >= 300 && res.status < 400)
+      throw credentialFailure("refused", `the auth service's exchange at ${info.url}/exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (!res.ok) {
       const body = (await readAuthResponseJson(res, `the auth service's exchange at ${info.url}/exchange`)) as { error?: string };
       const limited = exchangeRateLimit(res.status, body, actor);
@@ -857,7 +863,26 @@ export const cotalAuthProvider: AuthProvider = {
   },
 
   async validateRetainedAgent(opts) {
-    return validateRetainedManagedAgent(opts);
+    const authority = await validateRetainedManagedAgent(opts);
+    if (!opts.includeRootExpiry) return authority;
+    const info = loadAuthServiceInfo(opts.dir);
+    if (!info || !pidAlive(info.pid)) return authority;
+    const url = new URL(LOCAL_RETAINED_EXPIRY_PATH, info.url);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || url.username || url.password)
+      throw new Error("local retained expiry requires the auth service's loopback listener");
+    const res = await fetch(url, {
+      method: "POST",
+      redirect: "error",
+      headers: { authorization: `Bearer ${info.cap}`, "content-type": "application/json" },
+      body: JSON.stringify({ space: opts.space, owner: authority.owner, actor: authority.actor, actorToken: opts.actorToken, sentinelCreds: opts.sentinelCreds }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    const result = await readAuthResponseJson(res, "local retained agent expiry") as { lifecycleUid?: unknown; rootExpiresAt?: unknown; error?: string };
+    if (res.status === 404) return authority;
+    if (!res.ok) throw new Error(result.error ?? `local retained agent expiry returned HTTP ${res.status}`);
+    if (result.lifecycleUid !== authority.lifecycleUid) throw new Error("retained agent lifecycle changed while reading root expiry");
+    const rootExpiresAt = parseOptionalRootExpiresAt(result.rootExpiresAt, "local retained agent expiry");
+    return rootExpiresAt === undefined ? authority : { ...authority, rootExpiresAt };
   },
 
   agentBearerCommand: "agent-bearer",
@@ -879,7 +904,7 @@ const conversationAccount: ConversationAccount = {
   async request(key, input) { return sendConversationIdentity(input, key); },
 };
 
-async function sendConversationIdentity({ url, idpUrl, method, body }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
+async function sendConversationIdentity({ url, idpUrl, method, body, signal }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
   const endpoint = new URL(url);
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
     throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
@@ -895,7 +920,7 @@ async function sendConversationIdentity({ url, idpUrl, method, body }: Parameter
       headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}),
         ...(method === "POST" ? { "Cotal-Conversation-Refusals": "1" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
     });
   } catch {
     throw new Error("conversation identity request outcome is unknown; retain its saved request and retry that same lifecycle");
@@ -1085,12 +1110,12 @@ function isGatewayOutage(status: number): boolean {
   return status === 502 || status === 503 || status === 504;
 }
 
-class ManagerAuthorityTransportError extends Error {}
+export class ManagerAuthorityTransportError extends Error {}
 
 function isManagerAuthorityTransportOutage(error: unknown): boolean {
   if (error instanceof DOMException && error.name === "TimeoutError") return true;
   const code = (error as { cause?: { code?: unknown } } | null)?.cause?.code;
-  return typeof code === "string" && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code);
+  return typeof code === "string" && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH", "ENETDOWN", "EHOSTDOWN", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code);
 }
 
 function isRunAuthorityOutage(error: unknown, space: string): error is Error {
@@ -1190,6 +1215,10 @@ function serviceClientTarget(store: SecretStore, dir: string, space: string): {
   return { base: info.url, idpUrl: idp.url, readSentinel: () => store.get(authClientSentinelKey(space)) };
 }
 
+export function closeRemoteServiceRegistration(input: Parameters<typeof closeServiceRegistrationProposal>[1] & { store: SecretStore; dir: string }) {
+  return closeServiceRegistrationProposal(serviceClientTarget(input.store, input.dir, input.request.space), input);
+}
+
 /** The exchange's rate limit as a `rate-limited` credential failure, carrying its wait and bucket. */
 function rateLimitedFailure(limited: ExchangeRateLimit): Error {
   return credentialFailure("rate-limited", limited.message, limited.remedy, { retryAfterSeconds: limited.retryAfterSeconds, limit: limited.limit });
@@ -1249,6 +1278,7 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
     try {
       res = await fetch(exchangeUrl, {
         method: "POST",
+        redirect: "manual",
         // The public face is capless: the proof in the body is the whole credential.
         headers: { "content-type": "application/json" },
         body: exchangeBody(idpJwt, request),
@@ -1263,6 +1293,8 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
       }
       res = undefined;
     }
+    if (res && res.status >= 300 && res.status < 400)
+      throw credentialFailure("refused", `the exchange at ${exchangeUrl} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (res && deadline === undefined && isGatewayOutage(res.status)) {
       await res.body?.cancel().catch(() => {});
       throw credentialFailure("unavailable", `the credential exchange for space "${space}" answered HTTP ${res.status}`, "check the space's auth service and gateway, then retry once the exchange is available");

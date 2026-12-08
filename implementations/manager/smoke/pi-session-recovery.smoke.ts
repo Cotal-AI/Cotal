@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   registry,
   type AgentHandle,
@@ -197,7 +197,7 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 
 const inventory = (manager as unknown as { resumeEntry(agent: typeof managed): { launch: { sessionId?: string }; identity: { lifecycleUid: string }; name: string } }).resumeEntry(managed);
 check(inventory.launch.sessionId === sessionId, "manager preservation records the exact current Pi session");
-const legacyInventory = { ...inventory, launch: { ...inventory.launch, sessionId: undefined } };
+const legacyInventory = { ...inventory, launch: { ...inventory.launch, sessionId: undefined, sessionStatePath: undefined } };
 const legacyPath = join(workspaceRoot, ".cotal", "pi-sessions", `${legacyInventory.name}-${legacyInventory.identity.lifecycleUid}.json`);
 writeFileSync(legacyPath, JSON.stringify({ version: 1, sessionId, status: "running" }) + "\n");
 const bridged = (manager as unknown as { retainedSessionId(entry: typeof legacyInventory, connector: Connector): string | undefined }).retainedSessionId(legacyInventory, connector);
@@ -210,6 +210,64 @@ assert.throws(
 );
 checks++;
 writeFileSync(statePath, JSON.stringify({ version: 1, sessionId, status: "running" }) + "\n");
+
+// #11983: a non-Pi continuation connector's older inventory (written before that connector declared
+// continuation) carries neither sessionId nor sessionStatePath. It must not probe Pi's upgrade
+// bridge (a file there names a Pi session, never this connector's) and must refuse naming the
+// connector, while the batch keeps the entry (the caller refuses the resume, not silently drops it).
+{
+  const foreign: Connector = {
+    kind: "connector",
+    name: "codex",
+    supportsSessionContinuation: true,
+    buildLaunch(opts): LaunchSpec { throw new Error(`codex buildLaunch must not run in this check (${opts.name})`); },
+  };
+  // A Pi bridge file exists for this seat: on pre-fix main it was read and its session adopted.
+  const trap = join(workspaceRoot, ".cotal", "pi-sessions", `codex-seat-${initialOpts.lifecycleUid}.json`);
+  writeFileSync(trap, JSON.stringify({ version: 1, sessionId: "01234567-89ab-7def-8abc-def012345678", status: "running" }) + "\n");
+  const older = { ...inventory, name: "codex-seat", launch: { ...inventory.launch, sessionId: undefined, sessionStatePath: undefined } };
+  assert.throws(
+    () => (manager as unknown as { retainedSessionId(entry: typeof older, connector: Connector): string | undefined }).retainedSessionId(older, foreign),
+    (error: unknown) => error instanceof Error &&
+      error.message === "retained codex agent codex-seat has no sessionId in its older inventory; refusing to resume fresh and lose its context",
+    "a codex entry with neither sessionId nor pointer refuses naming the connector",
+  );
+  checks++;
+  // With a recorded pointer, the connector's own state file is the proof (a v2 pointer names the
+  // native prompt that must be answered, and a missing file is a broken record, not a Pi probe).
+  const pointer = join(workspaceRoot, "codex-state", "codex-seat.json");
+  mkdirSync(dirname(pointer), { recursive: true });
+  writeFileSync(pointer, JSON.stringify({ version: 1, sessionId, status: "running" }) + "\n");
+  const pointerEntry = { ...older, launch: { ...older.launch, sessionStatePath: pointer } };
+  const pointed = (manager as unknown as { retainedSessionId(entry: typeof pointerEntry, connector: Connector): string | undefined }).retainedSessionId(pointerEntry, foreign);
+  check(pointed === sessionId, "a codex entry with a recorded pointer recovers its session from that pointer");
+  writeFileSync(pointer, JSON.stringify({ version: 2, connector: "codex", status: "prompt", prompt: "Trust project folder?", cwd: workspaceRoot }) + "\n");
+  assert.throws(
+    () => (manager as unknown as { retainedSessionId(entry: typeof pointerEntry, connector: Connector): string | undefined }).retainedSessionId(pointerEntry, foreign),
+    /recorded session state .*Trust project folder\?|Trust project folder\? .*refusing to resume fresh/,
+    "a codex pointer at a prompt is a specific refusal, not a generic one",
+  );
+  checks++;
+  rmSync(pointer, { force: true });
+  assert.throws(
+    () => (manager as unknown as { retainedSessionId(entry: typeof pointerEntry, connector: Connector): string | undefined }).retainedSessionId(pointerEntry, foreign),
+    (error: unknown) => error instanceof Error && error.message.includes("recorded session state") && error.message.includes("refusing to resume fresh") &&
+      !error.message.includes("pi-sessions") && !error.message.includes("Reload the live Pi seat"),
+    "a codex pointer that cannot be read refuses without Pi's remedy",
+  );
+  checks++;
+  // Same shape for opencode: one connector name apart, no special case either way.
+  const openConnector: Connector = { ...foreign, name: "opencode" };
+  const openEntry = { ...inventory, name: "open-seat", launch: { ...inventory.launch, sessionId: undefined, sessionStatePath: undefined } };
+  assert.throws(
+    () => (manager as unknown as { retainedSessionId(entry: typeof openEntry, connector: Connector): string | undefined }).retainedSessionId(openEntry, openConnector),
+    (error: unknown) => error instanceof Error &&
+      error.message === "retained opencode agent open-seat has no sessionId in its older inventory; refusing to resume fresh and lose its context",
+    "an opencode entry with neither sessionId nor pointer refuses naming the connector",
+  );
+  checks++;
+  rmSync(trap, { force: true });
+}
 
 // Fourth crash in the rolling window is a loop: no fourth spawn and normal terminal cleanup runs.
 handles.at(-1)!.crash();

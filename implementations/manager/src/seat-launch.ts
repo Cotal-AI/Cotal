@@ -1,18 +1,20 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { accessSync, constants, existsSync, lstatSync, realpathSync, statSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
-import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
+import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER, digestIdToken, EpEnvelopeError, eventChannel, eventChannelPrincipal, grantOverreach, grantParts, isIssuedCaller, issuedSpawnerStanding, MAX_SCHEDULE_MS, parsePersonaEndpoints, personaDir, personaLinkTarget, principalKey, registry, rejectionText, renderOnceTask, resolveReadAcl, runDriverCaller, shownSpawner, withIssuerSession, type AgentDef, type Connector, type ControlReply, type CotalEndpoint, type DelegatedGrant, type EpCaller, type EpCapability, type GrantOverreach, type InlinePersona, type IssuedStore, type IssuedSubjectPermissions, type LaunchOpts, type LifecycleStateTransport, type RunAdmission, type RunRevocation } from "@cotal-ai/core";
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
+import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { RunHosting } from "./run-hosting.js";
-import type { Runtime } from "./runtime/index.js";
+import type { ExecutionRuntime } from "./runtime/index.js";
 import { SeatStart } from "./seat-start.js";
-import type { SpawnHooks, StartAgentOpts } from "./seat-types.js";
+import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { onceTurnNote, turnHoldToken } from "./turn-relay.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
@@ -166,8 +168,9 @@ export function foreignEventChannels(channels: readonly string[], owner: string,
 export interface SeatLaunchDeps {
   installedExtensions: () => boolean;
   ep: () => CotalEndpoint;
+  agentFor: (name: string) => ManagedAgent | undefined;
   runHosting: () => RunHosting | undefined;
-  requiredRuntime: () => Runtime;
+  requiredRuntime: () => ExecutionRuntime;
   meshMode: () => "open" | "static" | "user";
   executionRefusal: () => string;
   nameError: (name: string) => string | undefined;
@@ -215,6 +218,7 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
   return {
     installedExtensions: () => m["installedExtensions"],
     ep: () => m["ep"],
+    agentFor: (name) => m["agents"].get(name),
     runHosting: () => m["runHosting"],
     requiredRuntime: () => m["requiredRuntime"],
     meshMode: () => m["meshMode"],
@@ -265,9 +269,26 @@ export function seatLaunchDeps(m: Manager): SeatLaunchDeps {
 export class SeatLaunch {
   /** The agent-start path. Shares this component's deps, and calls back into it for its leaf steps. */
   private readonly seatStart: SeatStart;
+  /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
+  readonly harnessSessions: HarnessSessions;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
+    this.harnessSessions = new HarnessSessions(parts, {
+      // Read at use: the Manager fills its config after it builds its parts.
+      workspaceRoot: () => config.workspaceRoot,
+      // Only a Manager registered for one signed-in owner runs for that person alone.
+      owner: () => config.remoteAuthority?.owner,
+      runtime: () => deps.requiredRuntime(),
+      resolveSpawnCwd: (value) => this.resolveSpawnCwd(value),
+      liveControl: (pin, owner, agent, cwd) => {
+        const seat = deps.agentFor(pin.actor);
+        if (seat?.userOwner !== owner || seat.agent !== agent || seat.lifecycleUid !== pin.uid || seat.launch.cwd !== cwd ||
+          seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
+        return seat.control;
+      },
+    });
     this.seatStart = new SeatStart(config, deps, parts, {
+      sessionChoice: (...args) => this.sessionChoice(...args),
       checkSpawnCwd: (...args) => this.checkSpawnCwd(...args),
       harnessUnavailableError: (...args) => this.harnessUnavailableError(...args),
       onceRefusal: (...args) => this.onceRefusal(...args),
@@ -374,7 +395,7 @@ export class SeatLaunch {
 
   /** The refusal for a `once` spawn this manager cannot run as one task: every check is made before
    *  anything is allocated, so a refused spawn leaves nothing behind. */
-  onceRefusal(connector: Connector, runtime: Runtime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): string | undefined {
+  async onceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<StartAgentOpts, "once" | "supervise" | "launchOptions" | "prompt" | "autoName">, spawner: string | undefined, hooks: SpawnHooks | undefined): Promise<string | undefined> {
     if (!hooks?.onOnce) return "once: a once task rides the spawn action, which this launch door is not";
     if (launch.prompt === undefined || launch.prompt.trim() === "") return "once: needs a prompt, which is the task";
     if (launch.supervise !== undefined) return "once: a once seat is never restarted, so it cannot carry supervise";
@@ -385,7 +406,7 @@ export class SeatLaunch {
     if (connector.onceNeedsConfirmed !== undefined && !runtime.reportsStartupOutcome)
       return `once: runtime "${runtime.kind}" does not report how a seat's startup ended, which a once seat on the ${connector.name} connector needs`;
     if (runtime.spawnDelegated) return `once: runtime "${runtime.kind}" starts seats outside this host, where this manager cannot prove the seat's exit`;
-    const operator = connector.waitsForOperator?.(launch.launchOptions);
+    const operator = await connector.waitsForOperator?.(launch.launchOptions);
     if (operator !== undefined) return `once: these launch options make the seat wait at ${operator} before it starts, so nothing could take its task`;
     // The task's relay record, measured with the widest deadline it could carry.
     const { note, payload } = onceTurnNote({
@@ -698,4 +719,22 @@ export class SeatLaunch {
 
   /** {@link SeatStart.startActive}. */
   startActive(...args: Parameters<SeatStart["startActive"]>): ReturnType<SeatStart["startActive"]> { return this.seatStart.startActive(...args); }
+
+  /** Why a launch cannot run its seat mode or saved session, checked before anything is provisioned:
+   *  a `launchOptions["seat-mode"]` the connector does not offer on this runtime is refused, and a
+   *  `resume` that names an `ncs1_` handle is refused unless it resolves. A resolved handle is written
+   *  back to `opts.resume` as the session id it stands for. The host fields carry its validated
+   *  source to the connector. A plain `resume` passes through unchanged. */
+  async sessionChoice(connector: ExecutionConnector, runtime: ExecutionRuntime, opts: Pick<StartAgentOpts, "resume" | "resumeClaim" | "served">, launchOptions: Record<string, unknown> | undefined, cwd: string, harness: Pick<LaunchOpts, "resolvedBinaries" | "envAllow" | "resumeSource">, caller: EpCaller | undefined): Promise<string | undefined> {
+    const modeRefused = await seatModeRefusal(connector, runtime, launchOptions, harness.resolvedBinaries);
+    if (modeRefused) return modeRefused;
+    if (!isSessionHandle(opts.resume)) return undefined;
+    if (opts.resumeClaim !== undefined) return "resume: a saved-session handle names a session on this host, so it carries no resumeClaim";
+    if (!connector.sessions && !connector.supportsSnapshotFork) return `resume: ${connector.name} lists no saved sessions, so it takes no saved-session handle`;
+    const resolved = await this.harnessSessions.resolve(opts.resume, { caller, connector, cwd, requestId: opts.served, ...harness });
+    if ("refusal" in resolved) return resolved.refusal;
+    opts.resume = resolved.sessionId;
+    harness.resumeSource = resolved.source;
+    return undefined;
+  }
 }

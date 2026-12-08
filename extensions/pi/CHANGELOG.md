@@ -1,5 +1,85 @@
 # @cotal-ai/pi
 
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Patch Changes
+
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+
+## 0.197.1
+
+### Patch Changes
+
+- 385e036: Declare Pi’s model library as an optional peer so live model choices use the library provided by the Pi installation.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Minor Changes
+
+- c755277: Pi live forks. On Linux, a running managed Pi agent on an installed Pi 0.84.3 or 1.7.0 package can be forked into a new agent through the Manager's live fork source. While Pi is idle, the seat gives its current session file, 2 MiB at most and only for the directory it was launched in. The new agent forks a private copy of those exact bytes with `pi --fork`. The source session is left unchanged and keeps running.
+- e66341d: Pi saved sessions in the launch picker. On a local owner Manager with an installed Pi 0.84.3 or 1.7.0, `harness-sessions` lists the sessions Pi saved for the exact launch directory, read with Pi's own session manager from the folder a seat would use. Listing starts no model, creates no session folder and returns no titles or transcript text. A selected handle forks a private copy of the session as it was listed and refuses one that changed; the seat's record keeps an opaque reference instead of the source path.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- ca06b80: Show a managed pi session's configured automatic compaction and automatic retry preferences when the embedded extension API reports them. The settings are read-only and do not change launch permissions.
+
+### Patch Changes
+
+- fd10eac: Keep Pi sessions read-only in the owner view. Another Pi process can rename the same journal without updating the running seat, so the owner action could overwrite a newer title. Pi's native `/name` command is unchanged.
+- d0046f6: Show a short list of registered command names on each Pi extension row so owners can tell loaded extensions apart without exposing their paths or package metadata.
+- 81f64ce: Search the running Pi 0.84.3 or 1.7.0 session’s available models and thinking levels over the owner route, respecting Pi’s configured model scope.
+- 6ba071c: Add `Connector.supportsSleep`, the authenticated `quiesce` and `unquiesce` control gate in `@cotal-ai/connector-core`, and sleep support for managed Pi seats. While quiesced, a seat suppresses presence writes and holds incoming deliveries unacked across heartbeats and reconnects until `unquiesce` lifts the gate or the seat exits cleanly. A refused `quiesce` never leaves the gate half-raised: a connector handler that fails or throws after latching has the gate lifted again, a held workflow turn or an in-flight turn pull refuses the quiesce, and a Pi seat persists its session id before the gate rises so a failed write answers `{ ok: false }` with the seat still live.
+
+## 0.192.0
+
+### Minor Changes
+
+- ffc4fbd: Let owners of managed pi seats read available skills and extensions, session history, and conversation checkpoints, and rename a newly saved session.
+
 ## 0.191.0
 
 ### Minor Changes

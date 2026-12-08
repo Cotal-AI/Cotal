@@ -1,5 +1,252 @@
 # @cotal-ai/delivery
 
+## 0.199.5
+
+### Patch Changes
+
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+  - @cotal-ai/workspace@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/workspace@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
+## 0.199.0
+
+### Minor Changes
+
+- 285794c: Artifacts can live in a store that takes the bytes itself, so no artifact byte passes through the
+  delivery daemon or the broker. The `artifacts` endpoint moves to revision 3: `put-begin` and
+  `fetch-chunk` hand a client a short-lived link for one upload or one byte range, and `put-commit`
+  asks the store for its own full-object SHA-256 and length before anything is kept. The daemon keeps
+  every authorization decision, the digest index, the sweep and the storage generations.
+  
+  Core adds the direct facet to the store contract (`ArtifactStore.direct`, `materialKinds`, `inspect`)
+  and the client's direct leg in `putArtifact` and `fetchArtifact`; a revision 2 client gets a refusal
+  that says so. Workspace adds a direct store's material, kept per store under its own key builder
+  (`artifactStoreMaterialKey`), and the bind record that vouches for it (`writeArtifactStoreBound`). The
+  daemon serves a direct store only when that record names the bound store, its material kinds, the
+  location and the exact bytes. The delivery daemon refuses a binding that would leave live artifacts
+  unreachable, moves the index to a new store only once nothing is live, and answers `artifactHolders`
+  for what the index holds.
+- 82d5a36: `cotal deliver --spaces` serves endpoints per space. The space manifest may now be version 2, one object
+  per space, `{"space": "<s>", "serve": ["artifacts"]}`, where `serve` is that lane's `--serve`. A version 1
+  manifest (a list of space names) still serves no endpoint, and the host reads both through one parser,
+  so a writer can move a running host from one to the other. A changed `serve` reopens that space's lane
+  alone, and an unknown endpoint name or an artifact store that refuses refuses that lane alone.
+  `SpaceSettings.version1` gives a settings host the settings every space gets from a version 1 manifest;
+  a host without it stays version 2 only, as the auth service host does.
+
+### Patch Changes
+
+- Updated dependencies [285794c]
+- Updated dependencies [82d5a36]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [64f885c]
+- Updated dependencies [301e213]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+
+## 0.198.0
+
+### Minor Changes
+
+- b8f0fef: Artifact bytes now sit behind a registered store. Core adds the `artifact-store` extension kind
+  and its contract (`ArtifactStore`, `ArtifactStoreSpace`): verified put, stat, ranged read, a
+  two-step removal and a names-only inventory. The delivery daemon's handlers and sweep reach the
+  bytes only through it, and today's object code is its first store, `jetstream`, moved as it is.
+  Workspace adds the per-space binding (`ARTIFACT_STORE_BINDING_KIND`, `readArtifactStoreBinding`):
+  one key beside the artifacts endpoint material, read once when the daemon starts. No binding
+  means `jetstream`. A binding that is not a store name, or names an unregistered store, stops the
+  delivery daemon before it connects, with no fallback. Nothing on the wire changes.
+
+### Patch Changes
+
+- Updated dependencies [b8f0fef]
+- Updated dependencies [1ec212a]
+- Updated dependencies [8d7f825]
+- Updated dependencies [edb6664]
+- Updated dependencies [b05210b]
+- Updated dependencies [012a127]
+- Updated dependencies [d0a69e4]
+  - @cotal-ai/core@0.198.0
+  - @cotal-ai/workspace@0.198.0
+
+## 0.197.1
+
+### Patch Changes
+
+- Updated dependencies [31d0d96]
+  - @cotal-ai/workspace@0.197.1
+  - @cotal-ai/core@0.197.1
+
+## 0.197.0
+
+### Patch Changes
+
+- Updated dependencies [7f8807b]
+- Updated dependencies [fd2b793]
+- Updated dependencies [40c86bb]
+- Updated dependencies [1b4c40a]
+- Updated dependencies [9240325]
+  - @cotal-ai/workspace@0.197.0
+  - @cotal-ai/core@0.197.0
+
+## 0.196.0
+
+### Patch Changes
+
+- Updated dependencies [e416666]
+- Updated dependencies [2f42199]
+- Updated dependencies [d094b0c]
+- Updated dependencies [5b11c07]
+- Updated dependencies [241fb0c]
+- Updated dependencies [b93a11e]
+- Updated dependencies [025ae27]
+- Updated dependencies [16079b6]
+- Updated dependencies [b16c75e]
+  - @cotal-ai/core@0.196.0
+  - @cotal-ai/workspace@0.196.0
+
+## 0.195.0
+
+### Patch Changes
+
+- Updated dependencies [2d95004]
+  - @cotal-ai/workspace@0.195.0
+  - @cotal-ai/core@0.195.0
+
+## 0.194.0
+
+### Patch Changes
+
+- Updated dependencies [bd423aa]
+- Updated dependencies [d60d6d3]
+- Updated dependencies [4bafe54]
+- Updated dependencies [40dbfb0]
+- Updated dependencies [210c1b4]
+- Updated dependencies [ae8b47f]
+- Updated dependencies [5ef9fd0]
+- Updated dependencies [e7587ef]
+- Updated dependencies [672f458]
+- Updated dependencies [c6a5438]
+- Updated dependencies [2a5e1d9]
+  - @cotal-ai/workspace@0.194.0
+  - @cotal-ai/core@0.194.0
+
+## 0.193.1
+
+### Patch Changes
+
+- Updated dependencies [5076c22]
+  - @cotal-ai/workspace@0.193.1
+  - @cotal-ai/core@0.193.1
+
+## 0.193.0
+
+### Patch Changes
+
+- 0a93307: Require TLS for delivery membership, liveness, eviction, and pending presence connections when the mesh record or command requires it.
+- Updated dependencies [93b87ad]
+- Updated dependencies [5731bb2]
+- Updated dependencies [3ee646e]
+- Updated dependencies [8e93317]
+- Updated dependencies [442a616]
+- Updated dependencies [340c237]
+- Updated dependencies [2e030f0]
+- Updated dependencies [07a5b9a]
+- Updated dependencies [253ee13]
+- Updated dependencies [0a93307]
+- Updated dependencies [75d84a4]
+- Updated dependencies [0bafb85]
+- Updated dependencies [19ca372]
+- Updated dependencies [dc71cca]
+- Updated dependencies [266fb23]
+- Updated dependencies [8847fce]
+- Updated dependencies [0649c1b]
+- Updated dependencies [7cfb917]
+- Updated dependencies [1165bfa]
+- Updated dependencies [418acaa]
+- Updated dependencies [b160b3c]
+- Updated dependencies [9cf50b0]
+- Updated dependencies [c5b90f0]
+- Updated dependencies [7413e98]
+- Updated dependencies [77b1120]
+- Updated dependencies [329441e]
+- Updated dependencies [5f78961]
+- Updated dependencies [6ba071c]
+- Updated dependencies [9b67c97]
+- Updated dependencies [0752230]
+  - @cotal-ai/core@0.193.0
+  - @cotal-ai/workspace@0.193.0
+
+## 0.192.0
+
+### Patch Changes
+
+- Updated dependencies [514ac83]
+- Updated dependencies [f9d2250]
+- Updated dependencies [3190afb]
+- Updated dependencies [7656b13]
+- Updated dependencies [8279621]
+- Updated dependencies [80e3722]
+- Updated dependencies [7503f8c]
+- Updated dependencies [2adf323]
+- Updated dependencies [440df45]
+- Updated dependencies [e4ce290]
+- Updated dependencies [f1c71d7]
+- Updated dependencies [e71774a]
+- Updated dependencies [84d6d95]
+- Updated dependencies [37a1e8f]
+- Updated dependencies [cfecdb5]
+- Updated dependencies [2270745]
+- Updated dependencies [425276a]
+- Updated dependencies [1686957]
+- Updated dependencies [2338abf]
+- Updated dependencies [9affd39]
+- Updated dependencies [4e2a411]
+- Updated dependencies [01c3b9a]
+- Updated dependencies [ec42adc]
+- Updated dependencies [ef3710b]
+- Updated dependencies [41f3259]
+- Updated dependencies [65db4ce]
+- Updated dependencies [b094ade]
+- Updated dependencies [8953706]
+- Updated dependencies [40024db]
+- Updated dependencies [8100f4f]
+  - @cotal-ai/core@0.192.0
+  - @cotal-ai/workspace@0.192.0
+
 ## 0.191.0
 
 ### Patch Changes

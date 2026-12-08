@@ -27,6 +27,7 @@ import {
   spaceStreamsExpected,
   shownTime,
   concreteChannelProblem,
+  namedHistoryFilter,
 } from "@cotal-ai/workspace";
 import { credentialEnded } from "../lib/connect.js";
 import { spaceChoiceRemedy } from "../lib/choose-target.js";
@@ -41,8 +42,9 @@ import { streamsAbsent } from "../lib/space-streams.js";
 import { brokerStoreWrite, storeDamageNotice } from "../lib/broker-store-health.js";
 import { scriptLine } from "../watch-data.js";
 import { registryFailure } from "../lib/registry-errors.js";
-import { displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
-import { recordTelemetryFailure } from "../telemetry.js";
+import { crossFolderRemedy, displayRemedy, hasMovedStackRemedy } from "../lib/self-exec.js";
+import { recordTelemetryError, recordTelemetryFailure } from "../telemetry.js";
+import { terminalText } from "../lib/terminal-text.js";
 
 const dmsFlag = { name: "dms", type: "boolean", description: "read all accessible channels and DMs (needs a DM read grant). With clear, also clear DMs" } as const;
 const forceFlag = { name: "force", type: "boolean", description: "removed flag. Omit it from reads and previews" } as const;
@@ -82,14 +84,13 @@ const SEEN_IDS = 10_000;
 /** How many code units of a message a text or plain row shows. */
 const ROW_TEXT = 500;
 
-/** A message's text as a row shows it: whole up to `ROW_TEXT` code units, else cut there and marked
- *  with the code units not shown. `--limit` bounds messages, and one message can be close to a megabyte.
- *  `--json` carries the text as it was sent. The count is code units, the same measure `watch` uses. */
+/** A message's display row strips terminal controls from at most `ROW_TEXT` code units and marks
+ *  a cut with the number not shown. `--json` carries the full, unfiltered rendered text. */
 function rowText(text: string): string {
-  if (text.length <= ROW_TEXT) return text;
+  if (text.length <= ROW_TEXT) return terminalText(text);
   let head = text.slice(0, ROW_TEXT);
   if (/[\uD800-\uDBFF]/u.test(head.at(-1)!)) head = head.slice(0, -1);
-  return `${head}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
+  return `${terminalText(head)}… (${text.length - head.length} text code units not shown; --json carries the whole text)`;
 }
 /** How long a `--dms` read waits for the roster that names DM recipients before it shows principals. */
 const ROSTER_MS = 2_000;
@@ -319,12 +320,20 @@ export async function history(args: ParsedArgs): Promise<void> {
     // A refusal before the snapshot still belongs to the follow protocol, not a finite read.
     const spaceRemedy = isConnectRefusal(error) ? spaceChoiceRemedy(error.cause, "history", args, args.raw) : undefined;
     const failure = isCommandFailure(error) ? error
-      : isConnectRefusal(error) ? error.failure(spaceRemedy !== undefined ? () => spaceRemedy : hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
+      : isConnectRefusal(error) ? error.failure(spaceRemedy !== undefined ? () => spaceRemedy
+        : error.parts?.restartRoot !== undefined ? crossFolderRemedy : hasMovedStackRemedy(error.cause) ? displayRemedy : undefined)
       : isMeshRegistryError(error) ? registryFailure(error)
       : new CommandFailure("unknown", "OPERATION_UNKNOWN", error instanceof Error ? error.message : String(error));
     recordTelemetryFailure(failure.outcome, failure.code, error);
     exitAfterStreamSetupFailure(historySetupFailureRecords(args, failure), exitCode(failure.outcome, failure.code));
   }
+}
+
+/** A named channel's refusal names the space, the channel and the credential's grant. Telemetry gets
+ *  fixed text instead; the local refusal keeps every word. */
+function channelRefusal(telemetryText: string, failure: CommandFailure): CommandFailure {
+  recordTelemetryError(telemetryText);
+  return failure;
 }
 
 async function readHistory(v: FlagValues<typeof historyFlags>, channel: string | undefined, limit: number, since: Since | undefined, presentation: ReturnType<typeof presentationOf>, markSnapshot: () => void): Promise<void> {
@@ -374,7 +383,7 @@ async function readHistory(v: FlagValues<typeof historyFlags>, channel: string |
     });
     // Damage the space's broker on this machine logged since it started is named. A broker whose log
     // is not on this machine is not checked.
-    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space) : undefined;
+    const damage = conn.root ? brokerStoreWrite(conn.root, conn.space, conn.server) : undefined;
     if (damage?.state === "damaged") warnings.push({ code: "STORE_DAMAGE_LOGGED", target, message: storeDamageNotice(damage) });
     // A channel the space lacks was read in full, and the stream was read as the broker serves it;
     // only the other warnings name a part not read.
@@ -439,7 +448,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     }
     warnings.push({ code: "CHANNELS_UNREAD", target: req.target, message: `the channel list could not be read, so its retained count is unknown: ${(e as Error).message}` });
   }
-  const channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
+  let channels = req.channel !== undefined ? [req.channel] : (listed ?? []).map((row) => row.channel);
 
   let read: HistoryItem[] = [];
   let olderRetained: boolean | null = null;
@@ -450,7 +459,14 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
     try {
       // One extra matching post locates the boundary even when other channels interleave.
       const limit = req.since?.kind === "seq" ? Math.min(req.limit + 1, Number.MAX_SAFE_INTEGER) : req.limit;
-      rows = await ep.multiChannelHistory(channels, { limit });
+      const filter = req.channel === undefined && conn.creds && !conn.bearer ? namedHistoryFilter(conn.space, credsClaims(conn.creds)) : undefined;
+      if (filter) {
+        const named = channels.filter(filter);
+        if (channels.length && !named.length) throw new CommandFailure("refused", "PERMISSION_DENIED", "this credential has no usable named history grant for the listed channels", { target: req.target });
+        if (named.length < channels.length) warnings.push({ code: "CHANNELS_DENIED", target: req.target, message: "channel history is limited to the channels this credential's reader grants cover" });
+        channels = named;
+      }
+      rows = await ep.multiChannelHistory(channels, filter ? { limit, batch: 1 } : { limit });
     } catch (e) {
       if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read ${req.channel ? `#${req.channel}` : "channel history"} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
       if (/wildcard|not a valid channel|channel name/i.test((e as Error).message)) throw usage((e as Error).message);
@@ -491,7 +507,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
       // A credential whose own grant leaves the channel out is told what it does grant, unread.
       if (reader && !reader.channels.some((granted) => subjectMatches(granted, ch))) {
         if (req.channel !== undefined)
-          throw new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` });
+          throw channelRefusal("the credential may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this credential may not read #${ch} in ${conn.space}: its history grant is ${grantedText(reader.channels)}`, { target: req.target, remedy: `read a channel it grants, or mint one that reads #${ch} with \`cotal auth mint <label> --space ${conn.space} --allow-subscribe ${ch} --out <file>\`` }));
         denied.push(ch);
         continue;
       }
@@ -501,7 +517,7 @@ export async function readWindow(ep: CotalEndpoint, conn: Connection, req: Windo
         if (!page.complete) incomplete = true;
       } catch (e) {
         if (req.channel !== undefined) {
-          if (denial(e)) throw new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target });
+          if (denial(e)) throw channelRefusal("the identity may not read the requested channel", new CommandFailure("refused", "PERMISSION_DENIED", `this identity may not read #${ch} in ${conn.space}: ${(e as Error).message}`, { target: req.target }));
           throw e;
         }
         if (denial(e)) denied.push(ch);
@@ -716,7 +732,10 @@ function openLive(ep: CotalEndpoint, conn: Connection, channel: string | undefin
         process.exitCode = exitCode(failure.outcome, failure.code);
       }
       if (presentation === "json") writeStreamRecord(streamRecord("history", "end", target, { reason: failure ? "refused" : ended ?? "stopped" }));
-      if (!failure && ended) process.exitCode = ended === "interrupted" ? 130 : 143;
+      if (!failure && ended) {
+        process.exitCode = ended === "interrupted" ? 130 : 143;
+        recordTelemetryError(ended === "interrupted" ? "history follow ended after SIGINT" : "history follow ended after SIGTERM");
+      }
     },
   };
 }

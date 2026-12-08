@@ -1,7 +1,7 @@
 /** The service host's caller policy: caller grants (G1-G6), caller revocation (K0-K3) and the policy
  *  reads. openServiceHostOperations builds them once over its closure. */
 import { EpEnvelopeError, canonicalJson, contractDigest, endpointCapabilitiesWithin, parseEndpointCapabilities, serviceGateApprovalLive, type EpCapability, type ServicePrincipal } from "@cotal-ai/core";
-import { callerParentRefs } from "./service-caller-ancestry.js";
+import { callerParentRefs, planCallerParentRefs } from "./service-caller-ancestry.js";
 import { findActorUnified } from "./ledger.js";
 import { registryMaxPayload, registryServerId, registryStores } from "./lifecycle-registry.js";
 import { genuinePlaneHold, readPlaneClaim } from "./plane-claim.js";
@@ -169,7 +169,7 @@ export function serviceHostCaller(deps: ServiceHostCallerDeps) {
       if (!withinCeiling(gate.row.serviceAuthority.callerCeiling, capabilities, grantee, service)) return out(denied("permission-denied"));
       let parentRefs: ServiceCallerGrant["parentRefs"];
       try {
-        parentRefs = await callerParentRefs({ space, ledgerDir: opts.ledgerDir, grantee, capabilities, service,
+        parentRefs = await planCallerParentRefs({ space, ledgerDir: opts.ledgerDir, grantee, capabilities, service,
           readPolicy: async (p) => { const read = await readPolicy(ctx, p.lifecycleUid); if (read.state === "absent") return undefined;
             if (!boundTo(read.row, p)) throw new EpEnvelopeError("permission-denied", "parent policy has another exact principal"); return read.row; } });
       } catch (e) { if (e instanceof EpEnvelopeError) return out(denied("permission-denied")); throw e; }

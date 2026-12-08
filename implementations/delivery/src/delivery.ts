@@ -28,8 +28,11 @@ import { DeliveryTransportHealth } from "./transport-health.js";
 import { executeEviction, executeEvictions, executePlaneLiveness, executePrincipalLiveness, validateScanTargetAdmission, type ScanTarget } from "./evict-exec.js";
 import { healConnectionEvictor } from "./sys-creds.js";
 import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./delivery-startup.js";
-import { parseServeFlag, ServedEndpoints, type ServedEndpointCatalog } from "./served-endpoints.js";
+import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
 import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
+// The default artifact store registers itself when this module loads, so every entry into the daemon
+// (index, this module, a hosted composition) finds it without importing the package index.
+import "./stores/jetstream-store.js";
 import type { KickAuthority } from "./kick-authority.js";
 import type { HostedContextInputs, HostedServiceHandle, HostedServiceState, SpaceLane } from "@cotal-ai/workspace";
 import {
@@ -119,10 +122,6 @@ export interface DeliveryNativeConnection extends NativeConnectionBinding {
   label: "endpoint" | "membership-rw" | "timer-writer" | (string & {});
 }
 
-/** The endpoints this daemon can be asked to serve with `--serve` (or hosted `endpoints`). Each
- *  entry builds its contract and handlers; a name outside the table is refused at start. */
-export const SERVED_ENDPOINT_CATALOG: ServedEndpointCatalog = Object.freeze({ artifacts: artifactsServedEndpoint });
-
 /** A hosted delivery context, with the native bindings of its data-account connections. */
 export interface DeliveryServiceHandle extends HostedServiceHandle {
   /** Every data-account connection this context holds now: the endpoint's, the membership feed's
@@ -188,6 +187,9 @@ export interface DeliveryLaneOptions {
    *  of an eviction is kicked through the host (`kick-authority.ts`). Without it, the lane kicks with
    *  the space's own stored connection evictor, as a single-space daemon does. */
   kickAuthority?: KickAuthority;
+  /** The endpoints this lane serves besides delivery, as `--serve` names them for one space. Checked at
+   *  open, so an unknown name refuses this lane alone. */
+  serve?: readonly string[];
 }
 
 /** A delivery lane, with the native bindings of its data-account connections. */
@@ -215,7 +217,7 @@ export async function openDeliveryLane(options: DeliveryLaneOptions): Promise<De
       { values, positionals: [], raw: [] } as unknown as ParsedArgs,
       undefined,
       (release) => { releaseOnStartupFailure = release; },
-      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}) },
+      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}), ...(options.serve !== undefined ? { serve: options.serve } : {}) },
     );
     // A release the close could not confirm is reported, never thrown at the host: the bucket TTL
     // expires a row left behind, as it does for a single-space daemon.
@@ -240,7 +242,7 @@ type DeliveryStatus = { state: "ready" | "draining" } | { state: "unavailable"; 
 type DeliveryOwner =
   | { kind: "cli" }
   | { kind: "hosted"; inputs: HostedContextInputs }
-  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority };
+  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority; serve?: readonly string[] };
 
 /** Every entry gets the same result, so a start-up path that hands back nothing fails to compile.
  * The hosted entry stamps the status with its context; the CLI runner owns its own wait; a lane
@@ -271,7 +273,10 @@ async function runStartedDelivery(
   assertNoLocalCredSourceFlags(v, store);
   // `--serve` (or hosted `endpoints`) is parsed here, before anything is read or dialed, so an unknown
   // endpoint name is refused without touching the broker. Not asked means nothing new is served.
-  const serveNames = parseServeFlag(hosted?.endpoints !== undefined ? hosted.endpoints.join(",") || undefined : v.serve, SERVED_ENDPOINT_CATALOG);
+  // A lane's names come from its manifest entry as a list and are checked element by element.
+  const serveNames = owner.kind === "lane"
+    ? checkServeNames(owner.serve ?? [], SERVED_ENDPOINT_NAMES)
+    : parseServeFlag(hosted?.endpoints !== undefined ? hosted.endpoints.join(",") || undefined : v.serve, SERVED_ENDPOINT_NAMES);
   // Every workstation read below (cred, registry, $SYS pair, membership feed, pidfile) uses this one
   // root. A hosted context names its own state directory and borrows no cwd.
   const root = hosted?.stateDir ?? (owner.kind === "lane" ? owner.root : daemonRoot(v, store));
@@ -279,6 +284,8 @@ async function runStartedDelivery(
   // Space comes from --space (the CLI passes it). Only --dev-mint may derive it from the local signer.
   const space = v.space ?? (v["dev-mint"] !== undefined ? soleSpaceOf(authDir(root)) : undefined);
   if (!space) throw new Error("delivery: --space is required (the scoped creds file does not encode it)");
+  // The artifact store, resolved from the space's binding before anything is dialed; a bad binding stops the daemon here.
+  const artifactStore = serveNames.includes("artifacts") ? await resolveArtifactStore(store ?? workspaceSecretStore(root), space, (line) => log.err(line), { installed: store === undefined }) : undefined;
   const credsSrc = resolveCredsStore(v, space, root, store);
   if (v.creds !== undefined)
     assertUninjectedCredsSharesCwdRoot({ injected: credsSrc.injected, credsPath: resolve(v.creds), cwdRoot: root, via: v.root !== undefined ? "--root" : "process cwd" });
@@ -342,7 +349,7 @@ async function runStartedDelivery(
   // filesystem, both of which report "workstation" for a hosted daemon and would emit a CLI repair
   // the host cannot run. It selects the REPAIR IDIOM only; failure semantics never fork on it.
   const scanTarget: ScanTarget = {
-    root,
+    root, tls,
     named: v.root !== undefined,
     expectedAccount: accountFromCreds(creds.initial),
     source: store === undefined
@@ -708,7 +715,7 @@ async function runStartedDelivery(
   // Built only when asked. The signer holder writes each endpoint's material into the store the
   // delivery credential comes from, and the daemon reads it back on every adoption.
   served = serveNames.length === 0 ? undefined : new ServedEndpoints({
-    space, servers: server, tls, names: serveNames, catalog: SERVED_ENDPOINT_CATALOG,
+    space, servers: server, tls, names: serveNames, catalog: artifactStore === undefined ? {} : { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore) },
     store: store ?? workspaceSecretStore(root),
     delivery: ep,
     log: (line) => log.err(line),
@@ -749,7 +756,7 @@ async function runStartedDelivery(
     reloadStoreIdentity: () => reloadStoreIdentity,
     onDeliveryCredsAdopted: () => health.adopted(),
     startupComplete: () => startedUp,
-    ...(servedNow !== undefined ? { servedEndpoints: { adopt: (endpoint: string, opId: string, jsm: JetStreamManager) => servedNow.adopt(endpoint, opId, jsm), state: (endpoint: string) => servedNow.state(endpoint) } } : {}),
+    ...(servedNow !== undefined ? { servedEndpoints: { adopt: (endpoint: string, opId: string, jsm: JetStreamManager) => servedNow.adopt(endpoint, opId, jsm), state: (endpoint: string) => servedNow.state(endpoint), holders: (endpoint: string) => servedNow.holders(endpoint) } } : {}),
   });
   // The peer-readable liveness responder (#1577), bound BEFORE the ready flip below and
   // deliberately so. It answers from the lease at PROBE time, so during the window between binding
@@ -787,7 +794,7 @@ async function runStartedDelivery(
     // creds, so a wrong root was wrong for both) and a hosted composition has none.
     try {
       const { handle, down } = await startMembership(
-        { space, server, accountId: scanTarget.expectedAccount, root },
+        { space, server, tls, accountId: scanTarget.expectedAccount, root },
         store,
         log,
       );

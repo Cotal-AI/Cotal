@@ -572,6 +572,13 @@ export function isCasLoss(e: unknown): boolean {
   return code === 10071 || code === 10164;
 }
 
+/** Read the broker-reported subject tip only from a structured CAS loss. */
+export function casLossSubjectTip(error: unknown): number | undefined {
+  if (!isCasLoss(error) || !(error instanceof Error)) return undefined;
+  const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
+  return Number.isSafeInteger(tip) ? tip : undefined;
+}
+
 function conflict(message: string, cause: unknown): never {
   const err = new EpEnvelopeError("conflict", message);
   (err as Error & { cause?: unknown }).cause = cause;

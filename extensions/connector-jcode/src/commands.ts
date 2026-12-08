@@ -10,7 +10,9 @@ import { HarnessError, type JcodeClient } from "@1jehuang/jcode-sdk";
 import type { CommandEntry, CommandTarget } from "@cotal-ai/core";
 import { CommandRefused, type AgentCommand, type AgentTurn, type CommandDispatcher } from "@cotal-ai/connector-core";
 import type { HostTurnState } from "./host-turns.js";
+import { jcodeModelChoices, servesJcodeModelChoices } from "./model-choices.js";
 import { switchJcodeModel } from "./model-switch.js";
+import { jcodeNativeControls } from "./native-controls.js";
 import { jcodeUsage } from "./usage.js";
 
 type Session = Pick<JcodeClient, "cancel" | "compact" | "rewind" | "renameSession">;
@@ -47,18 +49,25 @@ const NATIVE = new Map<string, NativeCommand>(Object.entries({
 
 /** `host` is the host's turn state, read at each call: a bridge recovery replaces its client.
  *  `startTurn` runs the owner's turn; the host binds it once its turn closures exist. `idle` is
- *  called when a model switch releases the session, so the host drives what waited for it. */
+ *  called when a model switch or a native rename releases the session, so the host drives what
+ *  waited for it. `cwd` is the seat's working folder, which bounds the saved sessions its native
+ *  controls show. */
 export function jcodeCommands(
-  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow">,
+  host: Pick<HostTurnState, "client" | "sessionId" | "turnActive" | "driving" | "reconnecting" | "tokenUsage" | "provider" | "model" | "contextWindow" | "nativeWatch" | "jcodeRelease">,
   startTurn: (turn: AgentTurn) => Promise<void>,
   idle: () => void = () => {},
+  cwd: string = process.cwd(),
 ): CommandDispatcher {
+  const native = jcodeNativeControls(host, cwd, idle);
+  const modelChoices = jcodeModelChoices(host);
   return {
     targets: new Set<CommandTarget>(["command"]),
     images: true,
+    native,
     turn: (turn) => startTurn(turn),
     usage: async () => jcodeUsage(host.provider, host.tokenUsage, host.contextWindow, host.model),
     setModel: (model, variant) => switchJcodeModel(host, model, variant, idle),
+    get listModelChoices() { return servesJcodeModelChoices(host.jcodeRelease) ? modelChoices : undefined; },
     async list(): Promise<CommandEntry[]> {
       return [...NATIVE].map(([name, c]) => ({ name, target: "command", description: c.description, ...(c.inputHint ? { inputHint: c.inputHint } : {}) }));
     },
@@ -74,8 +83,11 @@ export function jcodeCommands(
         // An `invalid_request` answer is Jcode refusing the operation; any other failure may have
         // reached the session.
         if (e instanceof HarnessError && e.code === "invalid_request") refuse(e.message);
+        native.changed();
         throw e;
       }
+      // Each of these changes the session's title or history, which the native views show.
+      native.changed();
       // `compact` answers Jcode's own line about the compaction it scheduled. It is for the owner,
       // who reads it on `sent-item`; the event channel never carries it.
       return typeof answer === "string" && answer !== "" ? { output: answer } : undefined;

@@ -1,6 +1,6 @@
 ---
-title: "Launch agents"
-description: "Launch an agent through a manager, attach to its terminal, and choose its persona and runtime."
+title: "Launch agents from the CLI"
+description: "Launch an agent from the terminal on a self-hosted mesh, attach to it, and choose its persona, application and runtime."
 kind: Guide
 audience: "operators"
 ---
@@ -8,7 +8,8 @@ audience: "operators"
 import { Callout } from 'fumadocs-ui/components/callout';
 
 Launch one agent into a running mesh, then attach to its terminal or leave it running without a view.
-First [start the mesh](run-a-mesh.mdx) and install the agent's [connector](connectors.mdx).
+First [start the mesh](self-hosted-mesh.mdx#start-the-mesh) and set up the agent's [application](connect-apps.mdx).
+To launch from Cotal Cloud instead, see [Agents](agents.mdx).
 Use [Define a team](define-a-team.mdx) for several agents and their channels in one manifest.
 
 ## Launch an agent [#spawning-agents]
@@ -61,7 +62,7 @@ If `cotal status` cannot read or validate the selected default persona, it leave
 Use `--file <persona-file>` for a file on the execution host.
 The path is not an implicit upload and cannot name a Mesh manifest.
 The older `--config` spelling is reserved for persisted internal callers.
-See [Agent files](agent-files.mdx) for the persona format and [Preferences](config.mdx#preferences) for saved defaults.
+See [Agent files](agent-files.mdx) for the persona format and [Preferences](config.mdx#preference-keys) for saved defaults.
 
 ### Choose the application
 
@@ -71,7 +72,7 @@ If neither is present, the caller checks `COTAL_DEFAULT_AGENT`, the space's save
 When the caller supplies no preference, the manager applies its default.
 The legacy `--agent` spelling is also accepted, but cannot be combined with `--harness`.
 
-Follow the connector guide for [Claude](connect-claude.mdx), [OpenCode](connect-opencode.mdx), [Codex](connect-codex.mdx), [Hermes](connect-hermes.mdx), [Jcode](connect-jcode.mdx), or [pi](connect-pi.mdx).
+Follow the connector guide for [Claude](connect-claude.mdx), [OpenCode](connect-opencode.mdx), [Codex](connect-codex.mdx), [Hermes](connect-more-apps.mdx#hermes), [Jcode](connect-more-apps.mdx#jcode), or [pi](connect-more-apps.mdx#pi).
 
 ### Set launch options
 
@@ -125,6 +126,7 @@ Runtime names come from the registry. A missing provider or application is refus
 
 The tmux runtime opens each seat in its own window of the space's `cotal-<space>` session.
 When a launch creates that session, Cotal closes the shell window tmux opens it with, so the session ends with its last seat, and tmux's server exits when it holds no other session.
+If the seat exits on `/exit` and its tmux server ends, the delayed pane close finishes without a warning.
 A session that was already there keeps its other windows.
 
 On Linux, a moved socket belonging to a live tmux server makes the session check fail, even when its path contains repeated whitespace.
@@ -161,7 +163,7 @@ A proven exit is reported as an exited launch without last-output text.
 If the runtime has not proved that exit one second after the window closes, the launch stays uncertain.
 An uncertain launch reports its configured readiness window in milliseconds and keeps the seat available for inspection.
 A stop prints `seat reaped:` only after the runtime proves exit; an unproved exit remains named in the shutdown error.
-See the [seat reference](cli-agents.mdx#seats) for custody inspection.
+See the [seat reference](cli-agents-reference.mdx#seats) for custody inspection.
 
 ## Check connector availability [#check-connector-availability]
 

@@ -53,7 +53,9 @@ import {
 export interface DaemonServedEndpoint {
   endpoint: string;
   cluster: { document: ClusterDocument; rootDigest: string; manifest: ContractClosureManifest; closureDigest: string };
-  stage?: () => Promise<StagedStores>;
+  /** `stillOurs` throws once this bind's lease or incarnation ended. A stage that writes calls it
+   *  before each write. */
+  stage?: (stillOurs: (step: string) => void) => Promise<StagedStores>;
   defs: (scope: ServeScope) => EpCommandDef[];
   /** The connections the handlers hold, labelled for the native inventory. */
   nativeConnections?: () => { label: string; binding: NativeConnectionBinding }[];
@@ -62,6 +64,11 @@ export interface DaemonServedEndpoint {
   sweepGeneration?: () => number | undefined;
   /** Close the installed store connections. */
   close?: () => Promise<void>;
+  /** delivery-admin `artifactHolders`: what the endpoint's artifact index holds, from a fresh scan, and
+   *  why its last stage was refused when it was. Read-only. Absent for an endpoint with no index. */
+  holders?: () => Promise<unknown>;
+  /** Fields this endpoint adds to a bound `serveState`, such as a direct store's failed daily proof. */
+  serveExtras?: () => Record<string, unknown>;
 }
 
 /** A staged, proven set of store connections, not yet serving. */
@@ -224,6 +231,9 @@ export class DaemonEndpointBinder {
   private readonly live = new Set<number>();
   private served: Served | undefined;
   private unbound: string;
+  /** The last bind's refusal, kept apart from {@link unbound}: set only when a bind under an unchanged
+   *  incarnation was refused, cleared by any bind that serves. */
+  private lastRefusal: string | undefined;
   private leaseHeld = true;
   /** Moves on every quiesce and close (E11). A bind captures it before its first await and refuses at
    *  every step once it moved, so a bind started under one lease never installs under the next. */
@@ -271,7 +281,17 @@ export class DaemonEndpointBinder {
    *  any refusal. Binds run one at a time. `jsm` is the delivery connection's JetStream manager, handed
    *  over by the adoption: the gate and spec leader reads ride it. */
   adopt(args: { creds: string; instanceId: string; serveId: string; adoptionOpId: string; jsm: JetStreamManager }): Promise<ServeState> {
-    const run = (this.binding ?? Promise.resolve()).catch(() => undefined).then(() => this.bindCandidate(args));
+    // The incarnation this bind starts under. A quiesce or close moves it and records its own cause,
+    // which is the truer one; only a refusal under the same incarnation replaces the unbound cause.
+    const incarnation = this.incarnation;
+    const run = (this.binding ?? Promise.resolve()).catch(() => undefined).then(() => this.bindCandidate(args)).catch((error: unknown) => {
+      // Nothing serves: the refusal is why, for `serveState` and the operator reads. Last-good keeps its own.
+      if (!this.served && !this.closed && this.incarnation === incarnation) {
+        this.lastRefusal = (error as Error).message;
+        this.unbound = `${this.opts.endpoint.endpoint}: the last bind was refused: ${this.lastRefusal}`;
+      }
+      throw error;
+    });
     this.binding = run.catch(() => undefined);
     return run;
   }
@@ -292,7 +312,7 @@ export class DaemonEndpointBinder {
     stillOurs("while the grant was derived");
     // Stage the store candidates and prove them before anything dials the serve candidate. Nothing that
     // serves now is touched until the whole set is confirmed.
-    const staged = await this.opts.endpoint.stage?.();
+    const staged = await this.opts.endpoint.stage?.(stillOurs);
     let nc: NatsConnection | undefined;
     let handle: EpServeHandle | undefined;
     // The generation exists, and is live, before the candidate can take a request: a quiesce from here
@@ -335,9 +355,12 @@ export class DaemonEndpointBinder {
     const previous = this.served;
     this.served = { generation, nc, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
     this.unbound = "";
+    this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
-    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
+    // The predecessor's handlers drain first, on the stores they began with; only then are those stores
+    // retired, so no request still running loses its store under it.
     if (previous) await this.retire(previous);
+    await retireStores?.().catch(() => { /* a superseded store connection that will not drain is already replaced */ });
     // A quiesce during the retirement awaits ended this generation: what it bound is not serving now.
     if (this.served?.generation !== generation)
       throw new EpEnvelopeError("unavailable", `${endpoint}: the daemon stopped serving its shard while the bind retired its predecessor; nothing is bound`);
@@ -354,8 +377,8 @@ export class DaemonEndpointBinder {
   }
 
   /** `serveState`: what is bound now, or why nothing is. */
-  serveState(): { bound: true; state: ServeState } | { bound: false; cause: string } {
-    return this.served ? { bound: true, state: this.served.state } : { bound: false, cause: this.unbound };
+  serveState(): { bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string } {
+    return this.served ? { bound: true, state: { ...this.served.state, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
   }
 
   /** Whether the endpoint's background work runs under the generation that serves now: `false` when
@@ -375,6 +398,19 @@ export class DaemonEndpointBinder {
     this.served = undefined;
     this.unbound = `${this.opts.endpoint.endpoint}: ${cause}`;
     if (served) await this.retire(served);
+  }
+
+  /** Whether this binder still holds the lease (a quiesce clears it, a proven lease sets it again). */
+  leaseIsHeld(): boolean {
+    return !this.closed && this.leaseHeld;
+  }
+
+  /** The endpoint's own `holders`, or a refusal for an endpoint that keeps no index. */
+  async holders(): Promise<unknown> {
+    const h = this.opts.endpoint.holders;
+    if (h === undefined) throw new Error(`${this.opts.endpoint.endpoint} keeps no artifact index`);
+    const answer = await h() as Record<string, unknown>;
+    return this.served || this.lastRefusal === undefined ? answer : { ...answer, refused: this.lastRefusal };
   }
 
   /** The lease is proven again. Nothing rebinds by itself: the signer holder's next adoption does. */

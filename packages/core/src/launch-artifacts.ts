@@ -105,9 +105,19 @@ export function discardLaunchArtifacts(artifacts: readonly string[] | undefined)
 function assertArtifactDirs(artifacts: readonly string[]): void {
   const root = resolve(tmpdir());
   for (const dir of artifacts) {
-    if (dirname(resolve(dir)) !== root || !basename(dir).startsWith(DIR_PREFIX))
+    if (!isLaunchArtifactDir(dir, root))
       throw new Error(`refusing to remove launch artifact ${dir}: not a ${DIR_PREFIX}* directory directly under ${root}`);
   }
+}
+
+/** Use this filter when a refused launch supplied a malformed list and only valid entries may be discarded. */
+export function ownedLaunchArtifactDirs(artifacts: readonly string[] | undefined): string[] {
+  const root = resolve(tmpdir());
+  return (artifacts ?? []).filter((dir) => isLaunchArtifactDir(dir, root)).map((dir) => resolve(dir));
+}
+
+function isLaunchArtifactDir(dir: string, root: string): boolean {
+  return typeof dir === "string" && dirname(resolve(dir)) === root && basename(dir).startsWith(DIR_PREFIX);
 }
 
 /** Run by `/bin/sh -c` as `<script> cotal-launch <n> <n dirs> <command> <args...>`. The watcher

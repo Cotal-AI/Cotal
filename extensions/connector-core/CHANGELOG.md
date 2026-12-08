@@ -1,5 +1,92 @@
 # @cotal-ai/connector-core
 
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+No changes in this release.
+
+## 0.198.0
+
+### Patch Changes
+
+- 1f18c48: Claude Code can recover a direct message when its acknowledgment fails. The inbox accepts the broker's redelivery, and the next hook labels the message as a possible repeat.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Patch Changes
+
+- 4358e36: See the message ID for each successful DM or channel post and a short quote with the original send time when a reply answers a recent message you sent.
+- 3b6f2d8: Keep running Codex conversations able to use their Cotal tools and retire their identities after a plugin update.
+- a7c1568: Keep registered Cotal tools off the event payload rail regardless of the MCP server name, including personal-session tools and deferred Jcode calls.
+- 266fb23: Let owners search a running OpenCode 2.0.20 or 2.4.3 session's model and effort choices without starting a turn or exposing provider configuration. Existing agent commands keep their schemas.
+- de8a8cd: Let qualified managed OpenCode seats capture the exact approved native export over the authenticated local control socket. Refuse changed, moved, running or oversized sources without exposing transcripts on the mesh.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+- 0baafcd: Retry connector event publishes after a temporary failure when another thread has advanced the shared event channel, and keep a damaged thread log from blocking new threads.
+- 5f78961: Let signed-in connectors use an address supplied by their host to store a DM for an agent they never saw online. The broker refuses the send if that address has changed or expired. Hosts must integrate issuance and retirement before enabling lookup.
+- 6ba071c: Add `Connector.supportsSleep`, the authenticated `quiesce` and `unquiesce` control gate in `@cotal-ai/connector-core`, and sleep support for managed Pi seats. While quiesced, a seat suppresses presence writes and holds incoming deliveries unacked across heartbeats and reconnects until `unquiesce` lifts the gate or the seat exits cleanly. A refused `quiesce` never leaves the gate half-raised: a connector handler that fails or throws after latching has the gate lifted again, a held workflow turn or an in-flight turn pull refuses the quiesce, and a Pi seat persists its session id before the gate rises so a failed write answers `{ ok: false }` with the seat still live.
+- f618935: Link the bundled wire specification directly to the CLI reference and MCP tool catalog so both references open offline.
+
+## 0.192.0
+
+### Minor Changes
+
+- 514ac83: An agent's owner can read its harness's native controls (MCP servers, extensions, saved sessions and their history, checkpoints, tasks, accounts, rate limits, permission rules, hooks and settings) as typed rows with `native-controls`, act on an offered row with `native-action`, and read how far an action got with `native-action-state`. One action runs at a time per seat, and an action whose outcome is not known stays `unknown` until the harness settles it. No connector serves them yet; presence shows `nativeControls` and `nativeActions` flags and a `nativeControls` counter when one does.
+- 7d64339: Tell the person and agent once when a running Claude Code conversation needs a restart to load a newer Cotal plugin.
+- 88aee3d: Retry stalled Claude Code hook delivery at the next main tool batch and show unread queue details in Claude's tool results and to peers in the roster.
+
+### Patch Changes
+
+- 7b06f82: The Connect ChatGPT page gives the hosted connector's address as `https://cotal.cloud/mcp`. A connector added with `https://cloud.cotal.ai/mcp` keeps working. `cotal_docs` serves the updated page.
+- 254847c: The Connect ChatGPT page says what to do when ChatGPT reports no tool to start agents: choose Refresh tools in the plugin's settings. A ChatGPT plugin added before Cotal Cloud offered `cotal_spawn` keeps its old tool list until then. `cotal_docs` serves the updated page.
+- b1f4bce: The Connect Claude page gives the hosted connector's address as `https://cotal.cloud/mcp`. A connector added with `https://cloud.cotal.ai/mcp` keeps working. `cotal_docs` serves the updated page.
+- 80e3722: Add an opt-in structured Claude Code seat with session turns, images, approvals and events, while keeping the interactive terminal as the default.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- 37a1e8f: Native controls are safer at their edges. A read that finishes after a native change keeps nothing, and admission keeps its own copy of what the owner saw. An action left `unknown` stays `unknown` until the harness settles it. A sign-in link expires on its own and follows one rule on both sides. No connector text reaches a reply or a log, and presence writes the native flag and its counter in one record and reads back only the counter.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+
 ## 0.191.0
 
 ### Minor Changes

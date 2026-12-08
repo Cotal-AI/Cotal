@@ -348,6 +348,45 @@ const closedState = { kind: "closed", at: ts, outcome: { kind: "expired" } };
   s.close();
 }
 
+// ── Y1: a presence gap does not let an older full read reopen a closed prompt ──
+for (const gap of [true, false]) {
+  const seat = new FakeSeat();
+  seat.presenceNow = at("one", 1);
+  seat.answers.set("prompts", () => prompts("one", 1));
+  seat.answers.set("sent", (pin) => sent(pin!.runtimeId, "x"));
+  seat.answers.set("options", (pin) => options(pin!.runtimeId, "x"));
+  const s = openSession(seat);
+  await settle();
+  const fullRead = held<{ prompt: AgentPrompt }>();
+  seat.answers.set("prompt", () => fullRead.wait());
+  const read = outcomeOf(s.prompt(P1));
+  await settle();
+  // A list marks the prompt closed.
+  seat.answers.set("prompts", () => prompts("one", 2, [], [summary(P1, closedState)]));
+  seat.setPresence(at("one", 2));
+  await settle();
+  // The roster row goes missing and comes back with the same process and counter; the list refresh
+  // that follows is held, so the old full read lands first.
+  const refresh = held<unknown>();
+  if (gap) {
+    seat.answers.set("prompts", () => refresh.wait());
+    seat.setPresence(undefined);
+    await settle();
+    seat.setPresence(at("one", 2));
+    await settle();
+  }
+  fullRead.release({ prompt: await full(P1) });
+  const got = await read as AgentPrompt | Error;
+  check(gap ? "Y1: after a same-process presence gap, an older full read of `open` still returns closed" : "Y1 control: with no gap, the older full read returns closed",
+    !(got instanceof Error) && got.state.kind === "closed", got instanceof Error ? got.message : got.state);
+  if (gap) {
+    refresh.release(prompts("one", 2, [], [summary(P1, closedState)]));
+    await settle();
+    check("...and the prompt is not shown open once the list is read again", !s.state().prompts.some((p) => p.id === P1), s.state().prompts);
+  }
+  s.close();
+}
+
 // ── X3: a presence gap at the same runtime and counter ──
 {
   const seat = new FakeSeat();

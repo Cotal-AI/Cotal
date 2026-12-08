@@ -13,10 +13,15 @@ export type CommandAsk =
   | { op: "run"; command: string; args: string }
   | { op: "interrupt" }
   | { op: "prompt"; text: string }
+  /** The owner's words for the turn that is running (SPEC 13.22 `steer`). `prompt` is the id of the
+   *  prompt the displayed run began with, which the mod checks against the prompt the session is on. */
+  | { op: "steer"; text: string; prompt: string }
   | { op: "usage" }
   /** The owner's model switch: `model` absent keeps the model in force, and `effort` absent leaves
    *  the session's own effort. */
-  | { op: "model"; model?: string; effort?: string };
+  | { op: "model"; model?: string; effort?: string }
+  /** Whether a main turn is running, for a live fork's read of the session's transcript. */
+  | { op: "state" };
 
 export type CommandRequest = CommandAsk & { id: RequestId };
 
@@ -41,11 +46,18 @@ export type ModAnswer =
   | { id: RequestId; op: "interrupt"; outcome: "interrupted" | "idle"; reason?: string }
   | { id: RequestId; op: "prompt"; outcome: "submitted" }
   | { id: RequestId; op: "prompt"; outcome: "refused"; reason: string }
+  /** `queued`: the mod holds the words for the running turn, which takes them after its next tool
+   *  call, or they become the next turn's prompt. `refused`: it holds nothing. */
+  | { id: RequestId; op: "steer"; outcome: "queued" }
+  | { id: RequestId; op: "steer"; outcome: "refused"; reason: string }
   /** Claude Code's own figures: the context window, the input tokens of the last response over it,
    *  and the session's cost in US dollars. */
   | { id: RequestId; op: "usage"; window: number; tokens?: number; usd?: number }
   /** What each main turn after the one running goes out on. */
   | { id: RequestId; op: "model"; model: string; effort?: string }
+  /** `turns` counts the main turns that started in the session, so two idle answers with the same
+   *  count saw no turn between them. */
+  | { id: RequestId; op: "state"; running: boolean; turns: number; session: string }
   /** Any number of these answer one {@link StreamRequest}. */
   | { id: RequestId; op: "deltas"; deltas: ModDelta[] }
   | { id: RequestId; op: "error"; reason: string };
@@ -62,6 +74,8 @@ const ID = /^[a-z2-7]{26}$/;
 const VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
 const NAME = /^\S{1,128}$/u;
 const MODEL = /^[^\s\p{C}]{1,256}$/u;
+/** A Claude Code session id. */
+const SESSION = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const EFFORT = /^[a-z]{1,16}$/;
 const MAX_COMMANDS = 2048;
 const MAX_TEXT = 4096;
@@ -150,6 +164,15 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     }
     matches(f.id, ID, "id");
   },
+  steer(f) {
+    if (f.outcome === "queued") only(f, ["id", "op", "outcome"]);
+    else {
+      only(f, ["id", "op", "outcome", "reason"]);
+      oneOf(f.outcome, ["refused"], "outcome");
+      text(f.reason, "reason", 1, MAX_REASON);
+    }
+    matches(f.id, ID, "id");
+  },
   usage(f) {
     only(f, ["id", "op", "window", "tokens", "usd"]);
     matches(f.id, ID, "id");
@@ -162,6 +185,13 @@ const FRAMES: Record<ModFrame["op"], (f: Fields) => void> = {
     matches(f.id, ID, "id");
     matches(f.model, MODEL, "model");
     if (Object.hasOwn(f, "effort")) matches(f.effort, EFFORT, "effort");
+  },
+  state(f) {
+    only(f, ["id", "op", "running", "turns", "session"]);
+    matches(f.id, ID, "id");
+    if (typeof f.running !== "boolean") refuse("running is not a boolean");
+    if (!Number.isSafeInteger(f.turns) || (f.turns as number) < 0) refuse("turns is not a whole number");
+    matches(f.session, SESSION, "session");
   },
   deltas(f) {
     only(f, ["id", "op", "deltas"]);

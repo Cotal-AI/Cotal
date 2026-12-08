@@ -202,21 +202,20 @@ try {
   c("CONTROL: a WELL-FORMED acked pending loads (so the refusals below are not vacuous)",
     loaded.pending?.state === "acked" && loaded.pending.ackSeq === 6);
 
-  const staleAck = p(); writeFileSync(staleAck, ackedDoc({ ackSeq: 5 }, {}));
-  await refuses("[B1] acked.ackSeq NOT ahead of the frontier is refused (mixed vintage)",
-    "acked.ackSeq > frontier.lastSubjectSeq", () => openWal(staleAck, EXISTS));
+  const sharedAck = p(); writeFileSync(sharedAck, ackedDoc({ E: 7, ackSeq: 8 }, {}));
+  c("an acknowledged pending frame can expect a shared tip ahead of this thread's frontier",
+    (await openWal(sharedAck, EXISTS)).pending?.ackSeq === 8);
+
+  const staleAck = p(); writeFileSync(staleAck, ackedDoc({ E: 7, ackSeq: 7 }, {}));
+  await refuses("[B1] acked.ackSeq not ahead of the frozen shared tip is refused",
+    "acked.ackSeq > pending.E", () => openWal(staleAck, EXISTS));
 
   const gapSeq = p(); writeFileSync(gapSeq, ackedDoc({ seq: 4 }, {}));
   await refuses("a pending frame must be exactly the frontier's successor",
     "pending.seq === frontier.seq + 1", () => openWal(gapSeq, EXISTS));
 
-  // ── THE sent_unacked PATH, WHICH USED TO BE ALMOST UNGUARDED ──
-  //    Every relation above ran only for `acked`. `sent_unacked` — the crash window transition 1
-  //    exists to survive — loaded with an `E` that disagreed with the frontier, a `seq` that was not
-  //    its successor, or an `ackSeq` contradicting its own tag. Recovery would then retry a frozen
-  //    expectation that cannot be this frontier's honest successor: permanent CAS halt, or a publish
-  //    at the wrong position, with no loud corrupt at open. I wrote three named relations for the
-  //    path that had already succeeded and almost none for the one still in flight.
+  // A frame that still needs an acknowledgement must be the thread's successor and use a
+  // shared expectation at or ahead of this thread's last acknowledgement.
   const sentDoc = (over: Record<string, unknown>) => doc({
     frontier: { seq: 1, lastSubjectSeq: 5, sourceCursor: "c1" },
     pending: { state: "sent_unacked", id: "ok", E: 5, seq: 2, sourceCursor: "c2", body: BODY, brackets: BR, ...over },
@@ -231,8 +230,8 @@ try {
     "sent_unacked has no ackSeq", () => openWal(sentAck, EXISTS));
 
   const sentE = p(); writeFileSync(sentE, sentDoc({ E: 0 }));
-  await refuses("a frozen E that is not the frontier's tip is refused",
-    "pending.E === frontier.lastSubjectSeq", () => openWal(sentE, EXISTS));
+  await refuses("a frozen E behind this thread's frontier is refused",
+    "pending.E >= frontier.lastSubjectSeq", () => openWal(sentE, EXISTS));
 
   const sentSeq = p(); writeFileSync(sentSeq, sentDoc({ seq: 9 }));
   await refuses("a sent_unacked seq that is not the frontier's successor is refused",

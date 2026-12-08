@@ -25,7 +25,7 @@ import { hasIdentity, configFromEnv, controlEndpoint, controlFromEnv, eventPlane
 import { hermesUvCommand, spawnHermesGateway } from "./binary.js";
 import { hermesEfforts } from "./models.js";
 import { startSidecar } from "./sidecar.js";
-import { HERMES_FORK_RECORD, hermesSeatHome, moveLegacyHermesFork } from "./seat-home.js";
+import { HERMES_FORK_RECORD, hermesSeatHome, isHermesForkRef, moveLegacyHermesFork } from "./seat-home.js";
 import { runWindowsGateway, windowsHostFromPreload, type WindowsHost } from "./windows-gateway.js";
 
 /** Hermes API range this connector is written against (keep in sync with pyproject.toml).
@@ -316,19 +316,40 @@ interface HermesFork {
  * opened read-only, and the fork is a new session the way the gateway's `/branch` makes one. A
  * session that cannot be found or read is a {@link LaunchRefused} naming it.
  */
-function forkHermesSession(opts: { sourceHome: string; source: string; seatHome: string; env?: NodeJS.ProcessEnv }): HermesFork {
+function forkHermesSession(opts: { sourceHome: string | undefined; source: string; seatHome: string; approved?: string; env?: NodeJS.ProcessEnv }): HermesFork {
   const env = opts.env ?? process.env;
-  mkdirSync(opts.seatHome, { recursive: true });
+  const retained = isHermesForkRef(opts.source);
+  const live = liveApproval(opts.approved);
+  if ((retained && (opts.sourceHome !== undefined || opts.approved !== undefined)) || (!retained && !live && !opts.sourceHome) || (live && opts.sourceHome !== undefined))
+    throw new LaunchRefused("the Hermes launcher received incompatible fork inputs");
+  const fork = retained ? ["fork-retained", opts.seatHome, opts.source, process.cwd()]
+    : live ? ["fork-snapshot", opts.source, opts.seatHome]
+    : [opts.approved === undefined ? "fork" : "fork-bound", opts.sourceHome!, opts.source, opts.seatHome];
+  if (!retained) mkdirSync(opts.seatHome, { recursive: true });
   // `-P` keeps the plugin directory off sys.path: its tools.py would shadow Hermes' own `tools`.
   const r = spawnSync(
     hermesUvCommand(env),
-    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), "fork", opts.sourceHome, opts.source, opts.seatHome],
-    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, windowsHide: true },
+    ["run", "--project", PKG_DIR, "--quiet", "python", "-P", join(PLUGIN_SRC, "resume.py"), ...fork],
+    { encoding: "utf8", env: { ...env, HERMES_HOME: opts.seatHome }, input: live ?? opts.approved, windowsHide: true },
   );
   if (r.error) throw new Error(`could not run the Hermes session fork via uv: ${r.error.message}`);
   if (r.status === 3) throw new LaunchRefused(r.stderr.trim());
   if (r.status !== 0) throw new Error(`the Hermes session fork failed (exit ${r.status ?? r.signal}): ${r.stderr.trim()}`);
   return JSON.parse(r.stdout.trim().split("\n").pop() ?? "") as HermesFork;
+}
+
+/** The approval of a running seat's export as resume.py's `fork-snapshot` reads it, with the export
+ *  read from the private file the launch wrote it to, or undefined for any other approval. */
+function liveApproval(approved: string | undefined): string | undefined {
+  if (approved === undefined) return undefined;
+  let parsed: Record<string, unknown>;
+  try { parsed = JSON.parse(approved) as Record<string, unknown>; } catch { throw new LaunchRefused("the Hermes launcher received an unreadable fork approval"); }
+  if (parsed.snapshot === undefined) return undefined;
+  if (typeof parsed.snapshot !== "string" || !isAbsolute(parsed.snapshot))
+    throw new LaunchRefused("the Hermes launcher received incompatible fork inputs");
+  let snapshot: string;
+  try { snapshot = readFileSync(parsed.snapshot, "utf8"); } catch { throw new LaunchRefused("the approved live Hermes session is gone; list the session again"); }
+  return JSON.stringify({ ...parsed, snapshot });
 }
 
 /** Files the launcher itself created, rather than those already tracked by `buildLaunch`. */
@@ -386,8 +407,11 @@ async function main(): Promise<void> {
   // Managed (default): a disposable profile under tmp, regenerated every launch and removed when the
   // seat stops, unless it holds a `--resume` fork. Adopted (opt-in): the operator's own profile, into
   // which only this connector's plugin directory is written, and which is never removed.
+  const approved = process.env.COTAL_HERMES_RESUME_SOURCE;
+  delete process.env.COTAL_HERMES_RESUME_SOURCE;
+  const resume = process.env.COTAL_HERMES_RESUME?.trim();
   const persistent = adopt ? undefined : hermesSeatHome(config.space, config.name);
-  const moved = process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
+  const moved = approved === undefined && !isHermesForkRef(resume) && process.platform !== "win32" && persistent && moveLegacyHermesFork(config.space, config.name);
   const disposableHome = process.env.COTAL_HERMES_SEAT_HOME;
   const disposableRoot = disposableHome && dirname(dirname(disposableHome));
   if (persistent && disposableRoot && (dirname(disposableRoot) !== tmpdir()
@@ -412,18 +436,16 @@ async function main(): Promise<void> {
 
   // `cotal spawn --resume`: fork before the seat joins the mesh, so a session that cannot be read is
   // refused while nothing has joined. A relaunch reuses the fork and does not read the source again.
-  const resume = process.env.COTAL_HERMES_RESUME?.trim();
   let fork: HermesFork | undefined;
   if (resume) {
     if (adopt) throw new LaunchRefused(`${ADOPT_HOME_ENV} runs the operator's own profile, which already holds session ${resume}; continue it there with Hermes' own /resume`);
     const sourceHome = process.env.COTAL_HERMES_RESUME_HOME?.trim();
-    if (!sourceHome) throw new Error("COTAL_HERMES_RESUME is set without COTAL_HERMES_RESUME_HOME");
     // The manager reads the fork's provenance where the launch named it, so a profile elsewhere (a
     // TMPDIR that differs from the manager's) would leave it unrecorded.
     if (process.env.COTAL_HERMES_RESUME_RECORD !== join(home, HERMES_FORK_RECORD))
       throw new Error(`the seat's Hermes profile ${home} is not where the launch records its fork (${process.env.COTAL_HERMES_RESUME_RECORD ?? "unset"})`);
     assertHermesVersion();
-    fork = forkHermesSession({ sourceHome, source: resume, seatHome: home });
+    fork = forkHermesSession({ sourceHome, source: resume, seatHome: home, ...(approved === undefined ? {} : { approved }) });
     log(`${fork.created ? "forked" : "continuing the fork of"} Hermes session ${fork.source}${fork.title ? ` ${JSON.stringify(fork.title)}` : ""} as ${fork.fork} (${fork.messages} messages, transcript sha256:${fork.transcriptSha256})`);
   }
 
@@ -471,6 +493,8 @@ async function main(): Promise<void> {
     COTAL_CONTROL_SOCKET: control.path,
     COTAL_BRIDGE_SOCKET: bridgeSock,
     COTAL_TOOLS_FILE: toolsFile,
+    // The adapter writes session metadata only on the profile this launch wrote (plugin/cotal/native.py).
+    COTAL_HERMES_MANAGED: adopt ? "" : "1",
     // The adapter branches each new mesh chat from this fork (plugin/cotal/resume.py seed_chat).
     ...(fork ? { COTAL_HERMES_FORK_SESSION: fork.fork } : {}),
   };

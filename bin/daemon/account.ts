@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager";
+import { measureComputerVitals, type ComputerVitals } from "@cotal-ai/manager/vitals";
 import { defaultComputerName, readComputerName, saveComputerName } from "./computer-name.js";
 import { codeSpan, findMesh } from "@cotal-ai/workspace";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
@@ -100,9 +100,13 @@ async function runAccountSpaceIntent(
   if (context.state.mode === "sign-in-required") throw new Error("Sign in again before changing this computer's spaces.");
   if (context.state.hostSupport !== "supported") throw new Error("The account host is unavailable. Check your connection and try again.");
   const machineId = observedComputerId(home, account, observe);
-  await writeAccountSpaceIntent(home, account, machineId, entry.catalogId, enabled, context, abortSignal, { requireSignIn });
-  if (enabled) reconciler.localAddition(space);
-  delete context.etag;
+  const spaceId = entry.catalogId;
+  await reconciler.serial(async () => {
+    await writeAccountSpaceIntent(home, account, machineId, spaceId, enabled, context, abortSignal, { requireSignIn });
+    context.intentGeneration = (context.intentGeneration ?? 0) + 1;
+    delete context.etag;
+    if (enabled) reconciler.localAddition(space, account.ownerKey);
+  });
   await settlePoll(account.ownerKey);
   return true;
 }
@@ -159,6 +163,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
   const contexts = new Map<string, AccountContext>();
   const tasks = new Set<Promise<void>>();
   let stopped = false;
+  let paused = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let work: Promise<void> | undefined;
   const abort = new AbortController();
@@ -199,6 +204,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     noteCloud(context, next.logged);
   };
   const tick = async (scheduled = false) => {
+    if (paused || stopped) return;
     void sample();
     const accounts = signedInMachineAccounts(home).filter(account => !pausedLogoutIdps.has(normalizeIdpUrl(account.idpUrl)));
     reconciler.retainAccounts(accounts.map(account => account.ownerKey));
@@ -236,7 +242,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     });
   };
   function arm() {
-    if (stopped) return;
+    if (stopped || paused) return;
     if (timer) clearTimeout(timer);
     const now = Date.now();
     const waits = [...contexts.values()].flatMap(context => {
@@ -250,7 +256,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     timer.unref();
   }
   function run() {
-    if (stopped || work) return;
+    if (stopped || paused || work) return;
     work = tick(true).catch(() => { if (!stopped) { for (const context of contexts.values()) if (context.state.mode === "account") beginRetry(context, "unreachable"); } }).finally(() => {
       work = undefined;
       notify();
@@ -258,6 +264,7 @@ export function createAccountComputer(home: string, version: string, reconciler:
     });
   }
   const settlePoll = async (owner: string) => {
+    await contexts.get(owner)?.work;
     await tick();
     await contexts.get(owner)?.work;
   };
@@ -267,7 +274,9 @@ export function createAccountComputer(home: string, version: string, reconciler:
   return {
     /** Start polling and settle every account's initial attempt before saved hosting resumes. */
     async start() { run(); await work; await Promise.all([...tasks]); if (!vitals && !vitalsError) void sample(); }, intent,
-    refreshComputerAssertions: () => refreshComputerAssertions(reconciler.computerRefusalOwners(), contexts, settlePoll),
+    refreshComputerAssertions: () => paused || stopped ? Promise.resolve() : refreshComputerAssertions(reconciler.computerRefusalOwners(), contexts, settlePoll),
+    async pause() { paused = true; clearTimeout(timer); await work; await Promise.all([...tasks]); await reconciler.settled(); },
+    resume() { paused = false; run(); },
     recover: (space: string, candidate: string, holder: string) => recoverAccountSpace(home, reconciler, contexts, tick, space, candidate, holder).then(notify),
     vitals: () => vitals,
     repairScope: (key: string) => accountScope(contexts, reconciler, key),

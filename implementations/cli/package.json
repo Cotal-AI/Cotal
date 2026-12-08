@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/cli",
   "description": "Cotal mesh CLI: up, join, watch, console, spawn, mint, channels, history, ext.",
-  "version": "0.191.0",
+  "version": "0.199.5",
   "homepage": "https://cotal.ai",
   "license": "Apache-2.0",
   "repository": {
@@ -12,10 +12,17 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "imports": {
+    "#telemetry-sender": "./dist/telemetry-sender.js"
+  },
   "exports": {
     "./app-identity": {
       "types": "./dist/commands/app-identity.d.ts",
       "import": "./dist/commands/app-identity.js"
+    },
+    "./app-user-identity": {
+      "types": "./dist/lib/conversation-sign-out.d.ts",
+      "import": "./dist/lib/conversation-sign-out.js"
     },
     "./default-persona": {
       "types": "./dist/lib/default-persona.d.ts",
@@ -45,6 +52,18 @@
       "types": "./dist/lib/version.d.ts",
       "import": "./dist/lib/version.js"
     },
+    "./service-systemd-files": {
+      "types": "./dist/lib/service-systemd-files.d.ts",
+      "import": "./dist/lib/service-systemd-files.js"
+    },
+    "./service-systemd": {
+      "types": "./dist/lib/service-systemd.d.ts",
+      "import": "./dist/lib/service-systemd.js"
+    },
+    "./space-catalog": {
+      "types": "./dist/lib/daemon-space-catalog.d.ts",
+      "import": "./dist/lib/daemon-space-catalog.js"
+    },
     "./service-unit": {
       "types": "./dist/service-unit.d.ts",
       "import": "./dist/service-unit.js"
@@ -60,6 +79,7 @@
     "smoke:console-gaps": "tsx smoke/console-gaps.smoke.ts",
     "smoke:console-control": "tsx smoke/console-control.smoke.ts",
     "smoke:console-participant": "tsx smoke/console-participant.smoke.ts",
+    "smoke:seat-record-resume:live": "tsx smoke/seat-record-resume-live.smoke.ts",
     "build": "tsc -p tsconfig.json",
     "prepublishOnly": "pnpm run build",
     "smoke:console-render": "tsx --tsconfig ../../tsconfig.json smoke/console-render.smoke.tsx",
@@ -68,6 +88,7 @@
   },
   "dependencies": {
     "@cotal-ai/core": "workspace:*",
+    "@cotal-ai/owner-session": "workspace:*",
     "@cotal-ai/seat": "workspace:*",
     "@cotal-ai/workspace": "workspace:*",
     "@nats-io/jetstream": "3.4.0",
@@ -93,6 +114,7 @@
   },
   "devDependencies": {
     "@cotal-ai/auth": "workspace:*",
+    "@cotal-ai/reference-direct-store": "workspace:*",
     "@cotal-ai/smoke-kit": "workspace:*",
     "@nats-io/nkeys": "2.0.3",
     "@types/react": "^19.0.0",

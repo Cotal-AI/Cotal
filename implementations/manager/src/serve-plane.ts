@@ -34,7 +34,7 @@ const SERVE_PING_INTERVAL_MS = 10_000;
 const SERVE_MAX_PING_OUT = 2;
 
 type ServiceServe = { handle: EpServeHandle; nc: NatsConnection; identity: Identity; grant: EpServeGrant; creds?: string };
-type SessionLedgerConnection = { nc: NatsConnection; creds?: string };
+type SessionLedgerConnection = { nc: NatsConnection; kv: KV; creds?: string };
 type ExecutorStores = { recordsKv: KV; authKv: KV; nc: NatsConnection };
 
 /** Why a frozen manager gate stays frozen on an open mesh. Reconciliation must prove the holder
@@ -537,23 +537,27 @@ export class ServePlane {
     return creds;
   }
 
-  /** #2073: dial the session-ledger's ONE standing connection - shared by the initial start and the
-   *  closed-connection recovery ({@link onSessionLedgerConnectionClosed}), the same shape {@link
-   *  dialGoalWriter} uses for its rail. The KV/JetStream clients the session plane opened from the
-   *  connection at start stay bound to it for this incarnation's life; a redial refreshes the
-   *  standing authenticator connection the credential renewal presents onto (mirroring `sw.creds`),
-   *  which is what a closed-connection fault on this rail needs restored. */
+  /** Bind the session-ledger connection and its KV together, both at startup and on recovery.
+   *  The session plane keeps its signer and bridges while the holder changes transports. */
   async dialSessionLedgerConnection(
-    sw: { nc: NatsConnection; creds?: string }, identity: Identity,
+    sw: SessionLedgerConnection, identity: Identity,
   ): Promise<void> {
     const nc = await this.deps.dial({
       ...((this.auth || this.remoteAuthority) ? standaloneConnectOpts({ creds: () => sw.creds!, tls: false }) : {}),
       inboxPrefix: `_INBOX_${identity.id}`,
       maxReconnectAttempts: -1,
     });
+    try {
+      const kv = await openSessionLedgerKv(nc, sessionsBucket(this.config.space));
+      if (this.leaseStopping) throw new Error("manager stopped while binding the session ledger");
+      sw.kv = kv;
+      sw.nc = nc;
+    } catch (e) {
+      await nc.close().catch(() => {});
+      throw e;
+    }
     nc.closed().then((err) => { void this.onSessionLedgerConnectionClosed(err ?? undefined); });
     this.parts.brokerTransport.trackTransport(nc);
-    sw.nc = nc;
   }
 
   /** #2073: the session-ledger rail's closed-connection fault, the same bounded shape {@link
@@ -597,14 +601,11 @@ export class ServePlane {
     const identity = (this.auth || this.remoteAuthority) ? this.sessionLedgerIdentity! : newIdentity();
     // The mutable holder captured by the authenticator (mirrors the goal-writer): a half-TTL renewal
     // updates `sw.creds` and the next (re)connect presents the refreshed credential.
-    const sw: { nc: NatsConnection; creds?: string } =
-      { nc: undefined as unknown as NatsConnection, creds: (this.auth || this.remoteAuthority) ? this.sessionLedgerCreds : undefined };
-    await this.dialSessionLedgerConnection(sw, identity);
-    const nc = sw.nc;
     const serveEpoch = this.serviceServe?.grant.epoch;
     if (serveEpoch === undefined)
       throw new Error("the manager session plane needs the serve grant epoch; registerManagerService must run first");
-    const ledgerKv = await openSessionLedgerKv(nc, sessionsBucket(this.config.space));
+    const sw = { creds: (this.auth || this.remoteAuthority) ? this.sessionLedgerCreds : undefined } as SessionLedgerConnection;
+    await this.dialSessionLedgerConnection(sw, identity);
     // The session signing key ROTATES. It used to be minted once here with a flat 24h window and
     // handed back frozen forever, so a manager that stayed up past 24h lost its session plane
     // permanently: every attach failed closed with "outside its validity window", and the only
@@ -645,7 +646,8 @@ export class ServePlane {
         keyPair: { sign: (input: Uint8Array) => rotating.current().keyPair.sign(input) },
       },
       resolveAnchor: (id) => rotating.resolve(id),
-      ledgerKv, ttlMs: SESSION_GRANT_MAX_TTL_MS,
+      get ledgerKv() { return sw.kv; },
+      ttlMs: SESSION_GRANT_MAX_TTL_MS,
       servingCredential: this.sessionServingCredentials(),
       ...(this.config.maxSessions !== undefined ? { maxSessions: this.config.maxSessions } : {}),
     });

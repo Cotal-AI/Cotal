@@ -9,7 +9,7 @@
  *    inputs, and refuses what the synchronous one refuses.
  * 4. `agentBrowserContractSource()` generates the agent cluster's validators with
  *    `generateBrowserContracts`, the generated module bundles for a browser, and its validators run
- *    with string code generation disabled. The cluster's digests are the ones revision 10 shipped.
+ *    with string code generation disabled. The earlier revision's contract is still identical.
  *
  * Run: pnpm smoke:agent-contract-browser   (no broker)
  */
@@ -21,13 +21,14 @@ import { webcrypto } from "node:crypto";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { AGENT_CLUSTER, AGENT_COMMANDS, agentBrowserContractSource, agentClusterArtifacts, agentPromptDigest, agentPromptDigestAsync, type PromptContent } from "../src/agent-endpoint.js";
 import { generateBrowserContracts } from "../src/browser-validators-build.js";
+import { buildClusterArtifacts, buildClusterDocument } from "../src/endpoint-cluster.js";
 
 const { check, finish } = createSuite();
 const src = (file: string) => fileURLToPath(new URL(`../src/${file}`, import.meta.url));
 /** The packages a browser bundle of the subpath may hold. json-canonicalize is RFC 8785 in plain JS. */
 const ALLOWED_PACKAGES = new Set(["json-canonicalize"]);
-/** Revision 10's closure digest: the node-free schema module and the compiled one must agree on it. */
-const REVISION_10_CLOSURE = "sha256:ef362e8db73092ac362731eed6ea9bfec3ab9eb907df3f84ae671955e1492fac";
+/** Revision 11's closure digest: the node-free schema module and the compiled one must agree on it. */
+const REVISION_11_CLOSURE = "sha256:b3a913dac613bf25c36506462469302cc58c3ddcbc1388e6a06dc0301caa0a1f";
 
 function packagesIn(meta: Metafile): string[] {
   const names = new Set<string>();
@@ -62,7 +63,7 @@ const digestInPage = runInContext("(json) => agentContract.agentPromptDigestAsyn
 check("the bundle loads with no process, require or Buffer", runInContext("typeof process + typeof require + typeof Buffer", page) === "undefinedundefinedundefined");
 check("loading the bundle computed no digest", digests === 0, digests);
 check("the bundle carries the command names, the cluster revision and the closed schemas as data",
-  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CLUSTER_REVISION === 10 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
+  browser.AGENT_CMD_TURN === "turn" && browser.AGENT_CMD_MODEL_CHOICES === "model-choices" && browser.AGENT_CLUSTER_REVISION === 12 && browser.AGENT_COMMANDS.length === AGENT_COMMANDS.length
   && JSON.stringify(browser.AGENT_COMMANDS) === JSON.stringify(AGENT_COMMANDS) && Object.isFrozen(browser.AGENT_TURN_INPUT_SCHEMA));
 check("the bundle carries the AG-UI frame kind", browser.AGUI_FRAME_KIND === "ag-ui.frame" && browser.isAguiFramePart({ kind: "ag-ui.frame", data: {} }) === true);
 check("the bundle forms and recognises an event channel from the principal grammar",
@@ -135,9 +136,10 @@ check("both refuse a lone surrogate, with the same reason", syncRefuses && async
 
 // ── 4. the browser contract source for the agent cluster ──
 const source = agentBrowserContractSource();
-check("the source names the cluster's closure digest, the one revision 10 shipped",
-  source.clusterDigest === agentClusterArtifacts().closureDigest && source.clusterDigest === REVISION_10_CLOSURE, source.clusterDigest);
-check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@10");
+const previous = buildClusterArtifacts(buildClusterDocument(AGENT_CLUSTER.urn, 11, AGENT_COMMANDS.filter(c => c.name !== "model-choices")));
+check("removing the one additive command reproduces the full shipped revision 11 closure", previous.closureDigest === REVISION_11_CLOSURE, previous.closureDigest);
+check("the source names the current cluster's closure digest", source.clusterDigest === agentClusterArtifacts().closureDigest, source.clusterDigest);
+check("the source's document is the cluster document", JSON.stringify(source.document) === JSON.stringify(AGENT_CLUSTER) && source.label === "ai.cotal.agent@12");
 const generated = generateBrowserContracts([source]);
 const pinned = new Set(source.document.commands.flatMap((c) => [c.inputDigest, c.outputDigest]));
 check("the generator accepts the source: one cluster, one validator per distinct schema", generated.clusters === 1 && generated.closures === pinned.size, { clusters: generated.clusters, closures: generated.closures, distinct: pinned.size });
@@ -156,5 +158,14 @@ const turn = clusters[source.clusterDigest]?.commands.find((c) => c.name === "tu
 const validTurn = turn ? validators[turn.inputDigest]?.({ text: "hi", images: [{ mimeType: "image/png", data: "iVBORw0KGgo=" }] }) : undefined;
 const openTurn = turn ? validators[turn.inputDigest]?.({ text: "hi", extra: 1 }) : undefined;
 check("with string code generation disabled, the turn validator admits a valid turn and refuses an undeclared field", validTurn === true && openTurn === false, { validTurn, openTurn });
+
+const choices = clusters[source.clusterDigest]?.commands.find(c => c.name === "model-choices");
+const modelAnswer = { runtime: { id: "process", startedAt: 1 }, items: [{ model: "fixture/one", variants: ["high"] }], more: false };
+const modelIn = choices && validators[choices.inputDigest], modelOut = choices && validators[choices.outputDigest];
+check("model choice input accepts only a bounded search, not a path or native request",
+  modelIn?.({ query: " fixture one " }) === true && modelIn?.({ query: "a".repeat(257) }) === false && modelIn?.({ path: "test" }) === false);
+check("model choice output admits IDs but refuses provider configuration or oversized results",
+  modelOut?.(modelAnswer) === true && modelOut?.({ ...modelAnswer, items: [{ ...modelAnswer.items[0], settings: { opaque: true } }] }) === false &&
+  modelOut?.({ ...modelAnswer, items: Array.from({ length: 33 }, () => modelAnswer.items[0]) }) === false);
 
 finish();

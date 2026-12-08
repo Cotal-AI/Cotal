@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/connector-claude-code",
   "description": "Cotal connector for Claude Code: an installed plugin that joins a session to the mesh.",
-  "version": "0.191.0",
+  "version": "0.199.5",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -22,13 +22,13 @@
     }
   },
   "scripts": {
-    "test": "tsx smoke/setup-refresh.smoke.ts && tsx smoke/launch-env.smoke.ts && tsx smoke/app-approval.smoke.ts && tsx smoke/app-approval-resume.smoke.ts && tsx smoke/native-wake.smoke.ts && tsx smoke/native-binding-live.smoke.ts && tsx smoke/wake-preview-frame.smoke.ts && tsx smoke/native-inline-live.smoke.ts && tsx smoke/cold-stdio-undici.smoke.ts",
+    "test": "tsx smoke/setup-refresh.smoke.ts && tsx smoke/launch-env.smoke.ts && tsx smoke/app-approval.smoke.ts && tsx smoke/app-approval-resume.smoke.ts && tsx smoke/sdk-hold.smoke.ts && tsx smoke/native-wake.smoke.ts && tsx smoke/native-binding-live.smoke.ts && tsx smoke/wake-preview-frame.smoke.ts && tsx smoke/native-inline-live.smoke.ts && tsx smoke/cold-stdio-undici.smoke.ts",
     "test:desktop-setup": "tsx smoke/desktop-only-setup-live.smoke.ts",
     "test:upgrade": "tsx smoke/plugin-upgrade-live.smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.smoke.json",
-    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json --emitDeclarationOnly && node -e \"require('node:fs').copyFileSync('dist/mcp.d.ts','dist/mcp.d.cts')\" && pnpm run bundle",
-    "bundle": "esbuild src/index.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/index.js --external:@cotal-ai/core && esbuild src/mcp.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/mcp.cjs --define:import.meta.dirname=__dirname --footer:js=\"module.exports = { serveClaudeSession: module.exports.serveClaudeSession, runClaudeSeat: module.exports.runClaudeSeat };\" && esbuild src/seat.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/seat.cjs && esbuild src/hook.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/hook.cjs && esbuild src/monitor.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/monitor.cjs && esbuild src/command-reader.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/command-reader.cjs && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-index.bin','dist/docs-index.bin')\" && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-bundle.bin','dist/docs-bundle.bin')\"",
-    "prepublishOnly": "pnpm run build"
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json --emitDeclarationOnly && node -e \"const { copyFileSync } = require('node:fs'); copyFileSync('dist/mcp.d.ts','dist/mcp.d.cts'); copyFileSync('src/saved-session-reader.mjs','dist/saved-session-reader.mjs'); copyFileSync('src/structured-session-reader.mjs','dist/structured-session-reader.mjs')\" && pnpm run bundle && node scripts/stage-win32-creation.mjs",
+    "bundle": "esbuild src/index.ts --bundle --minify-whitespace --platform=node --format=esm --target=node20 --outfile=dist/index.js --external:@cotal-ai/core && esbuild src/mcp.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/mcp.cjs --define:import.meta.dirname=__dirname --footer:js=\"module.exports = { serveClaudeSession: module.exports.serveClaudeSession, runClaudeSeat: module.exports.runClaudeSeat };\" && esbuild src/seat.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/seat.cjs && esbuild src/hook.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/hook.cjs && esbuild src/monitor.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/monitor.cjs && esbuild src/command-reader.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/command-reader.cjs && esbuild src/structured-host.ts --bundle --minify-whitespace --platform=node --format=cjs --target=node20 --outfile=dist/structured-host.cjs --define:import.meta.dirname=__dirname && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-index.bin','dist/docs-index.bin')\" && node -e \"require('node:fs').copyFileSync('../connector-core/src/docs-bundle.bin','dist/docs-bundle.bin')\"",
+    "prepublishOnly": "pnpm run build && node scripts/stage-win32-creation.mjs --all"
   },
   "peerDependencies": {
     "@cotal-ai/core": ">=0.1.0"
@@ -44,6 +44,7 @@
   },
   "files": [
     "dist",
+    "native",
     ".mcp.json",
     "hooks",
     "monitors",
@@ -52,5 +53,8 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.332"
   }
 }

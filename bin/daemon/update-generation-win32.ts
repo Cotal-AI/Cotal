@@ -1,5 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { acquireLockAsync } from "@cotal-ai/core";
 import { CommandFailure, win32ProcessBinding, type Win32ProcessPin } from "@cotal-ai/workspace";
 import { queryDaemon } from "./client.js";
 import { EndpointRefusal, type DaemonPaths } from "./endpoint.js";
@@ -11,6 +13,7 @@ import { recordedSourceIdentity } from "./install-identity.js";
 import { daemonArgv } from "@cotal-ai/cli";
 import type { NativeRun } from "./install.js";
 import { foreignDaemonUpdateReport } from "./guidance.js";
+import { personStopped } from "./service-stop.js";
 
 let captured: { paths: DaemonPaths; pin?: Win32ProcessPin; receipt: string } | undefined;
 
@@ -64,14 +67,14 @@ export function closeWindowsGeneration(): void {
 }
 
 /** Native supervision after a published Windows daemon exits successfully needs an explicit Run. */
-export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: number, quiet = false): Promise<{ poll(remainingMs: number): Promise<boolean | void>; close(): void }> {
+export async function windowsGenerationLifecycle(paths: DaemonPaths, remainingMs: () => number, quiet = false): Promise<{ poll(remainingMs: number): Promise<boolean | void>; close(): void }> {
   if (process.platform === "win32" && !captured) await captureWindowsGeneration(paths);
   if (process.platform !== "win32" || !captured || captured.paths.lock !== paths.lock)
     throw new Error("the Windows update has no retained authenticated daemon lifetime");
   const retained = captured;
   let started = false;
   const run: NativeRun = (file, args, env) => {
-    const remaining = deadline - Date.now();
+    const remaining = remainingMs();
     if (remaining <= 0) throw new Error("Windows generation startup exceeded the update readiness deadline");
     const result = spawnSync(file, args, { env, encoding: "utf8", timeout: Math.min(30_000, remaining), maxBuffer: 256 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     if (result.error || result.signal) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "Windows generation inspection could not complete within the update readiness deadline");
@@ -79,8 +82,14 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: n
   };
   const task = scheduledTaskService(run);
   return {
-    async poll() {
+    async poll(remainingMs: number) {
       if (started || (retained.pin && !retained.pin.exited())) return;
+      const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), { waitMs: remainingMs });
+      try {
+      if (personStopped(paths)) {
+        if (!quiet) console.log("machine daemon: you stopped the background service; it was not started");
+        return false;
+      }
       const receipt = readReceipt(paths);
       if (!receipt || JSON.stringify(receipt) !== retained.receipt) throw new Error("the Windows daemon installation changed during update");
       checkWindowsRecordedUnit(paths, receipt, task);
@@ -107,6 +116,7 @@ export async function windowsGenerationLifecycle(paths: DaemonPaths, deadline: n
       // startEnabled performs its own fresh source/principal/action/enabled/instance check.
       task.startEnabled(receipt);
       started = true;
+      } finally { lock.release(); }
     },
     close: closeWindowsGeneration,
   };

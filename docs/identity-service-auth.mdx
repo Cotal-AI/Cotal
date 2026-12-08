@@ -12,7 +12,7 @@ audience: operators and implementers
 
 **One auth service per space** hosts both halves: the NATS auth callout and the token
 exchange. One process may host the services of several spaces, one lane each (below). Its default HTTP listener remains loopback-only and requires the per-start capability
-stored in the owner-only `auth-service.json` file. On the [legacy startup route](cli-startup.mdx#up),
+stored in the owner-only `auth-service.json` file. On the [legacy startup route](cli-startup-reference.mdx#up),
 an operator may add a second listener with
 `cotal up --user-auth ... --exchange-public-port <port> --exchange-public-url https://auth.example`.
 That listener still binds `127.0.0.1`; put a reverse proxy in front of it and terminate TLS there.
@@ -106,7 +106,8 @@ capability, except that a `spawn` holder's view may read that manager's `status`
 `resolve-cwd`, `list-dir` and `harness-commands`, which a launch there needs, and `ps`, which lists the caller's own
 agents, an `admin` holder's view carries the
 operator reads and `slots`, and a person's own view carries their agents'
-commands whatever the scope ([your own agents](identity-user-auth.mdx#delegation)). A manager using a delegated runtime refuses
+commands whatever the scope ([your own agents](identity-user-auth.mdx#delegation)), plus that
+manager's `harness-sessions` when their scope holds `spawn`. A manager using a delegated runtime refuses
 host cwd resolution before filesystem lookup because its seats execute outside that host.
 God-view (`admin`), space-history `purger`, `deployer`, and `manager-service` stay
 loopback-only. A managed-agent secret exchange refuses every other view. This is not full remote
@@ -213,7 +214,7 @@ and its own signing keys, so one space's key never signs another space's respons
 losing its store connection leaves the other lanes answering. The broker decides which lane sees a
 request: a lane's callout connection authenticates as its space's auth account, and a NATS account
 is a disjoint subject namespace, so another space's request cannot be delivered on it. See
-[`auth-service`](cli.mdx#server-daemons) for the manifest and how a space is added or removed while
+[`auth-service`](cli-reference.mdx#server-daemons) for the manifest and how a space is added or removed while
 the process runs.
 
 The full auth service can be hosted the same way. `cotal auth-service --spaces <manifest>`, without
@@ -352,7 +353,7 @@ than the decision and at most 300 seconds old, and signed `amr` must contain `pw
 recent JWT `iat` nor a session's creation time supplies password provenance. Missing, malformed,
 future or stale provenance refuses this decision without changing ordinary bearer exchange.
 The host-only proof door and the remaining activation limits are documented under
-[private tool results](embedding.mdx#private-tool-results).
+[private tool results](embedding-reference.mdx#private-tool-results).
 
 ## Related contracts
 

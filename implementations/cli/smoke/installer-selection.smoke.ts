@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
-import { emitSentinel } from "@cotal-ai/smoke-kit";
+import { emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 
 const output = (result: ReturnType<typeof spawnSync>): string => `${result.stdout ?? ""}${result.stderr ?? ""}`;
 
@@ -120,6 +120,54 @@ function fixture(label: string) {
   const env = { HOME: home, SHELL: "/bin/bash", CI: "1", NO_COLOR: "1", FIXTURE_NODE: process.execPath, FIXTURE_OLD_MARKER: marker, FIXTURE_VERSION_FILE: join(home, "version"), FIXTURE_UPDATE_ARGS: join(home, "updates") };
   return { home, oldBin, newBin, marker, env };
 }
+
+function checkLinuxDesktopLauncher(): number {
+  const { home, env } = fixture("linux-desktop");
+  const system = join(home, "system");
+  const resources = join(system, "usr/lib/Cotal");
+  const app = join(resources, "bin/cotal");
+  const packageLink = join(system, "usr/bin/cotal");
+  const bin = join(home, "app launcher bin");
+  const launcher = join(bin, "cotal");
+  mkdirSync(dirname(app), { recursive: true });
+  mkdirSync(join(resources, "runtime"));
+  mkdirSync(dirname(packageLink), { recursive: true });
+  writeFileSync(join(resources, "runtime/desktop-runtime.json"), "{}");
+  writeFileSync(app, '#!/bin/sh\nprintf "cotal-ai 0.194.0\\n"\n', { mode: 0o755 });
+
+  // Relocate the package files into the fixture; keep main(), detection, validation and writes real.
+  const script = join(home, "install.sh");
+  const relocated = installer
+    .replace('[ -e /usr/lib/Cotal/runtime/desktop-runtime.json ]', '[ -e "$FIXTURE_SYSTEM/usr/lib/Cotal/runtime/desktop-runtime.json" ]')
+    .replace("printf '%s\\n' /usr/lib/Cotal/bin/cotal", "printf '%s\\n' \"$FIXTURE_SYSTEM/usr/lib/Cotal/bin/cotal\"")
+    .replace('resolved_target /usr/bin/cotal', 'resolved_target "$FIXTURE_SYSTEM/usr/bin/cotal"');
+  writeFileSync(script, relocated);
+  const install = () => spawnSync("/bin/sh", [script, "--yes", "--no-setup", "--no-modify-path", "--version", "0.194.0"], {
+    env: { ...env, PATH: toolPath, FIXTURE_SYSTEM: system, COTAL_BIN_DIR: bin }, encoding: "utf8", timeout: 10_000,
+  });
+
+  symlinkSync("/bin/false", packageLink);
+  const refused = install();
+  assert.equal(refused.status, 1, output(refused));
+  assert.match(output(refused), /The Cotal app is installed, but \/usr\/bin\/cotal does not run it/);
+  assert.ok(!existsSync(bin) && !existsSync(join(home, ".local/share/cotal")));
+  console.log("LINUX DESKTOP: wrong /usr/bin/cotal link is refused before writing the launcher or runtime");
+
+  rmSync(packageLink);
+  symlinkSync(app, packageLink);
+  for (const label of ["first install", "second install"]) {
+    const installed = install();
+    assert.equal(installed.status, 0, output(installed));
+    assert.equal(readlinkSync(launcher), app);
+    const direct = spawnSync(launcher, ["--version"], { env: { PATH: "/usr/bin:/bin", ...smokeTelemetryOff }, encoding: "utf8", timeout: 10_000 });
+    assert.equal(direct.status, 0, output(direct));
+    assert.equal(direct.stdout.trim(), "cotal-ai 0.194.0");
+    assert.ok(!existsSync(join(home, ".local/share/cotal")));
+    console.log(`LINUX DESKTOP: ${label} exits 0 and the launcher links to and runs the app command`);
+  }
+  return 3;
+}
+
 let passed = false;
 try {
   // Execute the documented npm prefix/PATH commands with real npm and an offline package.
@@ -808,8 +856,9 @@ main --no-setup --no-modify-path --version "$FIXTURE_TARGET"
   assert.equal(evalExport.status, 0, output(evalExport));
   assert.equal(evalExport.stdout, weirdBin, "manual PATH export evaluates to the exact literal BIN_DIR");
 
+  const desktopCases = process.platform === "linux" ? checkLinuxDesktopLauncher() : 0;
   console.log("INSTALLER SELECTION: all real-shell main-path controls passed");
-  emitSentinel({ passed: process.platform === "linux" ? 181 : 160, failed: 0 });
+  emitSentinel({ passed: (process.platform === "linux" ? 181 : 160) + desktopCases, failed: 0 });
   passed = true;
 } finally {
   if (passed) rmSync(root, { recursive: true, force: true });

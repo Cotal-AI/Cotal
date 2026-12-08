@@ -18,12 +18,13 @@ export * from "./subject-frontier.js";
 export * from "./agui-holder.js";
 export * from "./agui-render.js";
 export * from "./agui-wal-path.js";
+export { isCotalPayloadExcludedTool } from "./event-payload-policy.js";
 export * from "./tool-view-build.js";
 export * from "./framing.js";
 export * from "./inline-delivery.js";
 export * from "./feedback.js";
 export * from "./tool-specs.js";
-export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROUNDS, renderInbox, type InboxResponse } from "./tool-specs-inbox.js";
+export { aheadNote, connectionNotReadyWarning, INBOX_WINDOW_CHARS, READ_TAKE_ROUNDS, renderInbox, stalledInboxNotice, type InboxResponse } from "./tool-specs-inbox.js";
 export { shownSpawnName, spawnResult } from "./tool-specs-manager.js";
 export * from "./orientation.js";
 export * from "./briefing.js";
@@ -42,6 +43,10 @@ export { firstCommandEnv } from "./first-command.js";
 export { SENT_ITEM_REPLY_CEILING, SENT_SEQ_RESERVE, type SentReports } from "./sent-store.js";
 export { STEER_HANDOVER_MS, STEER_MIN_BUDGET_MS, SteerRefused, type DisplayedRun, type SteerDispatcher } from "./steer-lane.js";
 export { OPTION_READ_MS, OPTION_RECORDS_MAX, OPTION_WRITE_MS, OptionLane, OptionRefused, OptionView, optionFlags, type OptionDispatcher, type OptionRead, type OptionValue, type SessionOption } from "./option-lane.js";
+export {
+  NATIVE_HARNESS_MS, NativeLane, NativeRefused, nativeFlags,
+  type NativeActRequest, type NativeActResult, type NativeDispatcher, type NativeReadPage, type NativeReadQuery, type NativeSettlement,
+} from "./native-lane.js";
 export {
   PromptRefused, PROMPT_ANSWER_REPLY_MS, PROMPT_DESK_MIN_MAX_PAYLOAD, PROMPT_OPEN_MS, PROMPT_SETTLE_MS,
   PROMPT_SUMMARY_MAX_BYTES,

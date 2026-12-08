@@ -163,6 +163,7 @@ async function checkDelegationDoors(channel: string, dial: (row: ReturnType<type
   const unexpectedRetirement = async () => { throw new Error("no retirement in the fixture"); };
   const authority = managedAgentAuthority({
     server: SERVERS, space, dataAccount, issuerAuth: () => auth, refuseIfFenced: () => {},
+    composedSourceIsLive: () => async () => false,
     observeLegacyManagerGate: async () => ({ state: "open", space, endpoint: "manager", lifecycleUid: instanceId,
       principal: remoteManagerServePrincipal(OWNER, instanceId), registrationRevision, processEpoch: serveEpoch,
       generation: 1, nameAuthorityRevision: 1, revision: 1 }),
@@ -638,7 +639,7 @@ try {
   for (let i = 0; i < 100 && !sawPost; i++) await wait(20);
   check("user mode: the bound history observer receives the live post", sawPost);
 
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.account.pub,
+  feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId: auth.account.pub,
     observerCreds: await mintMembershipObserverCreds(auth, newIdentity()),
     rwCreds: await mintCreds(auth, newIdentity(), "membership-rw") });
   await feed.poll();

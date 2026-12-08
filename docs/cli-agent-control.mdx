@@ -25,7 +25,7 @@ cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 | Flag | Default | Meaning |
 |---|---|---|
 | `--space <s>` / `--server <url>` | resolved mesh | Which manager to reach. Select a registered space with `--space`, or override its broker URL with `--server` |
-| `<name>` / `--name <n>` | none | Managed agent to stop or attach, named positionally or with `--name`. `stop` needs one unless `--self` is given. `attach` without one lists your agents to choose from on a terminal, and refuses `USAGE_INVALID` where it cannot ask. A name that is missing or only whitespace is shown as that agent's id |
+| `<name>` / `--name <n>` | none | Managed agent to stop or attach, named positionally or with `--name`. For a name beginning with a dash, use the attached form, such as `--name=-reviewer`. A manager selection retry keeps that form. `stop` needs one unless `--self` is given. `attach` without one lists your agents to choose from on a terminal, and refuses `USAGE_INVALID` where it cannot ask. A name that is missing or only whitespace is shown as that agent's id |
 | `--self` (`stop`) | off | Stop only the verified managed seat running this command (see [Stopping an agent](#stopping-an-agent)) |
 | `--force` (`stop`) | off | Request the native hard despawn (`graceful:false`); it does not bypass authority |
 | `--on <instance>` | class anycast (`ps`: class scatter) | Pin to one manager instance id (multi-manager space); takes the whole id as `ps` prints it, not a prefix. On a user-auth mesh it also takes a manager's name, its host, or the `<host>/<runtime>` an unnamed manager shows as (its runtime alone when its presence names no host), when only one of your live managers matches it; otherwise it refuses as `TARGET_AMBIGUOUS` or `TARGET_NOT_FOUND`, lists your live managers and gives the command again on each. On a static or open mesh a manager's presence does not carry its instance id, so a name is refused as `USAGE_INVALID` and the Next asks for the instance id. An empty value (`--on ""`, an unset shell variable) is refused, never treated as absent. A roster principal id (`local.…`) is refused with a message naming the instance id `ps` prints |
@@ -36,6 +36,8 @@ cotal attach [<name>] [--on <instance>] [--no-reconnect] [--space <s>]
 | `--no-reconnect` (`attach`) | off | End the attach when its session ends, instead of re-establishing it. For scripts that want one run and one exit code |
 
 
+When only some managers answer `ps`, the report keeps the rows it received. Its command for reading one manager also works when `cotal` is not on PATH. Replace `<instance>` with the full ID of the manager you want to read.
+
 When a single manager returns an empty list, Next checks the local default harness before offering
 `cotal spawn`. If a required executable is missing, Next names it and links to its installation guide.
 
@@ -45,12 +47,13 @@ on its own line.
 
 ### Control credentials
 
-When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. A `ps` retry also keeps `--wide` or `--slots` if you supplied it.
+When a named agent command refuses an invalid `--on`, its suggested roster lookup keeps the selected space, broker and JSON or plain output. When `ps` refuses an invalid Manager pin, its suggested lookup and retry name the locally selected space if you supplied neither a space nor a broker. The retry also keeps `--wide` or `--slots` if you supplied it.
+`status` without an agent name checks infrastructure. It refuses `--on` with any value, including an empty one.
 If `stop` or `attach` refuses multiple agent names, keep just one name in your original command so its space and Manager selector stay the same.
 If `stop`, `attach`, `input` or named `status` refuses an empty pin or a roster principal ID, look up
 the manager in the space and on the broker you selected. The refusal identifies that roster.
-When `stop` or `input` cannot find a named agent, its suggested roster keeps your space, broker,
-explicit manager pin and requested output format.
+A suggested retry keeps the broker address but omits URL user information, query strings and fragments.
+When `stop` or `input` cannot find a named agent, its suggested roster command names the space it checked, even if you did not pass `--space`. You can run it from another project. It keeps your broker and output format. If the lookup checked all managers, the retry works without a global CLI and checks them all again; if you supplied a manager pin, it keeps that pin.
 
 Without an agent name or an interactive terminal, `attach` refuses and suggests a roster command
 and an attach command with a name. Both keep the explicit `--space` and `--server`, and the attach
@@ -67,7 +70,7 @@ broker's `--max-payload` is at least 263168 bytes. If the running broker's limit
 bytes, the limit is fixed while the broker runs: `ps` directs you to stop and restart the stack, and
 bare `cotal up` refuses `USAGE_INVALID` without starting a manager. Stop the stack with
 `cotal down --yes` and restart it from the project root with a higher limit, such as
-`cotal up --max-payload 1048576`, as the [startup reference](cli-startup.mdx#up) describes. A `manager` preset
+`cotal up --max-payload 1048576`, as the [startup reference](cli-startup-reference.mdx#up) describes. A `manager` preset
 service started at the root answers instead, and `status` names it on its Manager row. Bare `up`
 then refuses `LIFECYCLE_BLOCKED`, exit 2, naming that service and the
 `cotal svc stop <name> --instance <id> --space <space> --yes` that stops it; once it is stopped,
@@ -83,11 +86,13 @@ On a static-auth space, `ps` prepares access before it asks the manager for seat
 passes its connection check but preparation timed out, `ps` exits 2 with `TARGET_UNAVAILABLE` and
 names the space. The manager did not receive the read. Check the broker connection and JetStream
 health before retrying. A timeout does not show whether a preparation write reached storage.
+If the connection used to prepare access closes before the broker greeting, the CLI also exits 2
+and names the space. A later successful connection check does not repeat preparation or send the request.
 
 On an open mesh, `ps` lists the registered managers and reads their seats on the same broker
 connection. On a static-auth mesh, the second connection uses a credential scoped to the registered
-managers. If a connection times out before opening, `ps` exits 2 with `TARGET_UNAVAILABLE` and
-names the selected space. No manager was asked. Check the broker connection before retrying.
+managers. If the broker connection times out or the socket closes before the NATS greeting,
+`ps` exits 2 with `TARGET_UNAVAILABLE` and names the selected space. No manager was asked. Check the broker connection before retrying.
 
 On any other static or open space, such as a legacy stack started with `--no-manager`, a manager
 registry that lists no live manager makes `ps` refuse `TARGET_UNAVAILABLE`, exit 2: no manager is
@@ -115,7 +120,7 @@ command.
 When a recorded local stack is stopped, `ps` refuses with exit 2. If the broker store is not
 writable, `ps` reports `PERMISSION_DENIED` and names the store and how to repair it, including when
 `--server` names the saved broker. A different `--server` does not use the local store to diagnose
-the refusal. Otherwise, `ps` reports `TARGET_UNAVAILABLE`. If the project's `.cotal` directory
+the refusal. Otherwise, `ps` reports `TARGET_UNAVAILABLE`. When it suggests restarting in the recorded project folder, the printed command works there even if the CLI is not on `PATH`. If the project's `.cotal` directory
 lacks write or search access, the refusal gives the permission repair instead of recommending
 a restart. If the recorded root's default
 `.cotal/channels.json` would prevent `up` from restarting the stack, the refusal names the file
@@ -150,6 +155,7 @@ header. A populated single-manager report suggests `cotal attach <name>` and `co
 for the mesh just listed. The hints keep explicit broker addresses that are safe to print and
 include the manager instance when the read was pinned to it. With no agents, `ps` suggests
 `cotal spawn` for the mesh just listed, keeping any explicit broker address it can safely print.
+Roster and component status retries use `--space=-old` for a legacy space named `-old`.
 If `status` reports that no agent application is set up here, it suggests `cotal setup` instead.
 
 When `ps` asks every manager, it then asks each manager that answered for the host name in its own
@@ -187,7 +193,7 @@ and says no supported command removes the record if the host is gone. The row st
 stays `partial`. When a partial read suggests asking one manager, the command keeps the original
 space, broker, roster view and output format. A successful retry covers only that manager.
 
-`--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to run the same read without `--slots`.
+`--slots --wide` is refused: `--slots` lists durable static slot rows, `--wide` prints live seat facts, and the two answer different questions. Across a multi-manager scatter, `--slots` prints each manager's rows under its own instance header, the same way the plain `ps` scatter does. On an open or user-auth space, `--slots` refuses and shows how to read live seats instead. If local selection supplied the space, the retry names it so changing the selection does not redirect the read.
 
 A revision-32 manager also supports a bounded native `slots` query through
 `endpoint invoke manager slots --on <instance> --args '{"names":["worker"],"includeRetired":true}'`.
@@ -219,10 +225,12 @@ held, so a seat whose turn died on a provider rate limit reads `waiting (rate_li
 than a bare `waiting`, and `--json` carries the whole `condition` object. When the seat's endpoint
 reports the spawner's missing grant, `ps` and `status <seat>` show the bearer renewal failure and
 how to start a replacement under an unused name and stop the old seat.
-When the connector reports
-the seat's last work event (presence `activeAt`), the mesh fact ends with its age, such as
-`· active 3s ago`, and `--json` carries `activeAt`. A seat whose turn stopped advancing keeps
-heartbeating, so its presence row stays fresh and this age is what shows the stall. A seat can be
+When the connector reports a work event, `ps` shows its age, such as `· active 3s ago`, and
+`--json` carries its timestamp in `activeAt`. A fresh heartbeat means the seat is still publishing
+presence. A tool can keep running without reporting another event, so the age alone cannot tell
+you whether a turn has stalled.
+
+A seat can be
 `running` and `mesh offline` at once: the process is alive and its presence has lapsed. That row says
 how long, as in `mesh offline for <age>` with an age such as `3.5h`, counted from the seat's last
 presence heartbeat, which `--json` carries as `offlineSince` (epoch ms). The age is read only from
@@ -266,7 +274,9 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
   nothing answered at all. If the scatter's own registry read fails (the freeze or the reconcile),
   `ps` reports the registry error. If a broker registry request times out before sending the roster
   request, `ps` and `ps --slots` refuse with `TARGET_UNAVAILABLE` (exit 2) and keep
-  `failed-precondition` as the cause. Either registry read can also confirm there are no live
+  `failed-precondition` as the cause. Retry the indicated roster read once the broker's registry
+  responds. The retry keeps the original view and target and works without a global `cotal` on PATH.
+  Either registry read can also confirm there are no live
   registrations and refuse with `TARGET_UNAVAILABLE`. No roster request is sent in that case.
   If the registry stream is missing, the read still refuses with `LIFECYCLE_BLOCKED` (exit 2).
   None of these cases returns a roster. When nothing answered and this root's stack manager process still runs, as a hung
@@ -279,7 +289,7 @@ On a user-auth mesh `ps` also renders each managed agent's last credential-refre
 **The verdict is scoped to the endpoint rail the request rode.** An issued caller rides the
 versioned `ep.v1` rail, a separate subject space from the legacy `ep` rail, and an endpoint serves
 both (SPEC 13.15). A manager older than the versioned rail serves `ep` alone, so it can be running,
-registered and answering while an issued caller's request reaches nobody. Silence on `ep.v1` is
+registered and answering while an issued caller's request reaches nobody. An unanswered initial endpoint read on `ep.v1` is
 reported as `no manager answered on the <rail> rail` with `ep.v1` as the rail, and names both causes
 it is consistent with: no manager running, or one older than the rail. The CLI cannot tell them
 apart, because the service registry records no package version, so check whether a manager is
@@ -289,6 +299,9 @@ names the caller as its answerer. A hosted verb that no manager answered refuses
 `TARGET_UNAVAILABLE`, exit 2, leading with `the manager registered for this space did not answer`,
 and its Next is `cotal status`, which names a stack manager that runs but does not answer, with its
 pid.
+
+If a published command misses its reply deadline, the CLI reports which reply was missing.
+For a chat open, the manager may already have admitted the session. The CLI does not submit it again.
 
 If the manager's initial endpoint read does not answer before `stop` or `input`, the CLI
 refuses with `TARGET_UNAVAILABLE` without sending the action. Its recovery points to a roster
@@ -354,9 +367,9 @@ exits 0. Without a terminal on stdin and stdout, with `--no-input`, with `--json
 `--no-input`, or with `COTAL_NO_PROMPT=1`, the command refuses as above. A `--json` caller passes
 `--on`, and the result's `target.managerInstanceId` names the manager that answered. A bare `spawn` asks where the agent runs
 before any of this, and a managed launch on a manager that is not known to run on this host then
-asks for its folder (see [spawn](cli-agents.mdx#spawn)).
+asks for its folder (see [spawn](cli-agents-reference.mdx#spawn)).
 
-A trusted hosted composition may opt into an [interactive local primary](embedding.mdx#interactive-manager-primary).
+A trusted hosted composition may opt into an [interactive local primary](embedding-reference.mdx#interactive-manager-primary).
 Under that policy, unpinned human control selects the genuine local Manager up front, even when your
 own remote Manager is live; an unavailable local Manager refuses without remote substitution. This
 affects all interactive Manager verbs, not only `ps`. Select your remote Manager explicitly for its
@@ -405,7 +418,7 @@ Since 0.167.1, `attach` does not install or repair local application connectors.
 previous connector seed failure does not block the native manager terminal route.
 
 `attach` streams and drives an agent's terminal on the `pty` runtime; detach with the escape key
-(Ctrl-] by default; see the [`detach-key` preference](config.mdx#preferences)). The key is recognised
+(Ctrl-] by default; see the [`detach-key` preference](config-reference.mdx#preferences)). The key is recognised
 as the legacy control byte and as the kitty keyboard protocol and xterm modifyOtherKeys encodings of
 the same press, so a terminal with either protocol enabled detaches too. It does so over a one-use, holder-bound
 mesh session ([SPEC](../SPEC.md) §13.6): the manager replies with a signed session grant (never a
@@ -413,7 +426,7 @@ mesh session ([SPEC](../SPEC.md) §13.6): the manager replies with a signed sess
 drives the same session. `stop` and `attach` need a running manager to talk to. On a static mesh
 they are cross-agent admin operations. On a user-auth mesh, your sign-in stops and attaches to your own agents (any agent under your
 owner) whatever your scope; another owner's agent needs `admin` on your ledger row
-([identity & auth](identity-and-auth.mdx)). Launch detached agents with [`spawn --detach`](cli-agents.mdx#spawn).
+([identity & auth](identity-authority.mdx)). Launch detached agents with [`spawn --detach`](cli-agents-reference.mdx#spawn).
 
 `pty` is the only runtime that streams a terminal. A seat started by the `tmux`, `cmux`, `orca` or
 `herdr` runtime runs in a surface the manager does not own, so there is no stream to give and
@@ -576,7 +589,7 @@ cotal input --name reviewer --text=--verbose          # dash-leading text: use -
 Enter is pressed by default, since a command typed but never submitted has not been delivered.
 `--no-enter` types the text and leaves it sitting at the prompt, which is how you stage a line and
 send it later. If a manager selection refusal prints a retry command, it keeps `--no-enter` and the
-receipt format you selected with `--json` or `--plain`.
+receipt format you selected with `--json` or `--plain`. For an agent name beginning with a dash, the retry uses `--name=<name>` and `--text=<text>` so neither value is parsed as an option.
 
 At a Claude selection menu, including `AskUserQuestion`, text input is refused before any bytes
 are written. Pasting a number or an answer there can otherwise confirm the highlighted option

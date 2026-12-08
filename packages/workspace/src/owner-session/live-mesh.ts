@@ -5,19 +5,19 @@
  * agent under their owner, so no admin grant is needed.
  */
 import {
+  AGENT_CMD_NATIVE_ACTION,
+  AGENT_CMD_NATIVE_ACTION_STATE,
+  AGENT_CMD_NATIVE_CONTROLS,
   AGENT_CMD_SET_LABEL,
   AGENT_CMD_SET_NAME,
   AGENT_CONTRACTS,
   AGENT_ENDPOINT,
   AGENT_LABEL_META_KEY,
-  AGUI_FRAME_KIND,
-  AGUI_EVENT_TYPE,
   chatSubject,
   DEV_OWNER,
   EVENT_CHANNEL_PREFIX,
   eventChannel,
   eventPayloadSubject,
-  eventChannelPrincipal,
   isEventChannel,
   isPermissionDenied,
   noLiveInstances,
@@ -29,6 +29,8 @@ import {
   type CotalEndpoint,
   type CotalMessage,
   type ManagerInstanceListing,
+  type NativeActionOutput,
+  type NativeControlsOutput,
   type Presence,
   type PresenceCondition,
   type PresenceEvent,
@@ -36,6 +38,7 @@ import {
   type SetLabelIO,
   type SetNameIO,
 } from "@cotal-ai/core";
+import { companionOf, decodeFrame } from "@cotal-ai/owner-session";
 import { connectTargetOrThrow, isConnectRefusal, ownManagerInstances, resolveTargetOrThrow, SignInChangedError, signInChange, userSignInAuth } from "../connect.js";
 import { managerMachineId } from "../machine-identity.js";
 import { resolveControlTarget } from "../control-target.js";
@@ -47,7 +50,7 @@ import { managerCandidate, presenceMachine } from "../control/seat.js";
 import { readManagedLaunch, requestManagedLaunch } from "../launch.js";
 import { openAgentCaller } from "../view/agent-caller.js";
 import { openObserver } from "../view/observer.js";
-import { AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type AguiEventLike, type ChannelRow, type FrameHistory, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
+import { AgentCallFailed, defaultManager, deregisterRemedy, LaunchListsRefused, NoLaunchManager, NoManagerRegistered, SignInRequired, type AgentCatalog, type ChannelRow, type FrameHistory, type HarnessSessions, type ManagerChoice, type Mesh, type PersonaRow, type RosterEntry, type SeatCondition, type SeatFrame, type SeatRef, type SeatRow, type SpawnRequest } from "./mesh.js";
 
 const OBSERVER_NAME = "acp";
 /** A seat's retained event history is read up to this many frames. */
@@ -217,45 +220,13 @@ function listFailure(reply: ManagerReply, what: string): Error {
   return reply.code === "permission-denied" ? new LaunchListsRefused(`${what}: ${reply.error ?? "permission denied"}`) : failure(reply, what);
 }
 
-const filled = (v: unknown): v is string => typeof v === "string" && v.length > 0;
-
-/** The event types the payload rail carries, and the only ones the event channel withholds (SPEC
- *  13.19). */
-const PAYLOAD_EVENT_TYPES: ReadonlySet<string> = new Set([AGUI_EVENT_TYPE.TOOL_CALL_ARGS, AGUI_EVENT_TYPE.TOOL_CALL_RESULT]);
-
-/** Whether an event belongs on `plane`: a payload event on the payload rail, any other on the event
- *  channel. */
-const onRail = (type: string, plane: SeatFrame["plane"]): boolean => PAYLOAD_EVENT_TYPES.has(type) === (plane === "payloads");
-
-/** The frame a message carries, or undefined when it carries none. Only the agent publishes on
- *  its own event channel and payload rail where the broker polices senders (an open broker does
- *  not, SPEC 13.19), so a frame from any other sender is none. A payload frame's envelope names the
- *  event channel it belongs to. A frame the agent's emitter could not have written is none too: its
- *  thread, run and epoch are non-empty strings and its seq a non-negative integer. The payload
- *  rail's parts reach here unread, so any shape is none, never a throw.
- *
- *  Each rail carries its own events: the payload rail only `TOOL_CALL_ARGS` and `TOOL_CALL_RESULT`,
- *  and the event channel never those two. An event on the wrong rail is dropped; the frame keeps
- *  its place in the sequence. */
+/** The frame a message carries, or undefined when it carries none. Only the agent publishes on its
+ *  own event channel and payload rail where the broker polices senders (an open broker does not,
+ *  SPEC 13.19), so a frame from any other sender is none. A payload frame's envelope names the event
+ *  channel it belongs to. The shared session reader decodes it, with the emitter's frame rules and
+ *  each rail's own events. */
 export function frameOf(msg: CotalMessage, plane: SeatFrame["plane"] = "events"): SeatFrame | undefined {
-  const seat = msg.channel === undefined ? null : eventChannelPrincipal(msg.channel);
-  if (!seat || msg.from?.id !== principalKey(seat.owner, seat.actor).key) return undefined;
-  const parts: unknown = msg.parts;
-  if (!Array.isArray(parts)) return undefined;
-  const part = parts.find((p): p is Record<string, unknown> => typeof p === "object" && p !== null && (p as { kind?: unknown }).kind === AGUI_FRAME_KIND);
-  if (!part || !filled(part.runId) || !filled(part.threadId) || !filled(part.epoch) || !Number.isSafeInteger(part.seq) || (part.seq as number) < 0 || !Array.isArray(part.events)) return undefined;
-  const events = (part.events as unknown[]).filter((e): e is AguiEventLike => typeof e === "object" && e !== null && typeof (e as { type?: unknown }).type === "string" && onRail((e as { type: string }).type, plane));
-  return {
-    plane,
-    owner: seat.owner,
-    actor: seat.actor,
-    threadId: part.threadId,
-    runId: part.runId,
-    epoch: part.epoch,
-    seq: part.seq as number,
-    events,
-    ts: msg.ts,
-  };
+  return decodeFrame(msg, plane);
 }
 
 /** The name a presence card shows: the label the agent took from its first message, else its name
@@ -325,7 +296,7 @@ async function connect(options: LiveMeshOptions): Promise<Connected> {
     // is the person's too.
     events = user ? chatSubject(conn.space, user.owner, "*", `${EVENT_CHANNEL_PREFIX}${user.owner}.*`) : chatSubject(conn.space, "*", "*", `${EVENT_CHANNEL_PREFIX}*.*`);
     payloads = user ? eventPayloadSubject(conn.space, user.owner, "*") : `${spacePrefix(conn.space)}.evp.*.*`;
-    observer = openObserver({ space: conn.space, server: conn.server, name: OBSERVER_NAME, ...(user ? { auth: { user }, lifecycleUid: user.lifecycleUid } : { auth: { creds: conn.creds } }) });
+    observer = openObserver({ space: conn.space, server: conn.server, tls: conn.tls, name: OBSERVER_NAME, ...(user ? { auth: { user }, lifecycleUid: user.lifecycleUid } : { auth: { creds: conn.creds } }) });
     // A re-grant ends the connection at once, while the endpoint renews its sign-in only mid-way
     // through the token. So a connection error asks the exchange now. The old lifecycle may still be
     // retiring, which the exchange refuses, so it asks again for a while. A changed sign-in stops
@@ -353,7 +324,7 @@ async function connect(options: LiveMeshOptions): Promise<Connected> {
       if (user) void checkSignIn(user.source);
     });
     await observer.start();
-    caller = target.mode === "auth" && target.auth ? openAgentCaller({ space: conn.space, server: conn.server, auth: target.auth, name: OBSERVER_NAME }) : observer;
+    caller = target.mode === "auth" && target.auth ? openAgentCaller({ space: conn.space, server: conn.server, tls: conn.tls, auth: target.auth, name: OBSERVER_NAME }) : observer;
     if (caller !== observer) await caller.start();
   } catch (e) {
     throw plain(e);
@@ -461,7 +432,7 @@ export function runningManagers<T>(space: string, listed: readonly string[], che
 }
 
 /** The reads a new thread's options come from, and the launch. */
-function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaultPersona: string | null | undefined): Pick<Mesh, "catalogs" | "managers" | "startManager" | "machineUnreadable" | "manager" | "personas" | "spawn"> {
+function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaultPersona: string | null | undefined): Pick<Mesh, "catalogs" | "managers" | "startManager" | "machineUnreadable" | "manager" | "personas" | "spawn" | "listHarnessSessions"> {
   const { target, started, observer } = c;
   const { client, resolve, ask, choice, yourManagers } = p;
   return {
@@ -514,6 +485,13 @@ function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaul
       return rows.map((p): PersonaRow => ({ name: p.name, ...(p.owner ? { own: true } : {}) })).sort((a, b) => byCodeUnits(a.name, b.name));
     },
 
+    async listHarnessSessions(managerInstanceId, args) {
+      // Pinned to the one Manager named: a handle resolves only on the instance that issued it.
+      const reply = await ask("harnessSessions", { agent: args.agent, cwd: args.cwd, ...(args.cursor !== undefined ? { cursor: args.cursor } : {}), ...(args.limit !== undefined ? { limit: args.limit } : {}) }, managerInstanceId);
+      if (!reply.ok) throw new AgentCallFailed(`the manager did not list ${args.agent}'s saved sessions: ${reply.error ?? "the manager did not answer"}`, reply.code ?? (reply.unanswered ? "unavailable" : "internal"), undefined, reply.nativeOutcome);
+      return reply.data as HarnessSessions;
+    },
+
     async spawn(req: SpawnRequest) {
       const reply = await requestManagedLaunch(
         { persona: req.persona ?? defaultPersona ?? "default", identity: req.name, agent: req.agent, model: req.model, variant: req.variant, cwd: req.cwd, ...(req.prompt ? { prompt: req.prompt } : {}), ...(req.subscribe ? { subscribe: [...req.subscribe] } : {}), events: true,
@@ -529,37 +507,58 @@ function launchCalls(options: LiveMeshOptions, c: Connected, p: Controls, defaul
 
 /** The seat's `agent` endpoint (SPEC 13.22), called as its owner. Agents serve it on every space
  *  (SPEC 13.21). */
-function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "served"> {
+function agentCalls(c: Connected): Pick<Mesh, "agentCall" | "promptCounter" | "optionsCounter" | "nativeCounter" | "served" | "readNativeControls" | "runNativeAction" | "readNativeActionState"> {
   const { observer, caller } = c;
   /** The seat's current presence row, when it is live and is the incarnation the bridge holds. */
   const row = (seat: SeatRef) => {
     const id = principalKey(seat.owner, seat.actor).key;
     return observer.getRoster().find((s) => s.card.id === id && s.lifecycleUid === seat.lifecycleUid && s.status !== "offline" && s.status !== "asleep");
   };
+  /** One `agent` endpoint call to the process `runtime` names, as the seat's owner. */
+  const pinned = async (seat: SeatRef, runtime: string, command: string, args: Record<string, unknown>): Promise<unknown> => {
+    const contract = AGENT_CONTRACTS[command];
+    if (!contract) throw new AgentCallFailed(`the agent endpoint has no command ${command}`, "unimplemented");
+    let reply;
+    try {
+      reply = await caller.callPrincipal({
+        endpoint: AGENT_ENDPOINT,
+        principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId: runtime },
+        command,
+        authority: "owner",
+        args,
+        deadlineMs: AGENT_CALL_MS,
+        contract,
+      });
+    } catch (e) {
+      const code = (e as { code?: unknown }).code;
+      const outcome = (e as { outcome?: unknown }).outcome;
+      throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal", undefined, typeof outcome === "string" ? outcome : undefined);
+    }
+    if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details, reply.error.outcome);
+    return reply.data;
+  };
   return {
     async agentCall(seat, command, args) {
       const runtime = row(seat)?.runtime?.id;
       if (!runtime) throw new AgentCallFailed(`${seat.name} is not on the roster with its runtime`, "unavailable");
-      const contract = AGENT_CONTRACTS[command];
-      if (!contract) throw new AgentCallFailed(`the agent endpoint has no command ${command}`, "unimplemented");
-      let reply;
-      try {
-        reply = await caller.callPrincipal({
-          endpoint: AGENT_ENDPOINT,
-          principal: { owner: seat.owner, actor: seat.actor, uid: seat.lifecycleUid, runtimeId: runtime },
-          command,
-          authority: "owner",
-          args,
-          deadlineMs: AGENT_CALL_MS,
-          contract,
-        });
-      } catch (e) {
-        const code = (e as { code?: unknown }).code;
-        const outcome = (e as { outcome?: unknown }).outcome;
-        throw new AgentCallFailed(plain(e).message, typeof code === "string" ? code : "internal", undefined, typeof outcome === "string" ? outcome : undefined);
-      }
-      if (!reply.ok) throw new AgentCallFailed(reply.error.message, reply.error.code, reply.error.details, reply.error.outcome);
-      return reply.data;
+      return pinned(seat, runtime, command, args);
+    },
+
+    async readNativeControls(seat, runtimeId, args) {
+      return (await pinned(seat, runtimeId, AGENT_CMD_NATIVE_CONTROLS, { ...args, runtimeId })) as NativeControlsOutput;
+    },
+
+    async runNativeAction(seat, runtimeId, args) {
+      return (await pinned(seat, runtimeId, AGENT_CMD_NATIVE_ACTION, { ...args, runtimeId })) as NativeActionOutput;
+    },
+
+    async readNativeActionState(seat, runtimeId, args) {
+      return (await pinned(seat, runtimeId, AGENT_CMD_NATIVE_ACTION_STATE, { ...args, runtimeId })) as NativeActionOutput;
+    },
+
+    nativeCounter(seat) {
+      const r = row(seat);
+      return r?.nativeControls && r.runtime && r.agentEndpoint?.nativeControls === true ? { runtime: r.runtime.id, seq: r.nativeControls.seq } : undefined;
     },
 
     promptCounter(seat) {
@@ -650,7 +649,7 @@ function seatCalls(options: LiveMeshOptions, c: Connected, p: Controls, agent: R
 
     async input(seat: SeatRef, text: string) {
       const reply = await seatCommand("input", seat, { name: seat.name, text, enter: true });
-      if (!reply.ok) throw failure(reply, `${seat.name} did not get the prompt`);
+      if (!reply.ok) throw new AgentCallFailed(failure(reply, `${seat.name} did not get the prompt`).message, reply.code ?? "unavailable");
     },
 
     async rename(seat: SeatRef, name: string) {
@@ -722,7 +721,7 @@ function spaceReads(c: Connected): Pick<Mesh, "followFrames" | "frameHistory" | 
       if ("payloadRows" in payloads)
         for (const f of payloads.payloadRows.map((m) => frameOf(m, "payloads"))) if (f) before.set(key(f), [...(before.get(key(f)) ?? []), f]);
       const frames = rows.map((m) => frameOf(m)).filter((f): f is SeatFrame => f !== undefined)
-        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => p.threadId === f.threadId && p.runId === f.runId), f]);
+        .flatMap((f) => [...(before.get(key(f)) ?? []).filter((p) => companionOf(p, f)), f]);
       return "unread" in payloads ? { frames, payloadsUnread: payloads.unread } : { frames };
     },
 

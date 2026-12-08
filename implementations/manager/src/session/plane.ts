@@ -51,23 +51,25 @@ const TERMINAL = new Set(["closed", "expired", "superseded", "retired"]);
  *  types as implementations/auth's ledger with the manager's own KV CAS: the
  *  one-use is `createIssuing`'s create-only CAS; finalize/terminal/revoke are revision-pinned
  *  updates (a lost CAS returns false / retries on the next sweep, never a silent overwrite). */
-export function kvManagerSessionLedger(kv: KV): SessionLedger {
+export function kvManagerSessionLedger(source: KV | (() => KV)): SessionLedger {
+  const currentKv = typeof source === "function" ? source : () => source;
   const dec = (v: Uint8Array): SessionLedgerRow => JSON.parse(new TextDecoder().decode(v)) as SessionLedgerRow;
   const enc = (r: SessionLedgerRow): Uint8Array => new TextEncoder().encode(JSON.stringify(r));
   return {
     async read(id) {
-      const e = await kv.get(sessionLedgerKey(id));
+      const e = await currentKv().get(sessionLedgerKey(id));
       return e && e.operation === "PUT" ? dec(e.value) : undefined;
     },
     async createIssuing(row) {
       try {
-        await kv.create(sessionLedgerKey(row.sessionId), enc(row));
+        await currentKv().create(sessionLedgerKey(row.sessionId), enc(row));
         return "created";
       } catch {
         return "exists"; // the one-use is burned (create-only CAS lost)
       }
     },
     async finalizeActive(id) {
+      const kv = currentKv();
       const e = await kv.get(sessionLedgerKey(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
@@ -77,6 +79,7 @@ export function kvManagerSessionLedger(kv: KV): SessionLedger {
       try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async transitionTerminal(id, to) {
+      const kv = currentKv();
       const e = await kv.get(sessionLedgerKey(id));
       if (!e || e.operation !== "PUT") return false;
       const row = dec(e.value);
@@ -86,6 +89,7 @@ export function kvManagerSessionLedger(kv: KV): SessionLedger {
       try { await kv.update(sessionLedgerKey(id), enc(row), e.revision); return true; } catch { return false; }
     },
     async markRevoked(id, credId) {
+      const kv = currentKv();
       const e = await kv.get(sessionLedgerKey(id));
       if (!e || e.operation !== "PUT") return;
       const row = dec(e.value);
@@ -112,7 +116,7 @@ export interface ManagerSessionPlaneDeps {
    *  manager self-signs and self-verifies its own offers). */
   signer: { keyId: string; keyPair: { sign(input: Uint8Array): Uint8Array } };
   resolveAnchor: AnchorResolver;
-  /** The DEDICATED sessions-bucket KV holding the `session.<id>` ledger rows (never the auth bucket). */
+  /** The current sessions-bucket KV holding the `session.<id>` ledger rows (never the auth bucket). */
   ledgerKv: KV;
   /** The per-session SERVING credential seam: mint, gate-checked stage, connection open, revoke.
    *  Injected because minting needs the space auth + the §13.1 gate, which live on the Manager. */
@@ -158,7 +162,7 @@ export class ManagerSessionPlane {
 
   constructor(deps: ManagerSessionPlaneDeps) {
     this.#deps = deps;
-    this.#ledger = kvManagerSessionLedger(deps.ledgerKv);
+    this.#ledger = kvManagerSessionLedger(() => deps.ledgerKv);
     this.#maxSessions = deps.maxSessions ?? MAX_LIVE_SESSIONS_DEFAULT;
     if (!Number.isSafeInteger(this.#maxSessions) || this.#maxSessions < 1)
       throw new Error(`maxSessions must be a positive integer; got ${JSON.stringify(deps.maxSessions)}`);

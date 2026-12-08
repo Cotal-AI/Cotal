@@ -265,6 +265,16 @@ try {
   assert.equal(preference(["--auto", "on"]), "Automatic updates: on");
   assert.equal(preference(["--auto"]), "Automatic updates: on");
   assert.equal(preference(["--auto"], { PATH: missing, SMOKE_SYSTEMD: "absent" }), "Automatic updates: on");
+  const nextRelease = "99.0.0";
+  const stopReason = `version ${nextRelease} failed twice; waiting for a newer version or manual update`;
+  const now = Date.now();
+  writeFileSync(join(home, "update-check.json"), JSON.stringify({ v: 1, latest: nextRelease, attemptedAt: now, checkedAt: now, firstSeenAt: now }), { mode: 0o600 });
+  writeFileSync(join(home, "update-attempt.json"), JSON.stringify({ version: nextRelease, failures: 2, result: stopReason, next: Date.now() + 3600_000 }), { mode: 0o600 });
+  const stopped = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
+  assert.equal(stopped.lastResult, stopReason);
+  assert.equal(stopped.nextAttempt, undefined);
+  assert.equal(preference(["--auto"]), `Automatic updates: on\n${stopReason}`);
+  assert.equal(JSON.parse(preference(["--auto", "--json"])).result.advice, stopReason);
   await stop();
   writeFileSync(join(home, "update-attempt.json"), "{unreadable", { mode: 0o600 });
   const slowStart = performance.now();
@@ -272,15 +282,18 @@ try {
   assert.ok(performance.now() - slowStart >= ownershipDelayMs, "live ownership verification waited for the delayed worker");
   const paused = JSON.parse(run(["daemon", "status", "--json"]).text).result.update;
   assert.equal(paused.automatic, true, "eligibility alone does not prove an active schedule");
-  assert.equal(paused.nextAttempt, undefined);
-  assert.equal(paused.lastResult, "automatic updates paused: unreadable attempt record");
+  assert.equal(typeof paused.nextAttempt, "string");
+  assert.match(paused.lastResult, /Damaged update attempt saved to .*; automatic updates will retry/);
+  const attemptBackup = readdirSync(home).find(name => name.startsWith("update-attempt.json.corrupt."));
+  assert.ok(attemptBackup);
+  assert.equal(readFileSync(join(home, attemptBackup), "utf8"), "{unreadable");
+  console.log("RECOVERED", JSON.stringify(paused));
   for (const args of [["--auto", "on"], ["--auto"]]) {
     const text = preference(args);
-    assert.match(text, /^Automatic updates: on\nThe daemon is not scheduling automatic installation\./);
-    assert.match(text, /cotal daemon status/);
+    assert.equal(text, "Automatic updates: on");
     assert.equal(saved().auto, true);
   }
-  console.log("PASS unreadable attempt record retains inactive-schedule advice despite automatic eligibility");
+  console.log("PASS damaged attempt record retained and automatic schedule restored");
   assert.equal(preference(["--auto", "off"]), "Automatic updates: off");
   assert.equal(saved().auto, false);
   const busDown = run(["daemon", "install", "--dry-run", "--json"], { SMOKE_SYSTEMD: "bus-down" });

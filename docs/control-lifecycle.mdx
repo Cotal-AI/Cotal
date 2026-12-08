@@ -5,6 +5,18 @@ kind: Reference
 audience: Operators and client authors
 ---
 
+## Changing the Manager slot limit [#changing-the-manager-slot-limit]
+
+Manager contract revision 61 adds the untargeted `set-limits` command under `manager.admin`.
+It accepts `{maxAgents}` as a whole number from 1 to 120 and returns `{maxAgents, occupied}`.
+Only the selected Manager's instance route accepts the command. A space owner uses the space's
+one-shot operator credential for a local Manager. A hosted Manager checks its owner's current
+administrative grant. A managed agent or a caller on an unauthenticated space cannot use it.
+
+The Manager validates its saved slot limit, saves the new value and then applies it to new
+admissions. A corrupt or unreadable record is refused and neither the record nor the running
+limit changes. A lower limit stops no running seat and does not change retained-seat recovery.
+
 ## Inspecting a managed name [#inspecting-a-managed-name]
 
 Manager `inspect` keeps its successful response as the live managed-agent row. A live hit does
@@ -272,7 +284,9 @@ silent loss; a late attach still repaints the full screen from a replayed termin
 snapshot. Close, expiry, target despawn, and a manager restart are distinct, surfaced end
 states: a restarted manager's successor refuses the old epoch's sessions. `cotal attach`
 reconnects when its link dies by asking the manager for a new session
-([CLI](cli.mdx#managed-seats)).
+([CLI](cli-reference.mdx#managed-seats)).
+When the manager re-dials its session ledger, it uses the replacement connection for new attach
+requests without ending existing terminal sessions.
 
 ## Seat input [#seat-input]
 
@@ -313,7 +327,7 @@ from "not right now". Both refusals carry `not-executed`, because nothing was ty
 runtime rejects once delivery has started states no outcome, so a caller reads it as `unknown`.
 The manager's other control refusals follow the same rule: one raised before the command's first
 effect, such as a denied caller, a stale target or a missing persona file, carries `not-executed`.
-See [cli.md](cli.mdx#input).
+See [CLI reference](cli-reference.mdx#input).
 
 The manager's `interrupt` writes the key the seat's connector declares as `interruptKey` into the
 seat's terminal as one keypress, which stops a live turn. It takes no input and answers with the
@@ -334,10 +348,21 @@ the goal-fact writer and the session writer are separate, narrowly scoped creden
 broker fences by subject. Authorization is checked at the serving boundary, and for actions
 it linearises at acceptance: a spawn refused there mints no reservation and leaves no
 process. See [SPEC §13.9](../SPEC.md#139-authority-boundary) and
-[identity & auth](identity-and-auth.mdx).
+[identity & auth](identity-authority.mdx).
 
 A carried resume transcript never rides the rails. The operator-only `transcript-receive` command
 answers whether to upload and hands back a one-time claim for `spawn`, and the bytes travel through
 the target instance's own transfer bucket under two one-shot credentials: a writer the operator
 mints for that one transcript, and a reader the target instance mints for its own bucket, or that
 the host issues a remote manager through its `transferReader` authority operation.
+
+For sleeping-seat presence, a Manager with local signing authority can mint a one-hour
+`presence-keeper` credential. A signerless Manager can request one through the host's
+`keepPresence` operation. The broker allows writes to the target alias's presence key and does
+not inspect the KV header, status, or lifecycle in the record. The holding Manager checks that
+the seat is asleep and writes its `asleep` status. The keeper cannot read presence, consume
+messages, or reply for the seat.
+
+Closing or evicting the keeper connection does not revoke its preloaded JWT. Before waking,
+retiring, or handing off the alias, the Manager and authority need expiry evidence or confirmed
+revocation and eviction for the keeper credentials that could still write the key.

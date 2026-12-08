@@ -327,6 +327,12 @@ export function unicastSubject(
   return `${spacePrefix(space)}.inst.${ownerToken(recipOwner)}.${ownerToken(recipActor)}.${ownerToken(sndOwner)}.${ownerToken(sndActor)}`;
 }
 
+/** Authority marker in the DM stream. Its two post-inst tokens cannot be a DM's four,
+ * and its first token cannot be a principal owner. No recipient's inbox filter matches it. */
+export function dmAddressFenceSubject(space: string, owner: string, actor: string, lifecycleUid: string): string {
+  return `${spacePrefix(space)}.inst.dm-fence.${lifecycleNameKey(owner, actor, lifecycleUid)}`;
+}
+
 /** The receive-side DM filter/grant for a recipient principal: `inst.<owner>.<actor>.>` — every DM
  *  addressed to me, from any sender. (The send side is the 4-token {@link unicastSubject}.) */
 export function unicastRecvFilter(space: string, owner: string, actor: string): string {
@@ -552,10 +558,21 @@ export function presenceKeySubject(space: string, owner: string, actor: string):
   return `$KV.${presenceBucket(space)}.${principalKey(owner, actor).key}`;
 }
 
+/** The publish subject of one sleeping agent's presence key (`$KV.cotal_presence_<space>.<owner>.<actor>`),
+ *  using `presenceKeySubject`'s strict `owner` and `actor` token checks (`.`/`*`/`>`/`-` refused,
+ *  never widened). Because NATS KV writes on a key (puts and key-level delete/purge markers) ride
+ *  this `<owner>.<actor>` subject without carrying `lifecycleUid`, broker permissions on it confine
+ *  the writer to this one actor key without inspecting KV headers/payloads or binding `lifecycleUid`;
+ *  verifying the `asleep` table or current lifecycle head before minting, writing `status: "asleep"`,
+ *  and closing/revoking the keeper before wake or handoff belong to the holding Manager and authority. */
+export function presenceAsleepKeySubject(space: string, owner: string, actor: string): string {
+  return presenceKeySubject(space, owner, actor);
+}
+
 const PRESENCE_STATUSES: Record<PresenceStatus, true> = { idle: true, waiting: true, working: true, asleep: true, offline: true };
 const AGENT_ENDPOINT_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["interrupt", "turn", "images", "usage"];
 /** A flag a newer process adds: absent from an older one's record, and a boolean where present. */
-const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption"];
+const AGENT_ENDPOINT_LATER_FLAGS: readonly (keyof PresenceAgentEndpoint)[] = ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"];
 
 function presenceRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -609,6 +626,10 @@ function presenceRowProblem(value: unknown, key: string): string | undefined {
   if (value.options !== undefined) {
     if (!presenceRecord(value.options)) return "options";
     if (!Number.isSafeInteger(value.options.seq) || (value.options.seq as number) < 0) return "options.seq";
+  }
+  if (value.nativeControls !== undefined) {
+    if (!presenceRecord(value.nativeControls)) return "nativeControls";
+    if (!Number.isSafeInteger(value.nativeControls.seq) || (value.nativeControls.seq as number) < 0) return "nativeControls.seq";
   }
   if (value.sent !== undefined) {
     if (!presenceRecord(value.sent)) return "sent";

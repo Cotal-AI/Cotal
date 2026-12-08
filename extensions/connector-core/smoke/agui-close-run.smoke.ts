@@ -65,6 +65,7 @@ import {
 import { AguiEmitterHolder } from "../src/agui-holder.js";
 import { JsonlFileSource } from "../src/durable-source.js";
 import { EventWal } from "../src/event-wal.js";
+import { FileSubjectFrontier } from "../src/subject-frontier.js";
 import { memorySubjectFrontier } from "@cotal-ai/smoke-kit";
 
 let ok = 0,
@@ -299,18 +300,19 @@ try {
   // The bracket machine is restored from the WAL, so the terminal does not depend on the process
   // that opened the run still being alive. This is the case the LAST run of a session is in.
   await block("A RUN OPENED BY A PREVIOUS PROCESS CLOSES AFTER A RESTART", async () => {
-    const { src, walPath, wal, source } = await fresh("restart");
+    const { d, src, walPath, wal, source } = await fresh("restart");
+    const openSubject = () => FileSubjectFrontier.open(join(d, "subject.json"), { space: SPACE, principal: PRINCIPAL_KEY });
     const ep = new FakeEndpoint();
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: mapper });
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: await openSubject(), source, map: mapper });
     await em.pump(); // adopt
     append(src, { open: "run-a" });
     ep.answers = [{ seq: 31, duplicate: false }];
     await em.pump();
 
-    // A NEW process: a fresh WAL object over the same file and a fresh emitter.
+    // A new process reopens both durable records before starting its emitter.
     const wal2 = await reopen(walPath);
     const ep2 = new FakeEndpoint();
-    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: mapper });
+    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier: await openSubject(), source: new JsonlFileSource<Rec>(src), map: mapper });
     ep2.answers = [{ seq: 32, duplicate: false }];
     const closed = await attempt(() => em2.closeRun({ timestamp: 99 }));
     c("close:a-run-opened-by-a-PREVIOUS-process-closes-after-a-restart", closed.value === "run-a", {

@@ -14,15 +14,11 @@
  * differ from 1.x's (`{data:...}` wrapping, no `prompt_async`).
  */
 import { randomUUID } from "node:crypto";
-import { loadAgentFile, principalKey, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
+import { loadAgentFile, principalKey, processRuntime, type PresenceCondition, type PresenceStatus } from "@cotal-ai/core";
 import {
-  configFromEnv,
-  eventPlaneArmed,
   hasIdentity,
   MeshAgent,
   formatInjection,
-  scrubLaunchMaterial,
-  briefing,
   registerOnceExit,
   AguiEmitter,
   AguiEmitterHolder,
@@ -40,7 +36,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { modelRefusalSentence, SurfacedBatch, settleWithin } from "./plugin.js";
 import type { OpenCode2Context, OpenCode2Event } from "./opencode2-types.js";
-import { OpenCode2SessionSource, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
+import { OpenCode2SessionSource, stuckPositionLine, type OpenCode2MessagePage, type OpenCode2Record } from "./agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2Mapper } from "./agui-map2.js";
 import { OwnerMessages, withUserRunOpened } from "./sent-runs.js";
 import { OpenCode2DeltaStream } from "./stream2.js";
@@ -50,9 +46,16 @@ import { opencode2FailureCondition } from "./failure-condition.js";
 import { opencode2Asks, type Send } from "./prompt-asks.js";
 import { opencode2Commands } from "./commands2.js";
 import { opencodeOptions } from "./options2.js";
-import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
+import { opencodeNative2, qualifiedOpenCode2Version } from "./native2.js";
+import { listOpenCode2ModelChoices } from "./model-choices2.js";
+import { OpenCodeHttpError, privateOpenCodeApi, readOpenCodeExport, type OpenCodeApi } from "./opencode2-http.js";
+import { openCodeForkSource } from "./fork-source2.js";
 import { opencode2Naming } from "./naming2.js";
 import { readSettledModels } from "./settled-models.js";
+import { resolveManagedSession } from "./session-continuation.js";
+import { startSleepControl, persistQuitState, reasonWhenInFlight, tuiCaller } from "./sleep-gate.js";
+import { activeSessionsOf, sessionRecordIdle } from "./native-idle.js";
+import { clearOpencode2Launch, opencode2Launch, provisionOpencode2Instructions, resolveOpencode2Root } from "./opencode2-launch.js";
 
 function log(msg: string): void {
   process.stderr.write(`[cotal-connector] ${msg}\n`);
@@ -63,7 +66,10 @@ interface SetupState {
   complete: boolean;
   ready: Promise<() => Promise<void>>;
 }
-const guard = globalThis as { __cotalOpencodeSetup?: SetupState };
+const guard = globalThis as {
+  __cotalOpencodeSetup?: SetupState;
+  __cotalOpencodeReload?: ReturnType<typeof setTimeout>;
+};
 
 /** 2.x model check: `GET /api/model` lists the configured model directly (no `/provider.all`
  *  nesting to walk, unlike 1.x's `verifyServerModel`). Same refusal sentence shape, different
@@ -106,12 +112,28 @@ const COMMAND_TURN_START_MS = 5_000;
  *  exported `settleWithin`, rather than a second copy of the tradeoff (see that file's note). */
 const EVENT_QUIESCE_MS = 10_000;
 
+// OpenCode 2.4.3 called setup 1 ms after cleanup in a live file reload. Allow 5 s for a
+// loaded host to register its replacement; an eviction with no replacement must end the seat.
+const PLUGIN_RELOAD_GRACE_MS = 5_000;
+
+function exitUnlessOpenCodeSetsUp(message: string): void {
+  guard.__cotalOpencodeReload = setTimeout(() => {
+    log(message);
+    clearOpencode2Launch();
+    process.exit(1);
+  }, PLUGIN_RELOAD_GRACE_MS).unref();
+}
+
 /** The 2.x `setup(context)` entry point. Concurrent callers share the attempt's result. A refused
  *  attempt releases its slot; a completed one owns it until its teardown has finished. */
 export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<void>) | void> {
   if (!hasIdentity()) return; // no COTAL_* env — a plain `opencode`, stay inert (same rule as 1.x)
   const previous = guard.__cotalOpencodeSetup;
   if (previous) return previous.complete ? undefined : previous.ready;
+  const seatServer = process.env.COTAL_OPENCODE_LINE === "2";
+  const replacing = guard.__cotalOpencodeReload !== undefined;
+  clearTimeout(guard.__cotalOpencodeReload);
+  delete guard.__cotalOpencodeReload;
   const state: SetupState = {
     complete: false,
     // Install ownership before the host can call back into setup from a registration hook.
@@ -119,8 +141,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
       const teardown = await setupSession(ctx);
       state.complete = true;
       let stopping: Promise<void> | undefined;
-      return () => stopping ??= teardown().then(() => {
-        if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+      return () => stopping ??= teardown().finally(() => {
+        if (guard.__cotalOpencodeSetup !== state) return;
+        delete guard.__cotalOpencodeSetup;
+        if (!seatServer) return;
+        exitUnlessOpenCodeSetsUp("OpenCode unloaded the Cotal plugin without a replacement; the seat is exiting");
       });
     }),
   };
@@ -128,6 +153,11 @@ export async function setupCotal(ctx: OpenCode2Context): Promise<(() => Promise<
   try { return await state.ready; }
   catch (error) {
     if (guard.__cotalOpencodeSetup === state) delete guard.__cotalOpencodeSetup;
+    // OpenCode handles rejection by trying the original module. Let that setup cancel the exit.
+    if (seatServer && replacing) {
+      log("OpenCode could not set up the replacement Cotal plugin; waiting for fallback");
+      exitUnlessOpenCodeSetsUp("OpenCode did not recover the Cotal plugin after replacement failed; the seat is exiting");
+    }
     throw error;
   }
 }
@@ -139,6 +169,19 @@ function askSender(opencodeApi: OpenCodeApi): Send {
     if (e instanceof OpenCodeHttpError && (e.status === 404 || e.tag === "FormAlreadySettledError")) return false;
     throw e;
   });
+}
+
+function modelListBudget(): number {
+  const override = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
+  return Number.isFinite(override) && override > 0 ? override : MODEL_LIST_SETTLE_MS;
+}
+
+function serverAddress(): { serverUrl: string; serverAuth: string } {
+  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
+  const username = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
+  const password = process.env.OPENCODE_SERVER_PASSWORD?.trim();
+  if (!serverUrl || !password) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
+  return { serverUrl, serverAuth: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
 }
 
 /** Close the open run at a turn end the session's list does not record. The flush goes first, so the
@@ -153,54 +196,64 @@ function closeRunOutOfBand(events: AguiEmitterHolder<Merged<OpenCode2Record>> | 
 
 /** Validate and register one session before queuing its agent start. */
 async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>> {
-  const config = configFromEnv();
-  // Read before anything is queued, so an unreadable COTAL_EVENTS refuses with nothing started.
-  const eventsArmed = eventPlaneArmed(config);
-  // Both readers of the launch material have now read it (the same rule as 1.x — see plugin.ts).
-  scrubLaunchMaterial();
-  config.connector = "opencode";
-  const serverUrl = process.env.COTAL_OPENCODE_SERVER_URL?.trim();
-  const serverUsername = process.env.OPENCODE_SERVER_USERNAME?.trim() || "opencode";
-  const serverPassword = process.env.OPENCODE_SERVER_PASSWORD?.trim();
-  if (!serverUrl || !serverPassword) throw new Error("opencode connector: missing COTAL_OPENCODE_SERVER_URL/OPENCODE_SERVER_PASSWORD");
-  const serverAuth = `Basic ${Buffer.from(`${serverUsername}:${serverPassword}`).toString("base64")}`;
+  const { serverUrl, serverAuth } = serverAddress();
+  const launch = opencode2Launch(serverUrl);
+  const { config, eventsArmed, control, tuiEndpoint, sessionStatePath } = launch;
+  const opencodeApi = privateOpenCodeApi(serverUrl, serverAuth);
+  const reattaching = launch.root !== undefined;
+  const version = process.env.COTAL_OPENCODE_VERSION;
+  let reloadNeedsIdle = reattaching;
+  const launchPrompt = launch.bootSent ? undefined : process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
 
   const selectedModel = process.env.COTAL_MODEL?.trim();
-  const settleOverride = Number(process.env.COTAL_MODEL_LIST_SETTLE_MS);
-  const settleMs = Number.isFinite(settleOverride) && settleOverride > 0 ? settleOverride : MODEL_LIST_SETTLE_MS;
   const modelReady = (async () => {
-    if (!selectedModel) return;
-    await verifyServerModel2(serverUrl, serverAuth, selectedModel, settleMs);
+    // The existing root passed preflight. OpenCode can expose a partial catalog during reload.
+    if (!selectedModel || reattaching) return;
+    await verifyServerModel2(serverUrl, serverAuth, selectedModel, modelListBudget());
   })();
 
   const controller = new AbortController(); // aborted when teardown begins
+  let stopping: Promise<void> | undefined;
+  let quiescing = false;
+  let activeNativeHooks = 0;
   // The session's mode, served when the launch installed the cotal agents (options2.ts).
   const modes = process.env.COTAL_OPENCODE_MODES === "1" ? opencodeOptions({ api: opencodeApi, ensureSession, session: () => sessionID }) : undefined;
   const commands = opencode2Commands({
-    api: <T>(path: string, init?: RequestInit, timeoutMs?: number) => opencodeApi<T>(path, init, timeoutMs),
+    api: opencodeApi,
     ensureSession: () => ensureSession(),
     session: () => sessionID,
-    firstTurnSystem: () => firstTurnSystem(),
-    primed: () => { primed = true; },
+    compactSession: () => sessionID === createdSession ? createdSession : undefined,
+    version,
     signal: controller.signal,
     launchModel: config.model,
     owned: new OwnerMessages((id, run) => agent.reportSentRun(id, run)),
   });
+  const native = opencodeNative2({
+    api: opencodeApi,
+    version: process.env.COTAL_OPENCODE_VERSION,
+    signal: controller.signal,
+    profileOwned: !config.userAuth,
+    header: launch.header,
+    localDirectory: () => createdDirectory,
+    // Use the verified launch-owned root, never a session id seen on the event stream.
+    session: () => createdSession,
+    sessionReady: () => sessionReady.then(() => createdSession),
+    running: () => execution !== undefined || reloadNeedsIdle,
+  });
   const agent = new MeshAgent(config, undefined, {
-    commands: modes ? { ...commands.dispatcher, options: modes.dispatcher } : commands.dispatcher,
-    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt: process.env.COTAL_OPENCODE_PROMPT }),
+    commands: {
+      ...commands.dispatcher,
+      ...(modes && { options: modes.dispatcher }),
+      native: native.dispatcher,
+      ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && {
+        listModelChoices: (signal: AbortSignal) => listOpenCode2ModelChoices(opencodeApi,
+          () => createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
+          AbortSignal.any([controller.signal, signal])),
+      }),
+    },
+    naming: opencode2Naming({ api: opencodeApi, session: () => sessionReady, log, launchPrompt }),
   });
 
-  async function opencodeApi<T>(path: string, init?: RequestInit, timeoutMs = 10_000): Promise<T> {
-    const res = await fetch(`${serverUrl}${path}`, {
-      ...init,
-      signal: init?.signal ?? AbortSignal.timeout(timeoutMs),
-      headers: { authorization: serverAuth, "content-type": "application/json", ...(init?.headers ?? {}) },
-    });
-    if (!res.ok) throw await OpenCodeHttpError.from(res, path);
-    if (res.status === 204) return undefined as T;
-    return (await res.json()) as T;
-  }
   const asks = opencode2Asks({ desk: () => agent.prompts, warn: log, send: askSender(opencodeApi), session: () => sessionID });
 
   /** A session's message list, newest first, 200 messages a page (measured: the server refuses
@@ -214,6 +267,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
           30_000,
         ),
       onVanished: (cursor) => log(`AG-UI: the resume cursor was removed from the session (revert): ${cursor}`),
+      onStuck: (cursor) => log(stuckPositionLine(cursor)),
     });
 
   /** This principal's event WAL lock, held from the emitter's first start until teardown. */
@@ -289,26 +343,25 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   const plane = eventsArmed ? eventHolder() : undefined;
   const events = plane?.holder;
 
-  const def = process.env.COTAL_AGENT_FILE?.trim() ? loadAgentFile(process.env.COTAL_AGENT_FILE.trim()) : undefined;
-  const persona = def?.persona || undefined;
+  const personaFile = process.env.COTAL_AGENT_FILE?.trim();
+  const persona = personaFile ? loadAgentFile(personaFile).persona || undefined : undefined;
 
   // The operator's --prompt (`buildLaunch` in extension.ts), held until the boot task below opens
   // the gate. `bootPending` mirrors plugin.ts's own predicate: the text outlives a failed attempt,
   // only `drive` clears it, and only once the submission has landed.
-  let bootPrompt = process.env.COTAL_OPENCODE_PROMPT?.trim() || undefined;
+  let bootPrompt = launchPrompt;
   let bootReady = false;
   const bootPending = (): boolean => bootReady && bootPrompt !== undefined;
 
   let sessionID: string | undefined;
+  let createdSession: string | undefined;
+  let createdDirectory: string | undefined;
   // What holds the session, so nothing else is submitted into it (2.x coalesces natively submitted
   // turns): our prompt waiting for its execution to start, or a started execution. Only the end of a
   // started execution settles the batch; an end seen before it started belongs to an earlier one.
   let execution: "submitted" | "running" | undefined;
   let submission = 0; // numbers our submissions, so the bound set for one command can never free a later one
   let turnStartBound: NodeJS.Timeout | undefined;
-  let primed = false; // persona goes out as `system` on the first connector-submitted turn, once
-  /** The persona and briefing as `system`, on the first turn this adapter submits, whether a message or a command. */
-  const firstTurnSystem = (): string | undefined => (!primed && persona ? `${persona}\n\n${briefing(config, "opencode")}` : undefined);
   let briefed = false; // channel briefing goes out once, same rule as 1.x
   const batch = new SurfacedBatch(agent); // the batch the current turn carries, acked on completion
   let ended: OpenCode2Event["durable"]; // log position of the event that ended the last turn
@@ -324,7 +377,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   let turnEnd: Promise<void> | undefined; // the last out-of-band close, whose position read must answer before a next turn
 
   async function ensureSession(): Promise<string | undefined> {
-    return sessionID ?? (await sessionReady);
+    return (persona || reattaching ? createdSession : sessionID) ?? (await sessionReady);
   }
 
   const safeStatus = async (status: PresenceStatus, activity?: string): Promise<void> => {
@@ -348,11 +401,15 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
    *  out as a bare nudge body (a focus @mention pull); it surfaces nothing to ack. */
   async function drive(): Promise<void> {
     // A turn driven once teardown has begun would outlive the seat, and its batch would never be acked.
-    if (execution || submitting || controller.signal.aborted) return;
+    if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return;
     const id = await ensureSession();
     if (!id) return; // no visible session yet — the boot task above retries via sessionReady
+    if (reloadNeedsIdle) {
+      if (!await confirmSessionIdle2(opencodeApi, id).catch(() => false)) return;
+      reloadNeedsIdle = false;
+    }
     await turnEnd;
-    if (execution || submitting || controller.signal.aborted) return; // rechecked after the await, same reason as plugin.ts's `drive`
+    if (execution || submitting || controller.signal.aborted || quiescing || agent.quiesced) return; // rechecked after the await, same reason as plugin.ts's `drive`
     // The floor: while boot text exists and its gate is closed, nothing else goes out (the 1.x
     // boot floor in `drive` without the `pendingWake` slot, which 2.x does not have).
     const boot = bootPending() ? bootPrompt : undefined;
@@ -396,7 +453,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     const brief = briefed ? undefined : agent.channelBriefing();
     if (brief) parts.unshift(brief);
     if (parts.length === 0 && !turnPeek && !replyCheck.pending) return nothingToSend();
-    const system = firstTurnSystem();
     if (!batch.surface(ids)) return; // at the in-flight ceiling: the batch stays queued for a later turn
     // The turns' permit, after the last gate and right before the send with no await between: a
     // once task another dispatch already took is left out, and a submission left with nothing to
@@ -416,14 +472,15 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     briefed = true;
     const endAtSend = ended;
     const unorderedAtSend = unorderedEnds;
+    if (boot !== undefined) launch.bootSent = true;
     // The turn can end before this POST answers: the event stream is a separate transport. The boot
-    // text, run turns and persona it carries settle only on the answer, so until then no second
+    // text and run turns settle only on the answer, so until then no second
     // submission starts and `completeTurn` waits before it drives; either would send them again.
     submitting = (async () => {
       try {
         await opencodeApi(
           `/api/session/${encodeURIComponent(id)}/prompt`,
-          { method: "POST", body: JSON.stringify({ text, ...(system ? { system } : {}) }) },
+          { method: "POST", body: JSON.stringify({ text }) },
           10_000,
         );
         // An end recorded since the send is newer than the last turn's, because `ended` moves only
@@ -432,7 +489,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
         // The task is sealed and reported rather than confirmed, so a later turn's end cannot yield it.
         if (turnIds.length && (ended !== endAtSend || unorderedEnds !== unorderedAtSend)) agent.releaseTurns(turnIds);
         if (turnIds.length) agent.commitSurfacedTurns(turnIds);
-        if (system) primed = true;
         if (boot !== undefined) bootPrompt = undefined;
         else if (override !== undefined) pendingMention = false;
       } catch (e) {
@@ -483,25 +539,6 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (!execution) void drive();
   }
 
-  /** Whether an execution event is a replay: at or before `mark`, by default the last turn's end, in
-   *  the same session's durable log. 2.x gives every execution event that position. One that is missing,
-   *  or whose aggregate is not a non-empty string or whose sequence is not a finite number, cannot be
-   *  ordered, so it is refused the same way a missing position is. */
-  function replayed(ev: OpenCode2Event, mark = ended): boolean {
-    if (!positioned(ev)) {
-      log(`${ev.type} carries no durable log position; ignored`);
-      return true;
-    }
-    return ev.durable.aggregateID === mark?.aggregateID && ev.durable.seq <= mark.seq;
-  }
-
-  /** Whether an execution event carries its durable log position: a non-empty aggregate and a finite
-   *  sequence. */
-  function positioned(ev: OpenCode2Event): ev is OpenCode2Event & { durable: { aggregateID: string; seq: number } } {
-    const at = ev.durable;
-    return typeof at?.aggregateID === "string" && at.aggregateID.length > 0 && typeof at.seq === "number" && Number.isFinite(at.seq);
-  }
-
   /** A turn ended: release `execution`, settle the batch it carried, then drive whatever waited
    *  behind it, as 1.x's `completeTurn` does. The incoming handler and the boot task decline while a
    *  turn runs, so nothing else would. The carried batch is left out of the wake count: after a failed
@@ -515,9 +552,12 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     // An end with no log position closes nothing, but a submission in flight cannot order itself
     // against it, so it counts as a turn end for that submission's once task.
     if (!positioned(ev)) unorderedEnds += 1;
-    if (replayed(ev) || (execution === "running" && replayed(ev, started))) return;
+    if (replayed(ev, ended) || (execution === "running" && replayed(ev, started))) return;
     ended = ev.durable;
-    if (execution !== "running") return;
+    if (execution !== "running") {
+      if (reloadNeedsIdle) void drive();
+      return;
+    }
     execution = undefined;
     asks.turnEnded();
     // OpenCode records no `idle` for an execution a rejected permission or a dismissed question
@@ -564,11 +604,18 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // held for its take rides the prompt only once its take is recorded, so the prompt takes the held
   // requests it will carry first; OpenCode 2.x awaits this hook before it stores the prompt (measured).
   await ctx.session.hook("prompt", async (e) => {
-    if (sessionID && e.sessionID !== sessionID) return;
+    if (persona && !createdSession) throw new Error("OpenCode is still preparing the agent's instructions");
+    if ((reattaching && !createdSession) || (sessionID && e.sessionID !== sessionID)) return;
+    if (controller.signal.aborted || quiescing || agent.quiesced) throw new Error("opencode is asleep");
+    activeNativeHooks++;
+    try {
     await turnEnd;
     if (!batch.open) await agent.takeChosen("automatic", (preview) => preview);
     const prefix = batch.inject();
     if (prefix !== undefined) e.prompt.text = `${prefix}\n\n${e.prompt.text}`;
+    } finally {
+      activeNativeHooks--;
+    }
   });
 
   // Measured: `model.request` fires `{model:{id,providerID}, kind:"primary"|"title", agent}` with
@@ -579,7 +626,7 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     if (e.kind !== "primary") return;
     const model = `${e.model.providerID}/${e.model.id}`;
     commands.modelRan(model);
-    void agent.setModel(model, e.model.variant);
+    return agent.setModel(model, e.model.variant);
   });
 
   // Surface the running tool as presence activity — parity with 1.x's `tool.execute.before`.
@@ -600,10 +647,17 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // teardown, so an agent started before the refusal would stay joined with nothing to stop it
   // (#4042). Same non-blocking shape as plugin.ts: awaiting the model check INSIDE setup would
   // deadlock the server if setup is running while answering the very request the check's fetch
-  // targets. Refuse loud and exit rather than wait forever or join with an unverified model. A
+  // targets. Prepare and verify a persona's instruction entry before starting the mesh agent. A
   // teardown that lands before the check settles owns what is queued here: it must neither start
   // the stopped agent nor exit the host process over a refusal nobody is waiting for.
-  const meshReady = modelReady.then(() => {
+  const resolveRoot = () => resolveOpencode2Root(launch, opencodeApi, `cotal:${config.space}:${config.name}`);
+  const preparedRoot = persona !== undefined ? modelReady.then(async () => {
+    if (controller.signal.aborted) throw controller.signal.reason;
+    const root = await resolveRoot();
+    await provisionOpencode2Instructions(opencodeApi, root, config, persona, version, controller.signal);
+    return root;
+  }) : undefined;
+  const meshReady = (preparedRoot ?? modelReady).then(() => {
     if (controller.signal.aborted) return;
     return agent.start();
   });
@@ -613,26 +667,19 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     process.exit(1);
   });
 
-  /** Announce a managed session only after admission. 2.x wraps its id in `{data:...}`. */
-  const sessionReady: Promise<string | undefined> = (async () => {
-    try {
-      await meshReady;
-      if (controller.signal.aborted) return undefined;
-      const res = await opencodeApi<{ data?: { id?: string } }>(
-        "/api/session",
-        { method: "POST", body: JSON.stringify({ title: `cotal:${config.space}:${config.name}` }) },
-        10_000,
-      );
-      const id = res.data?.id;
-      if (id) {
-        sessionID = id;
-        agent.setContextId(id);
-        process.stderr.write(`[cotal-session] ${id}\n`);
-      } else log("session.create returned no id");
-    } catch (e) {
-      log(`session.create failed: ${(e as Error).message}`);
-    }
-    return sessionID;
+  const sessionReady: Promise<string | undefined> = resolveManagedSession({
+    meshReady,
+    aborted: () => stopping !== undefined || controller.signal.aborted,
+    resolve: () => preparedRoot ?? resolveRoot(),
+    adopt: (session) => {
+      createdSession = sessionID = session.id!;
+      createdDirectory = session.directory;
+      agent.setContextId(sessionID);
+    },
+    sessionReady: () => persona ? createdSession : sessionID,
+    statePath: sessionStatePath,
+    log,
+    fail: () => shutdown(1),
   })();
   // The event plane is bound here for the same reason: a refused setup must leave no emitter waiting
   // on an agent that never starts. The source reads the session from its first record and the flush
@@ -647,97 +694,26 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
   // `session.execution.*`, `permission.asked`, `form.created`, their replies and session lifecycle
   // events to presence and turn-end/ack the same way plugin.ts's own event switch does, trimmed to
   // this adapter's single-session scope (no swap, no `/new` reset), and wakes the event plane.
-  const eventLoop = (async () => {
-    try {
-      for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
-        const data = ev.data ?? {};
-        // Only a durable event of the session changes its message list, and the list already holds
-        // the change when the event arrives (measured), so each one is the wake to read it again.
-        if (events?.path !== undefined && ev.durable?.aggregateID === events.path) events.flush(events.path);
-        commands.event(ev.type);
-        modes?.event(ev.type, data);
-        plane?.stream.event(ev);
-        asks.event(ev.type, data);
-        switch (ev.type) {
-          case "session.created": {
-            // Adopt the first session id we see if none is set yet (mirrors `ours()` in plugin.ts);
-            // this adapter owns exactly one top-level session, created above, so there is normally
-            // nothing to adopt here — this only covers a session created before ours resolved.
-            if (data.parentID) break;
-            const id = data.sessionID as string | undefined;
-            if (id && !sessionID) {
-              sessionID = id;
-              agent.setContextId(id);
-            }
-            break;
-          }
-          case "session.execution.started": {
-            // A replayed start belongs to a turn whose end already came, so it would hold the session for good.
-            // One at or before the last start is a late copy: taking it would let an earlier end pass as this execution's.
-            // Until our own session id is known, no execution can be ours: our turns need it to be
-            // submitted, and a session created before it resolves is adopted above. Taking another
-            // session's start here would set `execution` for an end this guard then drops (#3848).
-            if (data.sessionID !== sessionID || replayed(ev) || replayed(ev, started)) break;
-            agent.noteActivity();
-            execution = "running";
-            started = ev.durable;
-            workAt = ev.durable;
-            await safeStatus("working");
-            break;
-          }
-          case "session.step.ended": {
-            if (data.sessionID !== sessionID || execution !== "running" || replayed(ev) || replayed(ev, workAt)) break;
-            workAt = ev.durable;
-            agent.noteActivity();
-            break;
-          }
-          case "session.execution.succeeded": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.ack(), true); // our driven turn ended cleanly: ack the surfaced batch (the sole ack site)
-            break;
-          }
-          case "session.execution.failed": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.abandon(), false, opencode2FailureCondition(data)); // leave the inbox unacked so the batch can retry on a later safe turn
-            break;
-          }
-          case "session.execution.interrupted": {
-            if (data.sessionID !== sessionID) break;
-            await completeTurn(ev, () => batch.ack(), false); // explicit user Stop: treat the surfaced batch as dismissed, not failed
-            break;
-          }
-          case "permission.asked":
-          case "form.created": { // a form, such as the question tool's, waits on a person as an ask does
-            const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string; title?: string } | undefined;
-            if (p && (!p.sessionID || !sessionID || p.sessionID === sessionID)) await safeStatus("waiting", p.title);
-            break;
-          }
-          case "permission.replied":
-          case "form.replied":
-          case "form.cancelled": { // an answered ask leaves its turn running until the execution ends
-            if (data.sessionID === sessionID && execution === "running") await safeStatus("working");
-            break;
-          }
-          case "session.deleted": {
-            const id = (data as { info?: { id?: string } }).info?.id;
-            if (id && (!sessionID || id === sessionID)) await safeStatus("offline");
-            break;
-          }
-        }
-      }
-    } catch (e) {
-      if (!controller.signal.aborted) log(`event loop ended: ${(e as Error).message}`);
-    }
-  })();
+  const eventLoop = runOpencode2Events(ctx, controller, {
+    agent, commands, modes, native, plane, asks, events, safeStatus, completeTurn,
+    ack: () => batch.ack(), abandon: () => batch.abandon(),
+    state: {
+      get sessionID() { return sessionID; }, set sessionID(v) { sessionID = v; },
+      get execution() { return execution; }, set execution(v) { execution = v; },
+      get ended() { return ended; }, set ended(v) { ended = v; },
+      get started() { return started; }, set started(v) { started = v; },
+      get workAt() { return workAt; }, set workAt(v) { workAt = v; },
+    },
+  });
 
   // Opens the boot floor once the session exists and the mesh link is up, then lets `drive`
   // carry and clear the text. Orders the connector's own submissions against each other, not
   // the host's native turns against the connector's — that window is not closed here either.
   void (async () => {
-    if (bootPrompt === undefined) return;
+    if (bootPrompt === undefined && !reattaching) return;
     const id = await sessionReady;
     while (!controller.signal.aborted && !agent.connected) await new Promise((r) => setTimeout(r, 100).unref?.());
-    if (controller.signal.aborted || bootPrompt === undefined) return;
+    if (controller.signal.aborted || (bootPrompt === undefined && !reattaching)) return;
     if (!id) {
       log("initial prompt not submitted — this session was never created");
       bootPrompt = undefined;
@@ -747,18 +723,215 @@ async function setupSession(ctx: OpenCode2Context): Promise<() => Promise<void>>
     await drive();
   })();
 
-  const teardown = async (): Promise<void> => {
+  const controlServer = control && startOpencode2Control({
+    agent, control, sessionStatePath, sessionId: () => sessionID, tuiEndpoint, opencodeApi,
+    ...(qualifiedOpenCode2Version(process.env.COTAL_OPENCODE_VERSION) && { forkSource: openCodeForkSource({
+      signal: controller.signal,
+      api: opencodeApi,
+      exportBytes: (id, signal, maxBytes) => readOpenCodeExport(serverUrl, serverAuth, id, signal, maxBytes),
+      root: () => createdSession && sessionID === createdSession && createdDirectory ? { id: createdSession, directory: createdDirectory } : undefined,
+      runtimeId: () => processRuntime(config.lifecycleUid).id,
+      busy: () => quiescing || agent.quiesced || execution !== undefined || submitting !== undefined || batch.open || activeNativeHooks > 0 || bootPending(),
+    }) }),
+    stopping: () => controller.signal.aborted, shutdown: () => shutdown(0),
+    turnOrBatch: () => execution !== undefined || batch.open, submitting: () => submitting !== undefined,
+    bootPending, nativeHook: () => activeNativeHooks > 0,
+    quiescing: { get value() { return quiescing; }, set value(v) { quiescing = v; } },
+    wake: () => {
+      if (bootPending() || pendingMention || replyCheck.pending || agent.queuedCommands > 0 || agent.pendingWake() > 0) void drive();
+    },
+  });
+
+  const teardown = () => stopping ??= stopSession();
+
+  function shutdown(code: number): void {
+    if (!controller.signal.aborted) void teardown().finally(() => {
+      clearOpencode2Launch();
+      process.exit(code);
+    });
+  }
+
+  async function stopSession(): Promise<void> {
     controller.abort();
     clearTimeout(turnStartBound);
+    try {
+      controlServer?.close();
+    } catch {
+      /* ignore — same rule as 1.x's teardown close */
+    }
     await settleWithin(eventLoop, EVENT_QUIESCE_MS, "opencode 2.x event loop at teardown");
     // The reads already queued still publish while the endpoint is up; the lock goes back after them.
     await settleWithin(events?.close(), EVENT_QUIESCE_MS, "event holder at teardown");
     plane?.stream.close();
     await eventLock?.release().catch((e: Error) => log(`event WAL lock release failed: ${e.message}`));
+    // The final session-state write: `status: "quit"`, after the settle bounds; see
+    // sleep-gate.ts for the shared shape.
+    persistQuitState(sessionStatePath, sessionID, log);
     await agent.stop();
-  };
+  }
   // A once seat that must end itself, because its task's handoff could not be reported, runs the
   // teardown and then exits; the host is not asked.
-  registerOnceExit(() => void teardown().finally(() => process.exit(1)));
+  registerOnceExit(() => shutdown(1));
   return teardown;
+}
+
+/** The 2.x idle proof, in the order upstream documents: the live active map first, then the
+ *  session's own record. A transport failure on either route refuses (never reads as idle); a
+ *  rejected `GET /api/session/:id` propagates so the gate answers it by name. */
+async function confirmSessionIdle2(opencodeApi: OpenCodeApi, id: string): Promise<boolean> {
+  const active = await opencodeApi<unknown>("/api/session/active", undefined, 10_000).catch(() => undefined);
+  const info = await opencodeApi<unknown>(`/api/session/${encodeURIComponent(id)}`, undefined, 10_000);
+  return sessionRecordIdle(activeSessionsOf(active), info, id);
+}
+
+/** The authenticated control server 2.x never had. The shared gate wires the op set. This adapter
+ *  supplies teardown, the session, the in-flight predicates, and the unquiesce wake. */
+function startOpencode2Control(seat: {
+  agent: MeshAgent;
+  control: NonNullable<ReturnType<typeof opencode2Launch>["control"]>;
+  sessionStatePath: ReturnType<typeof opencode2Launch>["sessionStatePath"];
+  sessionId(): string | undefined;
+  forkSource?: ReturnType<typeof openCodeForkSource>;
+  tuiEndpoint: ReturnType<typeof opencode2Launch>["tuiEndpoint"];
+  opencodeApi: OpenCodeApi;
+  stopping(): boolean;
+  shutdown(): void;
+  turnOrBatch(): boolean;
+  submitting(): boolean;
+  bootPending(): boolean;
+  nativeHook(): boolean;
+  quiescing: { value: boolean };
+  wake(): void;
+}): ReturnType<typeof startSleepControl> {
+  return startSleepControl(seat.agent, seat.control, {
+    statePath: seat.sessionStatePath,
+    ...(seat.forkSource && { forkSource: seat.forkSource }),
+    stopping: seat.stopping,
+    shutdown: seat.shutdown,
+    seat: {
+      sessionId: seat.sessionId,
+      inFlight: () => reasonWhenInFlight(seat.agent, { turnOrBatch: seat.turnOrBatch(), submitting: seat.submitting(), bootPending: seat.bootPending(), nativeHook: seat.nativeHook() }),
+      nativeHook: seat.nativeHook,
+      confirmIdle: (id) => confirmSessionIdle2(seat.opencodeApi, id),
+      tui: tuiCaller(seat.tuiEndpoint),
+      quiescing: seat.quiescing,
+    },
+    wake: seat.wake,
+  });
+}
+
+interface Opencode2LoopState {
+  sessionID?: string;
+  execution?: "submitted" | "running";
+  ended?: OpenCode2Event["durable"];
+  started?: OpenCode2Event["durable"];
+  workAt?: OpenCode2Event["durable"];
+}
+
+/** The 2.x event stream. Setup returns without awaiting it. */
+async function runOpencode2Events(ctx: OpenCode2Context, controller: AbortController, seat: {
+  agent: MeshAgent;
+  commands: { event(type: string): void };
+  modes?: { event(type: string, data: Record<string, unknown>): void };
+  native: { event(ev: OpenCode2Event): void };
+  plane?: { stream: { event(ev: OpenCode2Event): void } };
+  asks: { event(type: string, data: Record<string, unknown>): void };
+  events?: { path?: string; flush(id: string): void };
+  safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  ack(): void;
+  abandon(): void;
+  state: Opencode2LoopState;
+}): Promise<void> {
+  const { state } = seat;
+  try {
+    for await (const ev of ctx.event.subscribe({ signal: controller.signal })) {
+      const data = ev.data ?? {};
+      if (seat.events?.path !== undefined && ev.durable?.aggregateID === seat.events.path) seat.events.flush(seat.events.path);
+      seat.commands.event(ev.type);
+      seat.modes?.event(ev.type, data);
+      seat.native.event(ev);
+      seat.plane?.stream.event(ev);
+      seat.asks.event(ev.type, data);
+      await dispatchOpencode2Event(ev, data, seat, state);
+    }
+  } catch (e) {
+    if (!controller.signal.aborted) log(`event loop ended: ${(e as Error).message}`);
+  }
+}
+
+/** One 2.x event: adopt a session, track an execution, or report presence. */
+async function dispatchOpencode2Event(ev: OpenCode2Event, data: Record<string, unknown>, seat: {
+  agent: MeshAgent;
+  safeStatus(status: PresenceStatus, activity?: string): Promise<void>;
+  completeTurn(ev: OpenCode2Event, settle: () => void, ok: boolean, condition?: PresenceCondition): Promise<void>;
+  ack(): void;
+  abandon(): void;
+}, state: Opencode2LoopState): Promise<void> {
+  switch (ev.type) {
+    case "session.created": {
+      if (data.parentID) break;
+      const id = data.sessionID as string | undefined;
+      if (id && !state.sessionID) {
+        state.sessionID = id;
+        seat.agent.setContextId(id);
+      }
+      break;
+    }
+    case "session.execution.started": {
+      if (data.sessionID !== state.sessionID || replayed(ev, state.ended) || replayed(ev, state.started)) break;
+      seat.agent.noteActivity();
+      state.execution = "running";
+      state.started = ev.durable;
+      state.workAt = ev.durable;
+      await seat.safeStatus("working");
+      break;
+    }
+    case "session.step.ended": {
+      if (data.sessionID !== state.sessionID || state.execution !== "running" || replayed(ev, state.ended) || replayed(ev, state.workAt)) break;
+      state.workAt = ev.durable;
+      seat.agent.noteActivity();
+      break;
+    }
+    case "session.execution.succeeded":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.ack, true);
+      break;
+    case "session.execution.failed":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.abandon, false, opencode2FailureCondition(data));
+      break;
+    case "session.execution.interrupted":
+      if (data.sessionID === state.sessionID) await seat.completeTurn(ev, seat.ack, false);
+      break;
+    case "permission.asked":
+    case "form.created": {
+      const p = (ev.type === "form.created" ? data.form : data) as { sessionID?: string; title?: string } | undefined;
+      if (p && (!p.sessionID || !state.sessionID || p.sessionID === state.sessionID)) await seat.safeStatus("waiting", p.title);
+      break;
+    }
+    case "permission.replied":
+    case "form.replied":
+    case "form.cancelled":
+      if (data.sessionID === state.sessionID && state.execution === "running") await seat.safeStatus("working");
+      break;
+    case "session.deleted": {
+      const id = (data as { info?: { id?: string } }).info?.id;
+      if (id && (!state.sessionID || id === state.sessionID)) await seat.safeStatus("offline");
+      break;
+    }
+  }
+}
+
+/** Whether an execution event is a replay at or before `mark` in the same durable log. */
+function replayed(ev: OpenCode2Event, mark: OpenCode2Event["durable"]): boolean {
+  if (!positioned(ev)) {
+    log(`${ev.type} carries no durable log position; ignored`);
+    return true;
+  }
+  return ev.durable.aggregateID === mark?.aggregateID && ev.durable.seq <= mark.seq;
+}
+
+/** Whether an execution event carries a non-empty aggregate and a finite sequence. */
+function positioned(ev: OpenCode2Event): ev is OpenCode2Event & { durable: { aggregateID: string; seq: number } } {
+  const at = ev.durable;
+  return typeof at?.aggregateID === "string" && at.aggregateID.length > 0 && typeof at.seq === "number" && Number.isFinite(at.seq);
 }

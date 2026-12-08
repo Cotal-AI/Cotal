@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, basename } from "node:path";
-import { logicalExecutionEntry, executionIdentity } from "@cotal-ai/workspace";
+import { logicalExecutionEntry, executionIdentity, updateStep } from "@cotal-ai/workspace";
 import { updateRuntime, verifyGlobalEntry, type ExecutionReplacement } from "@cotal-ai/cli/update";
 import { cleanupExecutionStore } from "../execution-store.js";
 import { completeExecutionTransaction, assertExecutionDestination, executionStagingPrefix, journalExecutionTransaction, publishExecutionTransaction, readExecutionTransaction, retainExecutionGeneration, retireSupersededExecutionDescriptor } from "../execution-transaction.js";
@@ -9,6 +9,7 @@ import { executionCopyModesEnv, executionDescriptorPath, executionInventory, exe
 import { daemonServeArgv } from "./install.js";
 import { observeUpdateDaemon, sameUpdateDaemon, assertUpdateDaemon } from "./update-lifetime.js";
 import { targetExecutionPreinstall, type ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
+import { automaticWorkerServiceArgv } from "./update-scope.js";
 
 export function executionInstallRoot(): string {
   const entry = logicalExecutionEntry();
@@ -46,14 +47,17 @@ export async function prepareExecutionUpdate(version: string, globalRoot: string
   let generation: ReturnType<typeof retainExecutionGeneration>;
   try {
     const args = ["install", "-g", "--prefix", staging, `cotal-ai@${version}`, "--ignore-scripts", "--no-audit", "--no-fund", "--fetch-retries=2", "--fetch-retry-mintimeout=1000", "--fetch-retry-maxtimeout=2000", "--fetch-timeout=15000"];
+    updateStep("stage-install");
     const result = await updateRuntime.spawnGlobal(globalRoot, "install", "npm", args, process.env, false, false, staging);
     if (result.status !== 0) {
       if (result.signal) throw new Error(`target staging interrupted: npm terminated by ${result.signal}`);
       throw result.stagingFailure ?? new Error(`target staging failed: ${result.error || result.stderr.trim() || result.stdout.trim() || `npm exited ${result.status}`}`);
     }
     const source = join(staging, "lib/node_modules/cotal-ai");
+    updateStep("stage-verify");
     verifyGlobalEntry(join(staging, "lib/node_modules"), version);
     verifySelected(source, version);
+    updateStep("stage-retain");
     generation = retainExecutionGeneration(installed, source);
   } finally { rmSync(staging, { recursive: true, force: true }); }
   let journal: string | undefined;
@@ -68,8 +72,8 @@ export async function prepareExecutionUpdate(version: string, globalRoot: string
     get journal() { return getJournal(); },
     async preflight(flags) {
       const installedEntry = logicalExecutionEntry()!;
-      const daemonArgv = daemonServeArgv(undefined);
       const before = await observeUpdateDaemon();
+      const daemonArgv = await automaticWorkerServiceArgv() ?? daemonServeArgv(undefined);
       const receipt = await targetExecutionPreinstall(generation.root, installedEntry, daemonArgv, flags);
       if (!sameUpdateDaemon(before, receipt.daemon) || !sameUpdateDaemon(before, await observeUpdateDaemon())) throw new Error("machine daemon lifetime changed during target pre-install checks");
       if (executionSha256(JSON.stringify(executionInventory(generation.root))) !== generation.inventorySha256) throw new Error("target changed during pre-install checks");

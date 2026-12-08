@@ -14,7 +14,10 @@
  * Hermetic (no broker, no network, no filesystem).
  * Run: pnpm smoke:join-target
  */
-import { classifyJoinTarget, JoinRefusal, JOIN_REFUSAL_CODES, type JoinRefusalCode } from "@cotal-ai/workspace";
+import { classifyJoinTarget, disableColor, JoinRefusal, JOIN_REFUSAL_CODES, type JoinRefusalCode } from "@cotal-ai/workspace";
+import type { CotalMessage } from "@cotal-ai/core";
+import "../../../extensions/connector-core/src/agui-render.js";
+import { joinMessageLine } from "../src/lib/join-message.js";
 
 let pass = 0;
 /**
@@ -33,7 +36,7 @@ let attempted = 0;
 const failures: string[] = [];
 /** How many cells this suite must run. A cell silently skipped or silently added is a defect in
  *  its own right, and one this file has already shipped once (an ambient-dependent arm). */
-const EXPECTED_CELLS = 157;
+const EXPECTED_CELLS = 160;
 /**
  * Every code the classifier may emit, IMPORTED from production rather than restated here.
  *
@@ -488,6 +491,35 @@ refuses("ws://203.0.113.7:4222", "plaintext websocket cannot satisfy required TL
 refuses("ws://broker.example.com/mesh-ws", "a hostname cannot make ws encrypted", WITH_TLS, "unprotected-target");
 refuses("ws://100.64.0.1:4222", "overlay consent cannot waive required TLS", { ...WITH_TLS, allowUnencryptedOverlay: true }, "unprotected-target");
 refuses("nats://999.1.1.1:4222", "octet out of range is a hostname, not an IP", TODAY, "unprotected-target");
+
+disableColor();
+const unsafeDisplayControl = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/;
+const incoming = { id: "m", ts: 0, space: "local", from: { id: "local.peer", name: "peer" } };
+const textMessage: CotalMessage = {
+  ...incoming, channel: "gen\reral", parts: [{ kind: "text", text: [
+    "before\rafter\t\x1b[31mred\x1b[0m\nnext",
+    "bell\x1b]0;title\x07end", "st\x1b]0;title\x1b\\end",
+    "dcs\x1bPdata\x1b\\end", "nested\x1b[\x1b[31mmend", "c1\x9bend",
+  ].join(" ") }],
+};
+const plainLine = joinMessageLine(textMessage, "local.reader", "peer");
+check("join transcript neutralizes controls from text and channel labels",
+  !unsafeDisplayControl.test(plainLine) && plainLine.startsWith("#general peer: beforeafter\tred\nnext") && plainLine.endsWith("end"),
+  [...plainLine].map((s) => s.codePointAt(0)));
+
+const frameMessage: CotalMessage = {
+  ...incoming, toService: "rev\x1b[31miew", parts: [{ kind: "ag-ui.frame", events: [
+    { type: "TEXT_MESSAGE_START", messageId: "t", role: "assistant" },
+    { type: "TEXT_MESSAGE_CONTENT", messageId: "t", delta: "a\rb\x1b[" },
+    { type: "TEXT_MESSAGE_CONTENT", messageId: "t", delta: "31mc\x1b[0m" },
+    { type: "TEXT_MESSAGE_END", messageId: "t" },
+  ] }],
+};
+const frameLine = joinMessageLine(frameMessage, "local.reader", "peer");
+check("join transcript neutralizes a sequence split across frame deltas and cleans the role label",
+  frameLine === "(@review) peer: » abc", [...frameLine].map((s) => s.codePointAt(0)));
+const directLine = joinMessageLine({ ...incoming, to: "local.reader", parts: textMessage.parts }, "local.reader", "peer");
+check("join transcript also cleans a direct message", directLine.startsWith("(DM) peer → you: beforeafter\tred\nnext") && !unsafeDisplayControl.test(directLine));
 
 // THE EPILOGUE IS THE GATE, AND IT DECIDES DIRECTLY — never through `check()`.
 //

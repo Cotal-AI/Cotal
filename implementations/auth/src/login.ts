@@ -37,7 +37,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createLocalJWKSet, decodeJwt } from "jose";
 import { isCredentialTransportUrl, mkSecretDir, writeSecretFileAtomic, type AuthSpaceCatalogAccount, type AuthSpaceCatalogResult } from "@cotal-ai/core";
-import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
+import { loginRecoveryCommand, serviceLoginRecovery, CommandFailure, acquireLock, acquireLockAsync, chatNameProblem, credentialFailure, checkIdpUrl } from "@cotal-ai/workspace";
 
 /** A cached IdP login. `token` is the IdP session bearer (Better Auth: `session.token`) — an
  *  opaque revocable handle, never a JWT. `expiresAt` (unix seconds) is advisory for messages;
@@ -268,6 +268,15 @@ async function idpJson<T>(url: string, res: Response, cancel?: AbortSignal): Pro
   }
 }
 
+/** Refuse an IdP answer that is a redirect, naming its status and Location. The routes that call
+ *  this carry a session token, a device code or a client id, so none of them follows one. `fail`
+ *  builds the error the route's caller already handles. */
+async function refuseRedirect(res: Response, url: string, fail: (message: string) => Error = (message) => new Error(message)): Promise<void> {
+  if (res.status < 300 || res.status >= 400) return;
+  await res.body?.cancel().catch(() => {});
+  throw fail(`idp request to ${url} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the request cannot be walked onto another host`);
+}
+
 /** Reachability and signing-key check of an IdP's JWKS. Used at the FIRST `--user-auth` enable
  *  so the CLI can refuse an unreachable IdP or a set without an importable Ed25519 verification
  *  key before it provisions a space. Checks the same `<base>/jwks` URL the space pins and does
@@ -313,9 +322,15 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
   const base = normalizeIdpUrl(opts.idpUrl);
   const res = await idpFetch(`${base}/device/code`, {
     method: "POST",
+    redirect: "manual",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: opts.clientId }),
   }, opts.signal);
+  await refuseRedirect(res, `${base}/device/code`, (message) => new IdpDeviceAuthorizationRefusedError(message));
+  if (res.status >= 500) {
+    await res.body?.cancel().catch(() => {});
+    throw new IdpUnreachableError(`idp login: ${base}/device/code failed (HTTP ${res.status})`);
+  }
   if (!res.ok) {
     const e = await oauthError(res, opts.signal);
     throw new IdpDeviceAuthorizationRefusedError(
@@ -384,6 +399,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
     try {
       poll = await idpFetch(`${base}/device/token`, {
         method: "POST",
+        redirect: "manual",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           grant_type: "urn:ietf:params:oauth:grant-type:device_code",
@@ -398,6 +414,7 @@ export async function deviceLogin(opts: DeviceLoginOpts): Promise<IdpSession> {
       unanswered = new IdpUnreachableError(`idp login: ${base} could not be reached while waiting for approval, and the device code expired - ${e.message}`);
       continue;
     }
+    await refuseRedirect(poll, `${base}/device/token`);
     if (poll.status >= 500) {
       await poll.body?.cancel().catch(() => {});
       throwIfCancelled(opts.signal);
@@ -510,7 +527,8 @@ async function fetchIdpJwtUncached(base: string, sessionToken: string, cancel?: 
     const remaining = deadline - Date.now();
     throwIfCancelled(cancel);
     if (remaining <= 0) throw new IdpUnreachableError(`idp request to ${base}/token timed out before the retry`);
-    const res = await idpFetch(`${base}/token`, { headers: { authorization: `Bearer ${sessionToken}` } }, cancel, remaining);
+    const res = await idpFetch(`${base}/token`, { redirect: "manual", headers: { authorization: `Bearer ${sessionToken}` } }, cancel, remaining);
+    await refuseRedirect(res, `${base}/token`, (message) => Object.assign(new Error(message), { httpStatus: res.status }));
     if (res.status === 429) {
       const delays = ["retry-after", "x-retry-after"].map((name) => {
         const value = res.headers.get(name)?.trim();
@@ -698,6 +716,27 @@ function readCatalogsFile(dir: string): CatalogsFile {
 function writeCatalogsFile(dir: string, file: CatalogsFile): void {
   mkSecretDir(dir);
   writeSecretFileAtomic(join(dir, CATALOG_FILE), JSON.stringify(file, null, 2));
+}
+
+class CatalogCacheBusy extends CommandFailure {
+  constructor() {
+    super("failed", "OPERATION_FAILED", "the local space catalog cache was busy and could not be replaced", {
+      native: { code: "EBUSY" }, remedy: "retry the command once the local catalog cache is no longer busy",
+    });
+  }
+}
+
+/** Retry only the local save while the preparation lock is held, never the fetch or registry apply. */
+async function savePreparedCatalog(dir: string, file: CatalogsFile): Promise<void> {
+  for (let retried = false; ; retried = true) {
+    try { writeCatalogsFile(dir, file); return; }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException & { dest?: string };
+      if (e?.code !== "EBUSY" || e.syscall !== "rename" || e.dest !== join(dir, CATALOG_FILE)) throw error;
+      if (retried) throw new CatalogCacheBusy();
+      await new Promise<void>((done) => setTimeout(done, 50));
+    }
+  }
 }
 
 function catalogUrlFromLink(idpUrl: string, link: string | null): string | undefined {
@@ -913,7 +952,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
     if (requested) throw signedOut();
     return [];
   }
-  const lock = acquireLock(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
+  const lock = await acquireLockAsync(join(opts.dir, CATALOG_LOCK), { label: "space catalog sync", waitMs: 30_000 });
   try {
     const current = readCatalogPreparationState(opts.dir);
     const sessions = current.sessions;
@@ -1008,7 +1047,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         // Commit the candidate as NOT applied before the first registry write. A death anywhere in
         // the application leaves a cache that names the snapshot and says it is incomplete.
         file.accounts[key] = state;
-        writeCatalogsFile(opts.dir, file);
+        await savePreparedCatalog(opts.dir, file);
         changed = false;
         const result: AuthSpaceCatalogResult = { account: accountView(state), state: "updated", snapshot, fetchedAt: state.fetchedAt };
         opts.apply(result);
@@ -1017,6 +1056,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         changed = true;
         results.push(result);
       } catch (e) {
+        if (e instanceof CatalogCacheBusy) throw e; // A local save failure is not an account outage.
         const ongoing = state.failing === true;
         if (!ongoing) {
           state = { ...state, failing: true };
@@ -1036,7 +1076,7 @@ async function prepareIdpSpaceCatalogsLocked(opts: PrepareCatalogOpts): Promise<
         results.push(result);
       }
     }
-    if (changed) writeCatalogsFile(opts.dir, file);
+    if (changed) await savePreparedCatalog(opts.dir, file);
     return results;
   } finally {
     lock.release();
@@ -1065,11 +1105,14 @@ export async function revokeIdpSession(idpUrl: string, sessionToken: string): Pr
   jwtCache.delete(`${base}\0${sessionToken}`); // this process stops minting from it now, not within the hold
   const res = await idpFetch(`${base}/sign-out`, {
     method: "POST",
+    redirect: "manual",
     headers: { authorization: `Bearer ${sessionToken}`, "content-type": "application/json" },
     body: "{}",
   });
-  if (!res.ok && res.status !== 401)
+  if (!res.ok && res.status !== 401) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(`idp logout: ${base}/sign-out failed (HTTP ${res.status}) - the server-side session may still be alive`);
+  }
 }
 
 // ---- the machine-local session cache ----

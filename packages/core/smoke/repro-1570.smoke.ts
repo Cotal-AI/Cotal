@@ -50,7 +50,7 @@ try {
   await awaitBrokerReady(() => isReachable(SERVERS), { servers: SERVERS, attempts: 75, delayMs: 200, output: () => brokerLog });
   await setupSpaceStreams({ servers: SERVERS, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   feed = await startMembershipFeed({
-    servers: SERVERS, space, accountId, observerCreds, intervalMs: 60_000,
+    servers: SERVERS, tls: false, space, accountId, observerCreds, intervalMs: 60_000,
     log: (m) => { expiringLog.push(m); },
     rwCreds: async () => {
       expiringReads++;

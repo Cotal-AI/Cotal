@@ -1,7 +1,6 @@
 /** The native module validates wake framing and respects refused/Stop submissions. Real Desktop
  * acceptance separately proves that the host loads the module and starts an idle turn. */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { approvalEvent } from "../src/approval-notice.js";
 
 interface Piece { stream: string; text: string }
@@ -68,7 +67,7 @@ interface Api {
 }
 type Next = ((event: Event) => Promise<Event> | AsyncGenerator<Event>) & { signal: AbortSignal };
 type Handler = (api: Api, event: Event, next: Next) => Promise<unknown> | AsyncGenerator<unknown>;
-const source = readFileSync(new URL("../hooks/native-wake.js", import.meta.url), "utf8");
+let nextFixture = 0;
 const wake = (id: string) => `Cotal: a new message for connection_id ${id}. Read it with cotal_inbox.`;
 const preview = (id: string, value: { unread: number; rows: string[] }) =>
   `Cotal preview for connection_id ${id}: ${JSON.stringify(value)}`;
@@ -77,7 +76,7 @@ async function until(predicate: () => boolean): Promise<void> {
   for (let n = 0; n < 50 && !predicate(); n++) await tick();
   assert.ok(predicate());
 }
-function fixture(managed = false) {
+async function fixture(managed = false) {
   const hooks = new Map<string, Handler>();
   const matchers = new Map<string, Record<string, string | RegExp>>();
   const feed = new Feed();
@@ -138,7 +137,9 @@ function fixture(managed = false) {
       },
     },
   };
-  const register = new Function(source.replace("export function register", "return function register"))() as
+  const url = new URL("../hooks/native-wake.js", import.meta.url);
+  url.searchParams.set("fixture", String(++nextFixture));
+  const register = (await import(url.href)).register as
     (on: (event: string, matcher: Handler | Record<string, string | RegExp>, handler?: Handler) => void) => void;
   register((event, matcher, handler) => {
     hooks.set(event, handler ?? matcher as Handler);
@@ -170,16 +171,16 @@ function fixture(managed = false) {
 }
 
 console.log("native-wake.smoke:");
-const appendMatcher = fixture().matchers.get("session.append")?.door;
+const appendMatcher = (await fixture()).matchers.get("session.append")?.door;
 assert.equal(appendMatcher, "prompt", "presentation registers only prompt rows, never any protected append door");
 console.log("  ✓ presentation excludes unconditional and conditional guard-protected append rows");
-const managed = fixture(true);
+const managed = await fixture(true);
 await managed.fire("session.start");
 await tick();
 assert.equal(managed.reads(), 0, "managed sessions must not require a plain-session CLI record");
 assert.equal(managed.commands.length, 0, "managed sessions keep their native channel, without a competing reader");
 console.log("  ✓ managed sessions keep their existing native channel");
-const normal = fixture();
+const normal = await fixture();
 await normal.fire("session.start");
 await until(() => normal.commands.length === 1);
 assert.deepEqual(normal.commands[0], ["/node", "/cotal-plugin/dist/monitor.cjs", "--native", "--session", "native-session"]);
@@ -215,7 +216,7 @@ await normal.fire("session.end", { reason: "other" });
 assert.ok(normal.feed.ended, "session end cancels only its own native reader");
 console.log("  ✓ native helper, framing, attribution, approval decisions and shutdown");
 
-const stopped = fixture();
+const stopped = await fixture();
 stopped.drop(true);
 await stopped.fire("session.start");
 await until(() => stopped.commands.length === 1);
@@ -239,7 +240,7 @@ assert.deepEqual(stopped.submitted.slice(1).map((s) => s.text), [wake("one"), wa
 await stopped.fire("session.end", { reason: "other" });
 console.log("  ✓ refused wakes remain pending until person-origin input, without a retry loop");
 
-const busy = fixture();
+const busy = await fixture();
 await busy.fire("session.start");
 await until(() => busy.commands.length === 1);
 await busy.fire("turn.start");
@@ -284,7 +285,7 @@ assert.equal(busy.appended.length, 4, "the next host-origin prompt can retry a r
 await busy.fire("session.end", { reason: "other" });
 console.log("  ✓ busy boundary delivery, coalescing, subagent isolation, Stop and denied append retention");
 
-const presentation = fixture();
+const presentation = await fixture();
 await presentation.fire("session.start");
 await until(() => presentation.commands.length === 1);
 presentation.feed.push(preview("render-id", {
@@ -357,7 +358,7 @@ previewCell("user and foreign rows remain untouched", () => {
 });
 assert.deepEqual(previewFailures, [], `AGENT-31 native preview cells red=${previewFailures.length}/5:\n${previewFailures.join("\n")}`);
 console.log("  ✓ AGENT-31 native preview cells passed (5/5)");
-const lifecycle = fixture();
+const lifecycle = await fixture();
 await lifecycle.fire("session.start");
 await until(() => lifecycle.commands.length === 1);
 const unbound = await lifecycle.fire("tool.call", { tool: "mcp__plugin_cotal_cotal__cotal_connect" }) as { deny?: string };
@@ -382,7 +383,7 @@ const inlineOffer = (receipt: string, session = "native-session") => ({
     text: 'Cotal: inline messages for connection_id inline-connection.\n[DM from peer] Complete message',
   },
 });
-const inlineIdle = fixture();
+const inlineIdle = await fixture();
 await inlineIdle.fire("session.start");
 await until(() => inlineIdle.commands.length === 1);
 const full = inlineOffer("receipt-idle");
@@ -399,7 +400,7 @@ await until(() => inlineIdle.receipts.filter((value) => value.action === "commit
 await inlineIdle.fire("session.end");
 console.log("  ✓ idle full text commits only after its own stored row, with compact UI and no leaked receipt");
 
-const inlineBusy = fixture();
+const inlineBusy = await fixture();
 await inlineBusy.fire("session.start");
 await until(() => inlineBusy.commands.length === 1);
 await inlineBusy.fire("turn.start");
@@ -413,7 +414,7 @@ await inlineBusy.fire("session.end");
 console.log("  ✓ busy complete text uses returned append UUID without protected-row interception");
 
 for (const missing of [false, true]) {
-  const refused = fixture();
+  const refused = await fixture();
   if (missing) refused.noStoredPrompt(); else refused.drop(true);
   await refused.fire("session.start");
   await until(() => refused.commands.length === 1);
@@ -426,7 +427,7 @@ for (const missing of [false, true]) {
   assert(refused.receipts.some((value) => value.action === "retry"), "genuine input asks for a revalidated new offer, not a stale body");
   await refused.fire("session.end");
 }
-const isolatedInline = fixture();
+const isolatedInline = await fixture();
 await isolatedInline.fire("session.start");
 await until(() => isolatedInline.commands.length === 1);
 isolatedInline.offer(inlineOffer("foreign-receipt", "foreign-session"));
@@ -435,7 +436,7 @@ assert.equal(isolatedInline.submitted.length, 0);
 assert.equal(isolatedInline.receipts.length, 0);
 await isolatedInline.fire("session.end");
 console.log("  ✓ refusal, missing stored-row proof, genuine-input resume and foreign-session exclusion");
-const transition = fixture();
+const transition = await fixture();
 await transition.fire("session.start");
 await until(() => transition.commands.length === 1);
 const release = transition.holdClaim();
@@ -450,7 +451,7 @@ assert(transition.receipts.some((value) => value.action === "commit"));
 assert(!transition.logs.some((value) => value.includes("paused")), "an ordinary turn-state change is not Stop or refusal");
 await transition.fire("session.end");
 for (const busy of [false, true]) {
-  const rewritten = fixture();
+  const rewritten = await fixture();
   await rewritten.fire("session.start");
   await until(() => rewritten.commands.length === 1);
   rewritten.rewrite();
@@ -462,7 +463,7 @@ for (const busy of [false, true]) {
   assert(!rewritten.receipts.some((value) => value.action === "commit"), "rewritten stored text does not confirm the complete offer");
   await rewritten.fire("session.end");
 }
-const finalStep = fixture();
+const finalStep = await fixture();
 await finalStep.fire("session.start");
 await until(() => finalStep.commands.length === 1);
 await finalStep.fire("turn.start");

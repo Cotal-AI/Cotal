@@ -9,8 +9,10 @@
  * - A request acts for the account it came from: the spaces this computer holds for it by its own
  *   custody records, and its own sign-in. What the account's document lists never widens that.
  *   Steps about the background service itself are shared by every account on this computer.
- * - Only the steps in `REMOTE_STEPS` run from the account: starting stopped spaces and removing an
- *   old registration. Any other step, including one added to Repair later, is answered
+ * - Only the steps in `REMOTE_STEPS` run from the account: starting stopped spaces, removing an old
+ *   registration, and setting up the agent app connectors again when one of the account's own spaces stopped
+ *   on them (`remoteFix`). Any other step,
+ *   including one added to Repair later, is answered
  *   `needs-this-computer` until it is listed here. Moving, setting up, starting or refreshing the
  *   service are not listed: each one stops or replaces the process that runs the request. Reset is
  *   never accepted.
@@ -40,8 +42,17 @@ export const ACK_MAX_BYTES = 6144;
 
 /** The steps a request from the account may run. A step is local-only until it is listed here.
  *  `agent-apps` is not listed: its fix is a service refresh that rewrites the unit and restarts the
- *  service, which from inside the service stops the process running the request. */
-export const REMOTE_STEPS: ReadonlySet<string> = new Set(["spaces", "stale-registration"]);
+ *  service, which from inside the service stops the process running the request. `connectors` runs
+ *  only under `remoteFix`'s rule: for the account's own stopped space. */
+export const REMOTE_STEPS: ReadonlySet<string> = new Set(["spaces", "stale-registration", "connectors"]);
+
+/** A fix the account may run. A connector repair runs from an account when one of its own spaces stopped on
+ *  connector setup (`ownFailure`). Running agent hosts never hold it back: the repair writes a new copy beside the
+ *  one they run from, and they keep theirs until they restart. */
+export function remoteFix(step: RepairStep): boolean {
+  if (!REMOTE_STEPS.has(step.step)) return false;
+  return step.step !== "connectors" || step.ownFailure === true;
+}
 
 export type CloudRepairRequest =
   | { readonly revision: number; readonly request: "plan" }
@@ -95,7 +106,7 @@ export function parseRepairRequest(raw: unknown): CloudRepairRequest | undefined
 
 /** A fix step the account may not run shows as one that needs the person at this computer. */
 export function remoteStep(step: RepairStep): RepairStep {
-  if (step.outcome !== "fix" || REMOTE_STEPS.has(step.step)) return step;
+  if (step.outcome !== "fix" || remoteFix(step)) return step;
   const { change: _change, consent: _consent, ...rest } = step;
   return { ...rest, outcome: "needs-you" };
 }
@@ -103,7 +114,7 @@ export function remoteStep(step: RepairStep): RepairStep {
 /** Why a plan can't run from the account as asked, or undefined when it can. */
 export function remoteRefusal(plan: RepairPlan, consent: readonly RepairConsent[]): "needs-this-computer" | "needs-consent" | undefined {
   const fixes = plan.steps.filter(step => step.outcome === "fix");
-  if (fixes.some(step => !REMOTE_STEPS.has(step.step))) return "needs-this-computer";
+  if (fixes.some(step => !remoteFix(step))) return "needs-this-computer";
   if (fixes.some(step => step.consent && !consent.includes(step.consent))) return "needs-consent";
   return undefined;
 }
@@ -123,6 +134,7 @@ const FOUND: Record<string, Partial<Record<string, string>> & { readonly other: 
 const CHANGE: Record<string, string> = {
   spaces: "Start those spaces again.",
   "stale-registration": "Remove the old registration.",
+  connectors: "Set up the agent app connections again.",
 };
 
 function foundWords(step: RepairStep): string {
@@ -284,8 +296,12 @@ export function createCloudRepair(runner: CloudRepairRunner, opts: {
     opts.log?.(`cloud repair: apply revision ${first}`);
     try {
       const { result, failure } = await runner.apply(digest, consent, scope);
-      // The gate was taken between the check and the run, and nothing changed: still waiting.
-      if ((failure as { code?: unknown } | undefined)?.code === "LIFECYCLE_BLOCKED" && !result.steps.some(step => step.changed !== undefined)) return { ack: { state: "waiting" }, keep: true };
+      const unchanged = !result.steps.some(step => step.changed !== undefined);
+      const code = failure as { code?: unknown; native?: { code?: unknown } } | undefined;
+      // Nothing changed, and it clears by itself: the agent-app gate (no native code), or an update in progress
+      // (`GENERATION_PENDING`). Still waiting, tried again on the next poll. A step the service refused for any
+      // other reason is a failure, answered once, because waiting would run it again on every poll.
+      if (unchanged && ((code?.code === "LIFECYCLE_BLOCKED" && code.native?.code === undefined) || code?.native?.code === "GENERATION_PENDING")) return { ack: { state: "waiting" }, keep: true };
       return { ack: { state: failure === undefined ? "applied" : "failed", repaired: result.repaired, steps: ackSteps(key, result.steps) }, keep: false };
     } catch (error) {
       if ((error as { native?: { code?: unknown } } | undefined)?.native?.code !== "PLAN_CHANGED") return { ack: { state: "failed", repaired: false }, keep: false };

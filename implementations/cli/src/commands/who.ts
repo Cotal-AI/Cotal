@@ -160,6 +160,7 @@ export async function who(args: ParsedArgs): Promise<void> {
     }
   }
 
+  if (!rosterComplete) recordTelemetryError("the presence roster could not be read completely");
   const shared = sharedNameIds(roster);
   const listed = roster.filter((p) => v.all || p.card.kind !== "endpoint" || isChatSession(p));
   const items = listed

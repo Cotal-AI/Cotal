@@ -161,11 +161,12 @@ export async function pinnedFetchProbe(target: string): Promise<{ refused: boole
  * the box), which is also what keeps the suites honest without a TLS fixture. Everything else
  * must be `https:`.
  */
-export async function pinnedFetch(target: string, what: string): Promise<Response> {
+export async function pinnedFetch(target: string, what: string, signal?: AbortSignal): Promise<Response> {
   const u = new URL(target);
   const bad = assertPinnedFetchUrl(u, what);
   if (bad) throw new PinnedFetchRefused(bad);
-  const res = await fetch(u, { redirect: "manual", signal: AbortSignal.timeout(EXCHANGE_PROBE_TIMEOUT_MS) });
+  const timeout = AbortSignal.timeout(EXCHANGE_PROBE_TIMEOUT_MS);
+  const res = await fetch(u, { redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   if (res.status >= 300 && res.status < 400)
     throw new PinnedFetchRefused(
       `${what} answered ${res.status} (a redirect to ${JSON.stringify(res.headers.get("location") ?? "")}) - a redirect can move a pinned fetch onto plaintext or onto another host, so it is refused rather than followed; publish the document at the pinned URL itself`,

@@ -23,14 +23,17 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { acquireLock } from "@cotal-ai/core/advisory-lock";
 import { openPrivateAppend } from "@cotal-ai/core/secret-fs";
+import type { ControlEndpoint } from "@cotal-ai/core/control-exchange";
 import { OPENCODE_BOOT_TIMEOUT_MS } from "./startup.js";
-import { opencodeLine } from "./opencode-line.js";
+import { opencodeLine, qualifiedOpenCode2Version, supportsLocationIdleTimeout } from "./opencode-line.js";
+import { OPENCODE_FORK_FILE_ENV, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
 import { freePort } from "./private-serve.js";
+import { mintTuiEndpoint, startTuiControl, TUI_SOCKET_ENV, TUI_TOKEN_ENV } from "./tui-control.js";
 
 /** The opencode binary to spawn. `COTAL_OPENCODE_BIN` overrides. On Windows, `opencode` on PATH is
  *  an npm `.cmd` shim that child_process can't spawn, and the real `opencode.exe` it wraps
@@ -138,6 +141,21 @@ function isLiveOpencodeServe(pid: number): boolean {
   );
 }
 
+function reserveForkDatabase(versionRaw: string, dbPath: string): void {
+  if (process.env[OPENCODE_FORK_FILE_ENV] !== undefined || process.env[OPENCODE_FORK_REVISION_ENV] !== undefined) {
+    if (!process.env[OPENCODE_FORK_FILE_ENV] || !process.env[OPENCODE_FORK_REVISION_ENV] || process.platform !== "linux" || !qualifiedOpenCode2Version(versionRaw))
+      throw new Error("approved OpenCode forks require a qualified OpenCode 2.x build and a local snapshot");
+    // Reserve an empty destination database under this launch's existing name lock. `wx` also
+    // refuses a symlink, hard link or previous database; stale SQLite sidecars cannot be reused.
+    try {
+      if (["-wal", "-shm", "-journal"].some(suffix => lstatSync(dbPath + suffix, { throwIfNoEntry: false }))) throw new Error();
+      closeSync(openSync(dbPath, "wx", 0o600));
+    } catch {
+      throw new Error("approved OpenCode forks require a fresh private database in the destination seat");
+    }
+  }
+}
+
 /** The foreground TUI's argv, built from the server it attaches to. Its env carries the server's
  *  basic-auth credentials, so the argv never needs the secret. */
 type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [command: string, ...args: string[]];
@@ -146,6 +164,15 @@ type TuiArgv = (server: { url: string; session: string; line: 1 | 2 }) => [comma
  *  once no seat of this name is running, so a refused launch never rewrites files a running seat's
  *  server still reads. */
 type ServeEnv = (agentHome: string) => NodeJS.ProcessEnv;
+
+function seatServerEnv(env: NodeJS.ProcessEnv, line: 1 | 2): NodeJS.ProcessEnv {
+  if (line === 1) return env;
+  // The seat needs the location's plugin to accept a mesh message while OpenCode is idle.
+  // Inline config overrides project/user files without changing them or sending keepalive turns.
+  const config = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as { experimental?: Record<string, unknown> };
+  config.experimental = { ...config.experimental, location_idle_timeout: false };
+  return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) };
+}
 
 export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<void> {
   const port = process.env.COTAL_OPENCODE_PORT?.trim() || String(await freePort());
@@ -208,7 +235,7 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
 
   // Detect the OpenCode line (1.x opencode-ai vs 2.x @opencode/cli) once, before any spawn, so the
   // plugin and the viewer below can each act on it without probing anything themselves.
-  let versionRaw: string;
+  let versionRaw = "";
   try {
     versionRaw = execFileSync(BIN, ["--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }).trim();
   } catch (error) {
@@ -217,8 +244,11 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
     process.exit(1);
   }
   const line = opencodeLine(versionRaw, BIN);
+  if (line === 2 && !supportsLocationIdleTimeout(versionRaw))
+    throw new Error(`Installed binary reports "${versionRaw}" and cannot keep an idle Cotal seat loaded; use OpenCode 2.1.2 or later in the 2.x line`);
 
   mkdirSync(agentHome, { recursive: true });
+  reserveForkDatabase(versionRaw, dbPath);
   // A launcher killed between starting the serve and recording it would leave a serve on this DB that
   // the next launch cannot see, so the record has to exist before the serve does: the process writes
   // its own pid and only then becomes the serve, which keeps that pid. Windows has no exec, so there
@@ -237,15 +267,17 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   const [serveCommand, ...serveArgs]: [string, ...string[]] = process.platform === "win32"
     ? serveArgv
     : ["/bin/sh", "-c", RECORD_THEN_EXEC, "cotal-serve", pidFile, ...serveArgv];
+  const tuiControl = process.env.COTAL_SERVE_HEADLESS?.trim() === "1" ? undefined : mintTuiEndpoint();
   const serve = spawn(serveCommand, serveArgs, {
     env: {
-      ...process.env,
-      ...serveEnv?.(agentHome),
+      ...seatServerEnv({ ...process.env, ...serveEnv?.(agentHome) }, line),
       COTAL_OPENCODE_SERVER_URL: url,
       COTAL_OPENCODE_LINE: String(line),
+      COTAL_OPENCODE_VERSION: versionRaw,
       OPENCODE_SERVER_USERNAME: USERNAME,
       OPENCODE_SERVER_PASSWORD: SECRET,
       OPENCODE_DB: dbPath,
+      ...(tuiControl ? { [TUI_SOCKET_ENV]: tuiControl.path, [TUI_TOKEN_ENV]: tuiControl.token } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
@@ -260,6 +292,9 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
       stopping = true;
       void terminate(serve);
       if (tui) void terminate(tui);
+      // The TUI control server must not outlive the launcher either: a signal received while it
+      // holds a socket open would leave this process listening after its children are gone.
+      viewer?.close();
     });
 
   // Scan the server's output for the plugin's session handshake; forward boot logs to our stderr
@@ -301,15 +336,26 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // failure into exit 0: this handler runs before the abort's own `process.exit(1)` (#3878). A serve
   // that ends on its own before the handshake is a failed launch too, even when it exits 0.
   let bootFailed = false;
+  let viewer: { detach(): Promise<boolean>; close(): void } | undefined;
   serve.on("close", (code, signal) => {
-    if (!attached) {
-      if (!bootFailed && !stopping) bootOutput(
-        `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
-          (connectorLine ? `Last connector message: ${connectorLine}. ` : "") +
-          (lastOutput.trim() ? `Last output: ${lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}\n` : "\n"),
-      );
-      process.exit(bootFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
+    if (attached) {
+      // The TUI's own control server is the launcher's LAST live handle: a bare return here kept
+      // that server listening forever and the launcher process alive after `serve` left (a sleep
+      // detach, a shutdown, or a crash). Reap the viewer and close its server, THEN exit, so the
+      // launcher always ends with the serve. `onUnexpectedExit` is suppressed the same way the
+      // `if (attached)` return above suppressed it: the serve it would tear down is already gone.
+      void (viewer ? viewer.detach() : Promise.resolve(true)).finally(() => {
+        viewer?.close();
+        process.exit(code || (signal ? 1 : 0));
+      });
+      return;
     }
+    if (!bootFailed && !stopping) bootOutput(
+      `[cotal-connector] OpenCode exited before its Cotal session was ready (code ${code ?? signal}); boot log: ${bootLog}. ` +
+        (connectorLine ? `Last connector message: ${connectorLine}. ` : "") +
+        (lastOutput.trim() ? `Last output: ${lastOutput.trim().split(/\r?\n/).slice(-2).join(" | ")}\n` : "\n"),
+    );
+    process.exit(bootFailed ? 1 : code || (signal || (!sessionId && !stopping) ? 1 : 0));
   });
 
   // Poke the server until the plugin's session handshake lands (lazy plugin load → mesh join +
@@ -353,27 +399,43 @@ export async function launch(tuiArgv: TuiArgv, serveEnv?: ServeEnv): Promise<voi
   // the OPENCODE_SERVER_PASSWORD it gave us, and tails its event stream. `attached` stays false, so
   // the `serve.on("exit")` handler above still exits us if the server dies; SIGTERM tears the server
   // down for real.
-  if (process.env.COTAL_SERVE_HEADLESS?.trim() === "1") {
+  if (!tuiControl) {
     process.stdout.write(`[cotal-serve] ${JSON.stringify({ port: Number(port), session: id })}\n`);
     return;
   }
-
-  const tuiEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    OPENCODE_SERVER_USERNAME: USERNAME,
-    OPENCODE_SERVER_PASSWORD: SECRET,
-    OPENCODE_DB: dbPath,
-  };
-  delete tuiEnv.OPENCODE_CONFIG_CONTENT; // a viewer, not a peer — must NOT load the plugin again
-  for (const k of Object.keys(tuiEnv)) if (k.startsWith("COTAL_")) delete tuiEnv[k];
   attached = true;
-  const [command, ...args] = tuiArgv({ url, session: id, line });
-  tui = spawn(command, args, { env: tuiEnv, stdio: "inherit" });
-  // The server is the seat. A TUI stays up against a server that has gone, so without this the
-  // seat's process outlives it and the manager goes on listing a seat that has left the mesh.
-  serve.on("exit", () => void terminate(tui));
-  tui.on("exit", (code, signal) => {
-    // TUI closed → tear down the server, for real (SIGKILL fallback), before exiting.
-    void terminate(serve).then(() => process.exit(code ?? (signal ? 1 : 0)));
+  viewer = runAttachedViewer({
+    endpoint: tuiControl, tuiArgv, url, session: id, line, dbPath, stopping: () => stopping,
+    onGone: (code, signal) => void terminate(serve).then(() => {
+      viewer?.close();
+      process.exit(code === null ? 1 : code || (signal ? 1 : 0));
+    }),
   });
+}
+
+/** Attach the one foreground viewer and serve the socket a quiesce uses to take it off. */
+function runAttachedViewer(input: {
+  endpoint: ControlEndpoint;
+  tuiArgv: TuiArgv;
+  url: string;
+  session: string;
+  line: 1 | 2;
+  dbPath: string;
+  stopping(): boolean;
+  onGone(code: number | null, signal: NodeJS.Signals | null): void;
+}): { detach(): Promise<boolean>; close(): void } {
+  const env: NodeJS.ProcessEnv = { ...process.env, OPENCODE_SERVER_USERNAME: USERNAME, OPENCODE_SERVER_PASSWORD: SECRET, OPENCODE_DB: input.dbPath };
+  delete env.OPENCODE_CONFIG_CONTENT;
+  for (const k of Object.keys(env)) if (k.startsWith("COTAL_")) delete env[k];
+  const tui = startTuiControl({
+    endpoint: input.endpoint,
+    // Built per session: a reattach after a `/new` or a swap must resolve the argv for the id it
+    // is asked to open, not reuse the id baked into the boot-time argv's last argument.
+    argv: (session) => input.tuiArgv({ url: input.url, session, line: input.line }),
+    env,
+    stopping: input.stopping,
+    onUnexpectedExit: (code, signal) => input.onGone(code, signal),
+  });
+  tui.attach(input.session);
+  return tui;
 }

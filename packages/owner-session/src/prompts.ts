@@ -6,9 +6,10 @@
  */
 import { agentPromptDigestAsync, type AgentPrompt, type PromptOption, type PromptState, type PromptsOutput } from "@cotal-ai/core/agent-contract";
 
-/** Direction overrides, isolates and invisible format characters, which a renderer neutralises
- *  (SPEC 13.22). The digest covers the exact content, so only the shown text changes. */
-const HIDDEN = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
+/** Direction marks (U+061C ARABIC LETTER MARK, U+200E, U+200F), overrides, isolates and invisible
+ *  format characters, which a renderer neutralises (SPEC 13.22). The digest covers the exact
+ *  content, so only the shown text changes. */
+const HIDDEN = /[\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g;
 
 /** `text` as a renderer shows it: each hidden character as a visible `<U+XXXX>`. */
 export function neutralise(text: string): string {
@@ -232,9 +233,18 @@ export class PromptList {
     this.failedRead = why;
   }
 
+  /** Drop the list on hand. The rank of a prompt with a read of it still out is kept as a tombstone,
+   *  as when a list leaves the prompt out: that read may land once presence shows the same process
+   *  again, and must not take the prompt back from `closed` (SPEC 13.22). */
   private drop(): void {
     this.list = undefined;
+    for (const [id, state] of this.states) this.tombstone(id, state);
     this.states.clear();
+  }
+
+  /** Keep `state` for `id` while a read of it started before now is out. */
+  private tombstone(id: string, state: PromptState): void {
+    if (this.readOut(id, this.reads)) this.tombstones.set(id, { state: laterState(this.tombstones.get(id)?.state, state), after: this.reads });
   }
 
   /** The list must be read again. */
@@ -291,7 +301,7 @@ export class PromptList {
     for (const [id, state] of [...this.states]) if (!named.has(id)) {
       this.states.delete(id);
       // A read of it started before now may still bring an older snapshot of it.
-      if (this.readOut(id, this.reads)) this.tombstones.set(id, { state: laterState(this.tombstones.get(id)?.state, state), after: this.reads });
+      this.tombstone(id, state);
     }
     for (const s of [...reply.open, ...reply.closed]) this.states.set(s.id, laterState(this.states.get(s.id), s.state));
     this.list = reply;

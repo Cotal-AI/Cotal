@@ -88,6 +88,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
     setPromptsPresence: async () => {},
     setSentPresence: async () => {},
     setOptionsPresence: async () => {},
+    setNativeControlsPresence: async () => {},
     nextSentSeqStart: () => 0,
     noteSentSeq: () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shown.push(v),
@@ -99,7 +100,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   const endpoint = await openAgentEndpoint(fakeEp as never, { warn: () => {}, dispatcher: d });
   // Unauthenticated, so the seat keeps no read-back copy and shows sent false; it has no steer
   // dispatcher, so steer is false too.
-  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false });
+  const shownAs = (p: PresenceAgentEndpoint) => ({ ...p, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false });
   check("it shows the derived value when it serves, and calls watch once", same(shown, [shownAs(served(false, false, false, false))]) && d.watched.length === 1, { shown, watched: d.watched.length });
   cause = undefined;
   d.watched[0]!();
@@ -115,7 +116,7 @@ console.log("\nopenAgentEndpoint shows it and follows the dispatcher");
   await plainEnd.close();
   const authed: PresenceAgentEndpoint[] = [];
   const authedEnd = await openAgentEndpoint({ ...fakeEp, setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void authed.push(v) } as never, { warn: () => {}, authed: true });
-  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false }]), authed);
+  check("an authenticated seat shows sent true, and steer false with no steer dispatcher", same(authed, [{ ...served(false, false, false, false), sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }]), authed);
   await authedEnd.close();
 }
 
@@ -128,7 +129,7 @@ console.log("\nopenAgentEndpoint serves steer through the runtime's lane, fenced
     const ac = new AbortController();
     const ep = {
       maxPayload: 1 << 20, on() {}, off() {}, nextPromptsSeq: () => 0,
-      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setAgentEndpointPresence: async () => {},
+      setPromptsPresence: async () => {}, setSentPresence: async () => {}, setOptionsPresence: async () => {}, setNativeControlsPresence: async () => {}, setAgentEndpointPresence: async () => {},
       runtimeId,
       servePrincipal: (spec: { handlers: Handler[] }) => { handlers = spec.handlers; return { ready: Promise.resolve(), failed: new Promise<Error>(() => {}), stop: async () => { ac.abort(); } }; },
     };
@@ -197,6 +198,7 @@ console.log("\nopenAgentEndpoint and the settings lane (R10 cold read)");
     setPromptsPresence: async () => {}, setSentPresence: async () => {},
     setAgentEndpointPresence: async (v: PresenceAgentEndpoint) => void shownFlags.push(v),
     setOptionsPresence: async (v: { seq: number } | undefined) => void cursors.push(v),
+    setNativeControlsPresence: async () => {},
     runtimeId: "rt-options-1",
     servePrincipal: (spec: { handlers: Handler[] }) => {
       if (serving) throw new Error('this endpoint already serves "agent" on the principal route');

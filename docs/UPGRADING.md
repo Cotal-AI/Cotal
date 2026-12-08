@@ -335,8 +335,8 @@ to answer from another session. This release removes that. Claude Code's own dia
 only way to answer a prompt.
 
 The removal reaches an agent once its connector runs this release. `cotal update` replaces the
-installed files. A running Claude session keeps the plugin it already loaded, so reload plugins
-or reopen the session. Until then the session runs the 0.165 connector. No shipped command or
+installed files. A running Claude Code process can keep the 0.165 connector after a plugin
+reload. Start a new Claude Code process to use the updated connector. No shipped command or
 dashboard answered a held prompt in 0.165, and none does now. Claude Code's own dialog answers
 the prompt as before.
 
@@ -383,7 +383,7 @@ channel history and backup coverage remain deferred. The private consent path in
 requirements, for holders not admitted to the payload rail. See the
 [connector reference](claude-connector-reference.mdx#event-plane) for limits and recovery details.
 
-> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run a mesh](run-a-mesh.mdx), [Identity and auth](identity-and-auth.mdx)
+> **Guide** (informative) · **For:** operators upgrading a mesh that already exists · **See also:** [Interface stability](stability.md), [Run your own mesh](self-hosted-mesh.mdx), [Credential authority](identity-authority.mdx)
 
 [Interface stability](stability.md) says what the version numbers promise. This page says what to
 do when a deployment already exists, holds credentials, and cannot be torn down and recreated. Every
@@ -676,7 +676,7 @@ the one call, and the helper does that read.
 ## More streams take a history limit after 0.139.1
 
 `cotal history limit` now also sets the limits of the delivery daemon's streams and of DMs, and
-takes `none` for any age or count ([CLI messaging](cli-messaging.mdx#history)). An upgrade changes no
+takes `none` for any age or count ([CLI messaging](cli-messaging-reference.mdx#history)). An upgrade changes no
 stream's limit. A space keeps 1000 stored copies per agent and every DM, as before.
 
 ### What changes for you
@@ -693,7 +693,7 @@ stream's limit. A space keeps 1000 stored copies per agent and every DM, as befo
 
 A Jcode launch that cannot read Cursor's `User/globalStorage/state.vscdb` used to stop with
 `private_state`. It now waits up to 2 seconds for a lock that Cursor holds, then stops with
-`cursor_state_unreadable` and a reason ([Connect Jcode](connect-jcode.mdx)).
+`cursor_state_unreadable` and a reason ([Jcode](connect-more-apps.mdx#jcode)).
 
 One kind of database that used to launch now stops. If a value under an auth key that Jcode reads
 is not text, or is larger than 16 KB, the launch stops. The previous reader copied that value as
@@ -1135,7 +1135,7 @@ mount or a folder that another user owns. The host then stops at startup with no
   into a directory that user can write, and point the unit at the new path.
 - The file holds `{"version": 1, "sha256": "<hex>"}`, the SHA-256 of the manifest the host applied.
   A tool that stops one space by removing it from the manifest can wait for that hash. See
-  [Server daemons](cli.mdx#server-daemons).
+  [Server daemons](cli-reference.mdx#server-daemons).
 
 ## Issued-authority stores after 0.111.0
 
@@ -1187,7 +1187,7 @@ start.
 
 If your own composition provisions a space instead of `cotal up`, run the same step through
 `removeIssuedStoresBeforeRetention`. See
-[Older issued-authority stores](embedding.mdx#issued-authority-stores-from-before-01110) in
+[Older issued-authority stores](embedding-reference.mdx#issued-authority-stores-from-before-01110) in
 Embedding Cotal.
 
 ### What refuses
@@ -1240,7 +1240,7 @@ stderr. See [Deprecated daemon entries](#deprecated-daemon-entries). `cotal mana
 supported yet, and refuses. In a unit that you write yourself, run
 `cotal manager start --foreground --space <space>`. A unit that runs `supervise` keeps working.
 
-`--execution`, `--spawn`, `--seat-cap`, and the resume flags have no `manager start` form yet. A
+`--execution`, `--spawn`, `--seat-cap`, `--max-agents`, and the resume flags have no `manager start` form yet. A
 `supervise` run that names one of them says so, instead of naming `manager start`. Keep `supervise`
 for such a run.
 
@@ -1830,7 +1830,7 @@ always comes from a unit, script, or container that you can change.
 
 `supervise` was deprecated with them in 0.91.0. It was not deprecated from 0.101.3, and it is
 deprecated again after 0.105.0, now with `cotal manager start` as its replacement. `manager start`
-has no `--execution`, `--spawn`, `--seat-cap`, or resume flags yet. A `supervise` run that names one
+has no `--execution`, `--spawn`, `--seat-cap`, `--max-agents`, or resume flags yet. A `supervise` run that names one
 of them says that `manager start` lacks the flag, instead of naming the replacement. Those callers
 keep `supervise` until `manager start` has the flags. `cotal manager start` uses a registered space,
 so a container that ran `supervise --server <url>` first runs
@@ -2501,7 +2501,19 @@ What happens to existing seats during the upgrade depends on their runtime:
 - The default `auto` selects the in-process `pty` runtime, whose seats cannot survive a manager
   restart. Drain those seats at an approved idle window. Or take the documented preserve-state cut
   with `cotal down --preserve-state`, and recover with `up`. The cut ends the seats' processes, and
-  `up` resumes the seats.
+  `up` resumes the same seat lifecycles. Cuts with more than 50 seats require a CLI and Manager
+  that support the wide resume inventory. The cut carries a format marker, so older readers do
+  not take it over. Keep a compatible build available until `up` completes the recovery.
+
+The Manager keeps `--max-agents` in `.cotal/manager.<space-key>.max-agents.json`. Startup reuses
+the saved value and accepts an explicit value from 1 to 120. The Manager saves the new value once
+it starts serving. A refused start leaves the record unchanged. If the record cannot be read, startup
+and status identify the problem. The Manager still restores retained seats and uses 50 as the limit
+for new spawns. Start with `cotal up --max-agents <n>` to rewrite the record. The local daemon keeps
+a 48 KiB inventory budget inside its 64 KiB frame. If the detailed inventory is unreadable, a known
+positive seat count still blocks a hosted Manager replacement. A child already observed to have
+exited before the count does not block replacement. A failed count request to a live child still
+refuses it.
 
 A managed launch now accepts the authorized workspace in Claude's native startup dialog. You no
 longer have to open `claude` in that directory and trust it by hand first. Claude keeps its normal
@@ -2823,7 +2835,7 @@ it reaches.
 
 The cotal config reader now checks each server under `connectors.<name>.mcpServers` when it reads
 the file. It refuses a server that cannot launch as written, and the refusal names the file and the
-field. The rules are in [the config file](config.mdx#the-config-file).
+field. The rules are in [the config file](config-reference.mdx#the-config-file).
 
 ### What stops working
 
@@ -3285,7 +3297,7 @@ already hold that frame, so the halt cannot settle it.
    Clearing the halt means purging the agent's event channel and removing the agent's whole
    directory under the events state root. You then abandon the pending frame whether or not the
    broker has it. The purge also drops the earlier frames of every session of that agent. See
-   [Inspect events](connect-claude.mdx#event-plane).
+   [Inspect events](claude-connector-reference.mdx#event-plane).
 4. When step 2 prints nothing, upgrade.
 
 If a session halts with `egress-run-error` after the upgrade, go back to step 3 for that session on
@@ -3533,7 +3545,7 @@ is promised. Ordinary agent sessions survive only where their runtime and creden
 verification fails, keep mutations paused and repair forward from the preserved state instead of
 resetting it. This release does not add host-backed enrollment or terminal release for stock
 participant detached agents. See
-[Remote supervised agents](run-a-mesh.mdx#remote-supervised-agents).
+[Split the broker from the Manager](operate-and-upgrade.mdx#split-the-broker-from-the-manager).
 
 ## From 0.48.2 to 0.49.0
 

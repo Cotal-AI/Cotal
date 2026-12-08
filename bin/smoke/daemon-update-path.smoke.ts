@@ -12,6 +12,7 @@ import { serveDaemon } from "../daemon/server.js";
 import { daemonStartedByOwnedService } from "../daemon/install.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
+import { printsWaitLine } from "./_wait-line.js";
 
 if (process.platform !== "linux") skipSuite("daemon update path: Linux recording supervisor only");
 if (process.argv.includes("--fixture-occupied")) {
@@ -282,7 +283,7 @@ try {
   let output = "";
   let transition: Promise<void> | undefined;
   child.stdout.on("data", chunk => {
-    if (generationRace && String(chunk).includes("waiting up to 120s") && !transition) transition = (async () => {
+    if (generationRace && printsWaitLine(String(chunk)) && !transition) transition = (async () => {
       if (output.includes("Built-in connectors")) throw new Error("connector writes preceded generation readiness");
       await old.close();
       await new Promise(resolve => setTimeout(resolve, 1500));
@@ -296,7 +297,7 @@ try {
   const code = await new Promise(resolve => child.once("exit", resolve));
   await transition;
   if (generationTimeout) {
-    if (code !== 1 || calls.length || output.includes("Built-in connectors") || !output.includes("did not become ready within 120s") || !output.replaceAll("`", "").includes("then run cotal update again")) throw new Error(`generation timeout did not refuse before writes with recovery: ${output}`);
+    if (code !== 1 || calls.length || output.includes("Built-in connectors") || !output.includes("no convergence progress for 120s") || !output.replaceAll("`", "").includes("then run cotal update again")) throw new Error(`generation timeout did not refuse before writes with recovery: ${output}`);
     console.log("PASS bounded generation wait refuses before connector writes and names recovery");
   } else if (generationRace) {
     const after = await status();

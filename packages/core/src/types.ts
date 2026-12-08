@@ -176,6 +176,11 @@ export interface Presence {
    *  reader reads again. Present under the same gate as `prompts`, and only while the process serves
    *  `options`. Advisory: it carries no setting and no authority. */
   options?: PresenceOptions;
+  /** The agent's native controls counter (SPEC §6, §13.22): it moves on every change `native-controls`
+   *  or `native-action-state` would show that the agent can detect, so a reader reads again. Present
+   *  under the same gate as `prompts`, and only while the process serves `native-controls`. Advisory:
+   *  it carries no row, no state and no authority. */
+  nativeControls?: PresenceNativeControls;
   /** Epoch ms of the last heartbeat. */
   ts: number;
 }
@@ -192,7 +197,8 @@ export interface PresencePrompts {
  *  on its owner's words, `images` takes images with such a turn, `usage` reports the harness's
  *  context and cost, `setModel` switches the model the harness runs, `sent` reads back what the
  *  owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the
- *  harness's settings and `setOption` changes one. False means that
+ *  harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls
+ *  and the state of an action, and `nativeActions` acts on one. False means that
  *  call answers `unimplemented`, or `supported: false` for `usage`.
  *  A process older than a flag omits it, which reads as false. */
 export interface PresenceAgentEndpoint {
@@ -205,6 +211,15 @@ export interface PresenceAgentEndpoint {
   steer?: boolean;
   options?: boolean;
   setOption?: boolean;
+  nativeControls?: boolean;
+  nativeActions?: boolean;
+}
+
+/** The native controls counter: it moves on every detectable change to the native views or to an
+ *  action's state, and restarts with the runtime, so it means something only together with
+ *  `runtime.id`. */
+export interface PresenceNativeControls {
+  seq: number;
 }
 
 /** The settings counter: it moves on every change `options` would show, and restarts with the

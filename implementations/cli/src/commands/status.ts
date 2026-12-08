@@ -13,7 +13,7 @@ import {
   type ParsedArgs,
 } from "@cotal-ai/core";
 import {
-  UnreadableConnectorSelection,
+  UnreadableConnectorSelection, retainedConnectorNotes,
   stackRunsUnderOtherHome,
   accountInventory,
   authDir,
@@ -73,7 +73,7 @@ import { deliveryResponderState, deliveryRowSuffix, type DeliveryResponderState 
 import { brokerStoreWrite, storeFull } from "../lib/broker-store-health.js";
 import { pidfileState, type PidfileState } from "./down.js";
 import { selectResetTarget } from "./reset-store-apply.js";
-import { displayCmd, serviceHiddenApplicationNames } from "../lib/self-exec.js";
+import { displayCmd, serviceHiddenApplicationNames, serviceWorkflowUpdate } from "../lib/self-exec.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { readPersonas } from "../lib/personas.js";
 import { defaultPersonaPin, directPersonaPath } from "../lib/spawn-defaults.js";
@@ -168,16 +168,18 @@ export function validateStatusArguments(args: ParsedArgs): void {
   const values = args.values as FlagValues<typeof statusFlags>;
   if (!args.positionals.length && values.components && (values.json || values.plain || values.all))
     throw new CommandFailure("refused", "USAGE_INVALID", "--components checks the selected mesh and writes its own records - it takes no --json, --plain or --all", {
-      remedy: `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
+      remedy: values.on !== undefined || values.creds !== undefined
+        ? "remove --json, --plain or --all from the original command without changing its target options. The component check also does not support --on or --creds"
+        : `run ${values.server !== undefined && brokerAddressForDisplay(values.server) !== values.server ? "the same command" : codeSpan(onRerun(`${displayCmd()} status --components`, values, [...(values.wide ? ["--wide"] : []), ...(values.verbose ? ["--verbose"] : [])]))} without --json, --plain or --all`,
     });
   const presentation = presentationOf(values);
   if (args.positionals.length > 1 || args.positionals.length && !args.positionals[0]?.trim())
     throw new CommandFailure("refused", "USAGE_INVALID", "status takes at most one agent name");
   if (args.positionals.length && (args.values.all || args.values.components || args.values.wide || args.values.verbose))
     throw new CommandFailure("refused", "USAGE_INVALID", "a named agent status takes no --all, --components, --wide or --verbose");
-  if (typeof values.on === "string") onInstance(values.on, onRerun("cotal status", values, [...args.positionals, ...(presentation === "rich" ? [] : [`--${presentation}`])]), managerRosterHint(values));
-  if (!args.positionals.length && args.values.on !== undefined)
+  if (!args.positionals.length && values.on !== undefined)
     throw new CommandFailure("refused", "USAGE_INVALID", "--on selects a named agent read, not infrastructure status");
+  if (typeof values.on === "string") onInstance(values.on, onRerun("cotal status", values, [...args.positionals, ...(presentation === "rich" ? [] : [`--${presentation}`])]), managerRosterHint(values));
   if (!args.positionals.length && args.values.creds !== undefined) {
     const space = typeof args.values.space === "string" && args.values.space.trim() ? args.values.space : undefined;
     if (space !== undefined) recordOperationSpace(space);
@@ -216,7 +218,7 @@ export async function status(args: ParsedArgs): Promise<void> {
     : [...checks.values()].flatMap(({ entry, check }) => check === "reachable" ? [] : [entry.space]);
   const selected = resolveSelected(cwd, values, offline);
   const gaps = new Gaps();
-  const hints: string[] = [];
+  const hints = [serviceWorkflowUpdate()].filter((hint): hint is string => hint !== undefined);
   // A folder this account cannot read hides everything in it, so that is the one gap reported for it.
   const blocked = folderReadProblem(root);
   if (blocked) {
@@ -226,7 +228,7 @@ export async function status(args: ParsedArgs): Promise<void> {
   // Every command warns about a preferences folder another account could write; status also lists its fix.
   const preferencesFolder = preferencesFolderWarning();
   if (preferencesFolder) hints.push(`protect the preferences folder: ${preferencesFolder.remedy}`);
-  const machineHints: string[] = [];
+  const machineHints = retainedConnectorNotes();
   const machine = await readMachine(selected, gaps, machineHints);
   hints.push(...machineHints);
   const installationChanging = gaps.warnings.some((warning) => warning.code === "INSTALLATION_CHANGING");
@@ -342,7 +344,7 @@ export async function status(args: ParsedArgs): Promise<void> {
       beyondService: serviceHiddenApplicationNames(),
     }),
   );
-  if (values.components) return printComponentHealth(selected, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
+  if (values.components) return printComponentHealth(selected, preflight, store, target, meshes, recovery && !recoveringOtherSpace ? recovery : selectedHints[0], !target.resolved && selectedStarting ? target.message : undefined, recoveryBroker, recoveryMembers);
   recordPartialStatus(gaps.warnings);
 }
 
@@ -567,7 +569,7 @@ function readExtensions(gaps: Gaps): StatusResult["extensions"] {
   }
   const { versions, unreadable, remedy } = readExtensionVersions();
   if (unreadable !== undefined) gaps.add("EXTENSIONS_UNREADABLE", `the extensions manifest could not be read: ${unreadable}${remedy ? `. ${remedy}` : ""}`);
-  return { root, items: unreadable === undefined ? versions.map((e) => ({ package: e.pkg, label: e.label, version: e.version })) : null };
+  return { root, items: unreadable === undefined ? versions.map(({ pkg, ...entry }) => ({ package: pkg, ...entry })) : null };
 }
 
 /** Read the delivery responder axis for the bare-status rows (#1576).
@@ -740,6 +742,9 @@ async function readFolder(root: string, selected: Selected, values: FlagValues<t
   try {
     space = auth?.space ?? statusRuntimeSpace(root, selected.ok ? selected.target : undefined, journal?.mode === "open" && (activeStartup || recoveryBroker !== undefined) ? journal.space : undefined);
   } catch (e) {
+    // Several readable spaces can be ambiguous. A failed filesystem read leaves the inventory incomplete.
+    if (e instanceof Error && typeof ((e.cause ?? e) as NodeJS.ErrnoException).errno === "number")
+      gaps.add("FOLDER_RUNTIME_UNREADABLE", `could not read this folder's runtime space: ${e.message}`, { root });
     hints.push((e as Error).message);
     return { folder: folder({ state: "none", spaces: [], userAuth: false, error: null }), stackStarting: false };
   }

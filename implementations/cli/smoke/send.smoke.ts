@@ -58,7 +58,7 @@ import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { execWords } from "../src/lib/exec-words.js";
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const EXPECTED = process.platform === "win32" ? 128 : 130;
+const EXPECTED = process.platform === "win32" ? 135 : 137;
 let pass = 0;
 let fail = 0;
 const check = (name: string, cond: boolean, extra?: unknown) => {
@@ -534,16 +534,35 @@ try {
   const twinRemedy = (() => { try { return (JSON.parse(twin.stdout) as { error?: { remedy?: string } }).error?.remedy ?? ""; } catch { return ""; } })();
   check("a name two participants share in any case refuses with each full identity labelled by its display name, kind and start time",
     twin.code === 2 && twin.stdout.includes('"code":"TARGET_AMBIGUOUS"') && twinRemedy.includes(`${twins[0]!.card.id} ("twin", agent, started `) && twinRemedy.includes(`${twins[1]!.card.id} ("Twin", chat session, started `), twin);
+  const channelPost = ["send", "-c", "general", "shared mention recovery", "--space", space, "--json"];
+  for (const mention of ["TWIN", twins[0]!.card.id]) {
+    const r = await run([...channelPost, "--mention", mention]);
+    const error = JSON.parse(r.stdout).error;
+    check(`an ambiguous mention by ${mention === "TWIN" ? "name" : "identity"} explains how to keep the channel`,
+      r.code === 2 && error?.code === "TARGET_AMBIGUOUS" && error.remedy.includes("remove this --mention and its value") && error.remedy.includes(twins[0]!.card.id), r);
+  }
+  const retry = await run(channelPost);
+  const channelReceipt = JSON.parse(retry.stdout);
+  check("removing the ambiguous mention keeps the channel and space", retry.code === 0 && channelReceipt.target?.space === space && channelReceipt.result?.stored === true && channelReceipt.result.destination === "general", retry);
   for (const ep of twins) await ep.stop();
 
   // A lone `-` used to be published as the text "-": stdin is read only when asked for. An empty
   // quoted body used to be told to choose one body, with a remedy for another destination.
   const dash = await run(["send", "-c", "general", "-", "--json"]);
   check("`cotal send -c general -` is refused, names --stdin and --file -, and suggests the same channel",
-    dash.code === 1 && dash.stdout.includes('"code":"USAGE_INVALID"') && dash.stdout.includes('a lone \\"-\\" is not read as stdin; send stdin with --stdin or --file -') && dash.stdout.includes("run `cotal send -c general --json --stdin`"), dash);
+    dash.code === 1 && dash.stdout.includes('"code":"USAGE_INVALID"') && dash.stdout.includes('a lone \\"-\\" is not read as stdin; send stdin with --stdin or --file -') && JSON.parse(dash.stdout).error?.remedy === `run \`cotal send -c general --space ${space} --json --stdin\``, dash);
   const empty = await run(["send", "-c", "general", "", "--json"]);
   check("an empty quoted body says the message is empty and suggests the same channel",
-    empty.code === 1 && empty.stdout.includes('"message":"the message is empty"') && empty.stdout.includes('run `cotal send -c general --json \\"<message>\\"`'), empty);
+    empty.code === 1 && empty.stdout.includes('"message":"the message is empty"') && JSON.parse(empty.stdout).error?.remedy === `run \`cotal send -c general --space ${space} --json "<message>"\``, empty);
+  for (const body of [[], ["--file", "absent-fixture.txt"]]) {
+    const refused = await run(["send", "--to", "@@absent-fix", "--space", space, "--json", ...body]);
+    const remedy = JSON.parse(refused.stdout).error?.remedy ?? "";
+    const command = /run `cotal (send [^`]+)`/.exec(remedy)?.[1];
+    const retry = command ? await run(execWords(command.replace("<message>", "fixture"))) : undefined;
+    const result = retry && JSON.parse(retry.stdout);
+    check(`the ${body.length ? "missing file" : "missing body"} retry looks up the literal @ name in the original space`,
+      retry?.code === 2 && result?.error?.code === "TARGET_NOT_FOUND" && result.target?.name === "@absent-fix" && result.target?.space === space);
+  }
   // An empty recipient used to be told to choose one body, with a `-t` remedy whatever flag was given.
   const blanks = await Promise.all([["-t", ""], ["--to=", null], ["-r", ""], ["-c", "#"]].map(([option, value]) => run(["send", option!, ...(value === null ? [] : [value!]), "x", "--json"])));
   check("an empty --to, --role or --channel value is refused for that flag, with a remedy that keeps it",
@@ -557,7 +576,8 @@ try {
     const r = await run(["send", "-t", rosterLabel, ...body, "--json"]);
     const error = JSON.parse(r.stdout).error;
     check("a pasted roster label is refused before giving body advice and keeps the roster scope", r.code === 1 && error.code === "USAGE_INVALID" &&
-      error.message === "use an agent name or full instance id, not a roster label" && error.remedy.includes("original space, server, and credential options") &&
+      error.message === "use an agent name or full instance id, not a roster label" &&
+      error.remedy.includes(`who --all --json --space ${space}\``) && error.remedy.includes("result.items") && error.remedy.includes("use its id") &&
       !error.remedy.includes(rosterLabel) && !error.remedy.includes("fixture message"));
   }
   // A channel or role name the subject rules refuse gets their reason; only a wildcard gets the wildcard one.
@@ -574,6 +594,7 @@ try {
   for (const [label, opts, message] of [
     ["mention on a direct send", ["-t", "bob", "--mention", "carol"], "native mention hints belong to channel publications"],
     ["invalid channel mention", ["-c", "general", "--mention", "bob/reviewer"], "each --mention names one agent"],
+    ["overlong mention", ["-c", "general", "--mention", "@" + "n".repeat(129)], "each --mention names one agent"],
     ["empty reply reference", ["-c", "general", "--reply-to="], "--reply-to takes a message identifier"],
   ] as const) {
     const r = await run(["send", ...opts, "--json"]);
@@ -581,6 +602,9 @@ try {
     check(`a missing body does not offer a retry with ${label}`, r.code === 1 && error?.code === "USAGE_INVALID"
       && error.message.includes(message) && !error.remedy?.includes("cotal send"));
   }
+  const invalidMention = await run(["send", "-c", "general", "--mention", "bad\\name", "hello", "--json"]);
+  check("a reserved backslash in a mention is a local usage error even with a body", invalidMention.code === 1
+    && JSON.parse(invalidMention.stdout).error?.message.includes("each --mention names one agent"));
   const validMention = await run(["send", "-c", "general", "--mention", "carol", "--json"]);
   const mentionError = JSON.parse(validMention.stdout).error;
   check("body recovery still keeps a valid channel mention", validMention.code === 1 && mentionError?.code === "USAGE_INVALID"
@@ -607,11 +631,33 @@ try {
   const notUtf8 = join(storeDir, "not-utf8.txt");
   writeFileSync(notUtf8, Buffer.from([0x6f, 0x6b, 0xff, 0xfe]));
   const [noFile, dirBody, badBody] = await Promise.all([absentFile, dirFile, notUtf8].map((file) => run(["send", "-c", "general", "--file", file])));
+  const unknownFile = await run(["send", "-c", "general", "--space", "not-registered", "--file", absentFile, "--json"]);
+  const fileError = JSON.parse(unknownFile.stdout);
+  check("a local file refusal keeps the explicitly requested unregistered space", unknownFile.code === 2
+    && fileError.error?.code === "TARGET_NOT_FOUND" && fileError.target?.space === "not-registered" && fileError.target.file === absentFile);
+  const localFile = await run(["send", "-c", "general", "--file", absentFile, "--json"]);
+  const fileReceipt = JSON.parse(localFile.stdout);
+  const fileCommand = /or run `cotal (.+)`$/.exec(fileReceipt.error?.remedy ?? "")?.[1];
+  const otherSpace = `${space}-stopped`;
+  if ((await run(["space", "create", otherSpace, "--root", join(tmp, "other-selected")])).code !== 0 || (await run(["use", otherSpace])).code !== 0)
+    throw new Error("could not select the stopped fixture space");
+  try {
+    const bodyCommand = /`cotal (send [^`]+)`/.exec(JSON.parse(empty.stdout).error?.remedy ?? "")?.[1];
+    const bodyRetry = bodyCommand ? await run(execWords(bodyCommand.replace("<message>", "body-retry-fixture"))) : undefined;
+    const bodyReceipt = bodyRetry?.code === 0 ? JSON.parse(bodyRetry.stdout) : undefined;
+    check("the printed empty-body retry stores in the original space after selection changes", bodyReceipt?.target?.space === space && bodyReceipt.result?.stored === true && bodyReceipt.result.destination === "general");
+    const retry = fileCommand ? await run(execWords(fileCommand.replace("<message>", "file-retry-fixture"))) : undefined;
+    const receipt = retry?.stdout.startsWith("{") ? JSON.parse(retry.stdout) : undefined;
+    check("the printed message-file retry still stores in the original space after selection changes", localFile.code === 2 && fileReceipt.target?.space === space && retry?.code === 0 && receipt?.target?.space === space && receipt.result?.stored === true && receipt.result.destination === "general", { retryExit: retry?.code, originalTarget: receipt?.target?.space === space });
+  } finally {
+    if ((await run(["use", space])).code !== 0) throw new Error("could not restore the fixture selection");
+  }
+  const quotedRetry = `or run \`cotal send -c general --space ${space} "<message>"\``;
   // Each block begins with the mesh and ends with a Next that keeps the destination, as a refusal after connecting does.
   check("a missing, directory or non-UTF-8 --file is each refused in one classified block naming the path and the mesh, with a Next and without the usage block",
-    noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes('check the path, or run `cotal send -c general "<message>"`')
-      && dirBody.code === 1 && /Code: +USAGE_INVALID/.test(dirBody.stderr) && dirBody.stderr.includes(`"${dirFile}" is a directory; --file reads one file`) && dirBody.stderr.includes('give --file one file in it, or run `cotal send -c general "<message>"`')
-      && badBody.code === 1 && /Code: +USAGE_INVALID/.test(badBody.stderr) && badBody.stderr.includes(`"${notUtf8}" is not valid UTF-8`) && badBody.stderr.includes('save it as UTF-8 text, or run `cotal send -c general "<message>"`')
+    noFile.code === 2 && /Code: +TARGET_NOT_FOUND/.test(noFile.stderr) && noFile.stderr.includes(`"${absentFile}" does not exist`) && noFile.stderr.includes(`check the path, ${quotedRetry}`)
+      && dirBody.code === 1 && /Code: +USAGE_INVALID/.test(dirBody.stderr) && dirBody.stderr.includes(`"${dirFile}" is a directory; --file reads one file`) && dirBody.stderr.includes(`give --file one file in it, ${quotedRetry}`)
+      && badBody.code === 1 && /Code: +USAGE_INVALID/.test(badBody.stderr) && badBody.stderr.includes(`"${notUtf8}" is not valid UTF-8`) && badBody.stderr.includes(`save it as UTF-8 text, ${quotedRetry}`)
       && [noFile, dirBody, badBody].every((r) => r.stderr.startsWith(`Mesh: ${space}\n`) && r.stderr.includes("Request refused") && /\nNext\n/.test(r.stderr) && !r.stderr.includes("Usage")), { noFile, dirBody, badBody });
 
   // The broker's default limit is 1 MiB. A body over it used to report a possibly stored message.
@@ -662,7 +708,7 @@ try {
   });
   check("`cotal send --stdin` waits for a writer that pauses, then stores the message",
     late.code === 0 && late.stdout.includes('"outcome":"ok"') && late.stdout.includes('"bodySource":"stdin"'), late);
-  const guide = readFileSync(new URL("../../../docs/cli-messaging.mdx", import.meta.url), "utf8");
+  const guide = readFileSync(new URL("../../../docs/cli-messaging-reference.mdx", import.meta.url), "utf8");
   const example = guide.match(/^```powershell\r?\n([^`]*?\$text \| cotal send -c updates --stdin)\r?\n```/m)?.[1];
   const unicode = "café ✓ → ┌ 🙂\r\n";
   const sendUtf8 = async (): ReturnType<typeof run> => {

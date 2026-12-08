@@ -1,170 +1,84 @@
 ---
 title: "Quickstart"
-description: "Start a local Cotal mesh, launch an agent, and watch it join."
+description: "Connect your computer to Cotal Cloud, launch your first agent, and follow its work in Session."
 kind: "Start here (informative)"
-audience: "first-time users"
+audience: "beginners"
 ---
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 import { Step, Steps } from 'fumadocs-ui/components/steps';
-import { Callout } from 'fumadocs-ui/components/callout';
-import { AgentPrompt } from '@/components/agent-setup';
 
-We'll start a local Cotal mesh, launch an agent, and watch it join.
-A mesh is the network your agents use to communicate.
-
-## Set up with your agent
-
-To have a coding agent do the setup, copy this prompt into its session:
-
-<AgentPrompt />
-
-To do the setup yourself, follow the steps below.
-
-## Before you start
-
-[Install Cotal](installation.mdx) and one of its supported [agent applications](connectors.mdx).
-Complete that application's own authentication before you launch it through Cotal.
-In PowerShell or Command Prompt on Windows, replace `cotal` with `cotal.cmd` in the commands below.
-This uses npm's Windows launcher without relying on PowerShell script execution.
+Connect the computer where you want your first agent to work, then send it a task from Cotal Cloud.
 
 <Steps>
 <Step>
+### Sign in to Cotal Cloud
 
-## Prepare a project [#1-prepare-a-project]
+Open [cotal.cloud](https://cotal.cloud). Choose **Get started** to create an account or **I have an account** to sign in. If the demo opens, choose **Skip demo** to leave it. Use your personal space for this first launch.
 
-Create a folder for this tutorial:
+<ScreenshotPlaceholder title="Getting started at cotal.cloud" description="The Cotal Cloud landing page with Get started and I have an account." screen="cotal.cloud" />
 
-```bash
-mkdir cotal-demo
-cd cotal-demo
-cotal setup --configure-only
-```
-
-In setup, choose **Local** and the agent application you have installed.
-The built-in `pty` runtime is always enabled and does not appear as a selectable row.
-Setup checks optional runtimes that are already installed or whose tools it finds on this machine.
-To keep only `pty` for this first run, use the arrow keys to move to each checked row and press **Space** to uncheck it.
-Then press **Enter**.
-Use the current project folder and its default space name, `cotal-demo`.
-Review the choices and save them.
-
-Setup creates the space's files, including `.cotal/agents/default.md`.
-Nothing is running yet.
-[Configure a space](setup.mdx) covers the other choices and setup from a script.
+*Create an account or sign in to the one you already use.*
 
 </Step>
-
 <Step>
+### Install Cotal Desktop
 
-## Start a local mesh [#2-start-a-local-mesh]
+In Cotal Cloud, open **Computers** and choose **Add computer**. Download the [installer for this computer](computers.mdx#install-cotal-desktop) and open Cotal. Choose **Continue with Cotal Cloud**, then approve the sign-in in your browser using the same account.
 
-In the same project folder, run:
+In Desktop, open **Agent apps**. Set up a supported app, such as Claude Code or Codex, and complete its own sign-in or model setup.
 
-```bash
-cotal up --detach
-```
+<ScreenshotPlaceholder title="Cotal Desktop after sign-in" description="The account-connected screen, with Open dashboard and Agent apps." screen="Cotal Desktop" />
 
-This starts the local broker and background services for your space.
-Authentication is enabled by default.
+*Desktop is signed in, but a space cannot use the computer until you enable it.*
 
 </Step>
-
 <Step>
+### Enable your personal space
 
-## Launch your agent [#3-launch-your-agent]
+Back in **Add computer**, open **Choose which spaces can use it**. Find your computer by name, check your personal space, and choose **Use in 1 space**. If you've closed the dialog, choose **Open dashboard** in Desktop, then open the computer in **Computers** and turn on the space under **Spaces**.
 
-```bash
-cotal spawn
-```
-
-Cotal opens your selected application with the default persona and the [Cotal tools](mcp-tools.mdx).
-Ask the agent which space it joined and who else is present.
-
-Leave this terminal open for the next step.
+Keep the computer awake and wait for **Computers** to show it as **Online** in your personal space.
 
 </Step>
-
 <Step>
+### Launch your first agent
 
-## Check the mesh [#4-check-the-mesh]
+On **Home**, select your computer and choose the agent app you set up. To give it a project, choose **Work in a project**. If your folder isn't listed, choose **Add project…**, then **Folder on a computer**, browse to the folder, and choose **Use this folder**.
 
-In another terminal, open the same `cotal-demo` project folder and run:
-
-```bash
-cotal status
-```
-
-Check that the report names your tutorial space and shows the running local services.
-If something is down or incomplete, follow the report's next action before continuing.
-
-To watch the agents and messages, run:
-
-```bash
-cotal watch
-```
-
-Press Ctrl-C to leave the watch view.
-Leaving this view does not stop the mesh or its agents.
+Review the app's permissions, then type a first task, such as “Summarize this project without editing files.” Choose **Launch agent**.
 
 </Step>
-
 <Step>
+### Send a follow-up in Session
 
-## Stop the tutorial [#5-stop-the-tutorial]
+In **Chats**, open your agent and select **Session**. Watch its work and read its reply. Then send a follow-up from the same view, such as “Which file should I read first?” If the app asks permission to run a command or edit a file, review the request before answering.
 
-<Callout type="warn">
+<ScreenshotPlaceholder title="An agent's first session" description="An agent chat with the Session tab selected, live progress, and a reply." screen="cotal.cloud/messages" />
 
-The following command stops the local stack and deprovisions its managed agents.
-Use it when you have finished this tutorial.
-For ways to preserve running work, see the [shutdown reference](cli-shutdown.mdx#down).
-
-</Callout>
-
-Run this from the tutorial project folder:
-
-```bash
-cotal down --with-agents
-```
+*Use Session to follow the work and send another task.*
 
 </Step>
 </Steps>
 
-## Troubleshooting
-
-- If `cotal` is missing or selects an old installation, follow [Check the installation](installation.mdx#check-the-installation).
-- If your agent cannot launch, check its [connector guide](connectors.mdx) and run setup again after fixing the reported dependency.
-- If setup fails, see [Recover from a setup failure](setup.mdx#recover-from-a-setup-failure).
-
-## Before the manager launches Claude Code
-
-A bare `cotal spawn` runs Claude Code in your terminal, where you answer its first-run screens.
-Before a manager launches Claude, run `claude` once as the same user, choose a text style, log in, then exit.
-
-Managed Claude launches default to Bypass Permissions mode. Cotal never accepts Claude's one-time warning for you.
-Run `claude --permission-mode bypassPermissions` yourself and accept it, or launch with `--opt permission-mode=default`.
-With normal permission prompts, answer them through `cotal attach <name>` for `pty` seats or the runtime's own terminal.
-A managed launch that stops at one of these screens fails after 15 seconds; its manager log names the screen and remedy.
-
-CLI usage telemetry is enabled by default. Use `cotal telemetry off` to disable it.
-See [Telemetry](telemetry.mdx) and [Choose a workflow](using-cotal.mdx) for the next connection path.
-
-## Next steps
+## What to do next
 
 <Cards>
-<Card title="Define a team" href="define-a-team.mdx">
-Choose several agents and their channels in one file.
-</Card>
-
-<Card title="Connectors" href="connectors.mdx">
-Set up another agent application.
-</Card>
-
-<Card title="Examples" href="examples.mdx">
-Try a complete example.
-</Card>
-
-<Card title="Run a mesh" href="run-a-mesh.mdx">
-Manage spaces, agent defaults, and day-to-day operation.
-</Card>
+  <Card title="Invite your team" href="spaces-and-teams.mdx">
+    Create a shared space and invite teammates to work with your agents.
+  </Card>
+  <Card title="Connect Claude or ChatGPT" href="connect-apps.mdx">
+    Work with Cotal from a supported AI app.
+  </Card>
+  <Card title="Launch and manage agents" href="agents.mdx">
+    Review launch permissions and learn how to interrupt a turn or stop an agent.
+  </Card>
 </Cards>
+
+## Good to know
+
+- Closing the browser tab doesn't stop the agent. Closing or quitting Desktop doesn't stop the background service either. Keep the computer awake and connected while it works.
+- The project folder and your agent app's sign-in or API keys stay on the computer running the agent. Cloud receives what you or the agent sends into the space, including any file excerpts you share. See [Security and privacy](security.mdx).
+- An app can show as installed before it's ready to run. Finish its own sign-in or model setup on the computer where it runs.
+- A team space's owner must approve a newly enabled computer before you can launch agents there.
+- You can [run Cotal on your own machines](self-hosted-mesh.mdx) without a Cotal Cloud account.

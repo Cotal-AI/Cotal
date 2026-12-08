@@ -9,9 +9,36 @@ import { probeLiveness } from "@cotal-ai/workspace/liveness";
 import { createHostedManagers } from "../daemon/manager.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
+import { parentGenerationHandler } from "../../implementations/manager/src/parent-generation.js";
 
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
+
+async function checkDrainRace() {
+  let release!: () => void;
+  const drained = new Promise<void>(resolve => { release = resolve; });
+  const runId = "run-11111111111111111111111111111111";
+  let drive: string | undefined;
+  const frames: object[] = [];
+  const aborted: string[] = [];
+  const generation = parentGenerationHandler({
+    hostedRunId: () => drive, hostedSeatCount: () => 0, holdWorkflowStarts: () => true,
+    holdServiceAdmission: async () => true,
+    async preparePreservation(attemptId) {
+      await drained;
+      return { attemptId, ok: true, state: "prepared", inventory: { version: "cotal-manager-resume/v2", space: "unit", createdAt: new Date().toISOString(), agents: [] }, failures: [] };
+    },
+    abortPreservation(attemptId) { aborted.push(attemptId); },
+  }, frame => frames.push(frame));
+  const pending = generation({ kind: "machine-generation", attemptId: "drain", op: "prepare" });
+  await Promise.resolve();
+  drive = runId;
+  release();
+  await pending;
+  assert.deepEqual(aborted, ["drain"]);
+  assert.deepEqual(frames, [{ kind: "machine-generation-result", attemptId: "drain", op: "prepare", ok: false, seats: 0, runId }]);
+}
+await checkDrainRace();
 const home = mkdtempSync(join(tmpdir(), "cotal-generation-owner-"));
 const managers = createHostedManagers(home);
 let child: ChildProcess | undefined;

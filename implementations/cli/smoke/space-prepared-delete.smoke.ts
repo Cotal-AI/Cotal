@@ -38,7 +38,7 @@ const root = mkdtempSync(join(home, "project-"));
 process.on("exit", () => rmSync(home, { recursive: true, force: true }));
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
-const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, LOCALAPPDATA: home, DO_NOT_TRACK: "1", XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, "registry"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 const run = (args: string[], cwd = root) => {
   const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
   let envelope: Envelope | undefined;
@@ -94,9 +94,18 @@ for (const verb of ["describe", "invoke"]) {
 
 const server = "nats://127.0.0.1:43842";
 const roster = run(["ps", "--space", "b4b", "--server", server, "--json"], home);
+const firstStart = /^start it with `(.+)`$/.exec(roster.envelope?.error?.remedy ?? "")?.[1];
 check("a prepared roster lookup keeps the root, space and loopback port on the first start",
   roster.status === 2 && roster.envelope?.error?.code === "TARGET_UNAVAILABLE" &&
-  roster.envelope.error.remedy === `start it with \`cotal up --root ${shellPath(realpathSync(root))} --space b4b --server ${shellPath(server)}\``, shown(roster));
+  firstStart?.endsWith(` up --root ${shellPath(realpathSync(root))} --space b4b --server ${shellPath(server)}`) === true, shown(roster));
+if (process.platform !== "win32") {
+  const help = firstStart && spawnSync("/bin/sh", ["-c", `${firstStart} --help`], { cwd: home, env, encoding: "utf8", timeout: 30_000 });
+  check("the printed first-start launcher opens startup help outside the checkout", !!help && help.status === 0 && help.stdout.includes("--root") && help.stdout.includes("--server"));
+  const who = run(["who", "--space", "b4b", "--server", server, "--json"], home);
+  const suggested = /if you meant to start the prepared space here, run `(.+?)`/.exec(who.envelope?.error?.remedy ?? "")?.[1];
+  check("who offers the same runnable project startup as ps after a failed loopback read",
+    who.status === 2 && who.envelope?.error?.code === "TARGET_UNAVAILABLE" && !!firstStart && suggested === firstStart, shown(who));
+}
 const remoteRoster = run(["ps", "--space", "b4b", "--server", "nats://broker.example.test:43842", "--json"], home);
 check("a remote dial address is not a first local start command",
   remoteRoster.status === 2 && remoteRoster.envelope?.error?.remedy?.includes("no recorded broker") === true && !remoteRoster.stdout.includes("cotal up"), shown(remoteRoster));
@@ -449,8 +458,23 @@ for (const fix of [[], ["--fix"]]) {
     const explicit = run([...command, "--space", space, "--plain"], workshop);
     check(`${command.join(" ")} --space ${space} reports the unchecked mode without claiming what the broker enforces`,
       explicit.status === 0 && explicit.stdout.includes("Credential check skipped") && explicit.stdout.replace(/\s+/g, " ").includes(`Space: ${space}`) &&
-      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`cotal space show ${space}`), shown(explicit));
+      !explicit.stdout.includes("authenticates no one") && explicit.stderr.includes(`space show ${space} --plain`), shown(explicit));
   }
+}
+
+{
+  const shared = mkdtempSync(join(home, "dash-open-"));
+  for (const [i, space] of ["-open-a", "-open-b"].entries()) {
+    // A current add refuses this spelling; doctor must still diagnose an existing registration.
+    const server = `nats://127.0.0.1:${43028 + i}`;
+    const added = run(["space", "add", "--mode", "open", "--server", server, "--root", ".", "--force", "--yes", "--", space], shared);
+    check(`space add still refuses a new registration named ${space}`, added.status === 1 && added.stderr.includes('starts with "-"'), shown(added));
+    writeFileSync(join(env.COTAL_HOME, "meshes", `${spaceSegment(space)}.json`), JSON.stringify({ space, root: shared, server, origin: "manual", mode: "open", unchecked: true, ts: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
+  }
+  const ambiguous = run(["doctor", "auth", "--json"], shared);
+  const command = /`cotal (doctor auth --space=(-open-[ab]) --json)`/.exec(ambiguous.envelope?.error?.remedy ?? "");
+  const retry = command ? run(command[1]!.split(" "), shared) : undefined;
+  check("following the JSON retry for a dash-prefixed open space reads its local diagnostic", ambiguous.envelope?.error?.code === "TARGET_AMBIGUOUS" && retry?.status === 0 && retry.envelope?.target?.space === command?.[2] && retry.envelope?.result?.credentialScope === "open-space");
 }
 
 {
@@ -470,5 +494,6 @@ for (const fix of [[], ["--fix"]]) {
     namedJson.envelope.error.message?.includes(record) === true && namedJson.envelope.error.remedy === recovery, [bareJson, namedJson].map(shown));
 }
 
+check("prepared-space checks create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
 finish();
 process.exit(process.exitCode ?? 0);

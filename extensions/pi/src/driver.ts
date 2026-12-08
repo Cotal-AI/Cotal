@@ -118,6 +118,39 @@ export class PiDriver {
     return this._state;
   }
 
+  /** Pi and this driver have no turn, batch, take or command in flight, so Pi is not writing its
+   *  session file. */
+  get forkIdle(): boolean {
+    return this._state === "idle" && this.context !== undefined && !this.running && this.context.isIdle() &&
+      this.batches.length === 0 && !this.taking && !this.commandTaking && this.mesh.queuedCommands === 0;
+  }
+
+  /** Cooperative sleep gate: verify Pi and this driver have no turn, batch, take, or command in flight,
+   *  and no workflow turn or turn pull is held on the mesh side. The synchronous checkpoint runs
+   *  only before a new latch, so a failed write leaves the gate down. */
+  quiesce(beforeLatch?: () => void): { ok: true } | { ok: false; reason: string } {
+    if (this._state === "shuttingDown") return { ok: false, reason: "driver is shuttingDown" };
+    if (this.mesh.quiesced) return { ok: true };
+    const turnRefusal = this.mesh.quiesceTurnRefusalReason();
+    if (turnRefusal) return { ok: false, reason: turnRefusal };
+    if (this._state !== "idle") return { ok: false, reason: `driver is ${this._state}` };
+    if (!this.context) return { ok: false, reason: "Pi session context is not ready" };
+    if (this.running || !this.context.isIdle()) return { ok: false, reason: "Pi turn is active" };
+    if (this.batches.length > 0) return { ok: false, reason: "dispatched Cotal batch is still in flight" };
+    if (this.taking) return { ok: false, reason: "role request take is in flight" };
+    if (this.commandTaking || this.mesh.queuedCommands > 0) return { ok: false, reason: "owner command is in flight" };
+    beforeLatch?.();
+    this.mesh.quiesce();
+    return { ok: true };
+  }
+
+  /** Lift the cooperative sleep gate and dispatch any traffic or commands held while quiesced. */
+  async unquiesce(): Promise<{ ok: true }> {
+    await this.mesh.unquiesce();
+    this.pump();
+    return { ok: true };
+  }
+
   get reason(): string | undefined {
     return this.heldReason;
   }
@@ -415,7 +448,7 @@ export class PiDriver {
   /** Dispatch the next batch. `taken` is a batch whose role requests were just taken for it, which
    *  goes out ahead of anything else so nothing taken waits behind a later choice. */
   private pump(force = false, taken?: InboxItem[]): void {
-    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking) return;
+    if (!this.host || !this.context || this._state === "shuttingDown" || this.commandTaking || this.mesh.quiesced) return;
     if (this.mesh.queuedCommands > 0 && this.commandDue(this.inbox.preview())) return this.startCommand(this.context);
     if (this._state === "held") return;
     if (this.batches.some((batch) => !batch.confirmed)) return;
@@ -577,7 +610,7 @@ export class PiDriver {
 
   private publishIdleWhenSettled(context: PiContextLike): void {
     const check = (): void => {
-      if (this._state !== "idle") return;
+      if (this._state !== "idle" || this.mesh.quiesced) return;
       if (this.context !== context) return;
       if (!context.isIdle()) {
         setTimeout(check, 10).unref?.();

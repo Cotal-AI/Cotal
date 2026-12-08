@@ -504,7 +504,9 @@ function stopTarget(root: string, values: ParsedArgs["values"]) {
     if (elsewhere !== undefined) refuseInaccessibleDownRoot(elsewhere, space);
     throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `--space ${space} ${elsewhere ? `names a stack rooted at ${elsewhere}` : "is not this folder's stack"}, and \`cotal down\` stops only the stack of the folder it runs in; this folder's stack is ${journal0.space}, so no member was stopped`, {
       target: { root, space, recordedSpace: journal0.space, ...(elsewhere ? { stackRoot: elsewhere } : {}) },
-      remedy: elsewhere ? downInOwningRoot(elsewhere, values) : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
+      remedy: elsewhere ? downInOwningRoot(elsewhere, values)
+        : values["dry-run"] === true ? `locate the project folder for space ${JSON.stringify(space)}, then repeat the original preview there with the same options`
+        : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
     }));
   }
   recordOperationSpace(journal0.space);

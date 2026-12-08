@@ -437,6 +437,7 @@ export interface AuthProvider extends Extension {
     url: string;
     idpUrl: string;
     method: "POST" | "DELETE";
+    signal?: AbortSignal;
     body?: { v: 1; requestId: string; tokenHash: string; label?: string; selection?: ConversationSelection };
   }): Promise<{ status: number; body: unknown }>;
   /**
@@ -560,6 +561,8 @@ export interface AuthProvider extends Extension {
     actor: string;
     actorToken: string;
     sentinelCreds: string;
+    /** Include the current root's expiry from the local auth service, when supported. */
+    includeRootExpiry?: boolean;
   }): Promise<RetainedAgentAuthority>;
   /**
    * Registry name of the provider's self-registered {@link Command} that prints ONE fresh agent
@@ -700,6 +703,8 @@ export interface RetainedAgentAuthority {
   allowPublish: string[];
   role?: string;
   parent?: string;
+  /** Epoch milliseconds of this incarnation's root credential. Absent when that credential does not exist yet. */
+  rootExpiresAt?: number;
 }
 
 /** The ONE registered auth provider, or a thrown sentence naming the fix. More than one registered

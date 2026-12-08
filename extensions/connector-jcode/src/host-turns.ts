@@ -37,6 +37,8 @@ export interface HostTurnState {
   eventJournal: string | undefined;
   instance: LaunchedInstance | undefined;
   client: JcodeClient | undefined;
+  jcodeRelease?: string;
+  historyPoints?: boolean;
   tui: ChildProcess | undefined;
   stopping: boolean;
   reconnecting: boolean;
@@ -77,6 +79,9 @@ export interface HostTurnState {
    *  `info` reported for a model. A window is read for the model it names only. */
   model?: string;
   contextWindow?: JcodeContextWindow;
+  /** Set by the native controls: told of each client the host starts watching, so they follow its
+   *  events from the first one. */
+  nativeWatch?: () => void;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */
@@ -370,12 +375,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.surfacedIds = [];
       if (committed.length) agent.drainInboxDeliveries(committed);
       agent.releaseInFlight(committed);
-      publishInboundHealth();
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
       hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
       hostState.consecutiveFailures = 0;
       hostState.lastTurnError = undefined;
+      publishInboundHealth();
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
       prompt.accepted?.(error);
@@ -901,6 +906,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   const watchClient = (connected: JcodeClient): void => {
     connected.on("close", () => void recoverBridge(connected));
+    hostState.nativeWatch?.();
     deltaStream.watch(connected, () => hostState.sessionId);
     const flushNativeEvent = (event: ApiEvent): void => {
       if (!("session_id" in event) || event.session_id !== hostState.sessionId) return;

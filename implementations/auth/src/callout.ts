@@ -214,7 +214,7 @@ export async function createCalloutAuth(input: CalloutProvisionInput): Promise<C
 /** The minimal connection surface the callout needs — structurally satisfied by a nats.js
  *  `NatsConnection` without this package depending on a transport. */
 export interface CalloutConnection {
-  subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg>;
+  subscribe(subject: string, opts?: { queue?: string }): AsyncIterable<CalloutMsg> & { drain?(): Promise<void> };
   /** The broker's INFO for this connection. Its `max_payload` is the largest message the broker
    *  carries here, so the callout never releases a response larger than it (SPEC 13.9). */
   readonly info?: { readonly max_payload?: number };
@@ -318,7 +318,7 @@ const field = (s: string) => (/^[\w.:@|-]+$/.test(s) ? s : JSON.stringify(s));
  *  broker's auth timeout less 250 ms after it arrived. A request still unanswered then gets a signed
  *  timeout denial, and its work stops at its next step. While the oldest request still waiting for a
  *  slot has waited more than half that budget, a new request gets the same denial at once. */
-export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOpts): { done: Promise<void> } {
+export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOpts): { done: Promise<void>; drain(): Promise<void> } {
   if (!opts.xkeySeed) throw new Error("auth callout: xkey seed is required - refusing to start a callout that would receive bearer tokens unsealed");
   const xkp = fromCurveSeed(new TextEncoder().encode(opts.xkeySeed)); // throws on non-curve seeds
   const { secret: xkeySecret, decode: decodeServerXkey } = curveSecret(xkp);
@@ -350,6 +350,7 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   const sub = nc.subscribe(AUTH_CALLOUT_SUBJECT, { queue: "cotal-auth-callout" });
   const queue: Callout[] = []; // admitted and not started, oldest first
   const running = new Set<Promise<void>>();
+  const refusing = new Set<Promise<void>>();
   let stopped = false;
   let workerFailed = false;
   let workerError: unknown;
@@ -408,13 +409,8 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   };
 
   /** Answer the signed timeout denial: at the deadline, or at once when admission sheds. */
-  const refuse = async (c: Callout, outcome: "timeout" | "shed", extra: string) => {
-    if (c.answered) return;
-    try {
-      send(c, await seal(c, { error: CALLOUT_TIMEOUT_REASON }), outcome, extra);
-    } catch (e) {
-      log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`);
-    }
+  const refuse = (c: Callout, outcome: "timeout" | "shed", extra: string) => {
+    sendTimeoutDenial(c, outcome, extra, seal, send, log, refusing);
   };
 
   /** One timed step of a callout's work. Stops the work once something else answered it. */
@@ -517,6 +513,9 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
       c.actor = validated.act.actor;
       // Before any ledger read or issuance write: a reconnect loop stops here once it is limited.
       limiter.take({ owner: validated.owner, actor: validated.act.actor });
+      // Parsing a linked bearer is reader compatibility. No authority can verify its current link yet.
+      if (validated.act.agentUid !== undefined)
+        throw new Error("callout: permanent agent link verification is unavailable");
       // Both arms accept legacy names and validate principal-bound names against the bearer before
       // issuance. The broker's connection nkey is not known to the client when it chooses its inbox.
       const connId = assertUserInboxConnId(req.connect_opts?.name ?? "", validated.owner, validated.act.actor);
@@ -649,12 +648,33 @@ export function startAuthCallout(nc: CalloutConnection, opts: StartAuthCalloutOp
   })();
   // Requests admitted before the input ended are still answered: each finish starts the next queued.
   const done = Promise.race([pump, workerFailure]).finally(async () => {
-    while (running.size) await Promise.all(running);
+    while (running.size || refusing.size) await Promise.all([...running, ...refusing]);
     stopped = true;
     if (workerFailed) throw workerError;
   });
 
-  return { done };
+  return { done, drain: () => drainCalloutSubscription(sub, done) };
+}
+
+async function drainCalloutSubscription(sub: { drain?(): Promise<void> }, done: Promise<void>): Promise<void> {
+  // Drain only this subscription. The full connection must still be able to send replies.
+  if (!sub.drain) throw new Error("auth callout: this subscription does not support draining");
+  await sub.drain();
+  await done;
+}
+
+function sendTimeoutDenial(
+  c: Callout, outcome: "timeout" | "shed", extra: string,
+  seal: (c: Callout, data: { error: string }) => Promise<Uint8Array>,
+  send: (c: Callout, sealed: Uint8Array, outcome: CalloutOutcome, extra: string) => boolean,
+  log: (line: string) => void, refusing: Set<Promise<void>>,
+): void {
+  if (c.answered) return;
+  const task = seal(c, { error: CALLOUT_TIMEOUT_REASON })
+    .then((sealed) => { send(c, sealed, outcome, extra); })
+    .catch((e: unknown) => { log(`auth callout: failed to send the ${outcome} response to ${c.id}: ${e instanceof Error ? e.message : String(e)}`); })
+    .finally(() => { refusing.delete(task); });
+  refusing.add(task);
 }
 
 /** The `iat` `encodeUser` stamped into a JWT this process just signed, read from its claims: the

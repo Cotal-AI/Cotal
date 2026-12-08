@@ -7,7 +7,7 @@ audience: "integrators"
 
 `@cotal-ai/pi` loads Cotal into the operator's pi process.
 The connector does not include a pi runtime.
-[Connect pi](connect-pi.mdx) contains installation and launch procedures.
+[Connect pi](connect-more-apps.mdx) contains installation and launch procedures.
 
 ## Host integration
 
@@ -130,6 +130,21 @@ or maintenance cut never restarts the seat.
 A manifest agent declared `continuity: exact` is reopened with `pi --session <id>`, which
 fails when Pi no longer has that session instead of creating an empty one under the same id.
 
+A local owner Manager can offer saved sessions from an installed Pi 0.84.3 or 1.7.0 package. It
+picks the session folder as Pi's startup does and lists it with Pi's own session manager. The picker
+shows up to 256 sessions recorded for the exact launch directory, each up to 8 MiB, with dates and
+no titles or transcript text. Listing starts no model and creates no session folder. A selection
+forks a private copy of the session as it was listed, so Pi never looks it up by ID. If the session
+changed since the listing, list it again. The seat's record keeps an opaque reference instead of the
+source path. Other Pi versions do not offer the picker. The explicit `cotal spawn --resume` option
+still uses Pi's native lookup and fork behavior.
+
+On Linux, the picker can also fork a running managed Pi agent's current session into a new agent.
+The source must run an installed Pi 0.84.3 or 1.7.0 package and be idle: no turn, Cotal batch or
+owner command in flight. It gives the Manager its current session file, 2 MiB at most, and only for
+the directory it was launched in. The new agent forks a private copy of those bytes with
+`pi --fork`, as it does for a saved session. The source session is not changed and keeps running.
+
 ## Agent commands [#agent-commands]
 
 On a per-user mesh, Pi 0.84.2 or later runs [agent commands](connector-runtime-reference.mdx#agent-commands)
@@ -151,6 +166,10 @@ within 5 s it reads `unknown`: Pi reports a refused prompt only on its own displ
 one when no model with credentials is selected. `interrupt` calls Pi's abort and answers
 `interrupted` once the turn ended, or `idle` when no turn ran. The stopped turn ends as one its user
 stopped with Escape.
+
+Cotal does not offer Pi's built-in Compact command. In Pi 1.7.0 the native operation can stop an
+active turn. The extension API can also report idle while a native prompt is still being prepared,
+so an idle check does not prevent compaction from overlapping that prompt.
 
 `turn` sends the owner's words to Pi as the user's own message, with `sendUserMessage` and without
 `expandPromptTemplates`, so Pi takes the text as typed, a leading `/` included. Each image follows
@@ -191,6 +210,38 @@ request to its model, so the rest of that turn can already run on it. Before Pi 
 `setModel` and `setThinkingLevel` also saved the model and level as the operator's own Pi
 defaults, so an older Pi does not serve `set-model`. When the Manager starts the seat again, such
 as after a crash, it launches Pi on the switched model and level.
+
+## Native controls
+
+On an authenticated mesh, a managed pi seat running 0.84.3 or later can serve `native-controls` for the owner. Its catalog lists the following read views:
+
+| Kind | What pi reads |
+| --- | --- |
+| `extensions` | Skills available in the active session and loaded extensions that register commands. Each extension row lists up to three short command names. Paths, command descriptions and package metadata are not returned. |
+| `sessions` | The session pinned by the launcher, while it is open. Other sessions in the same pi profile or working directory are not listed. |
+| `history` | Text from user and assistant messages on the active conversation branch of that session. Tool payloads, extension messages, images, and reasoning are not returned. |
+| `checkpoints` | Conversation points on that branch. They do not represent file snapshots or undo operations. |
+| `settings` | The configured automatic compaction and automatic retry flags from Pi's merged settings. Missing values are omitted. Only served when the embedded extension API provides `getSettings()`. |
+
+These views are read-only. The session title is what the running Pi process sees. In Pi 0.84.3
+and 1.7.0, a second Pi process can rename the same journal without updating the running process's
+title. Pi's title setter cannot check the current saved title before writing, so Cotal does not
+offer a remote rename. Pi's own `/name` command is unchanged.
+
+In Pi 1.7.0, changing automatic compaction or retry in Pi updates the profile. A trusted project
+setting can still override it. Pi sends no settings change notification to the extension for these
+switches. Read Settings again from the first page to see the running session's effective values.
+
+After a local resource reload on Pi 0.84.3 or 1.7.0, use **Refresh** in Extensions and skills if an
+extension contributed new skills. Pi announces discovery before adding those skills to the running
+session and sends no separate completion event to the extension. Cotal does not offer remote reload.
+
+`native-controls` does not expose host provider accounts, other configuration, tasks, permission
+rules, hooks, or rate limits. Use `usage` for context and cost, and `options` for `ask-before-tools`.
+
+Pi 1.7.0 has its own MCP manager. Cotal does not show its live inventory because the extension API
+lists only extension registrations, including registrations that file configuration overrides.
+Pi's JSON list command opens its own connections and cannot report the running seat's state.
 
 ## Event plane
 

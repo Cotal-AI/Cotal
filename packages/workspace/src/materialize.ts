@@ -16,6 +16,7 @@ import {
   type InstalledExtensionPackage,
 } from "./extensions.js";
 import { extensionCorePeerProblem } from "./extension-core-peer.js";
+import { pinConnectorConfig } from "./connector-retention.js";
 import { claimExtensionMutationLockAsync } from "./extension-mutation.js";
 import { diagnosePeerSkew, upgradeRemedy } from "./import-diagnosis.js";
 import { SEEDED_EXTENSIONS } from "./official-connectors.js";
@@ -151,6 +152,12 @@ export async function importExtensionEntry(pkg: string, version: string, remedy:
 /** Process-wide single-flight serializer: two `import()`s must not share a staging/validation window,
  *  so their advertised-key checks can't interleave. */
 let loadChain: Promise<void> = Promise.resolve();
+const installedProviders = new WeakMap<Extension, string>();
+
+/** Identify a live provider registered by materializing an installed package. */
+export function installedProviderPackage(provider: Extension): string | undefined {
+  return installedProviders.get(provider);
+}
 
 function enqueueLoad(load: () => Promise<void>): Promise<void> {
   const run = loadChain.then(load);
@@ -233,6 +240,7 @@ async function loadOne(ext: InstalledExtension, advertised: ExtensionRef): Promi
     );
   }
   registry.commitStaged(staged);
+  for (const provider of staged) installedProviders.set(provider, pkg);
 }
 
 /**
@@ -262,6 +270,9 @@ export async function materializeFromManifest<T extends Extension = Extension>(
 ): Promise<T> {
   await enqueueLoad(() =>
     withExtensionLock(async () => {
+      // Fix this process on one connector copy before it reads the manifest it imports from. Its later reads and
+      // every launch then use the copy this code came from, and a holder keeps that copy while the process lives.
+      pinConnectorConfig();
       const ext = loadExtensionsManifest().extensions.find((candidate) =>
         extensionProvides(candidate).some((provided) => provided.kind === ref.kind && provided.name === ref.name),
       );

@@ -72,6 +72,34 @@ export interface OpenCode2Record {
   call?: true;
 }
 
+/** The id a fork gives a copy of the source's n-th message: OpenCode's own 26-character id of the fork, then
+ *  `_` and n. The copies of one fork share the prefix, and n counts them in the order they were written. */
+const COPY_ID = /^(msg_[0-9a-f]{12}[0-9A-Za-z]{14})_([1-9]\d{0,8})$/;
+
+/** Orders two message ids as strings, except among the ids that start with one fork's copy prefix and `_`.
+ *  Those come as one run of the string order, and inside it the ids that are not copies (`<prefix>_1a`) come
+ *  first, as strings, and the copies after them, by n, because `_10` sorts before `_2` as a string. Putting a
+ *  run of the string order in a new order of its own leaves every other pair as it was, so this is one order
+ *  and not a mix of two that can disagree about three ids. */
+function compareIds(a: string, b: string): number {
+  const x = COPY_ID.exec(a);
+  const y = COPY_ID.exec(b);
+  if (x && y && x[1] === y[1]) return Number(x[2]) - Number(y[2]);
+  if (x && b.startsWith(`${x[1]}_`)) return 1;
+  if (y && a.startsWith(`${y[1]}_`)) return -1;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** The message OpenCode's fork hook writes into a fork under the id `msg_fork_notice_<fork session id>`. Its id
+ *  sorts above every id written after it, so it can be no position. No other message is skipped. */
+const FORK_NOTICE_PREFIX = "msg_fork_notice_";
+
+/** The log line for a read position on a fork's notice. It says what is true of that position, so that it is not
+ *  taken for a revert. */
+export const stuckPositionLine = (cursor: string): string =>
+  `AG-UI: the resume cursor is on the notice OpenCode wrote when this session was forked, not on a removed message, so nothing after it is read: ${cursor}`;
+const isForkNotice = (m: OpenCode2Message): boolean => m.type === "synthetic" && m.id.startsWith(FORK_NOTICE_PREFIX);
+
 /** A position before this assistant step's parts but after the prompt that started its run. */
 export const stepAnchor2 = (messageId: string): string => `${messageId}:-2`;
 
@@ -97,7 +125,7 @@ function parseCursor(cursor: string): Position {
 /** Negative when `x` is before `y`, zero at the same position, positive after. A tool's call comes
  *  before its result. */
 function comparePositions(x: Position, y: Position): number {
-  if (x.messageId !== y.messageId) return x.messageId < y.messageId ? -1 : 1;
+  if (x.messageId !== y.messageId) return compareIds(x.messageId, y.messageId);
   return x.index - y.index || Number(!x.call) - Number(!y.call);
 }
 
@@ -134,17 +162,24 @@ interface OpenCode2SessionSourceOptions {
   /** Called once per cursor whose record is no longer in the session, which is what a revert does.
    *  The read stays correct without it, because the cursor is compared as an order. */
   onVanished?: (cursor: string) => void;
+  /** Called once per cursor that names a fork's notice (`msg_fork_notice_<id>:-1`, the form the cursor of a message
+   *  with no content takes): the position of a seat that saved it before the notice was skipped. No read moves on
+   *  from it, and it is not a revert. The id is the one OpenCode's fork hook writes, so it is told by the id and
+   *  the form of the cursor, not by finding the message, which a read stops short of. */
+  onStuck?: (cursor: string) => void;
 }
 
 export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
   readonly kind = "opencode2-session";
   private readonly page: FetchMessagePage;
   private readonly onVanished?: (cursor: string) => void;
+  private readonly onStuck?: (cursor: string) => void;
   private reportedVanished?: string;
 
   constructor(opts: OpenCode2SessionSourceOptions) {
     this.page = opts.page;
     this.onVanished = opts.onVanished;
+    this.onStuck = opts.onStuck;
   }
 
   /** Every message at or after `from`, or the whole session when `from` is absent. Pages run newest
@@ -155,19 +190,21 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     for (;;) {
       const page = await this.page(next);
       out.push(...page.data);
-      const oldest = page.data.at(-1);
-      if (oldest === undefined || !page.cursor.next || (from !== undefined && oldest.id <= from)) return out;
+      const oldest = page.data.findLast((m) => !isForkNotice(m));
+      if (page.data.length === 0 || !page.cursor.next || (from !== undefined && oldest !== undefined && compareIds(oldest.id, from) <= 0)) return out;
       next = page.cursor.next;
     }
   }
 
-  /** The records in session order, each with whether a later `idle` has ended its turn. */
+  /** The records in session order, each with whether a later `idle` has ended its turn. A fork's notice maps to
+   *  nothing and is not a position: it has a fixed id that sorts above every id written after it, which would leave
+   *  every later record behind the cursor. */
   private async ordered(from: string | undefined): Promise<Array<{ record: OpenCode2Record; turnEnded: boolean }>> {
-    const messages = (await this.messages(from)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    const messages = (await this.messages(from)).filter((m) => !isForkNotice(m)).sort((a, b) => compareIds(a.id, b.id));
     const lastIdle = messages.findLast((m) => m.type === "idle")?.id;
     const ordered: Array<{ record: OpenCode2Record; turnEnded: boolean }> = [];
     for (const message of messages) {
-      const turnEnded = lastIdle !== undefined && message.id < lastIdle;
+      const turnEnded = lastIdle !== undefined && compareIds(message.id, lastIdle) < 0;
       const content = message.type === "assistant" ? (message.content ?? []) : [];
       if (message.type === "assistant") ordered.push({ record: { message, index: -2 }, turnEnded });
       if (content.length === 0) ordered.push({ record: { message, index: -1 }, turnEnded });
@@ -183,11 +220,20 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     return compareCursors2(a, b);
   }
 
+  /** The last element of the newest message, as the first entry of the newest page names it. A fork's notice is
+   *  that entry in a fork that has written nothing since, so the end is the first entry that is not one, on a
+   *  later page if the first holds nothing else. */
   async end(): Promise<string> {
-    const newest = (await this.page(undefined)).data[0];
-    if (newest === undefined) return "";
-    const count = newest.type === "assistant" ? (newest.content?.length ?? 0) : 0;
-    return `${newest.id}:${count - 1}`;
+    for (let next: string | undefined; ; ) {
+      const page = await this.page(next);
+      const newest = page.data.find((m) => !isForkNotice(m));
+      if (newest !== undefined) {
+        const count = newest.type === "assistant" ? (newest.content?.length ?? 0) : 0;
+        return `${newest.id}:${count - 1}`;
+      }
+      if (page.data.length === 0 || !page.cursor.next) return "";
+      next = page.cursor.next;
+    }
   }
 
   async read(cursor: string | undefined): Promise<SourceRead<OpenCode2Record>> {
@@ -195,10 +241,10 @@ export class OpenCode2SessionSource implements OrderedSource<OpenCode2Record> {
     if (cursor === undefined) return { records: [], cursor: await this.end() };
     const at = cursor === "" ? undefined : parseCursor(cursor);
     const ordered = await this.ordered(at?.messageId);
-    if (at !== undefined && this.onVanished && this.reportedVanished !== cursor
-        && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
+    if (at !== undefined && this.reportedVanished !== cursor && !ordered.some(({ record }) => cursorOf(record) === cursor)) {
       this.reportedVanished = cursor;
-      this.onVanished(cursor);
+      if (at.messageId.startsWith(FORK_NOTICE_PREFIX) && at.index === -1 && !at.call) this.onStuck?.(cursor);
+      else this.onVanished?.(cursor);
     }
     // The settled run from the front, stopping at the first record that is not: emitting around one
     // would publish out of order, and advancing past it would drop it for good.

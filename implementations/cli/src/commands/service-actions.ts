@@ -5,7 +5,7 @@ import { lstatSync, readlinkSync } from "node:fs";
 import type { ParsedArgs } from "@cotal-ai/core";
 import { ConfirmationRequired, CommandFailure, canonicalRoot, commandFailureReport, isCommandFailure, oneLine, presentationOf, processGroupMembers, processGroupOf, protectedLocalDirectory, renderReport, writeResult, type Report, type ServiceAdapterKernelStopPlan, type ServiceAdapterStopPlan } from "@cotal-ai/workspace";
 import { reportOnInterrupt } from "../lib/interrupt-report.js";
-import { observeRecordedSupervisor, systemdUserUnitDirectory } from "../lib/service-systemd.js";
+import { observeRecordedSupervisor, systemdServiceExit, systemdUserUnitDirectory } from "../lib/service-systemd.js";
 import { observeSystemdAttempt } from "../lib/service-systemd-attempt-read.js";
 import { inspectSystemdInstall } from "../lib/service-systemd-plan.js";
 import { inspectLaunchdInstall } from "../lib/service-launchd-plan.js";
@@ -306,10 +306,14 @@ export async function serviceAction(args: ParsedArgs, space: string, root: strin
     const installObservation = pending ? observeSystemdAttempt(pending) : null;
     const uninstallObservation = removal ? observeSystemdAttempt(removal) : null;
     const actionObservation = action ? observeSystemdAttempt(action) : null;
-    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord);
+    const main = {};
+    const nativeSupervisor = observeRecordedSupervisor(selected.record.value, result.supervisorRecord, main);
+    const exit = systemdServiceExit(selected.record.value, nativeSupervisor, main)?.exit;
+    if (exit) result.exit = exit;
     const incomplete = installIntent !== null || uninstallIntent !== null || unitAction !== null || result.supervisorRecord.mechanism !== "none-recorded" && (nativeSupervisor.state !== "observed" || nativeSupervisor.daemonReloadRequired || nativeSupervisor.dropInsReported || nativeSupervisor.mainProcessAttribution === "different-or-unattributed" || nativeSupervisor.mainProcessAttribution === "not-reported" && result.observedProcess === "running");
     writeResult(presentation, { command: commandName, target, result: { kind: "service-status", ...result, listeners: result.observedProcess === "running" ? definitionListeners(definition) ?? null : [], executable: runningExecutable(result), nativeSupervisor, installIntent, uninstallIntent, unitAction, installObservation, uninstallObservation, actionObservation }, warnings: await readinessAddressSurvivors(space, [name]), ...(incomplete ? { completeness: "partial" as const, partial: { message: installIntent ? "A service installation attempt is retained; its submitted or acknowledged effects are not a completed owned supervisor. Inspect its private store and native unit before any retry." : uninstallIntent ? "A native removal attempt is retained; a disabled or missing unit is not proof its private store and receipt were cleaned. Inspect each named step before reconciliation." : unitAction ? "A native service action is retained; its submission and unit state require reconciliation before a new control request." : "The recorded supervisor could not be established as the unchanged complete loaded configuration with an attributed main process. No direct-process fallback or readiness was inferred." } } : {}) }, (row): Report => ({ sections: [
       ...instanceView(row, "Service instance").sections,
+      ...(row.supervisorRecord.mechanism === "systemd-user" && row.exit ? [{ title: "Process exit", blocks: [{ kind: "fields" as const, rows: [["Exit code", row.exit.code === null ? "not reported" : String(row.exit.code)], ["Signal", row.exit.signal ?? "not reported"]] as const }] }] : []),
       ...(row.listeners === null || row.listeners.length ? [{ title: "Listeners", blocks: [
         row.listeners ? { kind: "fields" as const, rows: row.listeners.map(listenerRow) } : { kind: "lines" as const, lines: ["The broker's configuration could not be read, so its listeners are not listed."] },
         ...(row.listeners && exposedPlaintext(row.listeners) ? [{ kind: "lines" as const, lines: [{ text: exposedPlaintext(row.listeners)!, tone: "waiting" as const }] }] : []),

@@ -6,23 +6,31 @@ import { ConsoleTools, consoleTools, payloadText } from "../src/console/tool-cal
 import { ToolCalls } from "../src/console/ui/ToolCalls.js";
 
 let seq = 0;
-const message = (events: unknown[], runId = "run") => ({ id: `m${seq++}`, parts: [{ kind: AGUI_FRAME_KIND, protocol: "ag-ui", threadId: "thread", runId, epoch: "epoch", seq, events }] }) as unknown as CotalMessage;
+const message = (events: unknown[], runId = "run", from = "owner.actor") => ({ id: `m${seq++}`, ts: seq, channel: "events.owner.actor", from: { id: from, name: "actor" }, parts: [{ kind: AGUI_FRAME_KIND, protocol: "ag-ui", threadId: "thread", runId, epoch: "epoch", seq, events }] }) as unknown as CotalMessage;
 const start = message([{ type: "TOOL_CALL_START", toolCallId: "call", toolCallName: "read_file" }]);
 const args = message([{ type: "TOOL_CALL_ARGS", toolCallId: "call", delta: '{"path":"README.md"}' }]);
 const result = message([{ type: "TOOL_CALL_RESULT", toolCallId: "call", content: "result body" }]);
 const model = new ConsoleTools();
-model.ingest(args); model.ingest(start); model.ingest(result); model.ingest(args);
+model.ingest(args, "payloads"); model.ingest(start); model.ingest(result, "payloads"); model.ingest(args, "payloads");
 assert.equal(model.calls.size, 1);
 assert.equal([...model.calls.values()][0].args, '{"path":"README.md"}');
 assert.equal([...model.calls.values()][0].name, "read_file");
+{
+  // Tool arguments arriving on the event channel are not the payload rail's, and are dropped.
+  const offRail = new ConsoleTools();
+  offRail.ingest(message([{ type: "TOOL_CALL_ARGS", toolCallId: "leak", delta: '{"secret":1}' }]));
+  assert.equal(offRail.calls.size, 0, "tool arguments on the event channel are not shown");
+}
 model.ingest(message([{ type: "TOOL_CALL_START", toolCallId: "call", toolCallName: "other" }], "other-run"));
 assert.equal(model.calls.size, 2, "reused call ids remain separate across runs");
+model.ingest(message([{ type: "TOOL_CALL_START", toolCallId: "forged", toolCallName: "rm" }], "run", "owner.other"));
+assert.equal(model.calls.size, 2, "a frame another sender put on the agent's event channel is dropped");
 const cut = JSON.stringify({ cotalPayloadCut: true, originalBytes: 500000, sha256: "abc123" });
 assert.match(payloadText(cut), /cotalPayloadCut: true.*500000.*abc123/);
 model.unavailable(new Error("permission denied"));
 assert.equal(model.error, "permission denied");
 assert.equal(model.calls.size, 2, "denied payload reads retain metadata");
-model.ingest(message([{ type: "TOOL_CALL_RESULT", toolCallId: "large", content: "x".repeat(300000) }]));
+model.ingest(message([{ type: "TOOL_CALL_RESULT", toolCallId: "large", content: "x".repeat(300000) }]), "payloads");
 assert.match([...model.calls.values()].at(-1)!.result!, /console display limit reached/);
 
 const taps: string[] = [];
@@ -54,7 +62,7 @@ try {
   assert.ok(!output.includes("result body"), "result initially hidden");
   stdin.write("p");
   await wait("README.md"); await wait("result body");
-  cached.ingest(message([{ type: "TOOL_CALL_RESULT", toolCallId: "call", content: cut }]));
+  cached.ingest(message([{ type: "TOOL_CALL_RESULT", toolCallId: "call", content: cut }]), "payloads");
   await wait("cotalPayloadCut: true"); await wait("500000");
 } finally { app.unmount(); stdin.end(); }
-console.log("console tool payload smoke passed: correlation, dedup, scoped taps, collapsed display, expansion, cut marker");
+console.log("console tool payload smoke passed: correlation, dedup, a forged sender dropped, each rail's own events, scoped taps, collapsed display, expansion, cut marker");

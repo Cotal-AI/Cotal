@@ -6,12 +6,13 @@ import { CotalEndpoint, mintCreds, mintLifecycleUid, newIdentity, type SpaceAuth
  *  before it expires. It holds the `owner` rows and their reply read and nothing else, so it shows
  *  no presence and reads no channel: use it for `callPrincipal` only. A signed-in person calls on
  *  their own sign-in, and an open mesh needs no credential. */
-export function openAgentCaller({ space, server, auth, name }: { space: string; server: string; auth: SpaceAuth; name: string }): CotalEndpoint {
+export function openAgentCaller({ space, server, tls, auth, name }: { space: string; server: string; tls?: boolean; auth: SpaceAuth; name: string }): CotalEndpoint {
   const identity = newIdentity();
   const lifecycleUid = mintLifecycleUid();
   const ep = new CotalEndpoint({
     space,
     servers: server,
+    tls,
     lifecycleUid,
     creds: () => mintCreds(auth, identity, "agent-caller", { lifecycleUid }),
     card: { id: identity.id, name, kind: "endpoint" },

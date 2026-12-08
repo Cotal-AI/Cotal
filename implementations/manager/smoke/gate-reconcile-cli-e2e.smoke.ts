@@ -374,7 +374,7 @@ try {
       const foreignAccount = `A${"B".repeat(55)}`;
       let tenancyErr = "";
       try {
-        await executePrincipalLiveness(SERVERS, { root: ROOT, expectedAccount: foreignAccount, source }, principalKey(DEV_OWNER, "whoever").key);
+        await executePrincipalLiveness(SERVERS, { root: ROOT, tls: false, expectedAccount: foreignAccount, source }, principalKey(DEV_OWNER, "whoever").key);
       } catch (e) { tenancyErr = (e as Error).message; }
       check("TENANCY: disk material naming a different account than the daemon authenticates as REFUSES (never a confident sweep of a foreign tenant)",
         /names account/.test(tenancyErr) && tenancyErr.includes(foreignAccount), tenancyErr);
@@ -383,7 +383,7 @@ try {
       // tenant, not every tenant.
       let okErr = "";
       try {
-        await executePrincipalLiveness(SERVERS, { root: ROOT, expectedAccount: auth.account.pub, source }, principalKey(DEV_OWNER, "whoever").key);
+        await executePrincipalLiveness(SERVERS, { root: ROOT, tls: false, expectedAccount: auth.account.pub, source }, principalKey(DEV_OWNER, "whoever").key);
       } catch (e) { okErr = (e as Error).message; }
       check("TENANCY control: the correctly-seeded root is accepted and answers (the guard rejects the wrong tenant, not all of them)", okErr === "", okErr);
 
@@ -392,7 +392,7 @@ try {
       process.chdir(cwdBefore);
       let driftErr = "";
       try {
-        await executePrincipalLiveness(SERVERS, { root: ROOT, expectedAccount: auth.account.pub, source }, principalKey(DEV_OWNER, "whoever").key);
+        await executePrincipalLiveness(SERVERS, { root: ROOT, tls: false, expectedAccount: auth.account.pub, source }, principalKey(DEV_OWNER, "whoever").key);
       } catch (e) { driftErr = (e as Error).message; }
       check("ROOT DRIFT: a request-time root different from the daemon's start root REFUSES (the scan account cannot follow process.cwd())",
         /is not the one this daemon started in/.test(driftErr), driftErr);

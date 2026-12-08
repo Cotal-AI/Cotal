@@ -95,11 +95,13 @@ import {
   writeUpdateRecovery,
 } from "@cotal-ai/workspace";
 import { createSuite, killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { restampRetainedWorkerVersion } from "./fixtures/retained-worker-version.mjs";
 import { queryDaemon } from "../daemon/client.js";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { preflightInstalledDaemon, renderDaemonUnit, type NativeResult, type NativeRun } from "../daemon/install.js";
 import { processBirth } from "../daemon/lifetime.js";
 import { serveDaemon } from "../daemon/server.js";
+import { printsWaitLine } from "./_wait-line.js";
 import {
   claimSuspendableDaemonClosure,
   claimSuspendableServiceRepairLock,
@@ -660,7 +662,7 @@ process.exit(code ?? 1);
     check(
       "native daemon serve startup-recovery child with preparedRestart: true verifies daemon lifetime continuity and skips waitForInstalledDaemonGeneration",
       resPrepared.output.includes("hosted Manager continuity: daemon lifetime proves no live host") &&
-        !resPrepared.output.includes("waiting up to 120s for Cotal") &&
+        !printsWaitLine(resPrepared.output) &&
         !resPrepared.output.includes("cotal-daemon.service: service is disabled"),
       resPrepared.output,
     );
@@ -674,7 +676,7 @@ process.exit(code ?? 1);
     check("native daemon serve startup-recovery child with deferred admission exits 0 and restores service-unit.json", resDeferred.code === 0 && resDeferred.receiptPresentAfter, resDeferred);
     check(
       "native daemon serve startup-recovery child with deferred admission skips waitForInstalledDaemonGeneration",
-      !resDeferred.output.includes("waiting up to 120s for Cotal") &&
+      !printsWaitLine(resDeferred.output) &&
         !resDeferred.output.includes("cotal-daemon.service: service is disabled"),
       resDeferred.output,
     );
@@ -692,7 +694,7 @@ process.exit(code ?? 1);
     check(
       "foreground daemon serve child still runs waitForInstalledDaemonGeneration",
       res.output.includes("hosted Manager continuity: daemon lifetime proves no live host") &&
-        res.output.includes("waiting up to 120s for Cotal") &&
+        printsWaitLine(res.output) &&
         res.output.includes("cotal-daemon.service: service is disabled; not started"),
       res.output,
     );
@@ -709,7 +711,7 @@ process.exit(code ?? 1);
     check("cotal update parent child exits 0", res.code === 0 && res.receiptPresentAfter, res);
     check(
       "cotal update parent child still runs waitForInstalledDaemonGeneration even with native marker",
-      res.output.includes("waiting up to 120s for Cotal") &&
+      printsWaitLine(res.output) &&
         res.output.includes("cotal-daemon.service: service is disabled; not started"),
       res.output,
     );
@@ -1664,8 +1666,8 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
           doc2.outcome === "unknown" &&
           doc2.target === null &&
           doc2.error?.code === "OPERATION_UNKNOWN" &&
-          doc2.error?.message ===
-            "the native start request did not confirm completion; it was not retried Automatic start is on again, and the service did not start. Run `cotal daemon start` again." &&
+          // The start is observed, so the message now carries what systemctl said and the last startup evidence, a detail the fake service decides, inside a fixed frame.
+          /^the native start request did not confirm completion \(Job for cotal-daemon\.service failed because the control process exited with error code\..*\); it was not retried Automatic start is on again, and the service did not start\. Run `cotal daemon start` again\.$/s.test(doc2.error?.message ?? "") &&
           doc2.error?.remedy === undefined,
         { code2, doc2 },
       );
@@ -1961,10 +1963,10 @@ if (args.includes("show") && args.includes("cotal-daemon.service")) {
           const driver = join(dir, "run-app-refresh.mjs");
           writeFileSync(
             driver,
-            `process.argv[1] = ${JSON.stringify(cli)};
-process.execArgv = [];
-const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
+            `const { refreshServiceForApplication } = await import(${JSON.stringify(setupDistHref)});
 const { serviceApplicationPath } = await import(${JSON.stringify(desktopPathHref)});
+process.argv[1] = ${JSON.stringify(cli)};
+process.execArgv = [];
 const lines = [];
 const result = await refreshServiceForApplication(
   {
@@ -2137,6 +2139,7 @@ console.log(JSON.stringify({ result, lines }));
               }
             }
             writeFileSync(mf, `${JSON.stringify(m, null, 2)}\n`);
+            if (m.name === "@cotal-ai/lang") restampRetainedWorkerVersion(pkgRoot, ver);
           }
           if (existsSync(join(pkgRoot, "node_modules"))) walkFirstParty(join(pkgRoot, "node_modules"));
         }
@@ -2355,7 +2358,7 @@ process.exit(0);
           serveOut.includes(`Restored cotal-ai@${baselineVersion} after an interrupted update.`) &&
           serveOut.includes("interrupted update restored the previous installation; restart the daemon with the restored CLI") &&
           (!preparedRestart || serveOut.includes("hosted Manager continuity: daemon lifetime proves no live host")) &&
-          !serveOut.includes("waiting up to 120s for Cotal") &&
+          !printsWaitLine(serveOut) &&
           !serveOut.includes("/dev/null"),
         { serveClosed, recoveryElapsed, serveOut },
       );

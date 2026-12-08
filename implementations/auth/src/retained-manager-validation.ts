@@ -39,6 +39,19 @@ export function remoteManagerCurrentRegistrationProof(
   return `sha256:${createHmac("sha256", secret).update("cotal/manager-current-registration/v1\0").update(payload).digest("hex")}`;
 }
 
+/** The one comparison of a manager gate's recorded principal with the caller's serve principal. */
+export function assertManagerGatePrincipal(gate: Pick<EpGateState, "principal">, instanceId: string, owner: string, what: string): void {
+  const servePrincipal = remoteManagerServePrincipal(owner, instanceId);
+  if (gate.principal !== servePrincipal)
+    throw new EpEnvelopeError("permission-denied", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
+}
+
+/** A retired manager gate is terminal: nothing is issued against it again. */
+export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string): void {
+  if (gate.state === "retired")
+    throw new EpEnvelopeError("failed-precondition", `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`);
+}
+
 /**
  * The gate half of the current-registration check, on a gate the door has observed: open, then the
  * owner's serve principal, then the current epoch (#3495). The retirement policy calls it alone,
@@ -54,9 +67,7 @@ export function assertCurrentManagerGate<G extends Pick<EpGateState, "state" | "
 ): G {
   if (!gate || gate.state !== "open")
     throw new EpEnvelopeError("failed-precondition", `${what} found no current open manager gate for instance ${instanceId}`);
-  const servePrincipal = remoteManagerServePrincipal(owner, instanceId);
-  if (gate.principal !== servePrincipal)
-    throw new EpEnvelopeError("permission-denied", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
+  assertManagerGatePrincipal(gate, instanceId, owner, what);
   if (epoch !== undefined && gate.processEpoch !== epoch)
     throw new EpEnvelopeError("conflict", `${what} serve epoch ${epoch} is stale; current is ${gate.processEpoch}`);
   return gate;
@@ -175,3 +186,4 @@ export function completeRemoteRetainedAgentValidation(
     authority,
   };
 }
+export const LOCAL_RETAINED_EXPIRY_PATH = "/managed-lifecycle/retained-expiry";

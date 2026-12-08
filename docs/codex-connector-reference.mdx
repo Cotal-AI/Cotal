@@ -39,7 +39,12 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   native MCP request metadata identifies that thread, including turns typed in the attached TUI.
   Cotal tool calls from a second root thread are refused, rather than speaking with the managed
   conversation's identity. Native filesystem tools are not serialized across threads by Cotal.
-  An app-server restart binds the replacement thread without creating a second mesh lifecycle.
+  If the app-server crashes after the thread is established, the replacement resumes the same
+  thread in the seat's private `CODEX_HOME`, even if startup had not yet reported ready.
+  If Codex cannot resume the recorded thread, the seat fails without starting another conversation.
+  The connector refuses to quiesce while a turn, command, approval or workflow delivery is active.
+  On an idle seat it waits for its attached TUI to exit and checks the thread is still idle before
+  pausing delivery. Unquiescing restores delivery and reattaches the TUI if the seat uses one.
 - **Ready means on the mesh.** The host announces `ready` and hands the terminal to Codex only
   after the app-server, MCP surface, and mesh endpoint are all live (including the initial
   presence publish). If the broker cannot be reached, startup fails within 15 seconds with the
@@ -56,9 +61,9 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   restarts but not a host-process restart. An empty message id has no cross-delivery identity and
   cannot share a retry budget across broker copies. An unknown terminal
   outcome (a missing or unrecognized status) leaves the batch un-acked with no retry of its own. If
-  the Codex app-server itself dies, the host restarts it in place (same mesh identity, credential,
-  and durable) and re-drives the un-acked batch into the new thread; a crash *loop* (more than 3 in
-  2 minutes) is fatal rather than an endless respawn. A retirement (the host shutting itself down)
+  the app-server dies during a turn, the host keeps its mesh identity, credential and durable
+  consumer. It retries the unacknowledged batch on the resumed thread. More than three crashes in
+  two minutes stop the seat. A retirement (the host shutting itself down)
   interrupts any live turn too, but that batch stays un-acked and redelivery to it is not promised:
   a later same-name spawn is a successor with its own delivery frontier. (The shared bounded-inbox
   overflow rule applies: under extreme bursts an evicted in-flight id cannot redeliver.)
@@ -90,7 +95,7 @@ pipe, which is what lets Codex's own TUI attach to the very thread the mesh is d
   **Which mode you get** is decided by whether *stdout* is a terminal, and `COTAL_CODEX_TUI=1|0`
   overrides that check when it would guess wrong (a wrapper that redirects output, a CI run that
   wants deterministic text). The host refuses any value outside the on/off spellings in
-  [Configuration](config.mdx#environment-variables) when it starts. It is read from the environment
+  [Configuration](config-reference.mdx#environment-variables) when it starts. It is read from the environment
   of **whichever process builds the launch**, so set it in the right place:
   - foreground `cotal spawn`: your own shell, per spawn;
   - detached (`-d`): the **manager's** environment, because the manager builds the launch. Set it
@@ -151,11 +156,13 @@ URL, as T3 Code sends them. A turn of images alone sends no text. When Codex ref
 turn ends `refused` with `failed-precondition`. `usage` answers the thread's context use from
 Codex's last `thread/tokenUsage/updated`: `used` is the last model call's total tokens, which is what
 Codex's own context meter counts, and `size` is the model's context window. It has no context until
-Codex reported both, and none again after an app-server restart starts a new thread. Codex reports
-no cost.
+Codex reports both. After an app-server restart, the meter is empty until Codex reports usage
+again for the resumed thread. Codex reports no cost.
 
-Codex's app-server has no method that lists or runs its built-in slash commands or custom prompts,
-so the agent offers no `command` target, and a `command` for one is `unimplemented`.
+The connector does not offer a generic `command` target for Codex slash commands or custom prompts.
+It also does not offer Compact. In Codex 0.172.0, `thread/compact/start` interrupts an active turn
+and has no option to require an idle thread. A TUI attached to the same thread can start a turn
+after the connector checks for idleness, so that check cannot prevent the interruption.
 
 ## Model reporting
 
@@ -198,8 +205,8 @@ then on.
 
 The switch applies from the next turn, and a turn already running keeps its model. Codex tells
 every client attached to the thread, so turns typed into the attached TUI follow it. After an
-app-server restart the host sends the same update to the new thread before that thread runs a
-turn, and a new thread that refuses it stops the agent. The host does not see a model picked with
+app-server restart the host reapplies the update to the resumed thread before its next turn.
+If Codex refuses the update, restart fails. The host does not see a model picked with
 `/model` in the attached TUI, so a `set-model` without a model keeps the model the host launched
 with or last switched to. `thread/settings/update` belongs to Codex's experimental app-server API,
 which the host already turns on.
@@ -222,8 +229,8 @@ thread's settings to every attached client. The thread takes the mode from its n
 answer shows `plan` as `pending` with `default` still in force, and `plan` is in force once a turn
 starts with it. Plan mode adds instructions that keep Codex planning with you before it changes
 anything, and `default` removes them. A mode Codex does not list is refused as `bad-request`. A
-`set-model` keeps the mode, and an app-server restart sends the owner's mode to the new thread
-before it runs a turn.
+`set-model` keeps the mode. After a restart the host reapplies the owner's mode before the
+resumed thread runs its next turn.
 
 The host reads every settings report Codex sends, so a mode picked in the attached TUI shows at the
 next read, and each report moves presence `options.seq`.
@@ -234,8 +241,8 @@ Manager keeps with the launch for every resume and restart. A setting the launch
 every setting on a seat launched without the map or under a role's `modelPolicy`, is `locked` and
 keeps the value it launched with. A write outside the allowed values is refused as
 `failed-precondition` before Codex is asked; an allowed one is sent with `thread/settings/update`
-and applies from the next turn, and an app-server restart sends it to the new thread before it runs
-a turn. A launch whose own approval policy or sandbox (its `--opt`, `askPermissions`, or the
+and applies from the next turn. After an app-server restart the host reapplies the setting to the
+resumed thread before its next turn. A launch whose own approval policy or sandbox (its `--opt`, `askPermissions`, or the
 `never` and `workspace-write` defaults) is outside the values it names is refused, and a thread that
 starts outside them fails its start. No launch command names `fixedOptions` yet. Set the launch's
 own values with `--opt` (see [Sandbox options](#sandbox-options)).
@@ -248,6 +255,105 @@ back at once and interrupts a turn that starts outside the allowed values, and a
 ran before the interrupt has run. The boundary a client cannot cross is Codex's own managed
 requirements, `/etc/codex/requirements.toml` with `allowed_approval_policies` and
 `allowed_sandbox_modes`, set by the machine's administrator.
+
+### Native controls
+
+Where the mesh authenticates the owner, the owner reads the agent's [native controls](connector-runtime-reference.mdx#native-controls) with `native-controls`.
+The host reads each kind from the agent's own app-server, on its own Codex home. It starts no second app-server and reads no Codex file directly:
+
+| Kind | What the host reads | What a row shows |
+| --- | --- | --- |
+| `mcp` | `mcpServerStatus/list` for the agent's thread, and `config/read` | Each MCP server the thread runs, its connection, whether it is enabled, its transport, its scope, and its tool count while connected |
+| `extensions` | `plugin/installed` and `skills/list` for the agent's working directory | Installed plugins with their version, and the skills Codex finds, each enabled or not |
+| `sessions` | `thread/read` for the agent's thread, then `thread/list` for its working directory | The agent's own thread first as `current`, then saved threads, then archived ones, newest first |
+| `history` | `thread/items/list` of one listed session | The user's words and Codex's replies, newest first, with an attached image shown as `[image]` |
+| `checkpoints` | `thread/turns/list` for the agent's idle thread on Codex 0.172.0 and 0.173.0 | Completed user turns as read-only conversation points, newest first, without turn text |
+| `tasks` | `thread/backgroundTerminals/list`, `thread/goal/get` and, on 0.172.0 and 0.173.0, loaded direct children | The thread's background terminals, its goal and its active direct subagents |
+| `accounts` | `account/read`, without a token refresh | Whether a ChatGPT, API key, Bedrock or Google Cloud login is in use. A model provider that needs no OpenAI login reads `unknown` |
+| `limits` | `account/rateLimits/read` | Each rate limit window as a percent used. Without a ChatGPT login Codex refuses the read, and so does the agent |
+| `hooks` | `hooks/list` for the agent's thread | Each hook's event, the kind of handler it runs, and whether it is trusted |
+| `settings` | `config/read` for the agent's working directory | Configured response verbosity, update checks, and web search mode, with the scope Codex reports |
+
+No field copies a native path, URL, command, thread id, email address or workspace name.
+Free text is shown as Codex or the user wrote it: a session title from Codex's preview of the session's first message, a goal's objective, and a skill's or plugin's description.
+An MCP server or hook whose config layer the agent cannot place is not listed. The MCP view reads
+up to 256 native server entries. If Codex reports more entries, the read fails rather than showing
+a partial list. A local config edit can change the MCP rows without sending a refresh hint. If
+that happens, the next read using an earlier cursor is refused. Read from the first page again.
+On Codex 0.172.0 and 0.173.0, a Rate limits read can return new measurements without a refresh
+hint. If the windows or measurements change between pages, start again from the first page.
+On Codex 0.172.0 and 0.173.0, Hooks shows what the running thread has loaded. If Codex reports
+malformed hook JSON, the view is unavailable rather than showing a partial or empty list. Parser
+diagnostics and paths stay on the host. Editing `hooks.json` alone does not change that view.
+After Codex reloads its configuration, read from the first page again if the previous cursor is refused.
+A session's id stays the same across reads while the agent runs, and a history read names a session from the latest list.
+Goal changes on the agent's current thread advance the native controls counter. Other threads' goal events
+leave the current Tasks view and its pages unchanged. On Codex 0.172.0 and 0.173.0, Tasks also lists subagents
+that the current thread spawned directly and Codex still reports active. A fresh read drops idle
+workers. The rows carry no native names, prompts or actions. For this view, the app-server must
+report no more than 100 loaded threads. Other Codex versions omit subagent rows.
+Conversation points carry no file data and offer no restore or fork. Other Codex builds do not
+serve `checkpoints`. The app-server lists no permission rules. The read-only `settings` rows omit values and scopes Codex
+has not reported or the connector does not recognize. They do not replace the thread's
+[session settings](#session-settings) or change how a provider handles a turn.
+
+The agent carries out one native action: `session-rename` of its own session, the `current` row.
+It sends `thread/name/set` for the agent's own thread and answers `applied` once `thread/read` shows the new name.
+Codex keeps the name in the agent's own Codex home and tells every attached client, so the attached TUI shows it too.
+The rename is refused as `bad-request` for a title that starts with `/` or names a URL. It is refused as `failed-precondition` while a turn runs, after the agent's thread changed, and for the title the session already has.
+When Codex refuses the name, the state is `refused` and nothing changed.
+When Codex does not answer within 10 seconds, or answers and does not read the name back, the state is `unknown`.
+It turns `applied` once Codex reports or reads back the new name, and until then no second native action runs on the agent.
+No other row offers an action, and any other action answers `unimplemented`.
+A rename changes the session's title, never the agent's name on the mesh.
+A Codex notification that changes a view moves presence `nativeControls.seq`.
+Such notifications include a thread that starts, ends a turn, is renamed or archived, and an MCP server that starts.
+A background process can exit without a notification. When the task list changes, a cursor from
+an earlier Tasks page is refused and the client must read from the first page again.
+If Codex explicitly reports that Goals are disabled, Tasks keeps showing the thread's background
+terminals and supported subagents. Any other refused or unanswered Tasks read is `unavailable`.
+
+Codex goals are read-only in Cloud Session. On 0.172.0, Pause and Clear act on the goal the
+thread has when the request reaches Codex. Neither request can check that it is still the goal
+the owner selected, so an earlier request can pause or clear a replacement.
+
+Cloud Session does not offer Archive or Unarchive for Codex 0.172.0. Codex applies these
+operations to the selected thread and its spawned descendants. Archiving can interrupt an
+active child that the ordinary session list does not show. The request cannot limit either
+operation to the selected thread.
+
+Background commands are read-only in Cloud Session. Codex 0.172.0 lists both a command's item ID
+and its process ID, but the native Stop request only accepts the thread and process ID. Codex
+can reuse the process ID after a command exits, so a fresh list read cannot guarantee that Stop
+will reach the command the owner selected.
+
+MCP sign-in is unavailable in Cloud Session. In Codex 0.172.0, the default OAuth callback listens
+on the agent's loopback address, which a browser on another computer cannot reach directly.
+Codex reports completion for the named attempt and thread, but a successful sign-in can change the
+MCP login state of other threads in the same Codex home. Cotal does not configure or forward
+Codex OAuth callbacks.
+
+Cloud Session does not offer Enable or Disable for Codex MCP servers. In Codex 0.173.0, the
+native version check protects the profile config file. A project can replace the selected server
+without changing that file's version. Reloading can then change another thread's server while
+the selected server stays connected.
+
+Extensions is unavailable if Codex reports a plugin marketplace load error or a skill discovery
+error. The owner read does not include paths or native error details. Cloud Session does not offer
+Remove for Codex plugins. In Codex 0.173.0, uninstall accepts a plugin ID without an expected version. A request
+for an earlier installation can remove its replacement, and an absent plugin returns the same
+acknowledgment as a successful removal.
+
+Skills are read-only in Cloud Session. Codex 0.172.0 stores enable and disable settings for a path
+in the Codex home. It can accept a write after the skill is removed, and a replacement at that
+path inherits the setting. The catalog can show a skill as disabled while an already attached
+thread still loads it when explicitly selected through Codex.
+
+On Codex 0.172.0 and 0.173.0, adding or removing a skill in the managed project's watched directory
+refreshes the open Extensions view. An in-place edit to `SKILL.md` may not send a change
+notification. Use **Refresh** in Extensions and skills to read its current metadata. The first
+page reloads skill discovery without running any skill. If the inventory changes, a cursor from
+an earlier inventory is refused and the client must start again from the first page.
 
 ## Sandbox options
 
@@ -352,7 +458,7 @@ function-call and custom-tool interfaces, each with its start and its end. Tool 
 tool results are not republished onto this channel. That covers the tools you watch a seat use,
 `shell` and `apply_patch` among them. The channel is
 `events.<owner>.<actor>`, named after the seat's principal, and the rules for it are the same on
-every connector: see [connect-claude.md](connect-claude.mdx#event-plane) for the channel, the grant,
+every connector: see [Claude connector reference](claude-connector-reference.mdx) for the channel, the grant,
 and how to read it. The launcher sets `COTAL_EVENTS` by default; pass `--no-events` to opt out on an
 unrestricted space. A registration that requires events refuses `--no-events`, and its launch
 always carries the flag and the workspace root the event log lives under. A hand-driven user-mode
@@ -372,15 +478,10 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   `<workspace>/.cotal/codex/<space>-<name>-<hash>/sessions/<yyyy>/<mm>/<dd>/rollout-<stamp>-<thread>.jsonl`.
   Reading the file rather than the stream is what lets the seat resume a thread's stream where it
   stopped after its own process restarts, rather than reopening it from the top.
-- **A restarted app-server is a NEW thread, and its stream is a new one.** When the child dies and
-  the seat brings up a replacement, Codex starts a fresh thread with a fresh rollout. The seat
-  finishes the old one first, publishing what it had and closing any run left open, then begins
-  publishing the new thread under its own write-ahead log. A reader sees one stream end and another
-  begin, never one stream silently continuing under a different thread. If the new thread's file is
-  slow to appear the order is the other way round: the seat spends its whole bounded look for the new
-  file first, and the old stream ends when that look gives up, not at the moment of the restart. From
-  the give-up on it publishes nothing until the new thread binds at a later turn boundary; it does not
-  keep reporting the dead thread's activity in the meantime.
+- **An app-server restart preserves the established thread's event stream.** If a turn was open
+  when the app-server died, the host closes the interrupted run. The replacement resumes the
+  thread and appends to the same rollout. The host keeps its event cursor and write-ahead log,
+  so a reader can follow later turns without seeing previously published events a second time.
 - **The stream starts where the seat binds to the file.** `thread/start` writes nothing to disk; the
   file appears when the thread is primed. The seat binds to it then, and publishes from that point
   forward. If the file is slow to appear the seat says so in its log and looks again at each turn
@@ -395,7 +496,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   run with `RUN_ERROR` carrying the fixed message `run failed` and no code. Neither Codex's error
   text nor its `codex_error_info` is published there: both are upstream values that can echo your
   prompt or tool output, and the events channel has a different read ACL. Both reach presence as the
-  agent's condition, and an [ACP thread](acp-clients.mdx#threads) shows them when the turn fails.
+  agent's condition, and an [ACP thread](connect-more-apps.mdx) shows them when the turn fails.
 - **No user-authored text is published, ever.** Your prompts, the peer messages injected into the
   thread, and the developer instructions the persona supplies are all withheld. The events channel
   carries a different read ACL from the channel you typed into, so republishing your own words there
@@ -419,7 +520,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   different agent's event channel is refused at the door. That fence is the manager's, it reads
   the concrete form and leaves a pattern such as `events.<owner>.>` to ordinary ACL authority,
   and a foreground `cotal spawn` on your own machine grants whatever you name because it mints
-  from your own signing material. [connect-claude.md](connect-claude.mdx#event-plane) spells all
+  from your own signing material. [Claude connector reference](claude-connector-reference.mdx) spells all
   three out. Who may READ a plane is minted separately and out of band either way, with
   `cotal actor grant` on a user-auth mesh and `cotal auth mint --profile agent --allow-subscribe` on a
   static one. Who may read the plane is still that mint, not the spawn grant.
@@ -434,7 +535,7 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   that ends, or a seat that stops, while a message streams ends that message before the run. A
   reasoning summary streams only when the model provider sends one.
 - **Reasoning is off by default, and published as its summary only.** A seat launched with the
-  [`reasoningEvents` field](connectors.mdx#opt-in-launch-fields) publishes it, and sends a reasoning
+  [`reasoningEvents` field](connector-runtime-reference.mdx) publishes it, and sends a reasoning
   summary setting on every `turn/start`: the `model_reasoning_summary` set with `--opt`, else
   `auto`. Codex's model catalog can default the summary to none, and T3 Code's own Codex provider
   sends the same setting on each turn. A seat without the field publishes no reasoning, journals
@@ -493,8 +594,18 @@ Twelve things are specific to Codex and worth knowing before you read a stream:
   thread, but the host keeps driving its original thread. Cotal tool calls from the other thread
   fail with an explanation naming the managed thread. Return to that thread in Codex, or spawn
   a separate Cotal seat for another conversation. There is no thread migration or hook recovery.
-- **No session resume.** `cotal spawn --resume <id>` throws: a resumed codex thread comes up
-  without its configured MCP servers, so the agent would be mute on the mesh.
+- **Forks start from the picker.** `cotal spawn --resume <id>` with a raw id is refused. On
+  Linux, the saved-session launch picker lists up to 16 recent interactive conversations from
+  your own Codex home (`CODEX_HOME`, or `~/.codex`) recorded for the exact launch directory, the
+  ones Codex's own `/resume` lists. Each row is titled "Codex session" with its date, because
+  Codex names a conversation after its first prompt. The picker can also fork a running managed
+  Codex agent's current conversation into a new agent while the source is idle. Either way, a
+  conversation that changed since it was listed is refused. Codex records a fork as a reference
+  into its parent's rollout, so the snapshot
+  carries the source's rollout and every rollout it was forked from, 2 MiB at most in total. The
+  new agent places them in its own private home and forks there, so that home also lists the
+  source conversation. Verified on Codex 0.172.0 and 0.173.0. Resuming a managed seat's own
+  recorded thread uses its existing private store and does not fork a conversation.
 - **No tool-sharing.** `connectors.codex.mcpServers` is not implemented and throws if set.
 - **Experimental upstream surface.** `codex app-server` is labeled experimental by OpenAI (it
   is also what the Codex TUI itself runs on). The connector pins every protocol shape in one

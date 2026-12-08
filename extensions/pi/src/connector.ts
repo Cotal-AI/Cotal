@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,6 +29,7 @@ import { piCommandCatalog } from "./command-catalog.js";
 import { PI_THINKING_LEVELS } from "./model-switch.js";
 import { askLaunchRefusal, PI_FIXED_OPTIONS } from "./options.js";
 import { askPi, type PiAsk, type PiRpcResponse } from "./rpc-once.js";
+import { approvedPiSnapshot, approvedPiSource, checkPiResumeSource, listPiSavedSessions } from "./saved-sessions.js";
 
 const DIST = new URL(import.meta.url.includes("/dist/") ? "./" : "../dist/", import.meta.url);
 const SPAWN_ENTRY = fileURLToPath(new URL("spawn-entry.js", DIST));
@@ -123,7 +124,11 @@ export const piConnector: Connector = {
     },
   },
   supportsResume: true,
+  sessions: { list: listPiSavedSessions },
+  // A live seat can be forked into a new one through the Manager (fork-source.ts).
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
   supportsSessionContinuation: true,
+  supportsSleep: true,
   supportsSessionReopen: true,
   supportsPrompt: true, // pi takes the prompt as its positional initial message — see buildLaunch
   interruptKey: "\x1b", // Escape aborts the live turn ("Operation aborted")
@@ -151,6 +156,7 @@ export const piConnector: Connector = {
       throw new Error("pi connector: MCP tool-sharing is not implemented");
     if (connectorLaunchOptions("pi", opts.launchOptions).length > 0)
       throw new Error("pi connector: launch options (--opt / launchOptions) are not implemented");
+    checkPiResumeSource(opts);
     const askRefused = askLaunchRefusal(opts.fixedOptions, opts.askPermissions === true);
     if (askRefused) throw new Error(askRefused);
 
@@ -195,7 +201,8 @@ export const piConnector: Connector = {
     // exits when there is none; `--session-id` would create an empty session under the same id.
     const freshSessionId = !opts.resume && !opts.continueSession && !opts.reopenSession ? randomUUID() : undefined;
     if (freshSessionId) env.COTAL_PI_FRESH_SESSION = "1";
-    if (opts.resume) args.push("--fork", opts.resume);
+    // A saved-session handle forks a private copy of the approved bytes, added once launch work starts.
+    if (opts.resume) { if (!opts.resumeFromHandle) args.push("--fork", opts.resume); }
     else if (opts.reopenSession) args.push("--session", opts.reopenSession);
     else if (opts.continueSession) args.push("--session-id", opts.continueSession);
     else args.push("--session-id", freshSessionId!);
@@ -219,6 +226,9 @@ export const piConnector: Connector = {
     // directory is an artifact, so a failed persona write below removes it too. The control endpoint
     // is minted here, after every refusal, because minting makes its socket directory.
     if (opts.validateOnly) return { command: "", args: [] };
+    const source = opts.resumeFromHandle ? opts.resumeSource! : undefined;
+    const approved = source === undefined ? undefined
+      : source.snapshot ? approvedPiSnapshot(source.snapshot, source.revision, opts.cwd!) : approvedPiSource(opts.resume!, source.revision);
     preloadDiscovery(env);
     if (stateRoot) mkSecretDir(stateRoot);
     if (sessionStatePath) rmSync(sessionStatePath, { force: true });
@@ -226,6 +236,10 @@ export const piConnector: Connector = {
     env.COTAL_CONTROL_SOCKET = control.path;
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+    // The copy is removed with the launch's other artifacts. The seat records an opaque reference,
+    // so neither the source path nor its Pi id reaches the seat's record.
+    const resumeRecordSource = approved !== undefined ? `pfr1_${randomBytes(18).toString("base64url")}` : undefined;
+    if (approved !== undefined) args.push("--fork", writeLaunchArtifact(artifacts, "cotal-pi-fork-", "source.jsonl", approved));
     if (persona) {
       const file = writeLaunchArtifact(artifacts, "cotal-persona-", "persona.md", persona);
       env.COTAL_PI_PERSONA_FILE = file;
@@ -251,6 +265,7 @@ export const piConnector: Connector = {
       env,
       control,
       sessionStatePath,
+      ...(resumeRecordSource ? { resumeRecordSource } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },

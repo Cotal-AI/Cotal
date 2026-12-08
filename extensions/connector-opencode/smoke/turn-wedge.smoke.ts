@@ -605,6 +605,17 @@ try {
   let originalStderrWrite2: typeof process.stderr.write | undefined;
   let sessionLine = "";
   let dispose2: (() => Promise<void>) | void = undefined;
+  // The host closes its event subscription on abort. Close the fake stream as well so
+  // an expected startup refusal can finish asynchronous teardown before the next arm.
+  const context2 = () => {
+    const ctx = fakeOpenCode2Context();
+    const subscribe = ctx.event.subscribe.bind(ctx.event);
+    ctx.event.subscribe = (opts) => {
+      opts.signal.addEventListener("abort", () => ctx.end(), { once: true });
+      return subscribe(opts);
+    };
+    return ctx;
+  };
   try {
     await awaitBrokerReady(() => isReachable(servers2), { servers: servers2, attempts: 50, delayMs: 200 });
     await seedChannelRegistry({ servers: servers2, space: space2, file: { defaults: { replay: false }, channels: { team: { replay: false }, quiet: { replay: false } } } });
@@ -631,11 +642,15 @@ try {
       return originalStderrWriteMR.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
     }) as typeof process.stderr.write;
     delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
-    const ctxMR = fakeOpenCode2Context();
-    const disposeMR = await bootPlugin2(ctxMR);
-    for (let i = 0; i < 30 && exitCode2 === undefined; i++) await sleep(100);
-    process.exit = originalExit2;
-    process.stderr.write = originalStderrWriteMR;
+    try {
+      const disposeMR = await bootPlugin2(context2());
+      for (let i = 0; i < 30 && exitCode2 === undefined; i++) await sleep(100);
+      // Session resolution also shuts down after the rejected mesh start. Keep its exit stubbed.
+      await disposeMR?.();
+    } finally {
+      process.exit = originalExit2;
+      process.stderr.write = originalStderrWriteMR;
+    }
     check(
       "2.x: an unlisted model refuses before join (GET /api/model, empty list)",
       exitCode2 === 1 &&
@@ -644,7 +659,6 @@ try {
         modelRefusal2.includes("GET /api/model does not list it"),
       { exitCode2, modelRefusal2 },
     );
-    await disposeMR?.();
     delete process.env.COTAL_MODEL;
 
     // 2.x model check: while the plugins load, the listing names the provider but not the model. The
@@ -667,7 +681,7 @@ try {
       return originalStderrWriteWait.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
     }) as typeof process.stderr.write;
     delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
-    const ctxWait = fakeOpenCode2Context();
+    const ctxWait = context2();
     const disposeWait = await bootPlugin2(ctxWait);
     setTimeout(() => {
       modelListing = [{ providerID: "prov", modelID: "m" }];
@@ -711,11 +725,14 @@ try {
       return originalStderrWriteDeadline.call(process.stderr, chunk, ...(args as [BufferEncoding, (error?: Error | null) => void]));
     }) as typeof process.stderr.write;
     delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
-    const ctxDeadline = fakeOpenCode2Context();
-    const disposeDeadline = await bootPlugin2(ctxDeadline);
-    for (let i = 0; i < 30 && exitCodeDeadline === undefined; i++) await sleep(100);
-    process.exit = originalExitDeadline;
-    process.stderr.write = originalStderrWriteDeadline;
+    try {
+      const disposeDeadline = await bootPlugin2(context2());
+      for (let i = 0; i < 30 && exitCodeDeadline === undefined; i++) await sleep(100);
+      await disposeDeadline?.();
+    } finally {
+      process.exit = originalExitDeadline;
+      process.stderr.write = originalStderrWriteDeadline;
+    }
     check(
       "2.x: plugins still loading at the deadline refuse, naming the wait",
       exitCodeDeadline === 1 &&
@@ -723,7 +740,6 @@ try {
         modelRefusalDeadline.includes("plugins did not finish loading within"),
       { exitCodeDeadline, modelRefusalDeadline },
     );
-    await disposeDeadline?.();
     delete process.env.COTAL_MODEL;
     delete process.env.COTAL_MODEL_LIST_SETTLE_MS;
 
@@ -733,7 +749,7 @@ try {
     process.env.COTAL_ID = "otto2";
     delete (globalThis as { __cotalOpencodeSetup?: boolean }).__cotalOpencodeSetup;
 
-    const ctx2 = fakeOpenCode2Context();
+    const ctx2 = context2();
     originalStderrWrite2 = process.stderr.write;
     process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
       const line = String(chunk);

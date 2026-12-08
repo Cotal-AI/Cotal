@@ -79,6 +79,14 @@ if (!presenceOptions?.properties?.seq) throw new Error("expected PresenceOptions
 presenceOptions.properties.seq.type = "integer";
 presenceOptions.properties.seq.minimum = 0;
 
+// SPEC §6: the presence `nativeControls.seq` native controls counter is a non-negative integer too.
+const presenceNative = definitions.PresenceNativeControls;
+if (!presenceNative?.properties?.seq) throw new Error("expected PresenceNativeControls with seq");
+presenceNative.properties.seq.type = "integer";
+presenceNative.properties.seq.minimum = 0;
+// The counter is a hint and carries nothing else: no row, state or link may ride beside `seq`.
+presenceNative.additionalProperties = false;
+
 const sleepAt = definitions.Presence?.properties?.sleep?.properties?.at;
 if (!sleepAt) throw new Error("expected Presence.sleep.at");
 sleepAt.type = "integer";

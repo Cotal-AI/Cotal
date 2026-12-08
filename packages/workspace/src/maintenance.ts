@@ -77,6 +77,7 @@ import {
 export {
   MAINTENANCE_JOURNAL_VERSION,
   MAINTENANCE_RESUME_DOCUMENT_VERSION,
+  WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION,
   MAX_MAINTENANCE_RESUME_BYTES,
   type MaintenanceAuthMode,
   type OwnerStatus,
@@ -183,6 +184,7 @@ import {
   writeJournal,
   requireReady,
 } from "./maintenance-journal.js";
+export { maintenanceResumeVersion } from "./maintenance-journal.js";
 export {
   cutController,
   ordinaryResumeController,

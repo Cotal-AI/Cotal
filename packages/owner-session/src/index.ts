@@ -11,6 +11,8 @@ export { isFinal, SentTracker, type SentItem, type SentKind, type SentState } fr
 export { OptionList, type OptionChoice, type OptionsOutput, type SessionOption, type SetOptionOutput, type UnlistedWrite } from "./options.js";
 export { STEER_KEY_CONFLICT_DETAIL, STEER_KEY_HELD_MS, STEER_KEYS_MAX, STEER_STATE_DETAIL, steerKey, steerState, type SteerRun } from "./steer.js";
 export { SENT_GONE_ROWS_MAX, SentList, type SentDetail, type SentRow } from "./sent-list.js";
+export { NATIVE_ACTIONS_KEPT, NativeView, nativePageDefect, nativeStateFits, type NativeActionItem, type NativeActionRead, type NativeActionShown, type NativeCatalog, type NativePage, type NativePanel, type NativeState, type PageTicket } from "./native.js";
+export { nativeActionKey, type NativeActionArgs } from "./native-session.js";
 export { NotServed, openSession, OwnerSession, servesOf, type AnswerExtra, type AnswerReceipt, type OpenPrompt, type Serves, type SessionState } from "./session.js";
 export { CallRefused, type CallAnswer, type CallOutcome, type ProcessPin, type RailRead, type SeatPresence, type SessionTransport } from "./transport.js";
 export { toolCallKey, toolViewFor, toolViewOf, toolViews } from "./tool-views.js";

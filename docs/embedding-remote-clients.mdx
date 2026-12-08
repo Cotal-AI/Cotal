@@ -260,7 +260,9 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 (`define-persona`, `remove-persona`, `list-personas`, `show-persona`) and
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
-lists every owner's. Operator reads such as `slots` come only with `admin`, and the broker refuses a
+lists every owner's. A person's own view that carries `spawn` also carries
+[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
 
@@ -290,6 +292,111 @@ contracts, the cluster document and the synchronous digest stay on the package r
 A host generates the agent cluster's validators at its build as it does the Manager's: pass
 `agentBrowserContractSource()` from `@cotal-ai/core` to `generateBrowserContracts`. It returns the
 cluster document, its closure digest and each distinct schema root.
+
+### Owner session reader [#owner-session-reader]
+
+`@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
+cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
+`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
+
+- `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
+  serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
+  a choice. Readers of revision 11 keep their existing native controls.
+- What the agent serves comes from its presence. A control it does not serve rejects with
+  `NotServed` before anything is sent, and nothing falls back to another path.
+- Calls are pinned to the process presence shows, and a sent item is read back from the process
+  that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
+  whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
+  `lost` and is never sent again. A steer keeps its key. Asking again with it is a lookup only once
+  the agent has answered for that key, with the steer's item or its own state: the agent binds a key
+  when it hands the words over, and then answers what it answered first without handing them over
+  twice. A steer whose first request got no such answer is not sent again under its key, since that
+  request may never have reached the agent and the same key would start a new steer. The read-back
+  list shows whether its words arrived, and sending them again is a new steer that may hand them
+  over twice. The session keeps its steer keys apart from the rows it shows, at most
+  `STEER_KEYS_MAX`, and sends a lookup only for a key it made, with the same words and run, to the
+  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
+  age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
+  clock set back never makes an expired key young.
+- The session holds its transport's one seat. Frames of another seat are refused and counted, and
+  with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
+  epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
+  another thread or run than the event frame at its slot is left out and counted. A missing head
+  shows as a gap, a payload frame with no event frame is counted, and a failed payload read keeps the
+  transcript and says why.
+- Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
+  for another prompt or with a malformed state is refused, states never go back from `closed`, the
+  list is read again when presence moves and after a reconnect, and a failed read leaves it stale
+  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  follow the same rule, and a read-back list that contradicts the one held is read again. A read a
+  reconnect or a second presence move overtook is read again, up to four reads.
+- Every reply is judged against the newest runtime and counter the session has seen, also while a
+  read is out: a reply from a process presence has replaced is not shown as the seat's, for the
+  prompts, the read-back list, the settings, `commands` and `usage`. A prompt a list drops keeps its
+  state while a read that started earlier is out, so a late full read never takes it back from
+  `closed`.
+- It is bounded: 2000 event frames, 256 waiting payload frames, 256 sent items, and a 30 s
+  deadline on its own reads. It notifies a subscriber only when the state it shows changed.
+
+#### Native controls [#owner-session-native-controls]
+
+At agent revision 11 the session reads and acts on the agent's native controls
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)), with three methods and `state().native`:
+
+- `readNativeControls("catalog")` lists the kinds the agent serves. `readNativeControls(kind, { limit?, next?, resourceId? })`
+  reads the first page of that kind's view, or with `next: true` the page after the last one held.
+  `limit` is 1 to 32, 20 when absent. A `history` read names its session with `resourceId`, a row
+  of the latest `sessions` view.
+- `runNativeAction(action, resourceId, args?)` carries out one action on a row of the latest view
+  of its kind. `args` is the action's closed argument object, such as `{ title }` for
+  `session-rename`. Nothing is sent unless the view, from the process presence shows, holds the row
+  and offers the action enabled. The session makes the action's key and never sends the action
+  again.
+- `readNativeActionState(key)` reads how far an action this session sent got, from the process
+  that took it.
+
+The session keeps these rules:
+
+- Every call is pinned to the process presence shows and carries its `runtimeId`. An action's state
+  is read only from the process that took it. When presence shows another runtime, the session
+  drops the catalog and every view, and the actions sent to the old process are marked `gone`. Their
+  state is no longer read, and one that had not settled reads `unknown`.
+- A view holds the pages of one revision, contiguous from the first page. A next page of another
+  revision, or one that repeats a row held, is not taken. A cursor the agent refused, or one older
+  than 120 s on the session's monotonic clock, is not sent again. In each case the rows held stay,
+  marked `restart`, and the next read starts from the first page. A failed read leaves the view
+  held and marked `stale`, never empty. A page that breaks the row rules is refused.
+- `runNativeAction` rejects only when the agent refused before anything ran (`not-executed`). It
+  then keeps no record, and after a stale revision or a missing row it reads the views again. Any
+  other failure, such as a lost reply, resolves with the state `unknown`. The session reads that
+  state again when the presence counter moves.
+- States are typed: `applying`, `applied`, `refused` with its code and reason, `unknown`,
+  `authorizing` and `preview`. A state an action cannot answer reads `unknown`, and `applied`,
+  `refused` and `preview` never change once taken. A preview past its expiry is marked `expired`.
+- A sign-in's link is in the resolved value of `runNativeAction` and `readNativeActionState` only,
+  held in memory until its expiry. `state()` shows the sign-in's expiry and never its link. Past the
+  expiry the state reads `unknown` and the link is dropped.
+- The catalog, the views and the open actions are read again when presence's `nativeControls.seq`
+  moves past the last refresh, after an action settles, and after a reconnect. Nothing is read
+  until the caller asks for a view.
+- A seat whose presence does not show `nativeControls` (or `nativeActions` for an action) is refused
+  with `NotServed` before anything is sent.
+
+`NativeView` is the same reducer with no I/O, for a reader that keeps its own state.
+
+`@cotal-ai/workspace/owner-session` carries the same commands on a `Mesh`: `readNativeControls`,
+`runNativeAction` and `readNativeActionState` each take the seat, the `runtimeId` to pin and the
+command's input without `runtimeId`. They route to that runtime only and never look the runtime up
+again. `nativeCounter(seat)` reads the presence counter. `listHarnessSessions(managerInstanceId, { agent, cwd, cursor?, limit? })`
+asks one Manager instance for a harness's saved sessions before launch
+([`harness-sessions`](control-discovery.mdx#harness-sessions)) and rejects with `AgentCallFailed` when
+that Manager does not list them.
+
+`decodeFrame`, `FrameLog`, `PromptList`, `SentTracker`, `SentList`, `OptionList` and the option
+helpers are exported for a reader that keeps its own state. On this machine,
+`@cotal-ai/workspace/owner-session` reads a space over NATS for the ACP bridge and the CLI console.
 
 ### Manager instance list
 

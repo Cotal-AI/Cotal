@@ -1,80 +1,89 @@
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { globalConfigDir } from "@cotal-ai/core";
 import { executionIdentity } from "./execution-identity.js";
-import { acquireLock, processStartToken } from "./advisory-lock.js";
+import { acquireLock, acquireLockAsync, inspectLock } from "./advisory-lock.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { assertExtensionPrefixIdle, claimExtensionMutationLock } from "./extension-mutation.js";
-import { claimLocalLaunchClosure, claimUpdateClosureAccess, liveUpdateClosureOwner } from "./update-closure.js";
+import { claimUpdateClosureAccess, claimUpdateClosureAccessAsync, installationWriter, liveUpdateClosureOwner } from "./update-closure.js";
 import { readUpdateRecovery, type UpdateRecovery } from "./updates.js";
-import { readMeshRegistry } from "./mesh-registry.js";
-import { homeCotalDir } from "./cotal-home.js";
-import { MANAGER_PIDFILE, localProcessPathCandidates, recordedLocalProcessPaths } from "./local-process.js";
-import { commandIsCotalSupervisor, readProcessRecord } from "./pid.js";
-import { probeLiveness } from "./liveness.js";
+import { comparePeerVersions } from "./import-diagnosis.js";
+import { connectorProcessHolds } from "./connector-process-holds.js";
 import { protectedLocalDirectory, protectedResolvedDirectory } from "./protected-records.js";
 import { CommandFailure } from "./output.js";
 import { restoreManifestAccess } from "./manifest-access.js";
+// extensions.js imports this module too; both only call each other's functions at run time, never while loading.
+import { CorruptExtensionsManifestError, parseExtensionsManifestBytes } from "./extensions.js";
+import { localWriterGapBatchWin32, localWriterGapWin32 } from "./windows-writer-check.js";
+import { bootIdentity, holderDead, holderStart, type ConnectorHolder } from "./connector-holder-identity.js";
+import { claimDowngradeSource, sameConnectorTree } from "./connector-copy-source.js";
+import { hostedConnectorExecution, restoreHostedSelection } from "./hosted-connector-selection.js";
+import { parseSelection, UnreadableConnectorSelection, type Selection } from "./connector-selection-record.js";
+export { bindHostedConnectorVersion } from "./hosted-connector-selection.js";
+export { UnreadableConnectorSelection } from "./connector-selection-record.js";
 
-interface ConnectorHolder {
-  v: 1;
-  manager: string;
-  agent: string;
-  custody?: { pid: number; start: string; boot: string };
-}
-
-function bootIdentity(): string | undefined {
-  try { return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; }
-  catch { return undefined; }
-}
-
-function holderDead(holder: ConnectorHolder): boolean {
-  const c = holder.custody;
-  if (!c || !Number.isSafeInteger(c.pid) || c.pid <= 0 || typeof c.start !== "string" || !c.start || typeof c.boot !== "string" || !c.boot) return false;
-  const boot = bootIdentity();
-  const start = processStartToken(c.pid);
-  return (boot !== undefined && boot !== c.boot) || probeLiveness(c.pid) === "dead" ||
-    (boot === c.boot && start !== undefined && start !== c.start);
-}
-
-function setHasHolders(path: string, unpublished = false): boolean {
+/** Every live or unproven holder in a set, as the copy it pins. `undefined` pins every copy: a holder with no
+ *  copy recorded, an unreadable holder, or a set from before holders were recorded. */
+function liveHolderRoots(path: string, unpublished = false): Set<string | undefined> {
+  const live = new Set<string | undefined>();
   // No marker means this release predates durable seat provenance.
-  const marker = readLocalRecordSource(join(path, "holders-v1.json"), 128, true);
-  if (marker ? marker.toString("utf8") !== '{"v":1}\n' : !unpublished) return true;
+  const marker = readRetentionRecord(join(path, "holders-v1.json"), 128);
+  if (marker ? marker.toString("utf8") !== '{"v":1}\n' : !unpublished) return live.add(undefined);
   const directory = join(path, "holders");
-  if (unpublished && !lstatSync(directory, { throwIfNoEntry: false })) return false;
+  if (unpublished && !lstatSync(directory, { throwIfNoEntry: false })) return live;
   ownedAncestors(directory);
   for (const name of readdirSync(directory)) {
     const file = join(directory, name);
-    const bytes = readLocalRecordSource(file, 8192, true);
-    if (!bytes) return true;
-    const holder = JSON.parse(bytes.toString("utf8")) as ConnectorHolder;
-    if (holder.v !== 1 || typeof holder.manager !== "string" || typeof holder.agent !== "string" || !holderDead(holder)) return true;
+    const bytes = readRetentionRecord(file, 8192);
+    if (!bytes) { live.add(undefined); continue; }
+    let holder: ConnectorHolder;
+    try { holder = JSON.parse(bytes.toString("utf8")) as ConnectorHolder; }
+    catch { live.add(undefined); continue; }
+    if (holder.v !== 1 || typeof holder.manager !== "string" || typeof holder.agent !== "string") { live.add(undefined); continue; }
+    if (holderDead(holder)) continue;
+    live.add(typeof holder.root === "string" && holder.root ? holder.root : undefined);
   }
-  return false;
+  return live;
+}
+
+function setHasHolders(path: string, unpublished = false): boolean {
+  return liveHolderRoots(path, unpublished).size > 0;
 }
 
 /** Reserve before launch so even a Manager killed during spawn leaves a conservative holder. */
-export function retainConnectorSeat(manager: string, agent: string, localLaunch = false): { active: boolean; launched(pid?: number): void; ended(): void } {
-  const id = identity();
-  if (!id || currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
-  const release = localLaunch ? claimLocalLaunchClosure() : claimUpdateClosureAccess();
-  let file: string;
-  const holder: ConnectorHolder = { v: 1, manager, agent };
+export async function retainConnectorSeat(manager: string, agent: string, localLaunch = false): Promise<SeatHolder> {
+  if (!windowsPin()) {
+    const id = identity();
+    if (!id || currentConfig(id) === undefined) return inactiveSeatHolder;
+  }
+  const release = await claimUpdateClosureAccessAsync(localLaunch);
   try {
-    if (localLaunch && currentConfig(id) === undefined) return { active: false, launched() {}, ended() {} };
-    ownedAncestors(id.path);
-    const directory = join(id.path, "holders");
-    mkdirSync(directory, { mode: 0o700, recursive: true });
-    ownedAncestors(directory);
-    file = join(directory, `${randomBytes(16).toString("hex")}.json`);
-    writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+    const pinned = windowsPin();
+    const id = pinned ? undefined : identity();
+    if (!pinned && (!id || currentConfig(id) === undefined)) return inactiveSeatHolder;
+    const set = pinned ? dirname(pinned.root) : id!.path;
+    ownedAncestors(set);
+    const pin = await acquireLockAsync(connectorSetLockPath(set, ".connector-pin.lock"), SET_PIN_OPTIONS);
+    try { return recordSeatHolder(set, pinned?.root ?? (id && (pinnedRoot(id) ?? currentConfig(id))), manager, agent); }
+    finally { pin.release(); }
   } finally { release(); }
+}
+
+type SeatHolder = { active: boolean; launched(pid?: number): void; ended(): void };
+const inactiveSeatHolder: SeatHolder = Object.freeze({ active: false, launched() {}, ended() {} });
+
+function recordSeatHolder(set: string, root: string | undefined, manager: string, agent: string): SeatHolder {
+  const holder: ConnectorHolder = { v: 1, manager, agent, ...(root !== undefined ? { root } : {}) };
+  const directory = join(set, "holders");
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  ownedAncestors(directory);
+  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
+  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
   return {
     active: true,
     launched(pid) {
-      const boot = bootIdentity(), start = pid === undefined ? undefined : processStartToken(pid);
+      const boot = bootIdentity(), start = pid === undefined ? undefined : holderStart(pid);
       if (pid === undefined || !boot || !start) return;
       holder.custody = { pid, start, boot };
       const pending = `${file}.${randomBytes(8).toString("hex")}`;
@@ -88,70 +97,281 @@ export function retainConnectorSeat(manager: string, agent: string, localLaunch 
   };
 }
 
-function pruneConnectorSets(id: { entry: string; version: string; path: string }, holders?: readonly (string | undefined)[]): void {
-  // Older process records do not pin a connector version. Keep every set while any
-  // recorded holder may still use one, rather than infer its prefix from file age.
-  try {
-    if (updateSnapshot(id)) return;
-    if (previousConfig(id) !== currentConfig({ ...id })) return;
-    // Controller services have a separate protected custody store. Without a
-    // complete controller observation, none of their possible prefixes is idle.
-    if (!holders && existsSync(join(homeCotalDir(), "services"))) return;
-    if (holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version))) return;
-    const keep = new Set(holders ?? []);
-    if (!holders) {
-      const registry = readMeshRegistry();
-      if (registry.unusable.length) return;
-      for (const entry of registry.entries) {
-        const paths = new Set(localProcessPathCandidates(MANAGER_PIDFILE, { root: entry.root, space: entry.space }));
-        for (const row of recordedLocalProcessPaths(MANAGER_PIDFILE, entry.root)) {
-          if (row.unread) return;
-          paths.add(row.path);
-        }
-        for (const path of paths) {
-          const record = readProcessRecord(path, commandIsCotalSupervisor);
-          if (!["absent", "dead"].includes(record.state)) return;
-        }
-      }
-      const daemon = readLocalRecordSource(join(homeCotalDir(), "daemon", "daemon.lock"), 4096, true);
-      if (daemon?.length) {
-        const record = JSON.parse(daemon.toString("utf8")) as { v?: number; pid?: number };
-        if (record.v !== 1 || !Number.isInteger(record.pid) || record.pid! <= 0 || probeLiveness(record.pid!) !== "dead") return;
-      }
-    }
-    const sets = dirname(id.path);
-    ownedAncestors(sets);
-    // The reconcile child can borrow the update lock before final execution verification.
-    // Keep the set that contains the parent's rollback snapshot until the journal is cleared.
-    const snapshot = readUpdateRecovery()?.snapshot;
-    const rollbackConfig = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
-    const rollbackSet = rollbackConfig && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(rollbackConfig)) ? dirname(rollbackConfig) : undefined;
-    for (const name of readdirSync(sets)) {
-      if (!/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(name)) continue;
-      const path = join(sets, name);
-      if (path === id.path || keep.has(name) || (rollbackSet && sameConfigPath(rollbackSet, path))) continue;
-      try {
-        ownedAncestors(path);
-        // Repair leaves a private copy for the operator, not for the generation collector.
-        if (readdirSync(path).some(name => name.startsWith("selection.json.corrupt.")) || setHasHolders(path)) continue;
-        rmSync(path, { recursive: true, force: true });
-      }
-      catch { console.error(`connector set cleanup: could not remove ${name}; the update remains selected`); }
-    }
-  } catch { /* Unreadable holder state retains all sets. */ }
+function retainedSetReason(id: NonNullable<ReturnType<typeof identity>>, path: string, processHold: string | undefined, legacyHold: string | undefined): string | undefined {
+  ownedAncestors(path);
+  const files = readdirSync(path);
+  if (files.some(name => name.startsWith("selection.json.corrupt.") || name === ".retired-cotal")) return "connector recovery files are present";
+  if (processHold) return processHold;
+  const unmarked = !readRetentionRecord(join(path, "holders-v1.json"), 128);
+  if (setHasHolders(path, unmarked)) return "a seat holder is live or its exit cannot be verified";
+  if (unmarked && legacyHold) return legacyHold;
+  const selection = join(path, "selection.json");
+  const bytes = readRetentionRecord(selection, 8192);
+  if (bytes) {
+    const record = parseSelection(bytes, selection);
+    if (record.entry !== id.entry || record.version !== basename(path)) return "the connector selection does not match this installation";
+    selectedRoot(record.root, path, selectionDiffers);
+  }
+  for (const name of files.filter(name => /^cotal(?:-[a-f0-9]{16})?$/.test(name))) {
+    const reason = connectorWriterReason(join(path, name));
+    if (reason) return reason;
+  }
 }
 
-/** Collect only after the caller authenticates every local Manager and daemon. */
-export function pruneRetainedConnectorConfig(holders: readonly (string | undefined)[]): void {
+function connectorWriterReason(config: string): string | undefined {
+  ownedDirectory(config);
+  if (lstatSync(join(config, "seed"), { throwIfNoEntry: false })) ownedDirectory(join(config, "seed"));
+  for (const file of [".extensions-promotion.json", ".extensions.lock.npm-child", "seed/reconcile.cursor.json", "seed/reconcile.child.json", "seed/reconcile.recovery.json"]) {
+    if (lstatSync(join(config, file), { throwIfNoEntry: false })) return "connector writes or recovery are unfinished";
+  }
+  for (const file of [".extensions.lock", ".extensions.lock.update", "seed/reconcile.lock"]) {
+    if (inspectLock(join(config, file)).state === "active") return "a connector writer is active";
+  }
+}
+
+/**
+ * Run `body` holding this set's pin lock. The update closure belongs to one Cotal home, but the copies live in the
+ * shared config folder, where a process of another home (a Manager started with another COTAL_HOME) reads the
+ * selection and writes its holder. This lock sits in the set itself, so reading the selection and writing the holder
+ * that names it is one step for every home, and a prune never runs between them. It is held for milliseconds.
+ */
+type ConnectorSetLock = ".connector-pin.lock" | ".connector-write.lock";
+
+function connectorSetLockPath(set: string, name: ConnectorSetLock): string {
+  const path = join(set, name);
+  if (process.platform === "win32") {
+    for (const record of [path, `${path}.reclaim`]) {
+      const stat = lstatSync(record, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error(`connector set lock is not a private file: ${record}`);
+      assertWindowsRetentionPath(record);
+    }
+  }
+  return path;
+}
+
+function inspectConnectorSetLock(set: string, name: ConnectorSetLock) {
+  return inspectLock(connectorSetLockPath(set, name));
+}
+
+const SET_PIN_OPTIONS = { label: "a connector copy pin", waitMs: 60_000 };
+
+function withSetPin<T>(id: { path: string }, body: () => T, waitMs = SET_PIN_OPTIONS.waitMs): T {
+  // Only for a set that exists (a selection was read from it): the lock never creates the set.
+  ownedAncestors(id.path);
+  const lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), { ...SET_PIN_OPTIONS, waitMs });
+  try { return body(); } finally { lock.release(); }
+}
+
+/** Where a set records that a connector write made or replaced one of its copies. */
+const writtenRecord = (root: string) => join(dirname(root), ".connector-written", basename(root));
+
+function recordWritten(root: string): void {
+  const record = writtenRecord(root);
+  mkdirSync(dirname(record), { mode: 0o700, recursive: true });
+  if (process.platform === "win32") {
+    ownedDirectory(dirname(record));
+    if (writtenCopy(root)) return;
+    writeFileSync(record, "", { flag: "wx", mode: 0o600 });
+  } else writeFileSync(record, "", { mode: 0o600 });
+}
+
+function writtenCopy(root: string): boolean {
+  const record = writtenRecord(root);
+  const stat = lstatSync(record, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (process.platform === "win32") {
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("connector copy marker is not a private file");
+    ownedDirectory(dirname(record));
+    assertWindowsRetentionPath(record);
+  }
+  return true;
+}
+
+/** Free earlier copies only if the set's pin lock is free now. A pin in progress keeps its copy, and the next start
+ *  or write frees what is left, so a cleanup never waits on another process (one that may be waiting on this one). */
+function pruneIfPinFree(id: { entry: string; version: string; path: string }): void {
+  let lock: { release(): void };
+  try { lock = acquireLock(connectorSetLockPath(id.path, ".connector-pin.lock"), { label: "a connector copy pin", waitMs: 0 }); }
+  catch { return; }
+  try { pruneRetiredCopies(id); } finally { lock.release(); }
+}
+
+/**
+ * Remove earlier copies of this version's connectors that nothing still uses. A copy goes only when it isn't the
+ * selected one, isn't the update rollback's, no live holder names it, and no holder in the set leaves its copy
+ * unrecorded. It also goes only when a connector write recorded that it made or replaced that copy: a copy no write
+ * accounts for, such as one a selection record named before it was set aside as unreadable, is never removed.
+ * Anything unreadable keeps every copy. Nothing goes while another process is writing this set: its unpublished
+ * working copy is not selected and not yet held. The caller holds this set's pin lock, so no process of any Cotal
+ * home is between reading the selection and writing the holder that names it.
+ */
+function pruneRetiredCopies(id: { entry: string; version: string; path: string }): void {
+  try {
+    const writer = inspectConnectorSetLock(id.path, ".connector-write.lock");
+    if (writer.state === "active" && (process.platform === "win32" || writer.owner.pid !== process.pid)) return;
+    const selected = currentConfig(id);
+    if (selected === undefined) return;
+    const lineage = process.platform === "win32" ? previousConfig(id) : undefined;
+    const snapshot = readUpdateRecovery()?.snapshot;
+    const rollback = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
+    const live = liveHolderRoots(id.path);
+    if (live.has(undefined)) return;
+    for (const name of readdirSync(id.path)) {
+      if (!/^cotal(?:-[a-f0-9]{16})?$/.test(name)) continue;
+      const root = join(id.path, name);
+      if (sameConfigPath(root, selected) || (rollback && sameConfigPath(root, rollback))) continue;
+      if (lineage && sameConfigPath(lineage, root)) continue;
+      if ([...live].some(held => held !== undefined && sameConfigPath(held, root))) continue;
+      if (!writtenCopy(root)) continue;
+      try {
+        if (process.platform === "win32" && connectorWriterReason(root)) continue;
+        ownedDirectory(root);
+        removeRetiredConnectorTree(root);
+        rmSync(writtenRecord(root), { force: true });
+      } catch { console.error(`connector copy cleanup: could not remove ${name}; the newer copy stays selected`); }
+    }
+  } catch { /* Unreadable holder or selection state keeps every copy. */ }
+}
+
+function* olderConnectorSets(id: NonNullable<ReturnType<typeof identity>>, holders?: readonly (string | undefined)[]) {
+  const sets = dirname(id.path);
+  if (!lstatSync(sets, { throwIfNoEntry: false })) return;
+  ownedAncestors(sets);
+  const names = readdirSync(sets).filter(name => /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(name) && comparePeerVersions(name, id.version) === -1);
+  if (!names.length) return;
+  const recovery = readUpdateRecovery();
+  const snapshot = recovery?.snapshot;
+  const rollbackConfig = snapshot && /^\.update-snapshot-/.test(basename(snapshot)) ? dirname(resolve(snapshot)) : undefined;
+  const rollbackSet = rollbackConfig && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(rollbackConfig)) ? dirname(rollbackConfig) : undefined;
+  const processHolds = connectorProcessHolds(id, holders !== undefined);
+  for (const name of names) {
+    const path = join(sets, name);
+    let reason: string | undefined;
+    try {
+      reason = (rollbackSet && sameConfigPath(rollbackSet, path)) ? ROLLBACK_KEPT
+        : holders?.includes(name) ? "a running process reported this version"
+        : holders?.some(version => version === undefined || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) ? "a running process did not report a valid version"
+        : retainedSetReason(id, path, processHolds.forSet(path), processHolds.legacy);
+    } catch { reason = "holder or connector state could not be read"; }
+    yield { path, reason };
+  }
+}
+
+const ROLLBACK_KEPT = "an update can still roll back to it";
+
+/** Reclaim older sets only after selecting this installation's reconciled connector graph. The set an update
+ *  can still roll back to is kept on purpose while that update runs, so it is not reported. */
+export function pruneRetainedConnectorConfig(holders?: readonly (string | undefined)[], report = false, verifiedVersion?: string): void {
+  const kept = report ? new Map<string, string>() : undefined;
+  pruneConnectorSets(holders, kept, verifiedVersion);
+  for (const [path, reason] of kept ?? []) if (reason !== ROLLBACK_KEPT) console.error(`Connector set ${basename(path)} kept: ${reason}.`);
+}
+
+function pruneConnectorSets(holders?: readonly (string | undefined)[], kept?: Map<string, string>, verifiedVersion?: string): boolean {
+  let inspected = false;
+  try {
+    const id = identity(verifiedVersion);
+    if (!id || installationWriter()) return false;
+    if (!lstatSync(id.path, { throwIfNoEntry: false })) return false;
+    const release = claimUpdateClosureAccess();
+    try {
+      const selected = currentConfig(id);
+      if (!selected || selected !== previousConfig(id) || updateSnapshot(id) || (!holders && readUpdateRecovery())) return false;
+      inspected = true;
+      for (const { path, reason } of olderConnectorSets(id, holders)) {
+        if (reason) { kept?.set(path, reason); continue; }
+        try { removeRetiredConnectorTree(path); }
+        catch { console.error(`Connector cleanup could not remove ${basename(path)}. The current connectors remain selected.`); }
+      }
+    } finally { release(); }
+  } catch { /* Cleanup must not fail a successful reconcile. */ }
+  return inspected;
+}
+
+function retainedBytes(path: string, checkBudget: () => void): number {
+  checkBudget();
+  const stat = lstatSync(path);
+  if (!stat.isDirectory()) return stat.blocks * 512;
+  if (stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) throw new Error("connector size is unavailable");
+  let size = stat.blocks * 512;
+  const dir = opendirSync(path);
+  try {
+    for (let child = dir.readSync(); child; child = dir.readSync()) size += retainedBytes(join(path, child.name), checkBudget);
+  } finally { dir.closeSync(); }
+  return size;
+}
+
+function keptSetLine(path: string, reason: string, size?: string, separate = false): string {
+  const next = separate ? "Leave it in place for that installation."
+    : process.platform !== "linux" ? "Leave it in place. Cleanup requires Linux process checks."
+    : reason === "the process check reached its time limit" ? "Run `cotal ext seed` again when the system is less busy."
+    : reason === "local process liveness could not be verified" ? "Run `cotal ext seed` again when local processes can be inspected."
+    : reason.startsWith("a Cotal process ") || reason.startsWith("a running ") ? "Run `cotal ext seed` again after the process exits."
+    : "Run `cotal ext seed` again to retry cleanup.";
+  return `Connector set ${basename(path)} kept${size ? ` (${size})` : ""}: ${reason}. ${next}`;
+}
+
+function keptSetNote(path: string, reason: string, checkBudget: () => void, separate = false): string {
+  let size = "size unavailable";
+  try {
+    ownedAncestors(path);
+    const bytes = retainedBytes(path, checkBudget);
+    checkBudget();
+    size = `${(bytes / (1024 * 1024)).toFixed(1)} MiB on disk`;
+  } catch { /* No estimate for a set that could not be measured. */ }
+  return keptSetLine(path, reason, size, separate);
+}
+
+/** Read-only retention notes for the selected installation. */
+export function retainedConnectorNotes(): string[] {
+  return connectorNotes();
+}
+
+/** Reclaim and describe the sets in one process census. */
+export function pruneRetainedConnectorNotes(): string[] {
+  const kept = new Map<string, string>();
+  return connectorNotes(pruneConnectorSets(undefined, kept) ? kept : undefined);
+}
+
+function connectorNotes(kept?: ReadonlyMap<string, string>): string[] {
+  const notes: string[] = [];
+  let deadline: number | undefined, remaining = 5000;
+  const checkBudget = () => {
+    const now = performance.now();
+    deadline ??= now + 50;
+    if (--remaining < 0 || now >= deadline) throw new Error("connector size is unavailable");
+  };
   try {
     const id = identity();
-    if (!id || currentConfig(id) === undefined) return;
-    const release = claimUpdateClosureAccess();
-    try { pruneConnectorSets(id, holders); } finally { release(); }
-  } catch { /* Cleanup must never fail a successful update. */ }
+    if (!id || installationWriter()) return notes;
+    if (kept) {
+      for (const [path, reason] of kept) notes.push(keptSetNote(path, reason, checkBudget));
+    } else {
+      for (const { path, reason } of olderConnectorSets(id)) {
+        if (reason) notes.push(keptSetNote(path, reason, checkBudget));
+      }
+    }
+    const installs = dirname(dirname(dirname(id.path)));
+    if (!lstatSync(installs, { throwIfNoEntry: false })) return notes;
+    ownedAncestors(installs);
+    for (const key of readdirSync(installs)) {
+      const sets = join(installs, key, "sets");
+      const shortKey = process.platform === "win32" && /^[a-f0-9]{24}$/.test(key);
+      if ((!shortKey && !/^[a-f0-9]{64}$/.test(key)) || sets === dirname(id.path) ||
+          (process.platform === "win32" && sets === legacyWindowsSets(id.entry))) continue;
+      try {
+        const record = readLineage(sets);
+        if (!record || (shortKey ? windowsRetentionKey(record.entry) : retentionKey(record.entry)) !== key || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version) || comparePeerVersions(record.version, id.version) !== -1) continue;
+        const path = join(sets, record.version);
+        selectedRoot(record.root, path, selectionDiffers);
+        notes.push(keptSetNote(path, `it belongs to a separate installation at ${record.entry.replace(/[\p{Cc}\p{Cf}]/gu, "?")}`, checkBudget, true));
+      } catch { /* A foreign selection that cannot be validated is left untouched. */ }
+    }
+  } catch { /* A retention note must not fail the command. */ }
+  return notes;
 }
 
-interface Selection { readonly v: 1; readonly entry: string; readonly version: string; readonly root: string; readonly snapshot?: string }
 const selectionDiffers = "connector retention selection differs from this installation";
 
 function writeSelection(path: string, record: Selection): void {
@@ -162,21 +382,6 @@ function writeSelection(path: string, record: Selection): void {
   } finally { rmSync(pending, { force: true }); }
 }
 
-export class UnreadableConnectorSelection extends Error {
-  constructor(path: string, reason: string) {
-    super(`connector retention selection at ${path} is unreadable: ${reason}. Run \`cotal ext seed --repair\` to repair the connectors.`);
-  }
-}
-
-function parseSelection(bytes: Buffer, path: string): Selection {
-  let record: unknown;
-  try { record = JSON.parse(bytes.toString("utf8")); }
-  catch { throw new UnreadableConnectorSelection(path, "invalid JSON"); }
-  const selection = record as Selection | null;
-  if (selection?.v !== 1 || typeof selection.version !== "string" || typeof selection.root !== "string" || typeof selection.entry !== "string")
-    throw new UnreadableConnectorSelection(path, "unrecognized record shape");
-  return selection;
-}
 function retentionEntryKey(logicalEntry: string): string {
   // pnpm dlx unpacks into `<cache>/pnpm/dlx/<pkg-hash>/<instance-id>/node_modules/...` and replaces
   // `<instance-id>` whenever its dlx cache refreshes. Keying across that transient segment keeps
@@ -184,31 +389,67 @@ function retentionEntryKey(logicalEntry: string): string {
   return logicalEntry.replace(/([/\\]pnpm[/\\]dlx[/\\][^/\\]+[/\\])[^/\\]+(?=[/\\]node_modules[/\\])/, "$1*");
 }
 const retentionKey = (entry: string) => createHash("sha256").update(retentionEntryKey(entry)).digest("hex");
-function identity(): { entry: string; version: string; path: string } | undefined {
-  if (process.platform !== "linux" && process.platform !== "darwin") return;
-  const execution = executionIdentity();
+const windowsRetentionKey = (entry: string) => retentionKey(entry).slice(0, 24);
+/** Platforms where connector retention is on. */
+function retentionOs(): boolean {
+  return process.platform === "linux" || process.platform === "darwin" || process.platform === "win32";
+}
+/** The desktop app's bundled runtime on Windows has no retention proof yet, so it keeps one connector root there.
+ *  On Linux and macOS it is keyed by its installed path like any other installation. */
+function desktopRuntimeWithoutRetention(loaded: string, logical: string): boolean {
+  return process.platform === "win32" && (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json")));
+}
+function identity(verifiedVersion?: string): { entry: string; version: string; path: string } | undefined {
+  if (!retentionOs()) return;
+  const execution = hostedConnectorExecution?.execution ?? executionIdentity();
   if (!execution) return;
   const loaded = dirname(dirname(execution.loadedEntry));
   const logical = dirname(dirname(execution.logicalEntry));
   if ([loaded, logical].some(root => basename(root) === "bin" && (existsSync(join(dirname(root), "implementations")) || existsSync(join(dirname(root), "pnpm-workspace.yaml"))))) return;
-  if (existsSync(join(loaded, "desktop-runtime.json")) || existsSync(join(logical, "desktop-runtime.json"))) return;
-  const meta = JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")) as { version?: unknown };
-  if (typeof meta.version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(meta.version)) throw new Error("connector selection has no valid loaded version");
+  // On Linux and macOS a repair or an add from the app also works on a copy beside the one its running agents use.
+  if (desktopRuntimeWithoutRetention(loaded, logical)) return;
+  const version: unknown = verifiedVersion ?? hostedConnectorExecution?.version ?? JSON.parse(readFileSync(join(loaded, "package.json"), "utf8")).version;
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version)) throw new Error("connector selection has no valid version");
   const entry = retentionEntryKey(execution.logicalEntry);
-  const key = retentionKey(execution.logicalEntry);
-  return { entry, version: meta.version, path: join(globalConfigDir(), "installs", key, "sets", meta.version) };
+  const key = process.platform === "win32" ? windowsRetentionKey(entry) : retentionKey(entry);
+  return { entry, version, path: join(globalConfigDir(), "installs", key, "sets", version) };
 }
 function ownedDirectory(path: string): void {
   const stat = lstatSync(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) throw new Error(`connector retention directory is not private: ${path}`);
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    if (process.platform === "win32") { assertWindowsRetentionPath(path); return; }
+    if (stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0) return;
+  }
+  throw new Error(`connector retention directory is not private: ${path}`);
+}
+
+function assertWindowsRetentionPath(path: string, requireEntryOwner = true): void {
+  const gap = localWriterGapWin32(path, requireEntryOwner);
+  if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+}
+
+function readRetentionRecord(path: string, limit: number): Buffer | undefined {
+  if (process.platform === "win32") {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) throw new Error(`connector retention record is not a private file: ${path}`);
+    assertWindowsRetentionPath(path);
+  }
+  return readLocalRecordSource(path, limit, true);
+}
+
+function resolveRetentionDirectory(path: string, what: string): string {
+  if (process.platform === "win32") assertWindowsRetentionPath(path, path === resolve(globalConfigDir()));
+  return protectedResolvedDirectory(path, what);
 }
 function ownedAncestors(path: string): void {
   const config = resolve(globalConfigDir());
-  protectedResolvedDirectory(config, "the connector config folder");
+  if (process.platform !== "win32") protectedResolvedDirectory(config, "the connector config folder");
   for (let parent = path; parent !== config; parent = dirname(parent)) {
     if (parent === dirname(parent)) throw new Error("connector retention escaped its config directory");
     ownedDirectory(parent);
   }
+  if (process.platform === "win32") ownedDirectory(config);
 }
 
 function recordedConfigBase(saved: string, expected: string, config: string): string | undefined {
@@ -229,7 +470,7 @@ function sameConfigPath(saved: string, expected: string): boolean {
 
 function sameConfigBase(left: string, right: string): boolean {
   const what = "the connector config folder";
-  return existsSync(left) && existsSync(right) && protectedResolvedDirectory(left, what) === protectedResolvedDirectory(right, what);
+  return existsSync(left) && existsSync(right) && resolveRetentionDirectory(left, what) === resolveRetentionDirectory(right, what);
 }
 
 function resolveSelectedRoot(saved: string, set: string, expected: string): string | undefined {
@@ -242,7 +483,7 @@ function resolveSelectedRoot(saved: string, set: string, expected: string): stri
   if (basename(oldBase) !== basename(config) || lstatSync(oldBase, { throwIfNoEntry: false })) return;
   let ancestor = dirname(oldBase);
   while (!lstatSync(ancestor, { throwIfNoEntry: false })) ancestor = dirname(ancestor);
-  protectedResolvedDirectory(ancestor, "the former connector config folder");
+  resolveRetentionDirectory(ancestor, "the former connector config folder");
   return expected;
 }
 
@@ -291,6 +532,7 @@ function selectedRoot(saved: string, set: string, mismatch: string, prepare?: (p
     if (!stat && moved) throw selectionMismatch(saved, expected, mismatch, `the moved ${name} directory is missing`);
     if (moved && stat?.isSymbolicLink()) throw selectionMismatch(saved, expected, mismatch, `the moved ${name} directory is a symbolic link`);
     if (stat && !stat.isDirectory()) throw new Error(`retained connector state is not a real directory: ${path}`);
+    if (stat && process.platform === "win32") assertWindowsRetentionPath(path);
   }
   if (moved && !lstatSync(join(root, "extensions", "extensions.json"), { throwIfNoEntry: false })?.isFile())
     throw selectionMismatch(saved, expected, mismatch, "the moved extensions manifest is missing or not a real file");
@@ -301,18 +543,27 @@ function readLineage(sets: string): Selection | undefined {
   const path = join(sets, "current.json");
   if (!lstatSync(sets, { throwIfNoEntry: false })) return;
   ownedAncestors(sets);
-  const bytes = readLocalRecordSource(path, 8192, true);
+  const bytes = readRetentionRecord(path, 8192);
   return bytes ? parseSelection(bytes, path) : undefined;
 }
 
 function previousConfig(id: { entry: string; path: string }, prepare?: (path: string) => void): string | undefined {
-  const sets = dirname(id.path);
-  const record = readLineage(sets);
+  let sets = dirname(id.path);
+  let record = readLineage(sets);
+  if (!record && process.platform === "win32") {
+    // Inherit into the short layout without moving a root that an older process may still use.
+    sets = legacyWindowsSets(id.entry);
+    record = readLineage(sets);
+  }
   if (!record) return;
   const versionDir = join(sets, record.version);
   const mismatch = "invalid previous connector retention selection";
   if (record.entry !== id.entry || !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(record.version)) throw new Error(mismatch);
   return selectedRoot(record.root, versionDir, mismatch, prepare);
+}
+
+function legacyWindowsSets(entry: string): string {
+  return join(globalConfigDir(), "installs", retentionKey(entry), "sets");
 }
 
 function rejectLinkedSet(id: { entry: string; version: string; path: string }, refuse: () => never): void {
@@ -342,7 +593,7 @@ export function foreignUpdateInstallation(record: UpdateRecovery): boolean {
     if (!own || !journal || !snapshot || !isAbsolute(journal) || resolve(journal) !== journal ||
         basename(journal) !== "execution.json" || !/^\.transaction-[A-Za-z0-9]+$/.test(basename(dirname(journal)))) return false;
     protectedLocalDirectory(dirname(journal));
-    const bytes = readLocalRecordSource(journal, 4 * 1024 * 1024, true);
+    const bytes = readRetentionRecord(journal, 4 * 1024 * 1024);
     if (!bytes) return false;
     const tx = JSON.parse(bytes.toString("utf8"));
     const installed: unknown = tx?.installed;
@@ -378,13 +629,16 @@ function snapshotConfig(path: string | undefined, previous?: string, selectedPat
   const config = dirname(path);
   const base = resolve(globalConfigDir());
   if (sameConfigPath(config, base)) return config;
-  const selected = selectedPath ?? identity()?.path;
+  const id = !selectedPath || process.platform === "win32" ? identity() : undefined;
+  const selected = selectedPath ?? id?.path;
   const generation = dirname(config), version = basename(generation);
-  if (!selected || !sameConfigPath(dirname(generation), dirname(selected)) || (previous !== undefined && version !== previous) ||
+  const sets = selected && (sameConfigPath(dirname(generation), dirname(selected)) ? dirname(selected)
+    : process.platform === "win32" && id && sameConfigPath(dirname(generation), legacyWindowsSets(id.entry)) ? legacyWindowsSets(id.entry) : undefined);
+  if (!sets || (previous !== undefined && version !== previous) ||
       !/^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?$/.test(version) || !/^cotal(?:-[a-f0-9]{16})?$/.test(basename(config))) return;
   if (!lstatSync(base, { throwIfNoEntry: false })) return config;
-  protectedResolvedDirectory(base, "the connector config folder");
-  const expected = join(dirname(selected), version, basename(config));
+  resolveRetentionDirectory(base, "the connector config folder");
+  const expected = join(sets, version, basename(config));
   let parent = base;
   for (const part of relative(base, expected).split(sep)) {
     parent = join(parent, part);
@@ -394,9 +648,15 @@ function snapshotConfig(path: string | undefined, previous?: string, selectedPat
   return config;
 }
 
-function updateSnapshot(id: { entry: string; version: string; path: string }): string | undefined {
+function extensionStageConfig(): boolean {
   // Extension validation temporarily selects its private stage through XDG_CONFIG_HOME.
-  if (basename(dirname(globalConfigDir())) === "config" && basename(dirname(dirname(globalConfigDir()))).startsWith(".extensions.stage-")) return;
+  const parent = dirname(globalConfigDir());
+  return (basename(parent) === "config" && basename(dirname(parent)).startsWith(".extensions.stage-")) ||
+    (process.platform === "win32" && /^\.s-[A-Za-z0-9]{6}$/.test(basename(parent)));
+}
+
+function updateSnapshot(id: { entry: string; version: string; path: string }): string | undefined {
+  if (extensionStageConfig()) return;
   if (process.env.COTAL_UPDATE_PARENT !== String(process.ppid)) return;
   const record = readUpdateRecovery();
   if (!record || record.phase !== "replacing" || record.target !== id.version || record.owner?.pid !== process.ppid || !liveUpdateClosureOwner(record) || !record.snapshot) return;
@@ -413,7 +673,7 @@ function currentConfig(id: { entry: string; version: string; path: string }, pre
   rejectLinkedSet(id, () => { throw new Error(`connector retention directory is not private: ${id.path}`); });
   if (existsSync(id.path)) ownedAncestors(id.path);
   const path = join(id.path, "selection.json");
-  const bytes = readLocalRecordSource(path, 8192, true);
+  const bytes = readRetentionRecord(path, 8192);
   if (!bytes) {
     const snapshot = updateSnapshot(id);
     if (snapshot) return;
@@ -429,9 +689,128 @@ function currentConfig(id: { entry: string; version: string; path: string }, pre
   return selected ? root : undefined;
 }
 
-/** Read selected, update snapshot, predecessor or legacy state, then the fresh installation's future root. */
+/** Read selected, update snapshot, predecessor or legacy state, then the fresh installation's future root.
+ *  Once this process has loaded connector code from a copy, it keeps reading that copy: see pinConnectorConfig. */
 export function connectorConfigDir(): string {
-  return selectedConnectorConfig();
+  const working = windowsWorkingCopy();
+  if (working) return working.root;
+  const pinned = windowsPin();
+  if (pinned) return pinned.root;
+  const id = identity();
+  return (id && (pinnedRoot(id) ?? inheritedWrite(id))) ?? selectedConnectorConfig();
+}
+
+/** Prove that this installation selected its running release, or allow layouts without retention.
+ *  `restored` also asks that no aside copy waits to be restored, which `inheritConnectorConfig` would write back. */
+export function hasCurrentConnectorSelection({ allowUnretained = false, restored = false } = {}): boolean {
+  const id = identity();
+  return id === undefined ? allowUnretained : currentConfig(id) !== undefined && !(restored && lstatSync(retiredCanonical(id.path), { throwIfNoEntry: false }));
+}
+
+/** Describe a retained installation's read-only inventory when its current set is absent. */
+export function connectorInventoryOrigin(): { version?: string; target: string } | undefined {
+  if (windowsWorkingCopy() || windowsPin()) return;
+  const id = identity();
+  if (!id || extensionStageConfig() || pinnedRoot(id) || inheritedWrite(id) || currentConfig(id)) return;
+  const root = selectedConnectorConfig();
+  if (root === globalConfigDir()) return { target: id.version };
+  const previous = previousConfig(id);
+  if (previous && root === previous) return { version: basename(dirname(previous)), target: id.version };
+}
+
+/** The copy this process loaded connector code from, keyed by its set so a process that points
+ *  XDG_CONFIG_HOME at a stage reads the stage, never the live pin. */
+let processPin: { readonly set: string; readonly root: string; readonly config?: string; holder?: string } | undefined;
+function windowsPin() {
+  return process.platform === "win32" && processPin?.config === resolve(globalConfigDir()) ? processPin : undefined;
+}
+function windowsWorkingCopy() {
+  return process.platform === "win32" && openWrite?.config === resolve(globalConfigDir()) ? openWrite : undefined;
+}
+function pinnedRoot(id: { path: string }): string | undefined {
+  if (!processPin) return;
+  if (processPin.set === id.path) return processPin.root;
+  // npm replaces the Windows package manifest in place while the Manager keeps its loaded graph.
+  if (process.platform === "win32" && dirname(processPin.set) === dirname(id.path)) return processPin.root;
+}
+
+/** The unpublished working copy a parent connector writer handed this child. A child that reads another config
+ *  (a stage verifier points XDG_CONFIG_HOME into its stage) is not writing that set, and ignores it. */
+function inheritedWrite(id: { path: string }): string | undefined {
+  const root = process.env[CONNECTOR_WRITE_ENV];
+  if (!root || dirname(root) !== id.path) return undefined;
+  if (resolve(root) !== root || !/^cotal-[a-f0-9]{16}$/.test(basename(root)))
+    throw new Error("the inherited connector working copy is not in this installation's connector set");
+  ownedAncestors(root);
+  return root;
+}
+
+/**
+ * Pin the selected connector copy for the rest of this process, before it imports connector code from it.
+ * A Manager imports each connector once, and its launches run that module's files, so its manifest reads, package
+ * reads and launches must all stay on the copy it imported from. A later write publishes a new copy beside this one
+ * and switches the selection, and this process takes it at its next start. While the process lives, a holder naming
+ * the copy keeps it on disk. A crashed process leaves a holder its process identity later proves dead.
+ * Installs without retention (a checkout or the app's runtime on Windows) have one copy, and nothing is pinned.
+ */
+export function pinConnectorConfig(): string {
+  const working = windowsWorkingCopy();
+  if (working) {
+    // Code imported by a write can remain loaded after it publishes or fails.
+    if (!working.holder) working.holder = holdConnectorRoot(working.set, working.root);
+    working.imported = true;
+    return working.root;
+  }
+  const held = windowsPin();
+  if (held) return held.root;
+  const id = identity();
+  if (!id) return globalConfigDir();
+  if (process.platform === "win32" && !pinnedRoot(id)) {
+    const root = inheritedWrite(id);
+    if (root) { pinTo(id, root, true); return root; }
+  }
+  const pinned = pinnedRoot(id);
+  if (pinned) {
+    if (hostedConnectorExecution) restoreHostedSelection(id, pinned, { selectedRoot, withSetPin, currentConfig, writeSelection });
+    return pinned;
+  }
+  const inherited = inheritedWrite(id);
+  if (inherited) return inherited;
+  const release = claimUpdateClosureAccess();
+  try {
+    if (currentConfig(id) === undefined) {
+      const fallback = selectedConnectorConfig();
+      if (process.platform === "win32" && /^cotal(?:-[a-f0-9]{16})?$/.test(basename(fallback))) {
+        const previous = previousConfig(id);
+        if (previous === fallback || (dirname(fallback) === id.path && existsSync(fallback))) {
+          const holderSet = dirname(fallback);
+          return withSetPin({ path: holderSet }, () => {
+            if (selectedConnectorConfig() !== fallback) throw new Error("connector selection changed before it could be pinned");
+            pinTo(id, fallback, true, holderSet);
+            return fallback;
+          });
+        }
+      }
+      if (process.platform !== "win32" && !extensionStageConfig() && fallback !== join(id.path, "cotal") && fallback !== updateSnapshot(id)) {
+        const origin = connectorInventoryOrigin();
+        const source = origin?.version ? `the connector set from ${origin.version}` : "the legacy shared connector inventory";
+        throw new Error(`No current connector set for ${id.version}; ${source} is available for inspection only. Run \`cotal ext seed --repair\` to reconcile this installation.`);
+      }
+      if (process.platform === "win32") return fallback;
+      if (fallback !== join(id.path, "cotal") || !existsSync(fallback)) return fallback;
+    }
+    return withSetPin(id, () => {
+      const current = currentConfig(id);
+      if (process.platform === "win32" && current === undefined) return selectedConnectorConfig();
+      const canonical = join(id.path, "cotal");
+      const root = current ?? (selectedConnectorConfig() === canonical && existsSync(canonical) ? selectedRoot(canonical, id.path, selectionDiffers) : undefined);
+      if (root === undefined) throw new Error(`The connector selection at ${id.path} disappeared before it could be pinned. Run \`cotal ext seed --repair\` to reconcile this installation.`);
+      try { pinTo(id, root, true); }
+      catch (error) { throw new Error(`Cannot keep the connector copy at ${root}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }); }
+      pruneRetiredCopies(id);
+      return root;
+    });
+  } finally { release(); }
 }
 
 function selectedConnectorConfig(prepare?: (path: string) => void): string {
@@ -467,6 +846,9 @@ export function previousUpdateConnectorConfig(): string | undefined {
  * only the restored directory permissions.
  */
 export function prepareConnectorConfigForUpdate(onChange?: () => void, onModeChange?: () => void): void {
+  const windows = process.platform === "win32";
+  const id = windows ? identity() : undefined;
+  if (windows && !id) return;
   const config = resolve(globalConfigDir());
   const what = "the Cotal connector configuration";
   let changed = false;
@@ -483,11 +865,16 @@ export function prepareConnectorConfigForUpdate(onChange?: () => void, onModeCha
   };
   let ancestor = dirname(config);
   while (!lstatSync(ancestor, { throwIfNoEntry: false })) ancestor = dirname(ancestor);
-  protectedResolvedDirectory(ancestor, what);
+  resolveRetentionDirectory(ancestor, what);
 
   const repair = (path: string): boolean => {
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return false;
+    if (process.platform === "win32") {
+      ownedDirectory(path);
+      writable(path, constants.R_OK | constants.W_OK | constants.X_OK);
+      return true;
+    }
     if (!stat.isDirectory() || stat.uid !== process.getuid?.()) refuse(path, "is not a real directory owned by this account");
     const mode = (stat.mode & 0o7755) | 0o700;
     if (mode !== (stat.mode & 0o7777)) {
@@ -500,7 +887,7 @@ export function prepareConnectorConfigForUpdate(onChange?: () => void, onModeCha
     return true;
   };
   if (!repair(config)) { writable(ancestor, constants.W_OK | constants.X_OK); return; }
-  protectedResolvedDirectory(config, what);
+  resolveRetentionDirectory(config, what);
   const repairPath = (path: string): void => {
     if (path === config) return;
     const child = relative(config, path);
@@ -512,26 +899,26 @@ export function prepareConnectorConfigForUpdate(onChange?: () => void, onModeCha
       if (dir !== path) ownedDirectory(dir);
     }
   };
-  const id = identity();
-  if (id) {
-    repairPath(dirname(id.path));
-    rejectLinkedSet(id, () => refuse(id.path, "is not a real directory owned by this account"));
-    repairPath(id.path);
-    recoverRetiredCanonical(id.path, noteChange);
+  const installation = windows ? id : identity();
+  if (installation) {
+    repairPath(dirname(installation.path));
+    rejectLinkedSet(installation, () => refuse(installation.path, "is not a real directory owned by this account"));
+    repairPath(installation.path);
+    recoverRetiredCanonical(installation.path, noteChange);
   }
-  const current = id && currentConfig(id, repairPath);
+  const current = installation && currentConfig(installation, repairPath);
   // A bound downgrade inherits its snapshot into a new root, never the existing generation.
-  if (id && !current && updateSnapshot(id)) return;
-  const selected = current ?? (id && previousConfig(id, repairPath)) ?? config;
+  if (installation && !current && updateSnapshot(installation)) return;
+  const selected = current ?? (installation && previousConfig(installation, repairPath)) ?? config;
   const walk = (path: string): void => {
-    if (!repair(path)) return;
+    if (!repair(path) || windows) return;
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       if (entry.isDirectory()) walk(join(path, entry.name));
     }
   };
   for (const name of ["seed", "extensions"]) walk(join(selected, name));
   // Retention removes an unfinished same-version copy before it copies the selected source.
-  if (id && !current && existsSync(id.path)) walk(id.path);
+  if (installation && !current && existsSync(installation.path)) walk(installation.path);
 }
 
 /** Check eligibility and report any completed canonical recovery, without mutating predecessor state. */
@@ -548,23 +935,74 @@ export function inheritConnectorConfig(): void {
   if (id) selectConnectorConfig(id);
 }
 
-function sameConnectorTree(left: string, right: string): boolean {
-  const a = lstatSync(left, { throwIfNoEntry: false }), b = lstatSync(right, { throwIfNoEntry: false });
-  if (!a || !b) return a === b;
-  if (a.mode !== b.mode) return false;
-  if (a.isSymbolicLink() && b.isSymbolicLink()) return readlinkSync(left) === readlinkSync(right);
-  if (a.isFile() && b.isFile()) return a.size === b.size && readFileSync(left).equals(readFileSync(right));
-  if (!a.isDirectory() || !b.isDirectory()) return false;
-  const names = (path: string) => readdirSync(path).filter(name => !retentionLockFile(name)).sort();
-  const first = names(left), second = names(right);
-  return first.length === second.length && first.every((name, i) => name === second[i] && sameConnectorTree(join(left, name), join(right, name)));
+/** Only the canonical npm executable currently on disk may recover a newer retained graph. */
+export function downgradeConnectorSource(): string | undefined {
+  const id = identity(), execution = executionIdentity();
+  if (!id || !execution || process.platform !== "linux" || execution.logicalEntry !== execution.loadedEntry ||
+      !id.entry.endsWith("/lib/node_modules/cotal-ai/dist/cotal.js") || updateSnapshot(id)) return;
+  const loaded = Object.getOwnPropertyDescriptor(globalThis, Symbol.for("cotal.execution.loaded.version"));
+  if (loaded?.writable !== false || loaded.configurable !== false || loaded.value !== id.version) return;
+  const selected = currentConfig(id);
+  if (selected) return selected; // admission may already have copied the newer graph
+  const prior = previousConfig(id);
+  return prior && comparePeerVersions(basename(dirname(prior)), id.version) === 1 ? prior : undefined;
 }
 
 const retentionLockFile = (name: string) => /^reconcile\.(?:lock(?:\..*)?|child\.json)$/.test(name);
+const includeRetainedEntry = (path: string) => !retentionLockFile(basename(path));
+
+export function copyConnectorTree(source: string, destination: string, mode = 0, include?: (path: string) => boolean): void {
+  if (process.platform !== "win32") {
+    cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, ...(include ? { filter: include } : {}) });
+    return;
+  }
+  checkWindowsCopyEntries(source, include);
+  const junctions: { target: string; path: string }[] = [];
+  cpSync(source, destination, { recursive: true, verbatimSymlinks: true, mode, filter: (path, copy) => {
+    if (include && !include(path)) return false;
+    if (!lstatSync(path).isSymbolicLink()) return true;
+    const target = readlinkSync(path);
+    // Node's recursive copy requests symlink privilege even for absolute directory links.
+    // npm and the extension peer binder use junctions for these paths on Windows.
+    if (!isAbsolute(target) || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) return true;
+    junctions.push({ target, path: copy });
+    return false;
+  } });
+  for (const { target, path } of junctions) symlinkSync(target, path, "junction");
+}
+
+function checkWindowsCopyEntries(source: string, include?: (path: string) => boolean): void {
+  const started = process.env.COTAL_CONNECTOR_COPY_TIMING === "1" ? performance.now() : undefined;
+  let entries = 0;
+  let batch: { path: string; link: boolean }[] = [];
+  const verify = () => {
+    if (!batch.length) return;
+    const gap = localWriterGapBatchWin32(batch);
+    if (gap) throw new Error(`connector retention path is not private: ${gap.path} ${gap.reason}`);
+    batch = [];
+  };
+  // Verify a directory before entering it. Non-directory siblings can share one native query.
+  const walk = (path: string): void => {
+    if (include && !include(path)) return;
+    const stat = lstatSync(path);
+    entries++;
+    batch.push({ path, link: stat.isSymbolicLink() });
+    if (stat.isDirectory() || batch.length === 32) verify();
+    if (stat.isDirectory()) for (const name of readdirSync(path)) walk(join(path, name));
+  };
+  walk(source);
+  verify();
+  if (started !== undefined) console.error(`Windows connector ACL check (${basename(source)}): ${entries} entries in ${Math.round(performance.now() - started)} ms`);
+}
 
 function removeRetiredConnectorTree(path: string): void {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (!stat?.isDirectory()) return;
+  if (process.platform === "win32") {
+    ownedDirectory(path);
+    rmSync(path, { recursive: true });
+    return;
+  }
   if (stat.uid !== process.getuid?.()) throw new Error("cannot clean an unowned connector directory");
   if ((stat.mode & 0o700) !== 0o700) chmodSync(path, (stat.mode & 0o7777) | 0o700);
   for (const child of readdirSync(path, { withFileTypes: true })) {
@@ -576,6 +1014,7 @@ function removeRetiredConnectorTree(path: string): void {
 const retiredCanonical = (set: string) => join(set, ".retired-cotal");
 
 function recoverRetiredCanonical(set: string, onChange?: () => void): void {
+  if (process.platform === "win32") return;
   const aside = retiredCanonical(set);
   if (!lstatSync(aside, { throwIfNoEntry: false })) return;
   // Self-update preflight can reach this before restoring a stale update journal.
@@ -591,6 +1030,301 @@ function recoverRetiredCanonical(set: string, onChange?: () => void): void {
     } else renameSync(aside, canonical);
     onChange?.();
   } finally { release(); }
+}
+
+/** The environment variable a connector writer hands its children, naming its unpublished working copy. */
+export const CONNECTOR_WRITE_ENV = "COTAL_CONNECTOR_WRITE";
+
+/** This process's open connector write: the copy it writes into, the copy it came from, and its set lock. */
+let openWrite: { readonly set: string; readonly root: string; readonly from: string; readonly downgrade?: true; readonly config?: string; readonly lock?: { release(): void }; holder?: string; imported?: true } | undefined;
+
+/**
+ * Start a connector write on a working copy that nothing launches from.
+ *
+ * Every connector write (ext seed and its repair, ext add, ext remove, offline update) runs inside this. With
+ * retention on, the selected copy is cloned beside itself (`<set>/cotal-<random>`, copy-on-write where the file
+ * system clones), and this process reads and writes only that copy until it publishes. Its children (the seed's
+ * `ext add` children) inherit the copy through {@link CONNECTOR_WRITE_ENV}. One writer per set holds the set lock
+ * from the copy to the switch. A lock whose holder can't be read refuses the write rather than being reclaimed.
+ *
+ * Returns false where there is no copy to switch (a checkout, the app's runtime on Windows, a POSIX update snapshot in
+ * progress, or a process that already writes), and the caller writes the selected copy as before.
+ */
+export function beginConnectorWrite(downgrade = false): boolean {
+  assertConnectorWriteGeneration();
+  const id = identity();
+  if (!id || openWrite) return false;
+  if (inheritedWrite(id)) return false;
+  const release = claimUpdateClosureAccess();
+  try {
+    if (process.platform !== "win32" && updateSnapshot(id)) return false;
+    const from = downgrade ? downgradeConnectorSource() : currentConfig(id) ?? (process.platform === "win32" && previousConfig(id) ? selectConnectorConfig(id) : undefined);
+    if (from === undefined) return false;
+    if (downgrade) mkdirSync(id.path, { recursive: true, mode: 0o700 });
+    ownedAncestors(id.path);
+    ownedDirectory(from);
+    const releaseSource = downgrade ? claimDowngradeSource(from, ownedAncestors) : () => {};
+    try {
+      const lock = acquireLock(connectorSetLockPath(id.path, ".connector-write.lock"), { label: "a connector write", waitMs: process.platform === "win32" ? 0 : 300_000 });
+      let holder: string | undefined;
+      let root: string | undefined;
+      try {
+        root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
+        // Created under the pin lock: a cleanup holding it either saw this write's lock or sees no such copy yet.
+        withSetPin(id, () => { mkdirSync(root!, { mode: 0o700 }); recordWritten(root!); });
+        if (process.platform === "win32") ownedDirectory(root);
+        for (const name of ["seed", "extensions"]) {
+          const source = join(from, name), stat = lstatSync(source, { throwIfNoEntry: false });
+          if (!stat) continue;
+          if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`cannot copy non-directory connector state: ${source}`);
+          if (process.platform === "win32") ownedDirectory(source);
+          // Clone where the file system can, copy bytes elsewhere. Never hard links: npm rewrites files in place.
+          copyConnectorTree(source, join(root, name), constants.COPYFILE_FICLONE, includeRetainedEntry);
+        }
+        if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("connector working copy resolved through a link");
+        rebaseCopiedManifest(join(root, "extensions", "extensions.json"), from, root);
+        // The holder is recorded before this process counts as writing: a holder that can't be written refuses the
+        // write and leaves neither the copy nor the set lock behind.
+        if (process.platform === "win32") holder = holdConnectorRoot(id.path, root);
+        else pinTo(id, root);
+      } catch (error) {
+        if (root) try { removeRetiredConnectorTree(root); rmSync(writtenRecord(root), { force: true }); } catch { /* An unselected, unheld copy is removed by the next prune. */ }
+        lock.release();
+        throw error;
+      }
+      openWrite = { set: id.path, root, from, lock, ...(downgrade ? { downgrade: true } : {}), ...(process.platform === "win32" ? { config: resolve(globalConfigDir()), holder } : {}) };
+      process.env[CONNECTOR_WRITE_ENV] = root;
+      return true;
+    } finally { releaseSource(); }
+  } finally { release(); }
+}
+
+/**
+ * A seeded entry records its spec as an absolute path into the copy it was seeded in (`<copy>/seed/store/...`), and
+ * the seed checks that spec against this copy's store. Rewrite those specs to the new copy, so the copy reads as
+ * its own and a later check does not take every built-in for damaged.
+ *
+ * The inventory is read the way the loader reads it. An unreadable file stops the write, as it stops the loader.
+ * Bytes the loader would call corrupt are left exactly as they are, so the seed's repair quarantines them byte for
+ * byte. Only a spec that is a strict descendant of the source copy changes: compared after normalizing, under either
+ * spelling of the config folder (its protected alias or its physical path), without following any link below it.
+ */
+function rebaseCopiedManifest(path: string, from: string, to: string): void {
+  // Read it as the loader does, a regular file checked after a nonblocking open, and never through a link. A link
+  // or a non-regular file is not read and is left exactly as copied, for the seed's repair to handle.
+  if (process.platform === "win32" && !lstatSync(path, { throwIfNoEntry: false })?.isFile()) return;
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ELOOP") return;
+    throw error;
+  }
+  let bytes: Buffer | undefined;
+  try { if (fstatSync(fd).isFile()) bytes = readFileSync(fd); }
+  finally { closeSync(fd); }
+  if (!bytes) return;
+  let manifest: ReturnType<typeof parseExtensionsManifestBytes>;
+  try { manifest = parseExtensionsManifestBytes(bytes, path); }
+  catch (error) {
+    if (error instanceof CorruptExtensionsManifestError) return;
+    throw error;
+  }
+  const config = resolve(globalConfigDir());
+  const physical = realpathSync.native(config);
+  const tail = relative(config, from);
+  const sources = [...new Set([from, join(physical, tail)])];
+  let changed = false;
+  const extensions = manifest.extensions.map(entry => {
+    if (typeof entry.spec !== "string" || !isAbsolute(entry.spec)) return entry;
+    const rest = sources.map(source => descendantPart(source, entry.spec as string)).find(part => part !== undefined);
+    // A spec that reaches its target through a link inside the copy (a local extension linked in from elsewhere)
+    // keeps its spelling: its target is not part of the copy.
+    if (rest === undefined || throughLink(from, rest)) return entry;
+    changed = true;
+    return { ...entry, spec: join(to, rest) };
+  });
+  if (!changed) return;
+  const pending = `${path}.${randomBytes(8).toString("hex")}`;
+  writeFileSync(pending, `${JSON.stringify({ ...manifest, extensions }, null, 2)}\n`, { flag: "wx", mode: lstatSync(path).mode & 0o777 });
+  renameSync(pending, path);
+}
+
+/** The part of `path` below `root` when `path` is a strict descendant of it after normalizing (no `..` escape),
+ *  compared case-insensitively on Windows. No link is followed: a spec reaching outside through a link below the
+ *  copy is spelled outside it and is left as it is. */
+function descendantPart(root: string, path: string): string | undefined {
+  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const rel = relative(fold(resolve(root)), fold(resolve(path)));
+  if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined;
+  // Keep the spec's own spelling below the root.
+  return resolve(path).slice(resolve(path).length - rel.length);
+}
+
+/** Whether a path below `root` passes through a link, or a part of it is missing, read without following links. */
+function throughLink(root: string, rest: string): boolean {
+  let at = root;
+  for (const part of rest.split(sep).filter(Boolean)) {
+    at = join(at, part);
+    const stat = lstatSync(at, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+/** Refuse connector mutations from a Windows process whose loaded generation has been replaced. */
+export function assertConnectorWriteGeneration(): void {
+  if (!windowsPin()) return;
+  let current: ReturnType<typeof identity>;
+  try { current = identity(); }
+  catch { /* An installed package being replaced cannot authorize a connector write. */ }
+  if (current?.path === processPin?.set) return;
+  throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "This process loaded an earlier Cotal version and cannot repair the installed connectors.", {
+    remedy: "Retry the repair from the current Cotal installation.",
+    native: { code: "GENERATION_PENDING", outcome: "not-executed" },
+  });
+}
+
+/** Switch new launches to this process's working copy. The earlier copy stays while anything holds it. */
+export function publishConnectorWrite(): void {
+  const write = openWrite;
+  if (!write) return;
+  assertConnectorWriteGeneration();
+  const id = identity();
+  if (!id || id.path !== write.set) throw new Error("the connector write's installation changed before it was published");
+  const release = claimUpdateClosureAccess();
+  try {
+    if ((write.downgrade ? downgradeConnectorSource() : currentConfig(id)) !== write.from) throw new Error("another write changed the connector selection; this write was not published");
+    if (process.platform === "win32") ownedDirectory(write.root);
+    mkdirSync(join(id.path, "holders"), { mode: 0o700, recursive: true });
+    if (!existsSync(join(id.path, "holders-v1.json"))) writeFileSync(join(id.path, "holders-v1.json"), '{"v":1}\n', { flag: "wx", mode: 0o600 });
+    const snapshot = process.platform === "win32" ? updateSnapshot(id) : undefined;
+    const record: Selection = { v: 1, entry: id.entry, version: id.version, root: write.root, ...(snapshot ? { snapshot } : {}) };
+    const lineage = join(dirname(id.path), "current.json");
+    const selection = join(id.path, "selection.json");
+    if (process.platform === "win32" || write.downgrade) publishSelectionWithRollback(lineage, selection, record);
+    else {
+      writeSelection(lineage, record);
+      writeSelection(selection, record);
+    }
+    try { if (sameConfigPath(dirname(write.from), id.path)) recordWritten(join(id.path, basename(write.from))); }
+    catch { console.error(`connector write: could not record that ${basename(write.from)} was replaced; that copy stays`); }
+    endWrite();
+    pruneIfPinFree(id);
+  } finally { release(); }
+}
+
+function publishSelectionWithRollback(lineage: string, selection: string, record: Selection): void {
+  const previous = readRetentionRecord(lineage, 8192);
+  writeSelection(lineage, record);
+  try { writeSelection(selection, record); }
+  catch (error) {
+    try {
+      if (previous) writeSelection(lineage, parseSelection(previous, lineage));
+      else rmSync(lineage, { force: true });
+    } catch (rollback) {
+      // Pruning keeps the root named by either pointer if the lineage cannot be restored.
+      throw new AggregateError([error, rollback], "connector selection was not switched and its lineage could not be restored");
+    }
+    throw error;
+  }
+}
+
+/** Discard this process's working copy. The selection never moved, so nothing else saw the write. */
+export function abandonConnectorWrite(): void {
+  const write = openWrite;
+  if (!write) return;
+  let id: ReturnType<typeof identity>;
+  if (process.platform === "win32") {
+    try { id = identity(); } catch { /* Release the writer even while npm is replacing the package. */ }
+  } else id = identity();
+  try { if (process.platform !== "win32" && id && id.path === write.set && !write.downgrade) pinTo(id, write.from); }
+  finally {
+    if (write.downgrade && processPin?.root === write.root) {
+      if (processPin.holder) try { rmSync(processPin.holder, { force: true }); } catch { /* Stale holder stays conservative. */ }
+      processPin = undefined;
+    }
+    endWrite();
+  }
+  if (process.platform === "win32") {
+    // A replay child may have outlived the failed writer. Cleanup checks its markers under the closure.
+    if (id?.path === write.set) {
+      const release = claimUpdateClosureAccess();
+      try { pruneIfPinFree(id); } finally { release(); }
+    }
+    return;
+  }
+  try { removeRetiredConnectorTree(write.root); rmSync(writtenRecord(write.root), { force: true }); }
+  catch { console.error(`connector write: could not remove the unpublished copy ${basename(write.root)}; it is removed later`); }
+}
+
+function endWrite(): void {
+  const write = openWrite;
+  openWrite = undefined;
+  if (process.env[CONNECTOR_WRITE_ENV] === write?.root) delete process.env[CONNECTOR_WRITE_ENV];
+  try {
+    if (write?.holder && !write.imported) rmSync(write.holder, { force: true });
+  } catch { /* A holder that cannot be removed keeps its copy. */ }
+  finally { write?.lock?.release(); }
+}
+
+/** Run one connector write: on a working copy published at the end, or abandoned if it throws. */
+export async function withConnectorWrite<T>(write: () => Promise<T>, downgrade = false): Promise<T> {
+  const own = beginConnectorWrite(downgrade);
+  if (downgrade && !own) throw new Error("the installed connector downgrade source changed; retry reconciliation");
+  try {
+    const result = await write();
+    if (own) publishConnectorWrite();
+    return result;
+  } catch (error) {
+    if (own) abandonConnectorWrite();
+    throw error;
+  }
+}
+
+/** Point this process at a copy, holding it. With `held`, a pin that can't write its holder throws and pins nothing. */
+function pinTo(id: { path: string }, root: string, held = false, holderSet = id.path): void {
+  if (processPin?.set === id.path && processPin.root === root) return;
+  if (process.platform === "win32") {
+    processPin = { set: id.path, root, config: resolve(globalConfigDir()), holder: holdConnectorRoot(holderSet, root) };
+    return;
+  }
+  const boot = bootIdentity(), start = holderStart(process.pid);
+  if (processPin?.set === id.path && processPin.holder) {
+    const file = processPin.holder;
+    try {
+      const holder = JSON.parse(readFileSync(file, "utf8")) as ConnectorHolder;
+      const pending = `${file}.${randomBytes(8).toString("hex")}`;
+      writeFileSync(pending, JSON.stringify({ ...holder, root }), { flag: "wx", mode: 0o600 });
+      renameSync(pending, file);
+      processPin = { ...processPin, root };
+      return;
+    } catch { /* fall through to a fresh holder */ }
+  }
+  if (!boot || !start) {
+    if (held) throw new Error("this process's identity can't be read, so no holder can keep its connector copy");
+    processPin = { set: id.path, root };
+    return;
+  }
+  const file = writeProcessHolder(id.path, root, { pid: process.pid, start, boot });
+  processPin = { set: id.path, root, holder: file };
+}
+
+function holdConnectorRoot(set: string, root: string): string {
+  const boot = bootIdentity(), start = holderStart(process.pid);
+  return writeProcessHolder(set, root, boot && start ? { pid: process.pid, start, boot } : undefined);
+}
+
+function writeProcessHolder(set: string, root: string, custody: ConnectorHolder["custody"]): string {
+  ownedAncestors(set);
+  const directory = join(set, "holders");
+  mkdirSync(directory, { mode: 0o700, recursive: true });
+  ownedAncestors(directory);
+  const file = join(directory, `${randomBytes(16).toString("hex")}.json`);
+  const holder: ConnectorHolder = { v: 1, manager: "process", agent: String(process.pid), root, custody };
+  writeFileSync(file, JSON.stringify(holder), { flag: "wx", mode: 0o600 });
+  process.once("exit", () => { try { rmSync(file, { force: true }); } catch { /* A stale holder keeps the copy until proven dead. */ } });
+  return file;
 }
 
 /** Inherit a complete prefix without replacing a graph held by a seat or the updater. */
@@ -609,7 +1343,7 @@ export function repairConnectorSelection(checkSource?: () => void): readonly str
     const local = join(id.path, "selection.json");
     const lineage = join(dirname(id.path), "current.json");
     const unreadable = [local, lineage].filter(path => {
-      const bytes = readLocalRecordSource(path, 8192, true);
+      const bytes = readRetentionRecord(path, 8192);
       if (!bytes) return false;
       ownedAncestors(dirname(path));
       try { parseSelection(bytes, path); return false; }
@@ -667,7 +1401,7 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
     const current = sourceConfig();
     let ancestor = current;
     while (!lstatSync(ancestor, { throwIfNoEntry: false })) ancestor = dirname(ancestor);
-    protectedResolvedDirectory(ancestor, "the connector config folder");
+    resolveRetentionDirectory(ancestor, "the connector config folder");
     const seed = acquireLock(join(current, "seed", "reconcile.lock"), { label: "retained connector reconciliation", waitMs: 0 });
     releaseSeed = () => seed.release();
     if (current === global) releaseWriter = claimExtensionMutationLock();
@@ -685,8 +1419,8 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
     if (!snapshot && current !== global && current !== canonical) {
       const sourcePath = dirname(current);
       const sourceSelection = join(sourcePath, "selection.json");
-      if (!readLocalRecordSource(sourceSelection, 8192, true)) {
-        const sourceRecord: Selection = { v: 1, entry: id.entry, version: sourcePath.split("/").at(-1)!, root: current };
+      if (!readRetentionRecord(sourceSelection, 8192)) {
+        const sourceRecord: Selection = { v: 1, entry: id.entry, version: basename(sourcePath), root: current };
         const pending = join(sourcePath, `.selection-${randomBytes(8).toString("hex")}`);
         writeFileSync(pending, JSON.stringify(sourceRecord), { flag: "wx", mode: 0o600 });
         renameSync(pending, sourceSelection);
@@ -697,7 +1431,7 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
     let root = canonical;
     // Without a snapshot, neither selection names this set. Its unpublished copy
     // can be rebuilt, but any live or unproven seat holder must remain protected.
-    if (preserveUnknown && readdirSync(id.path).length) {
+    if ((preserveUnknown || process.platform === "win32") && readdirSync(id.path).length) {
       root = join(id.path, `cotal-${randomBytes(8).toString("hex")}`);
     } else if (!snapshot && current !== root && readdirSync(id.path).length) {
       if (setHasHolders(id.path, true)) throw new Error(`unfinished retained connector state has seat holders: ${root}`);
@@ -712,13 +1446,14 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
     for (const name of names) {
       const source = join(current, name), stat = lstatSync(source, { throwIfNoEntry: false });
       if (stat && !stat.isDirectory()) throw new Error(`cannot retain non-directory connector state: ${source}`);
+      if (stat && process.platform === "win32") ownedDirectory(source);
     }
-    if (current !== root && (!hasRoot || !names.every(name => sameConnectorTree(join(current, name), join(root, name))))) {
+    if (current !== root && (!hasRoot || !names.every(name => sameConnectorTree(join(current, name), join(root, name), retentionLockFile)))) {
       const staging = mkdtempSync(join(id.path, ".preparing-"));
       try {
         for (const name of names) {
           const source = join(current, name), destination = join(staging, name);
-          if (existsSync(source)) cpSync(source, destination, { recursive: true, verbatimSymlinks: true, filter: path => !retentionLockFile(basename(path)) });
+          if (existsSync(source)) copyConnectorTree(source, destination, 0, includeRetainedEntry);
         }
         if (!hasRoot) renameSync(staging, root);
         else {
@@ -746,9 +1481,14 @@ function selectConnectorConfig(id: NonNullable<ReturnType<typeof identity>>, pre
       }
     }
     if (realpathSync(root) !== join(realpathSync(id.path), basename(root))) throw new Error("retained connector state resolved through a link");
+    if (process.platform === "win32") ownedDirectory(root);
     mkdirSync(join(id.path, "holders"), { mode: 0o700, recursive: true });
     if (!existsSync(join(id.path, "holders-v1.json"))) writeFileSync(join(id.path, "holders-v1.json"), '{"v":1}\n', { flag: "wx", mode: 0o600 });
     const record: Selection = { v: 1, entry: id.entry, version: id.version, root, ...(snapshot ? { snapshot } : {}) };
+    if (process.platform === "win32") {
+      publishSelectionWithRollback(join(dirname(id.path), "current.json"), join(id.path, "selection.json"), record);
+      return root;
+    }
     const next = join(dirname(id.path), `.current-${randomBytes(8).toString("hex")}`);
     writeFileSync(next, JSON.stringify(record), { flag: "wx", mode: 0o600 });
     renameSync(next, join(dirname(id.path), "current.json"));

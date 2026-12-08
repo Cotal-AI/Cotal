@@ -1,5 +1,113 @@
 # @cotal-ai/connector-codex
 
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+### Patch Changes
+
+- f216afb: On Linux, if Codex was updated or moved while a conversation was open, the Codex plugin now asks you to restart Codex and reopen the conversation instead of failing to start.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+No changes in this release.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+### Minor Changes
+
+- 1b4c40a: OpenCode saved sessions. On Linux, the saved-session launch picker lists up to 16 of the operator's OpenCode 2.4.3 sessions recorded for the exact launch directory, read through their running OpenCode background service. The connector never opens the store itself and starts no service; with none running it lists nothing. Each row is titled "OpenCode session" with its date. A selection is exported again, refused if it changed since it was listed, and forked into the new agent's own store through the same approved path as a live fork. A raw session id is still refused.
+  
+  Connectors gain an optional `sessions.capture`. A Manager calls it when it redeems a saved-session handle and passes the bytes to the launch as `resumeSource.snapshot`. Codex now uses it too, so a saved Codex fork follows the live-fork path and the new seat's record no longer keeps the source thread id.
+
+### Patch Changes
+
+- 9240325: On Windows, you can now choose **Update Codex** in Agent apps when an older standalone Codex blocks installation. The row names the folder, shows progress while the installer runs, and tells you when Codex is installed or what to do next.
+  
+  The installer checks your current Windows Path for an npm- or Bun-managed copy, and progress tells you when it keeps one. Cotal uses the verified executable for agent apps and plugin refreshes even when terminals find a different copy first. If an update fails, Agent apps keeps the folder visible and shows the next action. When it offers Check again, it reads the current status without retrying the update. If the installer already replaced Codex and verification is pending, Try again verifies and records the new copy from the original standalone installation without running the installer again.
+
+## 0.196.0
+
+### Minor Changes
+
+- 2f5d60a: A running managed Codex agent's current conversation can now be forked into a new agent from the launch picker, on Linux and while the source is idle. The source seat answers the Manager's fork-source exchange with its rollout and every rollout it was forked from, up to 2 MiB in total. The new seat places them in its own private home, forks there and starts on the fork. A raw `resume` id is still refused. Verified on Codex 0.172.0 and 0.173.0.
+- 2f42199: Codex saved sessions. On Linux, the saved-session launch picker lists up to 16 recent interactive Codex conversations from the operator's own Codex home that were recorded for the exact launch directory. Each row is titled "Codex session" with its date. A selection forks the conversation through the same approved path as a live fork, after reading it again and checking that its store and revision are unchanged. A raw thread id is still refused. The Manager now lists saved sessions for a connector that takes only approved sources (`supportsSnapshotFork`) as well as one that sets `supportsResume`.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- bfa2bac: Show reported response verbosity, update checks, and web search mode in the Codex owner's read-only settings view. Keep thread options and raw configuration separate.
+- c0a32c5: Let owners of managed Codex seats read the seat's MCP servers, plugins and skills, saved sessions and their history, background tasks and goal, account, rate limits and hooks.
+- b280fff: Let owners of managed Codex seats rename the seat's own session from its native controls.
+
+### Patch Changes
+
+- b9aabd3: Show read-only conversation points and active direct subagents in Checkpoints and Tasks on managed Codex 0.173.0 seats.
+- 3cf2ec9: Show Codex MCP servers beyond the first 100 entries. Inventories within the 256-entry bound can be paged normally; larger ones fail rather than appearing complete.
+- 7ebb62b: Show read-only conversation points for completed user turns on the current idle Codex 0.172.0 thread.
+- 82ecfe8: Show active direct subagents in the read-only Session Tasks view on Codex 0.172.0, without their names, prompts or output.
+- 202fa4c: Refuse an earlier Extensions page cursor when Codex reports different skill or plugin rows, even when no native change notification arrived.
+- e5dc1aa: Reload Codex skill metadata when starting a fresh Extensions list, so Refresh shows in-place skill edits that did not send a change notification.
+- 19a9ded: Refuse old Tasks cursors when Codex's background processes or goal change, including when a process exits without a notification.
+- 4097525: Refresh native Tasks for goal changes on the agent’s current Codex thread only.
+- 9aa6904: Show the Codex Hooks view as unavailable when the running thread reports a malformed hook JSON file. Keep parser messages and file paths private, and continue showing complete inventories with advisory warnings.
+- 273e798: Refuse an earlier Codex MCP page cursor when the visible server rows have changed, even if Codex sent no notification.
+- 02f2b63: Separate Codex session naming from native read dispatch. Session rename and its readback behavior are unchanged.
+- 9598d2d: Keep a Codex seat's app-server and its running turn alive when Codex is slow to answer the owner's native control reads.
+- c7f3b98: List visible models and reasoning efforts from the running Codex 0.172.0 or 0.173.0 thread's provider through the owner-only model search.
+- 3b6f2d8: Keep running Codex conversations able to use their Cotal tools and retire their identities after a plugin update.
+- 3e9a628: Report Codex Extensions as unavailable when a plugin marketplace fails to load, without exposing native paths or errors. A healthy empty plugin list still shows available skills.
+- 808b5ff: Keep Codex Rate limits pages on one snapshot. Reordered native quota groups keep the same continuation, but a change to the visible measurements requires a fresh read.
+- 9fea76f: Report Codex Extensions as unavailable when skill discovery fails, without exposing native paths or error details.
+- 6fb15d4: Managed Codex seats can pause while idle and reopen the same conversation after a relaunch. The connector resumes the saved thread after an app-server crash, even during startup, and refuses continuation if Codex cannot reopen it. For sleep, it waits for the attached terminal to exit and verifies the thread is idle before pausing.
+- edfcafd: Keep Codex Tasks available for background terminals and active subagents when Codex has disabled Goals. Other native task read failures still report the view as unavailable.
+- 22e87e6: Reconnect a personal Codex chat on Windows when Codex reports its saved conversation file with an extended-length path. Cotal still checks the record in the same Codex home and verifies its thread ID.
+- 570b63d: Claude Code and Codex can finish an approved connection without repeating the mesh name and permissions from the pending request. The connector keeps the original choices for that conversation and still uses the permissions the person approved.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+
+## 0.192.0
+
+### Patch Changes
+
+- d5b1509: A Codex launch with a reasoning variant now starts when the host's model catalog lists a model with no reasoning levels, instead of refusing the whole catalog as unreadable.
+- 32eb7a8: Show the reason when `cotal_connect` fails during CLI startup or the account service rejects the computer's sign-in.
+- cfecdb5: Keep signed-in native conversation grants across restarts and fresh approval requests, and tell agents when a missing spawner grant prevents renewal.
+
 ## 0.191.0
 
 ### Minor Changes

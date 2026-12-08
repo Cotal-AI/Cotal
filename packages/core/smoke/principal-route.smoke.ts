@@ -113,20 +113,20 @@ check("the builder writes authorities, and a row without it writes none",
   buildClusterDocument("ai.cotal.test", 1, [{ name: "a", targeted: false, authorities: ["owner"], capability: "x.y", input: {}, output: {} },
     { name: "b", targeted: false, capability: "x.y", input: {}, output: {} }]).commands.map((c) => c.authorities?.join() ?? "-").join("|") === "owner|-");
 
-// ── the `agent` cluster, revision 10 (SPEC 13.22) ──
+// ── the `agent` cluster, revision 12 (SPEC 13.22) ──
 const agentDoc = parseClusterDocument(structuredClone(AGENT_CLUSTER));
-check("the agent cluster is ai.cotal.agent revision 10 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options and set-option",
-  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 10
-  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option", agentDoc.commands.map((c) => c.name));
+check("the agent cluster is ai.cotal.agent revision 12 with prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action and native-action-state",
+  agentDoc.urn === "ai.cotal.agent" && agentDoc.revision === 12
+  && agentDoc.commands.map((c) => c.name).join() === "prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices", agentDoc.commands.map((c) => c.name));
 check("every command is ephemeral, untargeted and without modes",
   agentDoc.commands.every((c) => c.class === "ephemeral" && c.targeted === false && c.modes === undefined));
-check("the prompt commands admit owner and grant, and the four command commands, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options and set-option admit owner only",
+check("the prompt commands admit owner and grant, and the four command commands, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option the three native commands and model-choices admit owner only",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`).join()
-    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner",
+    === "prompts:owner+grant,prompt:owner+grant,prompt-answer:owner+grant,commands:owner,command:owner,command-cancel:owner,command-state:owner,interrupt:owner,set-name:owner,turn:owner,usage:owner,set-model:owner,set-label:owner,sent:owner,sent-item:owner,steer:owner,options:owner,set-option:owner,native-controls:owner,native-action:owner,native-action-state:owner,model-choices:owner",
   agentDoc.commands.map((c) => `${c.name}:${c.authorities?.join("+")}`));
-check("capabilities: prompt reads, the answer, the command list, a command run, its cancel as a run, its state as a read, the interrupt, the rename, the turn, the usage read and the model switch as their own, the label as the rename, both sent reads as one, the steer as its own, and the settings read and write as their own",
+check("capabilities: prompt reads, the answer, the command list, a command run, its cancel as a run, its state as a read, the interrupt, the rename, the turn, the usage read and the model switch as their own, the label as the rename, both sent reads as one, the steer as its own, the settings read and write as their own, and the native read, write and action-state read with the action state as a read",
   agentDoc.commands.map((c) => c.capability).join()
-    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write",
+    === "agent.prompts.read,agent.prompts.read,agent.prompts.answer,agent.commands.read,agent.commands.run,agent.commands.run,agent.commands.read,agent.turn.interrupt,agent.profile.write,agent.turn.start,agent.usage.read,agent.model.write,agent.profile.write,agent.sent.read,agent.sent.read,agent.turn.steer,agent.options.read,agent.options.write,agent.native.read,agent.native.write,agent.native.read,agent.model.read",
   agentDoc.commands.map((c) => c.capability));
 check("the declared digests are the compiled contracts' closure digests",
   agentDoc.commands.every((c) => AGENT_CONTRACTS[c.name].input.closureDigest === c.inputDigest && AGENT_CONTRACTS[c.name].output.closureDigest === c.outputDigest));
@@ -329,8 +329,8 @@ check("serve rows: subscribe its own head for every runtime, publish replies und
 check("the serve subscribe row has the request's 15 tokens and the reply row the reply's 13",
   serve.sub[0].split(".").length === 15 && serve.pub[0].split(".").length === 13);
 const own = epPrincipalOwnerGrantRows(SPACE, web);
-check("owner rows: describe, prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options and set-option, the caller's own owner pinned in the head",
-  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option"]
+check("owner rows: describe, prompts, prompt, prompt-answer, commands, command, command-cancel, command-state, interrupt, set-name, turn, usage, set-model, set-label, sent, sent-item, steer, options, set-option, native-controls, native-action and native-action-state, the caller's own owner pinned in the head",
+  own.pub.join("|") === ["describe", "prompts", "prompt", "prompt-answer", "commands", "command", "command-cancel", "command-state", "interrupt", "set-name", "turn", "usage", "set-model", "set-label", "sent", "sent-item", "steer", "options", "set-option", "native-controls", "native-action", "native-action-state", "model-choices"]
     .map((cmd) => `${P}.ep.prin.agent.u_alice.*.*.*.${cmd}.owner.u_alice.web.${CUID}.*`).join("|"), own.pub);
 check("owner rows: one reply read with the caller triple pinned", own.sub.join("|") === `${P}.ep.prin-reply.*.*.*.*.*.u_alice.web.${CUID}.*`);
 const grantee: EpCaller = { owner: "u_bob", actor: "builder", uid: UID2 };
@@ -358,8 +358,10 @@ throws("no grant row reads one sent item: sent-item admits owner only", () => ep
 throws("no grant row steers a turn: steer admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["steer"]), "admits");
 throws("no grant row reads settings: options admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["options"]), "admits");
 throws("no grant row writes a setting: set-option admits owner only", () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, ["set-option"]), "admits");
+for (const cmd of ["native-controls", "native-action", "native-action-state", "model-choices"])
+  throws(`no grant row reaches native controls: ${cmd} admits owner only`, () => epPrincipalGrantRows(SPACE, grantee, { owner: "u_alice", actor: "coder", uid: UID }, [cmd]), "admits");
 check("the (command, word) pairs come from the cluster constant",
-  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option"
+  principalRouteCommands("owner").join() === "describe,prompts,prompt,prompt-answer,commands,command,command-cancel,command-state,interrupt,set-name,turn,usage,set-model,set-label,sent,sent-item,steer,options,set-option,native-controls,native-action,native-action-state,model-choices"
   && principalRouteCommands("grant").join() === "describe,prompts,prompt,prompt-answer" && Object.isFrozen(principalRouteCommands("owner")),
   { owner: principalRouteCommands("owner"), grant: principalRouteCommands("grant") });
 
@@ -377,8 +379,8 @@ check("a managed-agent ledger row gets the serve rows and no caller row",
   prinRows(managed).sort().join("|") === [...serve.pub, ...serve.sub].sort().join("|"), prinRows(managed));
 const interactive = mint({ owner: "u_alice", actor: "web" }, { ledgerKind: "interactive" }, CUID);
 const webServe = epPrincipalServeGrantRows(SPACE, web);
-check("an interactive ledger row gets the serve rows, the nineteen owner rows and the reply read",
-  own.pub.length === 19 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
+check("an interactive ledger row gets the serve rows, the twenty-three owner rows and the reply read",
+  own.pub.length === 23 && prinRows(interactive).sort().join("|") === [...webServe.pub, ...webServe.sub, ...own.pub, ...own.sub].sort().join("|"), prinRows(interactive));
 check("an interactive row's owner rows cover its own actor as a target, so the command must refuse a self-answer (R4)",
   (interactive as { pub: { allow: string[] } }).pub.allow.includes(`${P}.ep.prin.agent.u_alice.*.*.*.prompt-answer.owner.u_alice.web.${CUID}.*`));
 check("a callout mint with no ledger kind (a chat session) gets none", prinRows(mint({ owner: "u_alice", actor: "chat" })).length === 0);
@@ -424,7 +426,7 @@ check("the delegation bound is unchanged: the serve rows are in the empty projec
 const ownerCaller = (pr: Record<string, unknown>) => permissionsFor("agent-caller", SPACE, { owner: "local", actor: "acp", connId: callout.connId, ...pr }, {}) as { pub: { allow: string[]; deny?: string[] }; sub: { allow: string[] } };
 const personCaller = ownerCaller({ lifecycleUid: CUID });
 const personOwn = epPrincipalOwnerGrantRows(SPACE, { owner: "local", actor: "acp", uid: CUID });
-check("an agent-caller holds the nineteen owner rows over every agent under local, their reply read and its inbox, and nothing else",
+check("an agent-caller holds the twenty-three owner rows over every agent under local, their reply read and its inbox, and nothing else",
   personCaller.pub.allow.join("|") === personOwn.pub.join("|") && personCaller.sub.allow.join("|") === [`_INBOX_${callout.connId}.>`, ...personOwn.sub].join("|") && personCaller.pub.deny === undefined,
   personCaller);
 check("an agent-caller holds no serve row", !personCaller.sub.allow.some((r) => r.startsWith(`${P}.ep.prin.`)) && !personCaller.pub.allow.some((r) => r.startsWith(`${P}.ep.prin-reply.`)));
@@ -478,6 +480,9 @@ check("an agent's manager view gets no input or interrupt row: the rows key on t
 check("an agent keeps the owner-mode despawn and attach its spawn capability gives", ["despawn", "attach"].every((cmd) => seatRows(view("managed-agent"), cmd).length === 1));
 check("no row is minted twice when the spawn or admin set holds it too",
   [person, view("interactive", ["spawn", "admin"])].every((perms) => new Set(perms.pub.allow).size === perms.pub.allow.length));
+check("only a person's own manager view with spawn carries harness-sessions on its instance",
+  readRows(person, "harness-sessions").length === 1 && readRows(view("interactive", []), "harness-sessions").length === 0
+    && readRows(view("managed-agent"), "harness-sessions").length === 0 && readRows(view(undefined, ["spawn", "admin"]), "harness-sessions").length === 0);
 throws("a static manager-caller mint carries no ledger kind", () => view("interactive", ["spawn"], null), "static mint");
 
 // ── a person reads the event channels of the agents under their own owner (SPEC 13.21) ──
@@ -512,7 +517,7 @@ const withRows = await jwtBytes(fixture("interactive"));
 // The interactive form rides the callout's sealed reply, not the CONNECT line, so it is not held to
 // MAX_MINTED_JWT_BYTES (SPEC 13.9). Its size is printed as a synthetic codec fixture, never asserted.
 console.log(`  maximum-capability fixture as an interactive mint (synthetic): ${withRows} JWT bytes, ${withRows - without} of them the rows an interactive row adds`);
-check("the interactive rows add 2 serve rows, 19 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 22,
+check("the interactive rows add 2 serve rows, 23 owner rows and 1 reply read", prinRows(fixture("interactive")).length - prinRows(fixture()).length === 26,
   prinRows(fixture("interactive")).length - prinRows(fixture()).length);
 
 // The two envelopes SPEC 13.9 prices, at maximum lengths (space 64, actor 64, lifecycle uid 32). A
@@ -546,12 +551,23 @@ const sentCounts = (schema.definitions.PresenceSent as { properties?: Record<str
 check("spec/cotal.schema.json gives sent.waiting and sent.seq as non-negative integers",
   ["waiting", "seq"].every((k) => sentCounts?.[k]?.type === "integer" && sentCounts[k].minimum === 0), sentCounts);
 const served = schema.definitions.PresenceAgentEndpoint as { properties: Record<string, { type?: string }>; required?: string[] } | undefined;
-check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent, steer, options and setOption booleans",
+check("spec/cotal.schema.json gives the presence agentEndpoint field four required booleans and optional setModel, sent, steer, options, setOption, nativeControls and nativeActions booleans",
   ["interrupt", "turn", "images", "usage"].every((k) => served?.properties[k]?.type === "boolean" && served.required?.includes(k))
-  && ["setModel", "sent", "steer", "options", "setOption"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 9, served);
+  && ["setModel", "sent", "steer", "options", "setOption", "nativeControls", "nativeActions"].every((k) => served?.properties[k]?.type === "boolean" && !served.required?.includes(k)) && Object.keys(served?.properties ?? {}).length === 11, served);
 const optionsCounter = (schema.definitions as Record<string, { properties: Record<string, { type?: string; minimum?: number }>; required?: string[] }>).PresenceOptions;
 check("spec/cotal.schema.json gives presence options.seq as a required non-negative integer",
   optionsCounter?.properties.seq?.type === "integer" && optionsCounter.properties.seq.minimum === 0 && optionsCounter.required?.includes("seq") === true, optionsCounter);
+const nativeCounter = (schema.definitions as Record<string, { properties: Record<string, { type?: string; minimum?: number }>; required?: string[] }>).PresenceNativeControls;
+check("spec/cotal.schema.json gives presence nativeControls.seq as a required non-negative integer",
+  nativeCounter?.properties.seq?.type === "integer" && nativeCounter.properties.seq.minimum === 0 && nativeCounter.required?.includes("seq") === true, nativeCounter);
+check("spec/cotal.schema.json closes presence nativeControls: it carries seq and nothing else",
+  (nativeCounter as unknown as { additionalProperties?: unknown })?.additionalProperties === false, nativeCounter);
+
+// ── SPEC 13.21's mint table names every command the cluster admits with owner ──
+const spec = readFileSync(fileURLToPath(new URL("../../../SPEC.md", import.meta.url)), "utf8");
+const interactiveRow = spec.split("\n").find((l) => l.startsWith("| User-auth, ledger row of kind `interactive` |")) ?? "";
+const missingFromTable = principalRouteCommands("owner").filter((cmd) => !interactiveRow.includes(`\`${cmd}\``));
+check("SPEC 13.21's interactive mint row names every command the agent cluster admits with owner", interactiveRow !== "" && missingFromTable.length === 0, missingFromTable);
 
 // ── the steer input bounds (SPEC §13.22): text is 1 to 16,384 code points ──
 const steerIn = AGENT_CONTRACTS.steer.input.validate;

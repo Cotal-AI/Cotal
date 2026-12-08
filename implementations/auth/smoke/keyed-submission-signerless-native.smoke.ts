@@ -276,7 +276,7 @@ async function recoverInterruptedRun(
   show: (runId: string) => Promise<RunStatusView>,
   outcome: boolean | "rate-limit" | "rate-bare" | "rate-read" | "rate-text" | "idp-rate" | "idp-unsupported" | "not-implemented" | "unsupported-read" | "cancel-wait" | "cancel-open" | "cancel-backoff" | "restart" = false,
   bootAgain?: () => Promise<void>,
-  onWait?: () => Promise<void>,
+  onWait?: (readResumed?: () => boolean) => Promise<void>,
 ) {
   recoveryFailures.length = 0;
   recoveryRetryNoted = false;
@@ -352,7 +352,7 @@ async function recoverInterruptedRun(
     if (outcome === "cancel-open") {
       await until("automatic recovery did not start before the uncommitted cancel", async () => recoveryLogs[0], 30_000);
       assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
-      await onWait!();
+      await onWait!(() => resumedAt !== undefined);
       const noted = readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space));
       assert.ok(noted.notes.some((item) => item.runId === runId), "a cancel that did not commit dropped the note");
       const recovered = await untilBroker("the run did not stay recoverable after the uncommitted cancel", async () => {
@@ -735,6 +735,21 @@ try {
     undefined, true, "not-implemented", "rate-limit", "rate-bare", "rate-read", "rate-text",
     "idp-rate", "unsupported-read", "idp-unsupported", "cancel-wait", "cancel-backoff", "cancel-open", "cancel-pair", "restart",
   ] as const;
+  if (process.argv.includes("--workflow-preservation-repro")) {
+    await recoverInterruptedRun(start, show, "cancel-open", undefined, async (readResumed) => {
+      assert.ok(recoveryRunId);
+      assert.equal(remote!.manager.hostedRunId(), recoveryRunId);
+      const attempt = "workflow-review-recovery";
+      try {
+        const prepared = await remote!.manager.preparePreservation(attempt);
+        assert.equal(prepared.ok, true);
+        await wait(11_000);
+        assert.equal(readResumed?.(), false);
+        assert.equal(remote!.manager.hostedRunId(), recoveryRunId);
+        console.log("PASS a recovering workflow is visible and cannot start another drive while preservation is held");
+      } finally { remote!.manager.abortPreservation(attempt); }
+    });
+  } else {
   for (const outcome of recoveryCells) {
     if (outcome === "cancel-pair") {
       await recoverTwoRateLimitWaits(start, show, async (waiting) => {
@@ -754,6 +769,7 @@ try {
       const reply = await call("run-cancel", { runId: recoveryRunId, reason: "stop the waiting retry" }, 15_000);
       assert.equal(reply.reply.ok, false, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 500));
     } : undefined);
+  }
   }
   console.log(JSON.stringify({ scope: "owned native signerless Manager + actual auth HTTP/encrypted callout + driver, not Cloud/webhook/deployment",
     instanceId: remote.state.instanceId, epoch: remote.epoch, submissionId: submission.submissionId, runId, keyedHostCalls, legacyHostAdmissions,

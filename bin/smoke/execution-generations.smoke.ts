@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -239,6 +240,26 @@ try {
   check("real built entry selects and executes the retained program", () => {
     const result = run(); assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout.trim(), "retained generation selected");
     assert.equal(selectExecutionProgram(root).root, generation.root);
+  });
+  check("a published bootstrap refuses an absent or stale selection", () => {
+    const bootstrap = join(root, "dist/cotal.js");
+    const original = readFileSync(bootstrap);
+    const selection = executionDescriptorPath(root);
+    try {
+      writeFileSync(bootstrap, `${original.toString()}\n// cotal execution publication ${"a".repeat(32)}\n`);
+      writeExecutionDescriptor(root, describeExecutionGeneration(root, generation));
+      assert.equal(run().stdout.trim(), "retained generation selected");
+      rmSync(selection);
+      const missing = run();
+      assert.equal(missing.status, 1);
+      assert.equal(missing.stdout, "");
+      assert.match(missing.stderr, /selection file is missing.*reinstall with npm install -g cotal-ai@latest/);
+      writeExecutionDescriptor(root, descriptor);
+      const stale = run();
+      assert.equal(stale.status, 1);
+      assert.equal(stale.stdout, "");
+      assert.match(stale.stderr, /does not match the installed bootstrap.*reinstall with npm install -g cotal-ai@latest/);
+    } finally { writeFileSync(bootstrap, original); writeExecutionDescriptor(root, descriptor); }
   });
   check("a retired package-manager launch route cannot reactivate a cached generation", () => {
     const route = join(scratch, "global-route"); symlinkSync(root, route);
@@ -485,6 +506,7 @@ try {
     writeExecutionDescriptor(root, stale);
     const file = executionDescriptorPath(root), bytes = readFileSync(file), before = lstatSync(file).mtimeMs;
     const result = run(); assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout.trim(), "initial generation");
+    assert.match(result.stderr, /Ignoring the retained Cotal selection.*Running the package manager's installed program/);
     assert.deepEqual(readFileSync(file), bytes); assert.equal(lstatSync(file).mtimeMs, before);
     writeExecutionDescriptor(root, descriptor);
   });

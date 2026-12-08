@@ -47,6 +47,15 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
   const allowPlan = (JSON.parse(allowAll.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as { agent?: Record<string, Record<string, unknown>> }).agent?.[MODE_AGENTS.plan];
   check("a cotal agent whose launch options allow every tool gives the plan agent the same for the rest, with edit and bash still denied",
     same(allowPlan?.permission, { "*": "allow", edit: "deny", bash: "deny" }), allowPlan?.permission);
+  const permissions = { "*": "ask", edit: "deny", bash: "deny", webfetch: "deny" };
+  const governed = opencodeConnector.buildLaunch({ space: "s", name: "cody", events: false, model: "opencode/m3", variant: "high", launchOptions: { permission: permissions } } as never);
+  for (const a of governed.artifacts ?? []) rmSync(a, { recursive: true, force: true });
+  const governedAgents = (JSON.parse(governed.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as { agent?: Record<string, Record<string, unknown>> }).agent;
+  check("both installed agents retain launch restrictions, model and variant",
+    Object.values(MODE_AGENTS).every((name) => {
+      const row = governedAgents?.[name];
+      return same(row?.permission, permissions) && row?.model === "opencode/m3" && row.variant === "high";
+    }), governedAgents);
   const bare = opencodeConnector.buildLaunch({ space: "s", name: "cody", events: false } as never);
   for (const a of bare.artifacts ?? []) rmSync(a, { recursive: true, force: true });
   const bareCfg = JSON.parse(bare.env?.OPENCODE_CONFIG_CONTENT ?? "{}") as { agent?: unknown };

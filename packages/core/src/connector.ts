@@ -126,6 +126,13 @@ export interface LaunchOpts {
    *  left untouched — resuming MUST NOT hijack the source session. A connector that can't fork
    *  THROWS at {@link Connector.buildLaunch} rather than silently spawning fresh. */
   resume?: string;
+  /** Set only by the Manager after admitting a saved-session handle. The accompanying {@link resume}
+   * is the resolved native id. Connectors can enforce handle-specific fork constraints without
+   * changing legacy id resumes. This field is not a request option and is never persisted. */
+  resumeFromHandle?: true;
+  /** The source a local saved-session handle revalidated. A connector can check it again in the
+   * read that forks the transcript. Set by the Manager only, never on a request or in a retained launch. */
+  resumeSource?: SavedSessionSource;
   /** A carried {@link resume} (docs/design/resume-transfer.md section 7): the transcript was carried
    *  from another host and staged by the manager. `home` is the seat-private config home the manager
    *  created for this seat, `transcript` the staged copy the connector places into it, and `cwd` the
@@ -215,6 +222,8 @@ export interface LaunchSpec {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  /** Run a connector-owned controller on pipes, without an attachable terminal. */
+  headless?: true;
   /** Auto-clear a one-time spawn prompt: when this text appears in the agent's
    *  early output, the runtime presses Enter once so a supervised launch stays
    *  non-interactive. Matched after stripping ANSI + whitespace (TUIs position
@@ -254,12 +263,17 @@ export interface LaunchSpec {
    *  Contains no transcript or credential; currently used by Pi for its current session id. */
   sessionStatePath?: string;
   /** Where a `resume` launch records its fork's provenance, for a connector whose seat makes the fork
-   *  after launch: a JSON file the seat writes holding `source` (the session id it forked),
+   *  after launch: a JSON file the seat writes holding `source` (the session id it forked, or
+   *  the opaque {@link resumeRecordSource}),
    *  `transcriptSha256` (SHA-256 over the source transcript as it read it) and `title` when the
    *  source has one. The manager records it on the seat's resume document, and `cotal ps` shows it.
    *  The manager keeps a title of at most 1024 characters, so the connector refuses before launch a
    *  source whose title is longer. */
   resumeRecordPath?: string;
+  /** An opaque reference to the newly created local fork, in place of its native source ID. The
+   * Manager records and passes it back as `resume` when recovering the seat. The connector must
+   * resolve it only to that retained copy and refuse if the copy is gone. */
+  resumeRecordSource?: string;
   /** Private temporary directories this launch wrote for its child to read (a persona carrier, an
    *  MCP config file), from `writeLaunchArtifact`. The launcher that spawns this spec owns them: it
    *  removes them with `discardLaunchArtifacts` once it has proved the child gone (see core
@@ -354,6 +368,99 @@ export interface CommandListOpts {
   envAllow?: readonly string[];
 }
 
+/** One value of a connector's `launchOptions["seat-mode"]`: how its seat runs the harness. `id` is
+ *  the value a launch passes, `label` what a person reads. */
+export interface SeatModeInfo {
+  id: string;
+  label: string;
+}
+
+/** The launch option key that selects a {@link SeatModeInfo}. The connector consumes it; it is never
+ *  relayed to the harness as an argument. */
+export const SEAT_MODE_OPTION = "seat-mode";
+
+/** What a connector's {@link Connector.seatModes} reads before launch. */
+export interface SeatModeOpts {
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+}
+
+/** One saved harness session a launcher may fork from. `id` is the harness's own session id, which
+ *  stays on the Manager's host: a Manager hands callers an opaque handle for it, never this value. */
+export interface SavedSessionInfo {
+  id: string;
+  /** The harness's own display title for the session. It must not carry the session id, a path, a
+   *  store name or transcript text: a Manager shows it to callers, and replaces a title that holds
+   *  the id, the directory, the store or the home directory with a neutral one. */
+  title: string;
+  /** When the session last changed, as an RFC 3339 UTC time. Absent when the harness does not say. */
+  updatedAt?: string;
+  /** The saved record's revision in its store, 1 to 512 characters: the same value while the record
+   *  is unchanged, a different one after any write to it. It stays on the Manager's host. A Manager
+   *  binds a handle to it and refuses the fork when the record's revision changed since the listing. */
+  revision: string;
+  state: "saved" | "active" | "archived" | "unknown";
+}
+
+/** A connector's saved sessions for one directory, or why it lists none. `store` names the native
+ *  store the listing read, 1 to 512 characters: the same value each time the same store is read, and
+ *  a different one for any other store, such as another profile, home or configuration directory. It
+ *  stays on the Manager's host. A Manager binds each handle to it and refuses the fork when a later
+ *  listing names another store or none. `reason` is for the Manager's host log only: callers
+ *  receive the Manager's own text. */
+export type SavedSessionList =
+  | { supported: true; store: string; sessions: SavedSessionInfo[] }
+  | { supported: false; reason: string };
+
+/** Host-local coordinates checked when a saved-session handle is redeemed. */
+export interface SavedSessionSource {
+  readonly cwd: string;
+  readonly store: string;
+  readonly revision: string;
+  /** Optional exact local export approved at this revision. One-shot launch input, not a request,
+   * transport payload, or retained launch field. */
+  readonly snapshot?: Uint8Array;
+}
+
+/** Largest raw snapshot carried through the local fork-source operation. */
+export const LOCAL_FORK_SNAPSHOT_MAX_BYTES = 2 * 1024 * 1024;
+
+export interface SavedSessionListOpts {
+  /** The canonical directory whose sessions are listed. A connector lists only sessions recorded for
+   *  exactly this directory, never a parent, a child, a worktree or another store. */
+  cwd: string;
+  /** As {@link ModelCatalogOpts.resolvedBinaries}. */
+  resolvedBinaries?: Readonly<Record<string, string>>;
+  /** As {@link LaunchOpts.envAllow}, so the harness reads the store a seat would. */
+  envAllow?: readonly string[];
+}
+
+/** How a manager lists a harness's saved sessions before launch. */
+export interface ConnectorSessions {
+  /** The sessions saved for `cwd` in the store a seat started there would read, newest first, with
+   *  that store's identity and each record's revision. Starts no model and changes no saved state.
+   *  Resolves `supported: false` when this install keeps no sessions it can list; rejects when the
+   *  harness did not answer. A rejection's text and a `supported: false` reason stay in the Manager's
+   *  host log. */
+  list(opts: SavedSessionListOpts): Promise<SavedSessionList>;
+  /** The exact snapshot of one listed session at the store and revision it was listed at, for a
+   *  connector whose launch cannot read its store itself. A manager calls it when it redeems that
+   *  session's handle and hands the bytes to the launch as {@link SavedSessionSource.snapshot}, up to
+   *  {@link LOCAL_FORK_SNAPSHOT_MAX_BYTES}. Starts no model and changes no saved state. Rejects when
+   *  the store or the session changed since the listing, or the harness did not answer; the text
+   *  stays in the Manager's host log. */
+  capture?(opts: SavedSessionCaptureOpts): Promise<Uint8Array>;
+}
+
+/** The listed session {@link ConnectorSessions.capture} reads. */
+export interface SavedSessionCaptureOpts extends SavedSessionListOpts {
+  /** The listed row's native id. */
+  id: string;
+  /** The store and revision the row was listed at. */
+  store: string;
+  revision: string;
+}
+
 /** Manager-facing wrapper for one connector's catalog lookup. */
 export interface ConnectorModelCatalog extends ModelCatalog {
   agent: string;
@@ -419,6 +526,19 @@ export interface Connector extends Extension {
   /** The harness commands and skills its seats run. Absent: they run none, and the manager answers
    *  `supported: false` before launch. */
   readonly commands?: ConnectorCommands;
+  /** The values this connector takes in `launchOptions["seat-mode"]` ({@link SEAT_MODE_OPTION}) on
+   *  this host, the default first. Absent: it takes none, and a manager refuses a launch that names
+   *  one before anything is provisioned. A value other than the first is refused on a runtime that
+   *  does not run the seat as a local child. `buildLaunch` must refuse a value this does not list. */
+  seatModes?(opts?: SeatModeOpts): readonly SeatModeInfo[];
+  /** The saved sessions a launch on this connector may fork from. Absent: the manager answers
+   *  `supported: false` before launch. Only a connector that also sets {@link supportsResume} or
+   *  {@link supportsSnapshotFork} offers them; one that sets only the second forks a listed row
+   *  through its handle and still refuses a raw id. */
+  readonly sessions?: ConnectorSessions;
+  /** Can capture a process-pinned local fork source and accept its approved snapshot at launch.
+   * Does not enable raw-ID resume. A closed store is listed only through {@link sessions}. */
+  readonly supportsSnapshotFork?: true;
   /** The channel this connector publishes an agent's AG-UI event plane to (see
    *  {@link LaunchOpts.events}). OPTIONAL: only connectors that actually emit implement it, and
    *  asking for `events` from one that does not FAILS LOUD in the manager rather than minting a
@@ -464,6 +584,9 @@ export interface Connector extends Extension {
   /** Whether this connector can reopen the exact host session named by
    *  {@link LaunchOpts.continueSession} after a supervised process crash. Default-deny. */
   readonly supportsSessionContinuation?: boolean;
+  /** Whether a seat on this connector can sleep and continue the same conversation on wake,
+   *  serving `quiesce` and `unquiesce` on its control endpoint from its driver state. Default-deny. */
+  readonly supportsSleep?: boolean;
   /** Whether this connector honors {@link LaunchOpts.reopenSession}: it reopens that existing host
    *  session or fails the launch when it does not exist. Default-deny. */
   readonly supportsSessionReopen?: boolean;

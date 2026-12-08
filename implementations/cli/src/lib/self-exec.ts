@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
-import { cmdSpawnSpec, codeSpan, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, codeSpan, executionIdentity, isWorkspaceTargetError, logicalExecutionEntry, resolveOnPath, windowsShellWord } from "@cotal-ai/workspace";
 import { cliPackageRoot, entryScript, seedWriterKind } from "../seed/paths.js";
 import { shellWord } from "./endpoint-errors.js";
 import { workingFolderRemoved } from "./paths.js";
@@ -113,7 +113,7 @@ export function connectorArgv(): string[] {
  *  still wins. */
 export function daemonArgv(): string[] {
   const [node, ...self] = persistentArgv(false);
-  return [node!, ...DAEMON_NODE_FLAGS, ...self];
+  return [executionIdentity()?.daemonRuntimeNode ?? node!, ...DAEMON_NODE_FLAGS, ...self];
 }
 
 /** True when launched via `npx` — the package is unpacked under `~/.npm/_npx/<hash>/…`. */
@@ -298,6 +298,9 @@ export function displayRemedy(remedy: string, cmd?: string): string {
     command.startsWith("cotal ") ? codeSpan(`${cmd ??= displayCmd()}${command.slice("cotal".length)}`) : span);
 }
 
+/** Render commands the operator will run outside the invoking folder. */
+export const crossFolderRemedy = (remedy: string): string => displayRemedy(remedy, displayCmd({ fromAnyFolder: true }));
+
 /** Adapt the project-trust command for human output without changing the machine-readable error. */
 export function displayProjectTrustFailure(message: string): string {
   return message.replace(/(?<=If you trust this folder, run `)cotal(?= trust )/g, () => displayCmd());
@@ -322,6 +325,10 @@ export function selfCotal(): string {
  * this installation. A command never fills this itself.
  */
 let serviceHiddenNote: { readonly command: string; readonly names: readonly string[] } | undefined;
+let serviceWorkflowUpdateNote: string | undefined;
+
+export function noteServiceWorkflowUpdate(reason: string | undefined): void { serviceWorkflowUpdateNote = reason; }
+export function serviceWorkflowUpdate(): string | undefined { return serviceWorkflowUpdateNote; }
 
 /** Record the applications the service's cached report says this shell can see and the service cannot,
  *  with the command that refreshes this installation. No command means the line stays as it is. */

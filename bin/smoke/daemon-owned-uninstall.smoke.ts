@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLock } from "@cotal-ai/core";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths, type DaemonPaths } from "../daemon/endpoint.js";
 import { managerViaDaemon, openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
@@ -113,7 +113,7 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
   const pidFile = join(root, "owned-pid");
   writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nimport { appendFileSync, existsSync, readFileSync } from 'node:fs';\nconst args=process.argv.slice(2).join(' ');\nif(args==='--user show-environment') { ${mode === "owned" ? `if(!existsSync(${JSON.stringify(pidFile)}))process.exit(1);` : ""} console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)}); }\nelse {appendFileSync(${JSON.stringify(effects)},args+'\\n');${mode === "native-refusal" ? "process.exit(1);" : ""}${mode === "native-stop" ? `if(args.includes(' stop '))process.kill(Number(readFileSync(${JSON.stringify(pidFile)},'utf8')),'SIGTERM');` : ""}}\n`, { mode: 0o700 });
   const daemonEntry = mode === "foreground" ? entry : join(repo, "bin/dist/daemon-native.js");
-  const daemon = spawn(process.execPath, [daemonEntry, "daemon", "serve"], { env, cwd: root, stdio: "ignore" });
+  const daemon = spawn(process.execPath, [daemonEntry, "daemon", "serve"], { env: smokeTelemetryEnv(env), cwd: root, stdio: "ignore" });
   try {
     let pid: number | undefined;
     for (let i = 0; ; i++) {
@@ -161,7 +161,7 @@ net.connect = (address, ...args) => {
 syncBuiltinESMExports();\n`);
       nodeArgs.push("--import", preload);
     }
-    const command = spawn(process.execPath, [...nodeArgs, entry, "daemon", "uninstall", "--yes", "--json"], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    const command = spawn(process.execPath, [...nodeArgs, entry, "daemon", "uninstall", "--yes", "--json"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     command.stdout.on("data", b => output += b);
     command.stderr.on("data", b => output += b);

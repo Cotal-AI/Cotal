@@ -796,7 +796,8 @@ try {
     {
       const { wal, source, src, walPath } = await fresh("bracket-restart");
       const ep = new FakeEndpoint();
-      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: openRunOnly });
+      const subjectFrontier = memorySubjectFrontier();
+      const warm = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: openRunOnly });
       await warm.pump(); // adopt
       append(src, { run: "r1", msg: "m1", text: "opens a run and leaves it open" });
       ep.answers = [{ seq: 4, duplicate: false }];
@@ -810,7 +811,7 @@ try {
       );
       // A NEW emitter over the SAME WAL is the restart: same durable state, and now the same
       // bracket state too.
-      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: closeRunOnly });
+      const restarted = await AguiEmitter.start({ endpoint: ep, wal: reopened, subjectFrontier, source: new JsonlFileSource<Rec>(src), map: closeRunOnly });
       append(src, { run: "r1", msg: "m1", text: "mid-run" });
       ep.answers = [{ seq: 5, duplicate: false }];
       const p = await attempt(() => restarted.pump());
@@ -1411,7 +1412,8 @@ try {
       }
       return { runId: r.run, events: [textMessageStart({ messageId: r.msg, timestamp: 2, role: "assistant" }), textMessageContent({ messageId: r.msg, delta: r.text, timestamp: 3 }), textMessageEnd({ messageId: r.msg, timestamp: 4 })] };
     };
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: turns });
+    const subjectFrontier = memorySubjectFrontier();
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: turns });
     await em.pump(); // adopt
     const atAdopt = wal.frontier.sourceCursor as string;
     ep.answers.push({ seq: 1, duplicate: false });
@@ -1475,7 +1477,7 @@ try {
     c("queued:unsettled-hands-back-the-owed-and-the-waiting-terminals-and-the-last-turn", left.terminals.map((t) => t.terminal.timestamp).join(",") === "13,14" && left.lastTurn === "r4", { terminals: left.terminals.map((t) => t.terminal), lastTurn: left.lastTurn });
     // A fresh emitter on the same log, seeded with the last turn the one it replaces had begun: a
     // turn that opened no run. The seed is taken before anything is pumped, and refused after.
-    const em2 = await AguiEmitter.start({ endpoint: ep, wal: await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true }), subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: turns });
+    const em2 = await AguiEmitter.start({ endpoint: ep, wal: await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true }), subjectFrontier, source: new JsonlFileSource<Rec>(src), map: turns });
     em2.seedLastTurn(null);
     // A position that cannot be read drops its terminal and fails the pump ONCE: the next pump
     // goes on without it.
@@ -1514,6 +1516,7 @@ try {
     // that opens the next run, and every record of that run after it would be dropped.
     const { src, wal, walPath, source } = await fresh("owed-cursor");
     const ep = new FakeEndpoint();
+    const subjectFrontier = memorySubjectFrontier();
     ep.answers.push({ seq: 1, duplicate: false });
     const nextPrompt = (r: Rec) =>
       "skip" in r
@@ -1521,7 +1524,7 @@ try {
         : r.run === "r1"
           ? { runId: "r1", events: [runStarted({ threadId: THREAD, runId: "r1", timestamp: 1 })] }
           : { runId: "r2", events: [runFinished({ threadId: THREAD, runId: "r1", timestamp: 2 }), runStarted({ threadId: THREAD, runId: "r2", timestamp: 3 })] };
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: nextPrompt });
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: nextPrompt });
     await em.pump(); // adopt
     append(src, { run: "r1", msg: "m1", text: "open" });
     await em.pump();
@@ -1541,7 +1544,7 @@ try {
     const ep2 = new FakeEndpoint();
     ep2.answers.push({ seq: 2, duplicate: false }, { seq: 3, duplicate: false });
     const rebuilt = (r: Rec) => ("skip" in r ? null : { runId: r.run, events: [runStarted({ threadId: THREAD, runId: r.run, timestamp: 3 })] });
-    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: rebuilt });
+    const em2 = await AguiEmitter.start({ endpoint: ep2, wal: wal2, subjectFrontier, source: new JsonlFileSource<Rec>(src), map: rebuilt });
     await em2.pump();
     const envelopes = ep2.publishes.map(envelopeOf);
     c("owed-cursor:the-prompt-is-read-again-and-opens-the-next-run-after-the-settled-error", envelopes.join(",") === "r1:RUN_ERROR,r2:RUN_STARTED" && em2.openRunId === "r2", { envelopes, open: em2.openRunId });
@@ -1596,13 +1599,14 @@ try {
     // RUN_FINISHED for the human run).
     const { src, wal, walPath, source } = await fresh("trailing");
     const ep = new FakeEndpoint();
+    const subjectFrontier = memorySubjectFrontier();
     const turns = (r: Rec) => {
       if ("skip" in r) return null;
       if (r.text === "notification") return { turn: true as const };
       if (r.text === "open") return { runId: r.run, events: [runStarted({ threadId: THREAD, runId: r.run, timestamp: 1 })] };
       return { runId: r.run, events: [textMessageStart({ messageId: r.msg, timestamp: 2, role: "assistant" }), textMessageContent({ messageId: r.msg, delta: r.text, timestamp: 3 }), textMessageEnd({ messageId: r.msg, timestamp: 4 })] };
     };
-    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier: memorySubjectFrontier(), source, map: turns });
+    const em = await AguiEmitter.start({ endpoint: ep, wal, subjectFrontier, source, map: turns });
     await em.pump(); // adopt
     ep.answers.push({ seq: 1, duplicate: false });
     append(src, { run: "r1", msg: "m1", text: "open" });
@@ -1617,7 +1621,7 @@ try {
     // terminal reported before any record is consumed by it: r1 owes nothing and stays open.
     const wal2 = await EventWal.open(walPath, { space: SPACE, threadId: THREAD, principal: PRINCIPAL_KEY, subjectMayExist: true });
     ep.answers.push({ seq: 2, duplicate: false }); // the start republishes the frozen frame
-    const em2 = await AguiEmitter.start({ endpoint: ep, wal: wal2, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource<Rec>(src), map: turns });
+    const em2 = await AguiEmitter.start({ endpoint: ep, wal: wal2, subjectFrontier, source: new JsonlFileSource<Rec>(src), map: turns });
     em2.seedLastTurn(em.unsettled().lastTurn);
     em2.queueTerminal({ terminal: { timestamp: 9 }, at: source.end() });
     await em2.pump();

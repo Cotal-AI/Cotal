@@ -89,6 +89,7 @@ import {
   agentEventsPage,
   eventsGrantFor,
   activityBackfill,
+  fixedReaderActivity,
 } from "./web-read.js";
 export {
   MEMBERSHIP_READ_FAILED,
@@ -552,7 +553,9 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
     const { mode, senderId, channel, msg } = verdict.data;
     broadcast("message", { mode, senderId, channel, msg });
   };
-  const subscriptions = conn.creds ? credsClaims(conn.creds).nats?.sub : undefined;
+  const fixedClaims = conn.creds ? credsClaims(conn.creds) : undefined;
+  const subscriptions = fixedClaims?.nats?.sub;
+  const activitySource = !user && fixedClaims ? fixedReaderActivity(ep, space, fixedClaims) : ep;
   for (const plane of ["chat", "inst", "svc"]) {
     const subject = `${spacePrefix(space)}.${plane}.>`;
     if (subscriptions?.allow?.length && !patternInAllow(subscriptions.allow, subject)) continue;
@@ -700,7 +703,7 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // is a payload claim and the sequence is the broker's own record, so selecting on arrival is
       // the narrower of the two.
       const limit = historyLimit(query, 200);
-      const page = await activityBackfill(ep, limit);
+      const page = await activityBackfill(activitySource, limit);
       // A partial page is worth SAYING on the server too: the operator watching this log is the one
       // who can tell a slow link from a half of the feed that refused, and the browser's marker
       // never reaches them. What `missing` names is a source, `chat` or `direct messages`, so this
@@ -823,13 +826,14 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
       // turns into the same 400 and the same operator line every other refusal gets.
       canonicalChannel(channel);
       try {
+        const target = { servers: server, space, tls: conn.tls, channel };
         // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
         const result = user
           ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ servers: server, space, channel, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
             )
-          : await clearChannel({ servers: server, space, channel, creds: purgeCreds });
+          : await clearChannel({ ...target, creds: purgeCreds });
         return json(res, { ok: true, ...result });
       } catch (e) {
         res.writeHead(400, { "content-type": "application/json" });

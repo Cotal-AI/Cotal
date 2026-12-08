@@ -394,7 +394,7 @@ try {
 
   // ---------- CELL 5: the observer key is GONE — the FEED degrades, Plane-3 does not ----------
   await storeA.delete(OBSERVER_KEY_A);
-  const feedDown = await startMembership({ space: spaceA, server: SERVERS, accountId: accA.account.pub }, storeA);
+  const feedDown = await startMembership({ space: spaceA, server: SERVERS, tls: false, accountId: accA.account.pub }, storeA);
   check("cell 5: a missing observer key degrades the feed SOFTLY with a {down} naming the key (never a throw, never a silent feed)",
     feedDown.handle === undefined && (feedDown.down ?? "").includes(MEMBERSHIP_OBSERVER_CREDS_KIND) && (feedDown.down ?? "").includes(OBSERVER_KEY_A), JSON.stringify(feedDown.down));
   check("cell 5 (F2/§4.1): the feed's repair also names the STORE idiom", /put/.test(feedDown.down ?? "") && !/cotal up/.test(feedDown.down ?? ""), feedDown.down);
@@ -406,7 +406,7 @@ try {
     await waitForDeliveryLease({ servers: SERVERS, space: spaceA, creds: await mintCreds(authA, probe5, "delivery"), id: probe5.id, holder: undefined }));
   // POSITIVE CONTROL — restore the key, the SAME call, same process.
   await storeA.put(OBSERVER_KEY_A, observerA);
-  const feedUp = await startMembership({ space: spaceA, server: SERVERS, accountId: accA.account.pub }, storeA);
+  const feedUp = await startMembership({ space: spaceA, server: SERVERS, tls: false, accountId: accA.account.pub }, storeA);
   check("cell 5 CONTROL: with the observer key restored, the SAME call starts a real feed (the {down} was the missing key, not a broken path)",
     feedUp.handle !== undefined, JSON.stringify(feedUp.down));
   try { await feedUp.handle?.stop(); } catch { /* draining */ }
@@ -452,7 +452,7 @@ try {
   check("cell 7 (eviction path): a torn $SYS pair refuses, naming DIFFERENT system accounts — the gap this change closes",
     c7.ok === false && /DIFFERENT system accounts/i.test(c7.error ?? ""), JSON.stringify(c7));
   check("cell 7: the victim is STILL LIVE after the torn-pair refusal", !v7.closed());
-  const feedTorn = await startMembership({ space: spaceA, server: SERVERS, accountId: accA.account.pub }, storeA);
+  const feedTorn = await startMembership({ space: spaceA, server: SERVERS, tls: false, accountId: accA.account.pub }, storeA);
   check("cell 7 (feed path): the same torn pair takes the feed down with the same diagnosis (one shared helper, two postures)",
     feedTorn.handle === undefined && /DIFFERENT system accounts/i.test(feedTorn.down ?? ""), JSON.stringify(feedTorn.down));
   // POSITIVE CONTROL — restore the intact pair, both paths, same process.
@@ -461,7 +461,7 @@ try {
   check("cell 7 CONTROL: with an intact generation restored, the SAME eviction succeeds and kicks",
     c7ok.ok === true && (c7ok.ev.kicked ?? 0) >= 1 && c7ok.ev.verifiedGone === true, JSON.stringify(c7ok));
   check("cell 7 CONTROL: that victim's connection actually dropped", await until(() => v7.closed(), 5000));
-  const feedOk = await startMembership({ space: spaceA, server: SERVERS, accountId: accA.account.pub }, storeA);
+  const feedOk = await startMembership({ space: spaceA, server: SERVERS, tls: false, accountId: accA.account.pub }, storeA);
   check("cell 7 CONTROL: the feed also starts on the intact pair", feedOk.handle !== undefined, JSON.stringify(feedOk.down));
   try { await feedOk.handle?.stop(); } catch { /* draining */ }
 

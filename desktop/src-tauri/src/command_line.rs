@@ -8,6 +8,9 @@
 //! lasting location. Linux packages link `/usr/bin/cotal` in their own scripts.
 
 use std::path::{Path, PathBuf};
+#[cfg(any(test, all(target_os = "macos", feature = "desktop")))]
+#[path = "command_line_macos.rs"]
+mod macos;
 
 /// Whether a PATH entry names `dir`, the way Windows resolves it: variables expanded, a trailing
 /// separator ignored, any case.
@@ -37,15 +40,19 @@ pub fn windows_path_without(path: &str, dir: &str, expand: &dyn Fn(&str) -> Stri
 /// the bundled CLI chooses them when it adds an agent application's folder
 /// (`bin/daemon/desktop-agent-apps.ts`). A bash login shell reads the first of `.bash_profile`,
 /// `.bash_login` and `.profile`, and a terminal's bash reads `.bashrc`, so bash gets both.
-pub fn shell_startup_files(shell: &str, home: &Path, exists: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
+pub fn shell_startup_files(shell: &str, home: &Path, config_home: Option<&Path>, exists: &dyn Fn(&Path) -> bool) -> Result<Vec<PathBuf>, String> {
+    let config_home = config_home.filter(|path| !path.as_os_str().is_empty());
+    if config_home.is_some_and(|path| !path.is_absolute()) {
+        return Err("The shell's configuration directory is not absolute".into());
+    }
     match Path::new(shell).file_name().and_then(|name| name.to_str()).unwrap_or("") {
-        "zsh" => Ok(vec![home.join(".zshrc")]),
+        "zsh" => Ok(vec![config_home.unwrap_or(home).join(".zshrc")]),
         "bash" => {
             let login = [".bash_profile", ".bash_login", ".profile"].iter().map(|name| home.join(name))
                 .find(|file| exists(file)).unwrap_or_else(|| home.join(".profile"));
             Ok(vec![login, home.join(".bashrc")])
         }
-        "fish" => Ok(vec![home.join(".config").join("fish").join("conf.d").join("cotal-app.fish")]),
+        "fish" => Ok(vec![config_home.map(Path::to_path_buf).unwrap_or_else(|| home.join(".config")).join("fish/conf.d/cotal-app.fish")]),
         _ => Err(format!("Cotal could not put its cotal command on PATH for the login shell {}.", if shell.is_empty() { "(none)" } else { shell })),
     }
 }
@@ -127,59 +134,64 @@ pub fn set_on_user_path(present: bool) -> Result<String, String> {
     Ok(format!("{dir} {} the user PATH", if present { "was added to the end of" } else { "was removed from" }))
 }
 
-/// On macOS, put this bundle's `bin` folder last on PATH in the login shell's startup files, once
-/// per app location. A copy on a disk image, in Downloads or translocated waits until it runs from
-/// where it stays. A recorded location is never written again, so a line the person deletes stays
-/// deleted. The updater replaces the bundle at the same path, so the line keeps working.
-#[cfg(all(target_os = "macos", feature = "desktop"))]
-pub fn ensure_on_shell_path(app: &tauri::AppHandle) -> Result<(), String> {
-    use std::{ffi::CStr, fs, io::Write, os::unix::fs::OpenOptionsExt};
-    use tauri::Manager;
-    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-    let Some(bundle) = executable.ancestors().find(|p| p.extension().is_some_and(|ext| ext == "app")) else { return Ok(()) };
-    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
-    if crate::presence::relocation_source(bundle, &downloads) || bundle.components().any(|part| part.as_os_str() == "AppTranslocation") {
-        return Ok(());
+#[cfg(feature = "desktop")]
+pub(crate) mod desktop_commands {
+    #[tauri::command]
+    pub async fn prepare_command_line(app: tauri::AppHandle) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        return tauri::async_runtime::spawn_blocking(move || {
+            match super::macos::ensure_on_shell_path(&app) {
+                Ok(()) => None,
+                Err((shell_name, reason)) => {
+                    eprintln!("Desktop command setup: {reason}");
+                    Some(shell_name)
+                }
+            }
+        }).await.unwrap_or_default();
+        #[cfg(not(target_os = "macos"))]
+        { let _ = app; None }
     }
-    let bin = bundle.join("Contents").join("Resources").join("bin");
-    if !bin.join("cotal").is_file() {
-        return Err("This copy of Cotal has no cotal command. Reinstall the complete application.".into());
+
+    #[tauri::command]
+    pub fn take_command_line_note(app: tauri::AppHandle) -> bool {
+        use tauri::Manager;
+        app.path().app_config_dir().ok().is_some_and(|config| {
+            super::record_note_once(&config).unwrap_or_else(|error| {
+                eprintln!("Desktop command note: {error}");
+                false
+            })
+        })
     }
-    let dir = bin.to_str().ok_or("The Cotal app's folder name is not valid Unicode.")?;
-    let record = app.path().app_config_dir().map_err(|e| e.to_string())?.join("command-line.json");
-    if fs::read(&record).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|value| value["bin"] == dir) { return Ok(()); }
-    // The account's login shell, as the bundled CLI reads it (os.userInfo().shell).
-    let shell = unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        if entry.is_null() || (*entry).pw_shell.is_null() { String::new() } else { CStr::from_ptr((*entry).pw_shell).to_string_lossy().into_owned() }
-    };
-    let home: PathBuf = app.path().home_dir().map_err(|e| e.to_string())?;
-    let files = shell_startup_files(&shell, &home, &|file| file.exists())
-        .map_err(|reason| format!("{reason} Add {dir} to PATH in your shell's startup file to use cotal in a terminal."))?;
-    let line = shell_path_line(&shell, dir);
-    for file in &files {
-        let current = match fs::read_to_string(file) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(format!("Cotal could not read {} to put its cotal command on PATH: {error}", file.display())),
-        };
-        if current.lines().any(|existing| existing == line) { continue; }
-        let write = || -> std::io::Result<()> {
-            fs::create_dir_all(file.parent().unwrap_or(&home))?;
-            let mut out = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(file)?;
-            let gap = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
-            write!(out, "{gap}\n# Added by the Cotal app: its cotal command, after any other cotal on PATH\n{line}\n")
-        };
-        write().map_err(|error| format!("Cotal could not put its cotal command on PATH in {}: {error}", file.display()))?;
+}
+
+#[cfg(any(test, feature = "desktop"))]
+fn record_note_once(config: &Path) -> std::io::Result<bool> {
+    use std::{fs, io};
+    fs::create_dir_all(config)?;
+    match fs::OpenOptions::new().write(true).create_new(true).open(config.join("command-line-note-shown")) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
     }
-    fs::create_dir_all(record.parent().ok_or("The app's configuration folder is unavailable.")?).map_err(|e| e.to_string())?;
-    fs::write(&record, serde_json::json!({ "bin": dir }).to_string()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("cotal-command-line-{}-{:?}", std::process::id(), std::thread::current().id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
 
     fn expand(value: &str) -> String { value.replace("%LOCALAPPDATA%", r"C:\Users\Ada\AppData\Local") }
     const DIR: &str = r"C:\Users\Ada\AppData\Local\Cotal\bin";
@@ -215,14 +227,161 @@ mod tests {
     fn shell_startup_files_follow_the_login_shell() {
         let home = PathBuf::from("/Users/ada");
         let none = |_: &Path| false;
-        assert_eq!(shell_startup_files("/bin/zsh", &home, &none).unwrap(), vec![home.join(".zshrc")]);
-        assert_eq!(shell_startup_files("/bin/bash", &home, &none).unwrap(), vec![home.join(".profile"), home.join(".bashrc")]);
+        assert_eq!(shell_startup_files("/bin/zsh", &home, None, &none).unwrap(), vec![home.join(".zshrc")]);
+        assert_eq!(shell_startup_files("/bin/bash", &home, None, &none).unwrap(), vec![home.join(".profile"), home.join(".bashrc")]);
         let login = home.join(".bash_login");
-        assert_eq!(shell_startup_files("/opt/homebrew/bin/bash", &home, &|file| file == login).unwrap(), vec![login.clone(), home.join(".bashrc")]);
-        assert_eq!(shell_startup_files("/opt/homebrew/bin/fish", &home, &none).unwrap(), vec![home.join(".config/fish/conf.d/cotal-app.fish")]);
+        assert_eq!(shell_startup_files("/opt/homebrew/bin/bash", &home, None, &|file| file == login).unwrap(), vec![login.clone(), home.join(".bashrc")]);
+        assert_eq!(shell_startup_files("/opt/homebrew/bin/fish", &home, None, &none).unwrap(), vec![home.join(".config/fish/conf.d/cotal-app.fish")]);
         for shell in ["/bin/tcsh", ""] {
-            assert!(shell_startup_files(shell, &home, &none).unwrap_err().contains("could not put its cotal command on PATH"), "{shell}");
+            assert!(shell_startup_files(shell, &home, None, &none).unwrap_err().contains("could not put its cotal command on PATH"), "{shell}");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn zsh_uses_zdotdir() {
+        let home = Path::new("/Users/ada");
+        let config = home.join("zsh config");
+        assert_eq!(shell_startup_files("/bin/zsh", home, Some(&config), &|_| false).unwrap(), vec![config.join(".zshrc")]);
+    }
+
+    #[test]
+    fn the_note_uses_the_login_shell_name_without_the_path() {
+        assert_eq!(macos::shell_name("/run/current-system/sw/bin/nu"), "nu");
+        assert_eq!(macos::shell_name("/bin/tcsh"), "tcsh");
+        assert_eq!(macos::shell_name(""), "unknown");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fish_uses_xdg_config_home() {
+        let home = Path::new("/Users/ada");
+        let config = home.join("xdg config");
+        assert_eq!(shell_startup_files("/opt/homebrew/bin/fish", home, Some(&config), &|_| false).unwrap(), vec![config.join("fish/conf.d/cotal-app.fish")]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nix_darwin_nushell_has_an_app_owned_path_file() {
+        let home = Path::new("/Users/ada");
+        let shell = "/run/current-system/sw/bin/nu";
+        let data = home.join("Library/Application Support/nushell");
+        let vendor = data.join("vendor/autoload");
+        let probe = serde_json::json!({ "data": data, "vendor": ["/usr/share/nushell/vendor/autoload", vendor] });
+        assert_eq!(macos::path_files(shell, home, None, None, || Ok(probe.to_string())), Ok(vec![vendor.join("cotal-app.nu")]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nushell_uses_the_reported_vendor_path_when_xdg_data_home_is_a_symlink() {
+        let home = Path::new("/Users/ada");
+        let xdg_data = home.join(".local/share");
+        let vendor = xdg_data.join("nushell/vendor/autoload");
+        let probe = || Ok(serde_json::json!({"data": "/Users/ada/data/nushell", "vendor": [vendor]}).to_string());
+        assert_eq!(macos::path_files("/run/current-system/sw/bin/nu", home, None, Some(&xdg_data), probe), Ok(vec![vendor.join("cotal-app.nu")]));
+    }
+
+    #[test]
+    fn nushell_uses_vendor_data_with_a_read_only_config_directory() {
+        use std::fs;
+        let home = Scratch::new();
+        let config = home.0.join(".config/nushell");
+        let file = config.join("config.nu");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(&file, "# managed by Home Manager\n").unwrap();
+        let writable = fs::metadata(&config).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&config, read_only).unwrap();
+        let data = home.0.join("Library/Application Support/nushell");
+        let vendor = data.join("vendor/autoload");
+        let probe = || Ok(serde_json::json!({"data": data, "vendor": [vendor], "user": [config.join("autoload")]}).to_string());
+        let dir = r#"/Applications/My "Apps"\Cotal.app/Contents/Resources/bin"#;
+        let files = macos::path_files("/run/current-system/sw/bin/nu", &home.0, None, None, probe).unwrap();
+        let installed = macos::add_to_path("/run/current-system/sw/bin/nu", dir, files);
+        fs::set_permissions(&config, writable).unwrap();
+        installed.unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "# managed by Home Manager\n");
+        assert_eq!(fs::read_dir(config).unwrap().count(), 1);
+        let dropin = fs::read_to_string(vendor.join("cotal-app.nu")).unwrap();
+        assert!(dropin.contains(r#"let bin = "/Applications/My \"Apps\"\\Cotal.app/Contents/Resources/bin""#));
+        assert!(dropin.contains("if $bin not-in $paths { $env.PATH = ($paths | append $bin) }"));
+    }
+
+    #[test]
+    fn nushell_without_a_per_user_vendor_directory_cannot_be_served() {
+        let home = Scratch::new();
+        for reply in ["{}", r#"{"vendor":["/usr/share/nushell/vendor/autoload"]}"#] {
+            assert!(macos::path_files("/run/current-system/sw/bin/nu", &home.0, None, None, || Ok(reply.into())).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&home.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn nushell_leaves_a_foreign_drop_in_in_place() {
+        use std::fs;
+        let home = Scratch::new();
+        let data = home.0.join("Library/Application Support/nushell");
+        let vendor = data.join("vendor/autoload");
+        let older_vendor = home.0.join(".local/share/nushell/vendor/autoload");
+        fs::create_dir_all(&vendor).unwrap();
+        let file = vendor.join("cotal-app.nu");
+        fs::write(&file, "# someone else's file\n").unwrap();
+        let probe = || Ok(serde_json::json!({"data": data, "vendor": [older_vendor, vendor]}).to_string());
+        let files = macos::path_files("/run/current-system/sw/bin/nu", &home.0, None, None, probe).unwrap();
+        macos::add_to_path("/run/current-system/sw/bin/nu", "/Applications/Cotal.app/Contents/Resources/bin", files).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), "# someone else's file\n");
+        assert!(older_vendor.join("cotal-app.nu").is_file());
+    }
+
+    #[test]
+    fn command_line_note_is_recorded_once_across_launches() {
+        let home = Scratch::new();
+        let config = home.0.join("app-config");
+        assert!(record_note_once(&config).unwrap());
+        assert!(!record_note_once(&config).unwrap());
+    }
+
+    #[test]
+    fn a_legacy_path_record_does_not_skip_nushell_after_a_shell_change() {
+        let home = Scratch::new();
+        let record = home.0.join("command-line.json");
+        let bin = "/Applications/Cotal.app/Contents/Resources/bin";
+        std::fs::write(&record, serde_json::json!({"bin": bin}).to_string()).unwrap();
+        let skip = || panic!("the recorded install must not be written again");
+        macos::install_once(&record, "/bin/zsh", None, bin, skip).unwrap();
+        assert!(macos::install_once(&record, "/bin/tcsh", None, bin, || Err("unsupported".into())).is_err());
+        let mut installs = 0;
+        macos::install_once(&record, "/run/current-system/sw/bin/nu", None, bin, || { installs += 1; Ok(()) }).unwrap();
+        assert_eq!(installs, 1);
+        macos::install_once(&record, "/run/current-system/sw/bin/nu", None, bin, skip).unwrap();
+        macos::install_once(&record, "/bin/zsh", None, bin, skip).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_record_does_not_skip_an_overridden_config_directory() {
+        let home = Scratch::new();
+        let record = home.0.join("command-line.json");
+        let config = home.0.join("dotfiles");
+        let bin = "/Applications/Cotal.app/Contents/Resources/bin";
+        std::fs::write(&record, serde_json::json!({"bin": bin}).to_string()).unwrap();
+        for shell in ["/bin/zsh", "/opt/homebrew/bin/fish"] {
+            let files = shell_startup_files(shell, &home.0, Some(&config), &Path::exists).unwrap();
+            let file = files[0].clone();
+            macos::install_once(&record, shell, Some(&config), bin, || macos::add_to_path(shell, bin, files)).unwrap();
+            assert!(std::fs::read_to_string(&file).unwrap().contains(bin));
+            std::fs::remove_file(&file).unwrap();
+            macos::install_once(&record, shell, Some(&config), bin, || panic!("a deleted entry stays deleted")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zsh_reads_zdotdir_from_zshenv() {
+        let home = Scratch::new();
+        let config = home.0.join("zsh config");
+        std::fs::write(home.0.join(".zshenv"), "ZDOTDIR=\"$HOME/zsh config\"\n").unwrap();
+        assert_eq!(macos::zsh_config_home("/bin/zsh", &home.0).unwrap(), config);
     }
 
     #[test]

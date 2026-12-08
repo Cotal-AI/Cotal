@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {constants, openSync, closeSync, fstatSync, readFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 const clean = row => row?.exit === 0 && row.signal === null && row.timeout === false;
 const native = row => row && Number.isSafeInteger(row.pid) && row.pid > 0 && typeof row.start === 'string' && row.start.length > 0;
 const time = value => { const result = Date.parse(value); assert(Number.isFinite(result), 'command timestamp missing'); return result; };
@@ -31,27 +32,22 @@ export function verifyDeadUpdaterEvidence({report, cell, output}) {
   assert.equal(e.producer.signal, 'SIGKILL'); assert.equal(e.producer.exit, null);
   assert(Number.isFinite(e.producer.pausedAt) && e.heldObservedAt - e.producer.pausedAt > 2300);
   assert(e.killRequestedAt >= e.heldObservedAt && e.killedAt >= e.killRequestedAt && e.recoveredAt >= e.killedAt && e.recoveredAt - e.killedAt <= 15000);
-  assert.equal(e.prepared.prepared, true);
-  assert(e.prepared.managers.length > 0 && e.prepared.managers.every(row => row.fenced === true && row.seats === 0));
+  assert.equal(e.pausedExecution.selectedCliVersion, report.source, 'target activated before the updater died');
   for (const key of ['daemon', 'manager']) assert(native(e.before[key]));
   assert.equal(typeof e.before.manager.instanceId, 'string'); assert(e.before.manager.instanceId);
   assert.deepEqual(e.recovered, e.before, 'same daemon and Manager must survive autonomous recovery');
   const observations = label => { const rows = e.observations.filter(row => row.label === label); assert.equal(rows.length, 1, `missing or duplicate observation ${label}`); return rows[0].value; };
-  const initialDaemon = observations('initial daemon');
-  const recoveredDaemon = observations('autonomous daemon recovery');
-  for (const [capture, identity] of [[initialDaemon, e.before], [recoveredDaemon, e.recovered]]) {
-    assert.equal(capture.pid, identity.daemon.pid);
+  for (const label of ['initial daemon', 'live owner held daemon', 'live owner still held daemon', 'autonomous daemon recovery']) {
+    const capture = observations(label);
+    assert.equal(capture.pid, e.before.daemon.pid);
+    assert.equal(capture.version, report.source);
+    assert.equal(capture.hostedHandoff, true);
+    assert.deepEqual(capture.update.restartEvidence, {prepared: false, managers: []});
     const managers = capture.managers.filter(row => row.space === e.space);
     assert.equal(managers.length, 1);
-    assert.equal(managers[0].pid, identity.manager.pid);
-    assert.equal(managers[0].instanceId, identity.manager.instanceId);
+    assert.equal(managers[0].pid, e.before.manager.pid);
+    assert.equal(managers[0].instanceId, e.before.manager.instanceId);
   }
-  const preparedDaemon = observations('live owner held daemon');
-  assert.deepEqual(preparedDaemon.update.restartEvidence, e.prepared);
-  const spaces = preparedDaemon.managers.filter(row => row.pid !== undefined).map(row => row.space).sort();
-  assert.deepEqual(e.prepared.managers.map(row => row.space).sort(), spaces);
-  assert.equal(new Set(spaces).size, spaces.length);
-  assert(spaces.includes(e.space));
   const calls = report.calls;
   const one = label => { const rows = calls.filter(row => row.label === label); assert.equal(rows.length, 1, `missing or duplicate ${label}`); return rows[0]; };
   const bind = (call, observed) => { for (const key of ['exit', 'signal', 'timeout', 'stdout', 'stderr']) assert.equal(call[key], observed[key], `${call.label} ${key} changed`); assert(time(call.finishedAt) >= time(call.startedAt)); };
@@ -61,9 +57,36 @@ export function verifyDeadUpdaterEvidence({report, cell, output}) {
   assert.deepEqual(stopped.argv, ['-o', 'stat=', '-p', String(e.producer.pid)]); assert.match(stopped.stdout.trim(), /^T/);
   assert(time(stopped.startedAt) >= e.heldObservedAt && time(stopped.finishedAt) <= e.killedAt);
   const held = one('dead updater held ps'); ps(held, e.heldPs);
-  assert.equal(held.exit, 2); assert.equal(held.signal, null); assert.equal(held.timeout, false);
-  assert.match(held.stdout + held.stderr, /preserv|fenc|maintenance/i);
+  assert(clean(held));
   assert(time(held.startedAt) >= e.heldObservedAt && time(held.finishedAt) <= e.killedAt);
+  const packageRoot = dirname(dirname(e.sourceEntry));
+  const globalRoot = dirname(packageRoot);
+  for (const [phase, proof, start, end] of [['held', e.heldLock, e.heldObservedAt, e.killedAt], ['released', e.releasedLock, e.killedAt, e.recoveredAt]]) {
+    const call = one(`dead updater global lock ${phase}`);
+    assert(clean(call));
+    assert.equal(call.argv.length, 5);
+    assert.deepEqual(call.argv.slice(0, 2), ['--input-type=module', '-e']);
+    assert.deepEqual(call.argv.slice(3), [globalRoot, phase]);
+    assert(call.argv[2].includes(pathToFileURL(join(packageRoot, 'node_modules/@cotal-ai/workspace/dist/index.js')).href));
+    assert(call.argv[2].includes('claimGlobalNpmUpdateLock') && call.argv[2].includes('inspectLock'));
+    assert(time(call.startedAt) >= start && time(call.finishedAt) <= end);
+    assert.deepEqual(JSON.parse(call.stdout), proof);
+    assert.equal(proof.path, join(globalRoot, '.cotal-update.lock'));
+  }
+  const {heldLock, releasedLock} = e;
+  assert.equal(heldLock.before.state, 'active');
+  assert.equal(heldLock.before.owner.pid, e.producer.pid);
+  assert(typeof heldLock.before.owner.nonce === 'string' && heldLock.before.owner.nonce);
+  assert.equal(heldLock.acquired, false);
+  assert.match(heldLock.refusal, /another cotal-ai update/);
+  assert.deepEqual(heldLock.after, heldLock.before);
+  assert(['absent', 'stale'].includes(releasedLock.before.state));
+  assert.equal(releasedLock.acquired, true);
+  assert.equal(releasedLock.after.state, 'active');
+  assert(Number.isSafeInteger(releasedLock.pid) && releasedLock.pid > 0 && releasedLock.pid !== e.producer.pid);
+  assert.equal(releasedLock.after.owner.pid, releasedLock.pid);
+  assert(typeof releasedLock.after.owner.nonce === 'string' && releasedLock.after.owner.nonce);
+  assert.notEqual(releasedLock.after.owner.nonce, heldLock.before.owner.nonce);
   const recovered = calls.filter(row => /^dead updater recovery ps [1-9][0-9]*$/.test(row.label));
   assert(recovered.length > 0); assert(clean(recovered.at(-1))); ps(recovered.at(-1), e.recoveredPs);
   for (const row of recovered) assert(time(row.startedAt) >= e.killedAt && time(row.finishedAt) <= e.recoveredAt);
@@ -74,19 +97,19 @@ export function verifyDeadUpdaterEvidence({report, cell, output}) {
     assert(observed.argv[2].includes('managerStatus'));
     assert(observed.argv[2].includes(JSON.stringify(e.space)));
   };
-  const active = one('autonomous Manager active'); assert(clean(active)); statusCall(active);
-  const status = JSON.parse(active.stdout); assert.deepEqual(status, e.recoveredStatus);
-  assert.equal(status.ok, true); assert.equal(status.data.instanceId, e.before.manager.instanceId); assert.equal(status.data.agentCount, 0);
-  assert.equal(status.data.stopImpact.maintenance, 'active'); assert.equal(status.data.stopImpact.resumeRequired, false); assert.equal(status.data.stopImpact.stopping, false);
-  assert(time(active.startedAt) >= e.killedAt && time(active.finishedAt) <= e.recoveredAt);
-  assert.equal(observations('live owner still prepared').update.restartEvidence.prepared, true);
-  assert.equal(observations('autonomous daemon recovery').update.restartEvidence.prepared, false);
+  for (const [label, status, start, end] of [['live owner Manager active', e.heldStatus, e.heldObservedAt, e.killedAt], ['autonomous Manager active', e.recoveredStatus, e.killedAt, e.recoveredAt]]) {
+    const active = one(label); assert(clean(active)); statusCall(active);
+    assert.deepEqual(JSON.parse(active.stdout), status);
+    assert.equal(status.ok, true); assert.equal(status.data.instanceId, e.before.manager.instanceId); assert.equal(status.data.agentCount, 0);
+    assert.equal(status.data.stopImpact.maintenance, 'active'); assert.equal(status.data.stopImpact.resumeRequired, false); assert.equal(status.data.stopImpact.stopping, false);
+    assert(time(active.startedAt) >= start && time(active.finishedAt) <= end);
+  }
   const update = one('upgrade under test'); bind(update, e.update); assert(clean(update));
   assert.deepEqual(update.argv.slice(-2), ['update', '--self']);
   assert(update.argv.includes(e.sourceEntry) || update.file === e.sourceEntry);
   assert(time(update.startedAt) >= e.recoveredAt, 'normal update must follow autonomous recovery');
   const between = calls.filter(row => time(row.startedAt) >= e.killedAt && time(row.startedAt) < time(update.startedAt));
-  assert(between.every(row => /^dead updater recovery ps [1-9][0-9]*$/.test(row.label) || row.label === 'autonomous Manager active'), 'unexpected repair command before next update');
+  assert(between.every(row => /^dead updater recovery ps [1-9][0-9]*$/.test(row.label) || ['autonomous Manager active', 'dead updater global lock released'].includes(row.label)), 'unexpected repair command before next update');
   assert.deepEqual(observations('after default update daemon'), e.after);
   assert.equal(e.selectedVersion, cell.targetVersion); assert.equal(e.after.version, cell.targetVersion);
   assert.equal(e.after.update.restartEvidence.prepared, false); assert.equal(e.recovery, null);

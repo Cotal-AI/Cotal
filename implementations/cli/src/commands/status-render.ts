@@ -97,7 +97,7 @@ function extensionsSection(e: StatusResult["extensions"]): Section {
   const rows: [string, Cell][] = [["root", e.root]];
   if (e.items === null) rows.push(["installed", cell("manifest unreadable - see the warning below", "failed")]);
   else if (!e.items.length) rows.push(["installed", cell("none", "hint")]);
-  for (const x of e.items ?? []) rows.push([x.label, cell(`v${x.version}${x.package === x.label ? "" : ` · ${x.package}`}`, "ok")]);
+  for (const x of e.items ?? []) rows.push([x.label, cell(`v${x.version}${x.package === x.label ? "" : ` · ${x.package}`}${x.note ? ` · ${x.note}` : ""}`, x.note ? "hint" : "ok")]);
   return { title: "Extensions", blocks: [{ kind: "fields", rows }] };
 }
 
@@ -320,7 +320,7 @@ function machineOverview(r: StatusResult, wide: boolean, interactive: boolean, s
   if (wide || m.web.installed === null)
     rows.push(["Dashboard", stateCell(m.web.installed === null ? "installation could not be read" : m.web.installed ? "installed" : "not installed · optional", m.web.installed === null ? "failed" : m.web.installed ? "ok" : "hint")]);
   const extensions = wide
-    ? r.extensions.items === null ? stateCell("manifest could not be read", "failed") : r.extensions.items.length ? r.extensions.items.map((item) => `${item.label} v${item.version}`).join(" · ") : undefined
+    ? r.extensions.items === null ? stateCell("manifest could not be read", "failed") : r.extensions.items.length ? r.extensions.items.map((item) => `${item.label} v${item.version}${item.note ? ` (${item.note})` : ""}`).join(" · ") : undefined
     : extensionsCell(r.extensions);
   if (extensions !== undefined) rows.push(["Extensions", extensions]);
   if (seed) rows.push(["Connector setup", stateCell(`incomplete · ${seed.package} failed during ${seed.phase}`, "failed")]);

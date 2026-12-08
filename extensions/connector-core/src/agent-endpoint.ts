@@ -11,6 +11,7 @@ import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "
 import { steerHandler, steerLaneFor } from "./agent-steer.js";
 import type { SteerAttachment } from "./steer-lane.js";
 import { optionHandlers, optionLaneFor } from "./agent-options.js";
+import { nativeHandlers, nativeLaneFor } from "./agent-native.js";
 import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
@@ -81,25 +82,37 @@ export async function openAgentEndpoint(
   // connector in place, and detaches when the close starts.
   let showOptions = (): void => {};
   const options = optionLaneFor(ep.runtimeId, { warn });
-  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, exclusive: (fn) => options.runExclusive(fn) });
+  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn) });
   // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
   // so no steer is handed over while the serve drains.
   const steerLane = steerLaneFor(ep.runtimeId, warn);
+  // The native lane is the runtime's too. It serves only where the connection authenticates the
+  // owner, so an open mesh answers every revision 11 command `unimplemented`.
+  let onNative = (): void => {};
+  const native = nativeLaneFor(ep.runtimeId, { warn });
   let steer: SteerAttachment | undefined;
   const steerFor: SteerAttachment = {
     served: () => steer?.served() ?? false,
     steer: (req, budget, signal) => steer!.steer(req, budget, signal),
     detach: () => steer?.detach(),
   };
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, ...store.handlers, steerHandler(steerFor), ...optionHandlers(options)] });
+  const serve = ep.servePrincipal({ handlers: [
+    ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
+    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+  ] });
   steer = steerLane.attach(opts.dispatcher?.steer);
   const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
+  const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags() }).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
+    // sees the flag without its counter or a counter beside a false flag.
+    const nativeFlagsNow = native.flags();
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...nativeFlagsNow },
+      nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
     // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
     showOptions();
   };
@@ -108,6 +121,9 @@ export async function openAgentEndpoint(
     const cursor = options.flags().options ? { seq: options.seq } : undefined;
     ep.setOptionsPresence(cursor).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
   };
+  // A native change can also change whether the connector serves native controls now, so it
+  // derives both flags again, and the counter with them.
+  onNative = showServed;
   showSent = (): void => {
     if (closing || !store.serves) return;
     ep.setSentPresence(store.presence()).catch((e) => warn(`presence does not show the read-back store: ${(e as Error).message}`));
@@ -119,6 +135,7 @@ export async function openAgentEndpoint(
     ep.off("transport", onTransport);
     steerFor.detach();
     detachOptions();
+    detachNative();
     desk.close();
     lane.close();
     naming.close();

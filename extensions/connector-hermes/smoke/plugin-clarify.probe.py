@@ -108,7 +108,7 @@ class Client:
     def delta_end(self, key):
         pass
 
-    def busy(self, count):
+    def busy(self, count, *, checkpoints_changed=False):
         pass
 
 

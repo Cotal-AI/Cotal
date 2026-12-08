@@ -2,9 +2,22 @@ import { clearWindowsUpdateAfterManualSuccess } from "./update-windows-state.js"
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { mkSecretDir, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
+import { mkSecretDir, oneLine, writeSecretFileAtomic, writeSecretFileCreateOnly } from "@cotal-ai/core";
 import { homeCotalDir } from "./cotal-home.js";
 import { recoveryOwner, recoverySnapshotProblem } from "./update-recovery.js";
+import { shellPath } from "./local-record-source.js";
+import { readUpdateFallback, supersedesFallback, type UpdateFallback } from "./update-fallback.js";
+
+const workflowUpdatePrefix = "The new Cotal version is waiting for ";
+export function workflowUpdateWait(space: string, runId?: string): string {
+  const where = `in space ${oneLine(space)}`;
+  const inspect = runId === undefined ? "" : `, and you can use \`cotal run show ${runId} --space ${shellPath(oneLine(space))}\` to find an open checkpoint to answer with \`cotal run answer\``;
+  return `${workflowUpdatePrefix}${runId === undefined ? "a hosted workflow" : `workflow run ${runId}`} ${where} to finish, which can take days if the run is paused${inspect}.`;
+}
+
+export function isWorkflowUpdateWait(reason: string | undefined): reason is `${typeof workflowUpdatePrefix}${string}` {
+  return reason?.startsWith(workflowUpdatePrefix) === true;
+}
 
 /** Shared CLI and daemon update preferences, independent of telemetry. */
 export interface UpdateSettings {
@@ -18,6 +31,7 @@ export type UpdateAdmission = {
   readonly hostedSpaces: readonly string[];
 } & (
   | { readonly disposition: "restart-empty"; readonly occupied: 0 }
+  | { readonly disposition: "retain-hosted"; readonly occupied: null }
   | { readonly disposition: "deferred"; readonly occupied: number | null; readonly reason: string }
   | { readonly disposition: "consent-stop"; readonly occupied: number; readonly inventory: readonly {
     readonly space: string; readonly instanceId: string;
@@ -31,6 +45,7 @@ export function validUpdateAdmission(value: unknown): value is UpdateAdmission {
   const row = value as UpdateAdmission;
   if (!Array.isArray(row.hostedSpaces) || row.hostedSpaces.some(space => typeof space !== "string" || !space)) return false;
   if (row.disposition === "restart-empty") return row.occupied === 0;
+  if (row.disposition === "retain-hosted") return row.occupied === null;
   if (row.disposition === "deferred") return (row.occupied === null || Number.isSafeInteger(row.occupied) && row.occupied >= 0) && typeof row.reason === "string" && row.reason.length > 0 && row.reason.length <= 2000;
   return row.disposition === "consent-stop" && Number.isSafeInteger(row.occupied) && row.occupied > 0 && Array.isArray(row.inventory)
     && row.inventory.every(manager => manager && typeof manager.space === "string" && !!manager.space && typeof manager.instanceId === "string" && !!manager.instanceId && Array.isArray(manager.agents)
@@ -134,10 +149,28 @@ export function isWaitingRestore(record: UpdateRecovery | undefined): boolean {
   return record?.phase === "restoring" && record.installed === record.previous && record.reason === waitingRestore;
 }
 
+/** The fact that this release did not start here and Cotal went back, when it is the release being installed. */
+export function fallbackOf(version: string): UpdateFallback | undefined {
+  try {
+    const fallback = readUpdateFallback((readRecord("update-attempt.json") as { fallback?: unknown } | undefined)?.fallback);
+    return fallback?.version === version ? fallback : undefined;
+  } catch { return undefined; }
+}
+
+/** Every writer of update-attempt.json keeps the fallback fact the bootstrap recorded, until a release at least
+ *  as new as the one that did not start has been installed successfully, and the timing of the last update. */
+function saveAttempt(value: Record<string, unknown>, installed?: string): void {
+  const previous = readRecord("update-attempt.json") as { fallback?: unknown; lastAttemptTiming?: unknown } | undefined;
+  const fallback = readUpdateFallback(previous?.fallback);
+  const kept = fallback && !(installed !== undefined && supersedesFallback(installed, fallback)) ? { fallback } : {};
+  const timing = previous?.lastAttemptTiming === undefined ? {} : { lastAttemptTiming: previous.lastAttemptTiming };
+  save("update-attempt.json", { ...value, ...kept, ...timing });
+}
+
 /** A rollback needs a retry even when the failed installation was started manually. */
 export function scheduleWaitingRestore(target: string): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
-  save("update-attempt.json", { version: target, failures: previous?.version === target ? previous.failures ?? 0 : 0, result: waitingRestore, next: Date.now() + 60_000 });
+  saveAttempt({ version: target, failures: previous?.version === target ? previous.failures ?? 0 : 0, result: waitingRestore, next: Date.now() + 60_000 });
 }
 
 /** Record completion from the updater itself, which can outlive the daemon generation. */
@@ -145,34 +178,35 @@ export function recordUpdateCompletion(version: string, result: string, success:
   const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
   const automatic = process.env.COTAL_AUTO_UPDATE === "1";
   if (success && !automatic && process.platform === "win32") clearWindowsUpdateAfterManualSuccess();
-  save("update-attempt.json", { version, failures: success || !automatic ? 0 : previous?.failures ?? 1, result, next: Date.now() + (success ? 86400_000 : 3600_000) });
+  saveAttempt({ version, failures: success || !automatic ? 0 : previous?.failures ?? 1, result, next: Date.now() + (success ? 86400_000 : 3600_000) }, success ? version : undefined);
 }
 
 /** Count an automatic attempt only after replacement begins. */
 export function recordUpdateReplacement(version: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
-  const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: (previous?.failures ?? 0) + 1, result: `updating to ${version}`, next: Date.now() + 3600_000 });
+  const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
+  saveAttempt({ version, failures: (previous?.version === version ? previous.failures ?? 0 : 0) + 1, result: `updating to ${version}`, next: Date.now() + 3600_000 });
 }
 
 /** Record an automatic attempt that did not begin replacement. Refund a resolution-only install refusal. */
 export function recordUpdateDeferral(version: string, reason: string, registry = false, refundReplacement = false): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
-  const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: Math.max(0, (previous?.failures ?? 0) - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
+  const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
+  const failures = previous?.version === version ? previous.failures ?? 0 : 0;
+  saveAttempt({ version, failures: Math.max(0, failures - (refundReplacement ? 1 : 0)), deferred: reason, result: reason, next: Date.now() + (registry ? 3600_000 : 60_000) });
 }
 
 /** Schedule the release that was actually observed, with no failures carried over from another release. */
 export function recordUpdateReleaseHold(version: string, next: number): void {
   const previous = readRecord("update-attempt.json") as { version?: string; failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: previous?.version === version ? previous.failures ?? 0 : 0, result: "waiting for release hold", next });
+  saveAttempt({ version, failures: previous?.version === version ? previous.failures ?? 0 : 0, result: "waiting for release hold", next });
 }
 
 /** Record an automatic attempt this account cannot make. No retry is scheduled until a successful manual update records a new result. */
 export function recordUpdateRefusal(version: string, reason: string): void {
   if (process.env.COTAL_AUTO_UPDATE !== "1") return;
   const previous = readRecord("update-attempt.json") as { failures?: number } | undefined;
-  save("update-attempt.json", { version, failures: previous?.failures ?? 0, result: reason, next: Number.MAX_SAFE_INTEGER });
+  saveAttempt({ version, failures: previous?.failures ?? 0, result: reason, next: Number.MAX_SAFE_INTEGER });
 }
 
 /** Keep a tombstone so completion is an atomic write, rather than an unlink race. */

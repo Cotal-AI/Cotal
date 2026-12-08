@@ -176,6 +176,20 @@ try {
     renameSync(agents, `${agents}.aside`);
     renameSync(savedAgents, agents);
   }
+  if (process.platform !== "win32") {
+    renameSync(agents, savedAgents);
+    try {
+      for (const target of [`${agents}.missing`, `${agents}.aside`, agents]) {
+        symlinkSync(target, agents);
+        try {
+          const blocked = await refusal({ space: SPACE }, ["auth"]);
+          assert.equal(blocked.code, "CONFLICT");
+          assert.deepEqual(blocked.target, { root, space: SPACE, path: agents });
+          assert.ok(blocked.remedy?.includes(agents) && blocked.remedy.includes("correct the link"));
+        } finally { unlinkSync(agents); }
+      }
+    } finally { renameSync(savedAgents, agents); }
+  }
   // Plain diagnosis: three findings with their repairs, two quiet rows, and no sentinel row.
   {
     const { envelope, code } = await runDoctor({ json: true });

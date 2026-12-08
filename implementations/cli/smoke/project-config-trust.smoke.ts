@@ -19,7 +19,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { Kvm } from "@nats-io/kv";
-import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { SMOKE_BROKER_TOKEN, assertSmokeSandboxDown, emitSentinel, freePort, openTelemetryIntake, recordSmokeSandbox, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { channelBucket, dialerFor, presenceBucket, projectTrustProblem } from "@cotal-ai/core";
 
 if (process.platform === "win32") {
@@ -317,6 +317,20 @@ try {
       check(`${label} refuses an unregistered persona without writing trust or launching`,
         refusal.status !== 0 && out.includes("launchOptions.mcp-config") && out.includes(`cotal trust ${clone}`) && noEffects(), refusal);
     }
+    const intake = await openTelemetryIntake();
+    try {
+      const args = ["down", "--dry-run", "--json"];
+      const options = { cwd: legacy, env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, timeout: 50_000 };
+      assertSmokeSandboxDown(guard, args, options);
+      const child = spawnProcess(process.execPath, [cliEntry, ...args], { ...options, stdio: "ignore" });
+      const status = await new Promise<number | null>((resolve, reject) => child.once("error", reject).once("close", resolve));
+      await intake.waitForCommand();
+      const events = intake.received.filter(row => row.event === "command"), [event] = events;
+      check("the partial legacy preview reports that no stop was attempted and keeps its records local",
+        status === 4 && noEffects() && events.length === 1 && event?.command === "down" && event.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" &&
+        event.errorMessage === "the legacy shutdown preview inspected local records only; no stop was attempted" && event.errorStack === null &&
+        ![legacy, space, server].some(value => JSON.stringify(event).includes(value)));
+    } finally { intake.server.close(); }
     recordLegacy(legacyServer);
     const trustMessage = projectTrustProblem(["launchOptions.mcp-config"], legacy);
     const refusedTrust = (r: ReturnType<typeof run>) => r.status === 1 && r.stderr.includes(trustMessage) && !r.stdout.includes("Plan -");
@@ -816,7 +830,7 @@ try {
   rmSync(store, { recursive: true, force: true });
 }
 
-const EXPECTED = process.getuid?.() === 0 ? 84 : 86;
+const EXPECTED = process.getuid?.() === 0 ? 85 : 87;
 if (passed + failed !== EXPECTED) { failed++; console.log(`  ✗ FAIL: ${passed + failed - 1} cells reported, ${EXPECTED} expected`); }
 emitSentinel({ passed, failed });
 process.exit(failed === 0 ? 0 : 1);

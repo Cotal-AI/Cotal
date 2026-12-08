@@ -496,6 +496,10 @@
           "description": "This incarnation's lifecycle UID (SPEC §6/§13.1: MUST in auth mode from v0.4) — the value the alias currently maps to, published so peers/observers can attribute the alias's live occupant. Advisory observability, never authority (authority is the ledger/broker grants).",
           "type": "string"
         },
+        "nativeControls": {
+          "$ref": "#/definitions/PresenceNativeControls",
+          "description": "The agent's native controls counter (SPEC §6, §13.22): it moves on every change `native-controls` or `native-action-state` would show that the agent can detect, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `native-controls`. Advisory: it carries no row, no state and no authority."
+        },
         "options": {
           "$ref": "#/definitions/PresenceOptions",
           "description": "The agent's settings counter (SPEC §6, §13.22): it moves on every change `options` would show, so a reader reads again. Present under the same gate as `prompts`, and only while the process serves `options`. Advisory: it carries no setting and no authority."
@@ -546,12 +550,18 @@
       "type": "object"
     },
     "PresenceAgentEndpoint": {
-      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, `sent` reads back what the owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the harness's settings and `setOption` changes one. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
+      "description": "Which `agent` endpoint commands a process serves now. `interrupt` stops its turn, `turn` starts one on its owner's words, `images` takes images with such a turn, `usage` reports the harness's context and cost, `setModel` switches the model the harness runs, `sent` reads back what the owner sent it, `steer` hands the owner's words to the turn it is running, `options` reads the harness's settings, `setOption` changes one, `nativeControls` reads the harness's native controls and the state of an action, and `nativeActions` acts on one. False means that call answers `unimplemented`, or `supported: false` for `usage`. A process older than a flag omits it, which reads as false.",
       "properties": {
         "images": {
           "type": "boolean"
         },
         "interrupt": {
+          "type": "boolean"
+        },
+        "nativeActions": {
+          "type": "boolean"
+        },
+        "nativeControls": {
           "type": "boolean"
         },
         "options": {
@@ -626,6 +636,20 @@
         "failed"
       ],
       "type": "string"
+    },
+    "PresenceNativeControls": {
+      "description": "The native controls counter: it moves on every detectable change to the native views or to an action's state, and restarts with the runtime, so it means something only together with `runtime.id`.",
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object",
+      "additionalProperties": false
     },
     "PresenceOptions": {
       "description": "The settings counter: it moves on every change `options` would show, and restarts with the runtime, so it means something only together with `runtime.id`.",

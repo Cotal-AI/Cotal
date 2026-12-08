@@ -45,6 +45,10 @@ const deliveryCreds = await mintCreds(auth, newIdentity(), "delivery");
 await store.put(deliveryCredsKey(space, { injected: true }), deliveryCreds);
 ```
 
+Run again on a space that already exists, `setupSpaceStreams` checks every stream and bucket against
+its definition and changes nothing that is already right. It sends 45 JetStream requests for such a
+space, so a host that sets up many spaces before it listens pays that once per space.
+
 `setupSpaceStreams` creates the derived `cotal_membership_<space>` bucket in Memory. It refuses an
 existing File-backed membership bucket because changing storage requires deletion. Stop every
 membership writer and reader, mint the exact one-shot recreation credential, and opt in:
@@ -101,7 +105,7 @@ the broker trusting its siblings, and it refuses to render at all while any acco
 unreadable. The rest of the CLI lifecycle is still broker-wide: `down`, `clean` and `backup` refuse
 on a multi-space root rather than scoping to one tenant, and the per-space lifecycle is the
 remaining multi-space operator layer. See
-[Known gaps](embedding.mdx#hosted-composition-gaps).
+[Known gaps](embedding-reference.mdx#hosted-composition-gaps).
 
 #### Space accounts without a reload
 
@@ -268,7 +272,7 @@ issuer and scope at 75% of its lifetime.
    self-registers on import (colliding with a host-owned provider under `resolveAuthProvider`), and
    the login flow speaks Better Auth's device-code endpoints. A different IdP is a host-built auth
    composition on the low-level primitives, not a configuration change (see
-   [the IdP callout contract](identity-and-auth.mdx#the-idp-callout-contract)).
+   [the IdP callout contract](identity-authority.mdx)).
 
 ## Hosted durability [#hosted-durability]
 

@@ -26,7 +26,7 @@ The line stream runs when either stream is not a terminal or when you pass `--pl
 On `--plain`, and under a locale that is not UTF-8, it writes
 no status marks and its punctuation in ASCII. The line stream reports a lost connection in one line
 while it re-establishes it. A credential that can no longer connect ends it with the refusal a
-one-shot command with that credential gets, as [`history --follow`](cli-messaging.mdx#history) does. Ctrl-C or
+one-shot command with that credential gets, as [`history --follow`](cli-messaging-reference.mdx#history) does. Ctrl-C or
 SIGTERM ends either view at any time. On a
 user-auth mesh it rides the read-only admin view over your login, which needs ledger scope
 `admin`. Inside the TUI, operator control (`D` kill, `:spawn`, `:status`, `:purge`) rides the
@@ -92,7 +92,7 @@ substituted. User-auth/open targets refuse, because no supported caller handoff 
 The service hides channel delete and refuses it before
 reading a delete body or opening a mutation connection. The broker still enforces the file's scope.
 Posting requires `--no-read-only` and a separate protected `--posting-creds` file.
-See [Authorize posting](web-dashboard.mdx#authorize-posting) for a channel-scoped setup.
+See [Authorize posting](watch-a-mesh.mdx) for a channel-scoped setup.
 
 
 ### Private launch record
@@ -159,6 +159,7 @@ explicit `--space` value when it contains non-whitespace characters. It is `null
 is omitted or its value is missing or blank, even if a later `--space` supplies a value.
 From the project folder of a stopped open space, `watch --space <name>` names the same restart step
 as bare `watch` when the name matches the last run.
+The printed restart uses the invoking CLI's launcher, even when `cotal` is not on PATH.
 If the plain observer fails before taking a snapshot, it prints the failure and exits without
 waiting for the broker to close its socket. If the reader's broker connection times out before
 opening, plain and JSON watch exit 2. JSON reports `TARGET_UNAVAILABLE` without a snapshot.
@@ -171,6 +172,8 @@ folder if the stop records no manager or the broker's payload limit is too low t
 `watch --json` emits versioned watch NDJSON records from the same MeshView as the terminal.
 A missing flag value, an invalid `--server` URL or an empty `--space` value emits a `USAGE_INVALID`
 `error` record followed by an `end` record with `reason: "setup-failed"`. The command exits 1 without connecting.
+If `--space` names an unknown space, the JSON error suggests a local space inventory that also returns JSON. You can run it from another folder without a global CLI installation.
+An invalid local telemetry configuration also returns `error` and `end` for JSON watch, history follow and membership follow requests, before the observation starts.
 If the observer fails before writing any records, it writes `error` and `end`, then exits without
 waiting for the broker to close its socket.
 With a valid `--json` or `-j`, an extra `--json=false` is refused in the same stream format,

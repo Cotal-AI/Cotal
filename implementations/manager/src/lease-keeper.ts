@@ -15,6 +15,14 @@ const LEASE_RELEASE_BUDGET_MS = 5_000;
  *  deadline already spaces the retries; this only keeps one that fails at once, on a closed
  *  connection, from spinning. */
 const LEASE_RELEASE_RETRY_MS = 250;
+/** How many more times a create that was refused is made when the read-back finds the key free. One
+ *  repeat settles a predecessor's row going. A second covers a row written and gone again in between.
+ *  A third would only repeat a broker that keeps refusing a free key, so it is the end. The repeats
+ *  themselves add one read and one create each, and each call has the lease client's 2 s attempt
+ *  deadline, so at most about 8 s more than the first create and read. That is not the bound on the
+ *  whole start: a read that then finds a dead same-root row hands over to the wait for its limit, which
+ *  is up to a TTL plus the expiry grace more. */
+const FREE_KEY_RETRIES = 2;
 
 /** `start()`'s refusal when this manager instance's lease is held (#3915): by another live process
  *  on this workspace root, or by a holder on another root. A restart whose predecessor on this root
@@ -82,7 +90,8 @@ export class LeaseKeeper {
    *  (or is this process's own pid, which a live predecessor cannot hold), the holder is dead and
    *  the restart waits for the bucket TTL to remove the row, then creates again. It never writes
    *  over the row: a live holder renews it inside the TTL, and the wait then refuses on that write.
-   *  Any other conflict refuses at once, as before. */
+   *  A refused create whose read-back finds no row means the predecessor's row went in between, so
+   *  the create is made again ({@link FREE_KEY_RETRIES}). Any other conflict refuses at once. */
   async acquireInstanceLease(info: Omit<ManagerLeaseInfo, "since">): Promise<number> {
     const refuse = (held: ManagerLeaseInfo | undefined, e: unknown): Error => {
       if (!held) return new Error(`could not acquire the manager lease for space "${this.config.space}": ${rejectionText(e)}`);
@@ -100,7 +109,9 @@ export class LeaseKeeper {
     } catch (e) {
       // Our OWN instance id already holds a live key ⇒ refuse. Anything else (e.g. a KV/JS error) is a
       // real failure to surface, not a silent "held" — keep the cause so it isn't misread as a conflict.
-      const held = await this.ep.readOwnManagerLease(this.managerInstanceId).catch(() => undefined);
+      const found = await this.readRowOrCreateFree(info);
+      if (typeof found === "number") return found;
+      const held = found;
       if (!held || held.info.root !== info.root || (held.info.pid !== process.pid && probeLiveness(held.info.pid) !== "dead"))
         throw refuse(held?.info, e);
       console.error(
@@ -127,6 +138,31 @@ export class LeaseKeeper {
       } catch (again) {
         throw refuse((await this.ep.readOwnManagerLease(this.managerInstanceId).catch(() => undefined))?.info, again);
       }
+    }
+  }
+
+  /** What a create that was refused leads to. It reads the key and returns one of three things:
+   *  - a revision, when a read completed with no row and a repeat create then took the key: that
+   *    revision is the lease;
+   *  - a row, which the caller checks as it always has: a live holder refuses, a dead same-root
+   *    holder is waited out;
+   *  - `undefined`, when a read failed (it proves nothing about the key, so no create follows it),
+   *    when the key was still free after the last of {@link FREE_KEY_RETRIES} repeats, or when a stop
+   *    had begun. The caller then refuses with the first create's cause.
+   *  A repeat create that is refused again is read back before the next, so a row written in between
+   *  is seen. */
+  private async readRowOrCreateFree(info: Omit<ManagerLeaseInfo, "since">): Promise<Awaited<ReturnType<CotalEndpoint["readOwnManagerLease"]>> | number> {
+    for (let retried = 0; ; retried++) {
+      let row: Awaited<ReturnType<CotalEndpoint["readOwnManagerLease"]>>;
+      try {
+        row = await this.ep.readOwnManagerLease(this.managerInstanceId);
+      } catch {
+        return undefined;
+      }
+      if (row !== undefined || retried >= FREE_KEY_RETRIES || this.leaseStopping) return row;
+      try {
+        return await this.ep.acquireManagerLease(info);
+      } catch { /* refused again: the next read says whether a row has appeared */ }
     }
   }
 

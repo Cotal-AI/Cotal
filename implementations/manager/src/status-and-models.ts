@@ -1,11 +1,12 @@
 import { EpEnvelopeError, loadCotalConfig, rejectionText, resolveAuthProvider, spawnEnvAllow } from "@cotal-ai/core";
-import type { Connector, ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
+import type { ConnectorModelCatalog, ControlReply, EpCaller } from "@cotal-ai/core";
 import { agentAuthState, agentLifecycleSecretFilePaths, ExtensionLoadError, isTrustedProject, managerMachineId, userAuthStateDir } from "@cotal-ai/workspace";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { servedConnectorStatuses } from "./connector-inventory.js";
-import { ConnectorNotInstalled } from "./harness-resolution.js";
+import { ConnectorNotInstalled, type ExecutionConnector } from "./execution-connector.js";
+import { observeSeat } from "./runtime/seat-observation.js";
 import type { ManagerStatus, ManagerStopImpact } from "./manager-service-contract.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
@@ -35,10 +36,13 @@ export function hostMachine(): string | undefined {
  *  principal fail-closes to an empty `ps` instead of an unbounded one. */
 const NO_OWNER_MATCHES = "-no-owner-";
 
+import type { AsleepPsRow } from "./sleep-relaunch.js";
+
 /** What {@link StatusAndModels} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
 export interface StatusAndModelsDeps {
   agents: () => Manager["agents"];
+  asleepRows: (ownerFilter?: string) => AsleepPsRow[];
   ep: () => Manager["ep"];
   leaseStopping: () => Manager["leaseStopping"];
   maintenanceState: () => Manager["maintenanceState"];
@@ -62,6 +66,7 @@ export interface StatusAndModelsDeps {
 export function statusAndModelsDeps(m: Manager): StatusAndModelsDeps {
   return {
     agents: () => m["agents"],
+    asleepRows: (ownerFilter) => m["sleepComponent"].listRows(ownerFilter),
     ep: () => m["ep"],
     leaseStopping: () => m["leaseStopping"],
     maintenanceState: () => m["maintenanceState"],
@@ -112,10 +117,26 @@ export class StatusAndModels {
   /** Return connector-provided model catalogs for selector UIs. Optional by connector: a host with no
    *  local model-list API reports `supported:false` rather than blocking the manager. A connector that
    *  fails to import shows an `error:` row (from manifest enumeration) and never blocks the others. */
-  async opModels(args: Record<string, unknown>): Promise<ControlReply> {
+  async opModels(args: Record<string, unknown>, deadlineMs = 10_000, receivedAt = performance.now()): Promise<ControlReply> {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
     const requested = String(args.agent ?? "").trim();
     const refresh = args.refresh === true;
+    // Reserve time for the response and for the caller to verify its responder.
+    const replyMarginMs = 1_000;
+    // A deadline at or below the reserve leaves no time to probe. Return error rows.
+    const probeBudgetMs = Math.max(0, Math.min(2_147_483_647, deadlineMs - replyMarginMs));
+    const probeEndsAt = receivedAt + probeBudgetMs;
+    const readWithinBudget = async <T>(name: string, read: () => Promise<T>): Promise<T> => {
+      const remaining = probeEndsAt - performance.now();
+      const expired = () => new Error(`${name} did not list its models within ${probeBudgetMs / 1000}s`);
+      if (remaining <= 0) throw expired();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([read(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(expired()), remaining);
+        })]);
+      } finally { clearTimeout(timer); }
+    };
     // The spawn.env names a spawn would read now, so a catalog lists what a launch reaches. A config
     // that cannot be read fails the read, as it refuses a spawn.
     let envAllow: readonly string[] | undefined;
@@ -124,7 +145,7 @@ export class StatusAndModels {
     } catch (e) {
       return { ok: false, error: rejectionText(e) };
     }
-    const one = async (connector: Connector): Promise<ConnectorModelCatalog | { readError: string }> => {
+    const one = async (connector: ExecutionConnector): Promise<ConnectorModelCatalog | { readError: string }> => {
       await this.parts.connectorInventory.refreshConnectors(connector.name, true);
       const harness = this.parts.harnessResolution.launchHarness(connector);
       if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
@@ -138,18 +159,22 @@ export class StatusAndModels {
     };
 
     if (requested) {
-      let connector: Connector;
-      try {
-        connector = await this.resolveConnector(requested);
-      } catch (e) {
+      let connector: ExecutionConnector;
+      try { connector = await this.resolveConnector(requested); }
+      catch (e) {
         if (e instanceof ConnectorNotInstalled)
           return { ok: false, code: "not-found", error: `On the machine running Manager ${this.managerInstanceId}: ${rejectionText(e)}` };
         if (e instanceof ExtensionLoadError) return { ok: false, code: "internal", error: e.message };
         return { ok: false, error: rejectionText(e) };
       }
-      const result = await one(connector);
-      if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
-      return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
+      if (!connector.listModels) return { ok: true, data: { agent: connector.name, supported: false, models: [] } };
+      try {
+        const result = await readWithinBudget(requested, () => one(connector));
+        if ("readError" in result) return { ok: false, code: "internal", error: result.readError };
+        return result.error ? { ok: false, error: result.error } : { ok: true, data: result };
+      } catch (e) {
+        return { ok: false, code: "internal", error: rejectionText(e) };
+      }
     }
 
     // Enumerate from the manifest (published binary) so a connector that fails to import still gets
@@ -157,14 +182,15 @@ export class StatusAndModels {
     // failure becomes an `error:` catalog row and never blocks the healthy ones.
     const catalogs = await Promise.all(
       this.parts.seatLaunch.connectorNames().map(async (name): Promise<ConnectorModelCatalog> => {
-        let connector: Connector;
+        // A probe timeout cannot determine whether an extension provides a model catalog.
+        let connector: ExecutionConnector;
+        try { connector = await this.resolveConnector(name); }
+        catch (e) { return { agent: name, supported: false, models: [], error: rejectionText(e) }; }
+        if (!connector.listModels) return { agent: connector.name, supported: false, models: [] };
         try {
-          connector = await this.resolveConnector(name);
-        } catch (e) {
-          return { agent: name, supported: false, models: [], error: rejectionText(e) };
-        }
-        const result = await one(connector);
-        return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
+          const result = await readWithinBudget(name, () => one(connector));
+          return "readError" in result ? { agent: connector.name, supported: true, models: [], error: result.readError } : result;
+        } catch (e) { return { agent: connector.name, supported: true, models: [], error: rejectionText(e) }; }
       }),
     );
     return { ok: true, data: catalogs };
@@ -198,7 +224,6 @@ export class StatusAndModels {
 
   /** Public local-seat facts for the owning machine daemon. No mesh or secret reads. */
   hostedAgents(): { name: string; id: string; lifecycleUid: string; application: string; model?: string; cwd: string; startedAt: string; state: "running" | "exited" }[] {
-    if (this.agents.size > 50) throw new Error("local agent inventory exceeds its bound");
     return [...this.agents.values()].map(a => ({
       name: a.name, id: a.id, lifecycleUid: a.lifecycleUid, application: a.agent, ...(a.launch.model ? { model: a.launch.model } : {}),
       cwd: a.launch.cwd, startedAt: new Date(a.startedAt).toISOString(), state: a.handle.status(),
@@ -231,6 +256,11 @@ export class StatusAndModels {
       runHosting: this.config.execution !== "none" && (this.remoteAuthority ? this.remoteAuthority.runHosting !== undefined : !this.userMode && this.auth !== undefined),
       terminalSessions: this.config.execution !== "none",
       agentCount: ownerFilter === undefined ? this.agents.size : [...this.agents.values()].filter((a) => a.userOwner === ownerFilter).length,
+      ...(ownerFilter === undefined ? { slotLimit: {
+        maxAgents: this.config.maxAgents,
+        aboveLimit: this.agents.size > this.config.maxAgents,
+        ...(this.config.maxAgentsWarning ? { warning: this.config.maxAgentsWarning } : {}),
+      } } : {}),
       uptimeMs: Date.now() - this.config.startedAtMs,
       connectors: servedConnectorStatuses(this.parts.connectorInventory.connectorStatuses),
       classSpawn: this.classSpawnEnabled(),
@@ -283,7 +313,7 @@ export class StatusAndModels {
     // An endpoint that reports no view (test doubles built on `getRoster` alone) is read as
     // `current`: that is exactly what every row meant before the field existed.
     const view = typeof this.ep.presenceView === "function" ? this.ep.presenceView() : { state: "current" as const };
-    return [...this.agents.values()].filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter).map((a) => {
+    const liveRows = [...this.agents.values()].filter((a) => ownerFilter === undefined || a.userOwner === ownerFilter).map((a) => {
       // USER MODE: a detached agent's bearer-refresh death is silent everywhere except here — its
       // bearer command writes each attempt's outcome to the health file, and `ps` renders it
       // FAIL-CLOSED: a failed record is the failure + repair sentence; a missing/malformed or
@@ -323,6 +353,7 @@ export class StatusAndModels {
       const offlineSince = view.state === "current" && this.parts.seatStop.isOwnPresence(a, seen) && seen.status === "offline" && Number.isSafeInteger(seen.ts) && seen.ts >= 0
         ? seen.ts
         : undefined;
+      const { pid, status } = observeSeat(a.handle);
       return {
         name: a.name,
         // The spawned agent's id (nkey, or the user-mode principal) — lets an operator tool (e.g.
@@ -333,7 +364,7 @@ export class StatusAndModels {
         agent: a.agent,
         space: this.config.space,
         mode: a.handle.kind,
-        status: a.handle.status(),
+        status,
         uptimeMs: Date.now() - a.startedAt,
         mesh: seen?.status ?? "absent",
         ...(a.joinIssue ? { joinHealth: { state: "degraded" as const, reason: a.joinIssue } } : {}),
@@ -357,7 +388,7 @@ export class StatusAndModels {
         variant: a.launch.variant,
         ...(provider ? { provider } : {}),
         cwd: a.launch.cwd,
-        pid: a.handle.pid,
+        pid,
         spawner: a.spawner,
         instanceId: this.managerInstanceId,
         host: hostname(),
@@ -367,5 +398,6 @@ export class StatusAndModels {
         ...(health && health.state !== "ok" ? { authHealth: health.state, authReason: health.reason } : {}),
       };
     });
+    return [...liveRows, ...this.deps.asleepRows(ownerFilter)];
   }
 }

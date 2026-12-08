@@ -1,5 +1,125 @@
 # @cotal-ai/connector-opencode
 
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+### Patch Changes
+
+- 70f3def: A forked OpenCode 2.x seat now publishes a start and an end for each of its turns. OpenCode's fork hook writes a notice message under a fixed id that sorts above every later message id, which left every later record of the session behind the connector's read position. The 2.x message source now skips that notice, and reads the copied messages of a fork in the order they were written, so a fork of a session with ten or more messages replays them in order. A seat that was forked and stuck before this release is not repaired: it keeps the position it saved on the notice, publishes nothing more after the upgrade, and now logs that its position is on the fork's notice and not on a removed message. A new fork of the same session starts clean. A fork of ten or more messages whose old seat was interrupted while it replayed the inherited history saved a position in the old string order, and under the new order it can publish some inherited records twice or skip some.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+### Patch Changes
+
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+
+## 0.199.0
+
+### Patch Changes
+
+- 536060d: OpenCode 2 agents receive their persona and shared briefing before the first turn. Cotal verifies the session instruction entry before starting the seat and reports a startup error if OpenCode cannot confirm it.
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+### Minor Changes
+
+- 1b4c40a: OpenCode saved sessions. On Linux, the saved-session launch picker lists up to 16 of the operator's OpenCode 2.4.3 sessions recorded for the exact launch directory, read through their running OpenCode background service. The connector never opens the store itself and starts no service; with none running it lists nothing. Each row is titled "OpenCode session" with its date. A selection is exported again, refused if it changed since it was listed, and forked into the new agent's own store through the same approved path as a live fork. A raw session id is still refused.
+  
+  Connectors gain an optional `sessions.capture`. A Manager calls it when it redeems a saved-session handle and passes the bytes to the launch as `resumeSource.snapshot`. Codex now uses it too, so a saved Codex fork follows the live-fork path and the new seat's record no longer keeps the source thread id.
+
+## 0.196.0
+
+No changes in this release.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+### Minor Changes
+
+- 75b1b54: Managed OpenCode 2 seats stay reachable on the mesh while idle. They require OpenCode 2.1.2 or later in the 2.x line and exit if OpenCode unloads the Cotal plugin without reloading it.
+
+### Patch Changes
+
+- 9942d78: OpenCode 2.4.3 is the qualified build for managed native controls, Compact, model choices, and saved-session forks. The connector no longer lists OpenCode 2.0.20 for these features because managed seats already refuse that build.
+- d10dc26: Managed OpenCode 2.4.3 seats load an edited Cotal plugin and return to their original session. The replacement reuses the seat's launch settings without restoring its launch file.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- 515a81a: Let owners read plain-text history for their current OpenCode 2.0.20 session through native controls. The view omits tool payloads, reasoning and native IDs.
+- 4380166: Show the OpenCode 2.4.3 session's goal state in its read-only native Tasks view. Do not expose the goal objective, reason, native identifiers or write actions.
+
+### Patch Changes
+
+- 266fb23: Let owners search a running OpenCode 2.0.20 or 2.4.3 session's model and effort choices without starting a turn or exposing provider configuration. Existing agent commands keep their schemas.
+- 0649c1b: Let Manager revision 62 offer a pinned live OpenCode session in the saved-session read and launch its approved snapshot in a separate seat. Keep closed OpenCode stores, raw-ID resumes, and transcript bytes off this route.
+- 067168e: Show read-only conversation points for the current idle OpenCode 2.0.20 session. Refresh on its native revert notices and withhold the points while a revert is staged.
+- 12639cb: Offer the no-argument Compact command on OpenCode 2.0.20. It queues compaction for the current session and confirms the outcome of that exact request.
+- 8cc6786: Show OpenCode 2.0.20's configured automatic compaction preference in read-only Session Settings.
+- fd8a50e: Refresh the read-only Session MCP view when OpenCode 2.0.20 reports a connection status change in the launch directory.
+- 14559bf: Refresh the read-only Session Rules view when the current session's rules change in OpenCode 2.0.20.
+- fd6abe9: Show the current OpenCode 2.0.20 session's native title to its owner and refresh it when renamed in OpenCode. The Session row remains read-only.
+- cd1eff5: Refresh the read-only Session Extensions view when OpenCode 2.0.20 reports skill changes in the launch directory.
+- 7cfb917: Let qualified OpenCode managed launches on Linux fork an approved local snapshot into a new private database and reopen the resulting session independently. Keep raw-ID resumes and the public saved-session picker unavailable for OpenCode.
+- 6100450: Refresh the owner’s Sessions view when OpenCode 2.4.3 archives or restores the seat’s session.
+- 4ffe7c9: Let the signed owner stop a selected running background command on OpenCode 2.4.3. Confirm only the matching shell exit, and keep goals, subagents, foreground commands and other sessions outside the action.
+- 666e1e8: Show the current OpenCode 2.4.3 session's background commands in read-only Tasks. The view omits command text, output, paths and native IDs, and provides no terminal access or actions.
+- fc5b1f3: Show direct background subagents alongside the current goal in the read-only Tasks view on OpenCode 2.4.3. Rows omit prompts, descriptions, output and native IDs, and offer no actions.
+- b0c3687: Label OpenCode's bundled skills as Built in in Session Extensions, without changing how project skills with matching names are displayed or how any skill is executed.
+- 95c4dc1: Show the configured automatic compaction preference for the launch location in OpenCode 2.4.3 Session Settings.
+- deb7cc7: Refresh the owner’s Settings view when OpenCode 2.4.3 reports a configuration change in the seat’s launch directory.
+- c2914a9: Show saved prompt boundaries as read-only conversation points for an idle OpenCode 2.4.3 session. Rows do not expose prompt text or offer restore or fork actions.
+- d2daa16: Refresh native Tasks when the current OpenCode 2.4.3 session’s goal changes.
+- 53b4c4f: Keep OpenCode session-backed owner reads at the verified launch directory. If OpenCode moves the session, the reads refuse until it returns, without changing independent controls such as MCP status.
+- de8a8cd: Let qualified managed OpenCode seats capture the exact approved native export over the authenticated local control socket. Refuse changed, moved, running or oversized sources without exposing transcripts on the mesh.
+- d47307a: Keep the original managed session, history, and owner connection settings when OpenCode 2.4.3 reloads a local plugin. Do not replay the launch prompt or create a replacement session.
+- 3f1041f: Show a connected OpenCode 2.4.3 MCP server's short display title below its configured name in read-only Session MCP.
+- 055b664: Notify owner clients to refresh native views when an OpenCode 2.4.3 MCP connection changes in the launch directory. The hint contains no connection details and adds no writes.
+- dc9eda3: Show the existing read-only native session panels on OpenCode 2.4.3. Keep the same scope on 2.0.20 and leave unqualified builds unchanged.
+- 8335593: Add the no-argument Compact command for OpenCode 2.4.3. It queues compaction in the seat's own session and reports the confirmed outcome without exposing the summary.
+- 80d5f8e: Show a private “Failed to load” label for OpenCode plugins that report a load failure, without exposing native errors or paths.
+- 4158853: Show the current OpenCode 2.4.3 session’s title to its owner and refresh the read-only row after a native rename. Presence carries no title.
+- 73e1a52: Refresh the owner’s Rules view when OpenCode 2.4.3 reports a permission change on the seat’s session. Rules remain read-only.
+- 2fa8ef9: Show OpenCode’s reported skill names in Session Extensions when they are bounded plain labels. Keep skill identities and command names unchanged, and leave skill paths and bodies private.
+- 104b8e3: Refresh the owner’s Extensions view when OpenCode 2.4.3 reports a skill inventory change in the seat’s launch directory.
+- 0f7cc0d: Show bounded one-line OpenCode skill descriptions in Session Extensions. Omit descriptions with path or address syntax, leaving skill bodies, paths, and execution IDs unchanged.
+- cba0895: The OpenCode connector can pause and resume delivery and reopen a recorded session on both 1.x and 2.x. Reopening or continuing the session does not rerun the boot prompt. Before pausing delivery, the connector detaches the viewer, confirms the session is idle, and saves the checkpoint. Stopping and restarting the process require a manager with sleep and wake support. A clean shutdown records `quit`.
+- fb8b555: Report failed personal Claude Code and Codex connections without closing their tool servers, clean up the managed Codex app-server on startup refusal, and return model presence errors to OpenCode 2.x.
+
+## 0.192.0
+
+### Minor Changes
+
+- 96625ef: Read OpenCode 2.0.20 native controls as the seat's owner without exposing raw native configuration or credentials.
+
 ## 0.191.0
 
 No changes in this release.

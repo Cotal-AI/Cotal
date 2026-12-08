@@ -9,6 +9,9 @@ credentialed local HTTP console.
 It owns process lifecycle and config, not the agents' work; agents still coordinate laterally
 over the mesh.
 
+On an authenticated space, `cotal manager set --max-agents <n>` saves and changes the running
+Manager's slot limit without ending any seat. See the [Manager lifecycle reference](../../docs/control-lifecycle.mdx#changing-the-manager-slot-limit).
+
 When a launch or supervised recovery fails, an unreadable output snapshot is logged as
 `<name>: last output unavailable: <reason>`. Closed-session read failures and failed recovery
 attaches are reported too, rather than guessed to mean the child printed nothing. The original
@@ -99,11 +102,13 @@ cleanup and alias reuse. The orphan OS process is not reaped by this reconciliat
 
 ## Maintenance API
 
-The admin control operations `preparePreservation {attemptId}` and
+The admin control operations `preparePreservation {attemptId, resumeVersion?}` and
 `commitPreservation {attemptId}` form a crash-safe handshake. Prepare fences new lifecycle/control
-work, waits for already accepted work, and returns a `cotal-manager-resume/v2` non-secret inventory
-without stopping a child. The inventory is the caller's own copy: editing it changes no running
-seat. The coordinator must fsync that inventory into its locked maintenance
+work, waits for already accepted work, and returns a non-secret inventory without stopping a child.
+A cut of at most 50 seats uses `cotal-manager-resume/v2`. A wider cut requires `resumeVersion: 3`
+and returns `cotal-manager-resume/v3`. A caller should send the optional version only when the
+resolved `prepare-preservation` input contract accepts it. Editing the caller's copy of the
+inventory does not change any running seat. The coordinator must fsync it into its locked maintenance
 attempt before commit hard-stops and authoritatively awaits managed children without deprovisioning.
 A failed child stop returns `ok: false` with the inventory and per-agent failures; callers must not
 publish a completed maintenance cut. `abortPreservation {attemptId}` returns an abandoned prepare to
@@ -123,7 +128,11 @@ readiness, then send the admin control request:
 {"op":"resumePreserved","args":{"attemptId":"<id>","inventory":{"version":"cotal-manager-resume/v2","space":"<space>","createdAt":"<iso>","agents":[]}}}
 ```
 
-The request is limited to 512 KiB and parsed with strict nested schemas; unknown fields are rejected.
+Use the inventory and version returned at prepare. Wide cuts keep the v3 marker and require a
+reader that accepts it. The request is limited to 512 KiB and parsed with strict nested schemas.
+Unknown fields are rejected. The v3 reader accepts an optional permanent agent ID on each live
+entry. No authority validator is enabled for those links yet. A transfer with an unverified link
+is held without launching any retained agent. Preservation does not write agent IDs.
 The reply carries the attempt id, `state: "awaitingCommit"`, and one result per inventory agent.
 Activated agents remain cleanup-suppressed and ordinary lifecycle work stays fenced. `commitResume`
 revalidates every exact retained handle, principal, presence entry, file, static credential, and user

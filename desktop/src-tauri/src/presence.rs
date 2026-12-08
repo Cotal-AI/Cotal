@@ -45,10 +45,159 @@ impl Preferences {
     }
 }
 
-/// Only packaged bundles on a mounted volume or in the account's Downloads need an offer.
-pub fn relocation_source(bundle: &Path, downloads: &Path) -> bool {
+/// The volume that holds a path: where it is mounted and whether it is mounted read-only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount { pub at: String, pub read_only: bool }
+
+/// One rule with `temporaryCopy` in bin/daemon/temporary-copy.ts: a packaged app under App Translocation, or
+/// on a volume mounted read-only (a mounted disk image). Read-only comes from the volume's mount, not from
+/// whether this user can write the folder, so an admin-installed /Applications copy is ordinary. Downloads
+/// and a writable external disk are ordinary too. The sealed system volume is read-only but holds nothing
+/// installable: /Applications reaches the writable Data volume through a firmlink.
+pub fn temporary_copy(bundle: &Path, mount: Option<&Mount>) -> bool {
+    bundle.extension().is_some_and(|ext| ext == "app")
+        && (bundle.components().any(|component| component.as_os_str() == "AppTranslocation")
+            || mount.is_some_and(|mount| mount.read_only && mount.at != "/"))
+}
+
+/// The mount that holds `path`, read with statfs. None when it can't be read, so nothing is called
+/// temporary on a guess.
+#[cfg(target_os = "macos")]
+pub fn mount_of(path: &Path) -> Option<Mount> {
+    use std::{ffi::{CStr, CString}, os::unix::ffi::OsStrExt};
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 { return None; }
+    let at = unsafe { CStr::from_ptr(stat.f_mntonname.as_ptr()) }.to_string_lossy().into_owned();
+    Some(Mount { at, read_only: stat.f_flags & (libc::MNT_RDONLY as u32) != 0 })
+}
+
+/// This bundle is a temporary copy on this Mac.
+#[cfg(target_os = "macos")]
+pub fn temporary_bundle(bundle: &Path) -> bool {
+    temporary_copy(bundle, mount_of(bundle).as_ref())
+}
+
+/// Where the built-in updater refuses to update in place: a packaged bundle on a mounted volume or in this
+/// account's Downloads. This stays the updater's own rule, unchanged, so an update never gains a refusal
+/// from the wider temporary-copy rule above; a copy that rule adds, such as one under App Translocation,
+/// updates exactly as it did before.
+pub fn update_refused_location(bundle: &Path, downloads: &Path) -> bool {
     bundle.extension().is_some_and(|ext| ext == "app")
         && (bundle.starts_with("/Volumes") || bundle.starts_with(downloads))
+}
+
+/// The move from setup's refusal writes this one-shot record before it reopens the copy in Applications.
+/// `--relocated` alone never continues setup: the launch offer's move, or a hand-typed argument, has no
+/// record, so the reopened app waits for the person to choose Connect.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelocatedSetup { pub space: String, pub written_ms: u64 }
+
+/// How long the record stays good: long enough to copy and reopen, short enough that a reopen that
+/// failed can't continue setup on some later launch.
+pub const RELOCATED_SETUP_TTL_MS: u64 = 5 * 60 * 1000;
+
+/// The space setup continues for after a move, or None. The caller deletes the record whatever this says.
+pub fn relocated_setup<I, S>(args: I, record: Option<&[u8]>, now_ms: u64) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !launched_relocated(args) { return None; }
+    let record: RelocatedSetup = serde_json::from_slice(record?).ok()?;
+    let fresh = record.written_ms <= now_ms && now_ms - record.written_ms <= RELOCATED_SETUP_TTL_MS;
+    (fresh && !record.space.is_empty()).then_some(record.space)
+}
+
+/// Why removing `com.apple.quarantine` from the moved copy didn't happen: the attribute wasn't there
+/// (nothing to do), the copy did not satisfy the running app's own signing requirement, or anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuarantineError { Absent, Unverified, Other }
+
+/// After a successful copy, removes `com.apple.quarantine` from the bundle the move just made, and only
+/// from it: `bundle` is that new copy in Applications, never the source and never another installation.
+/// Without this, macOS reopens the moved copy from a new App Translocation folder, so the person ends up
+/// in a temporary copy again.
+///
+/// The mark comes off only a copy that satisfies the running app's own designated signing requirement
+/// (`verify`), so bytes that changed between this app's launch and the copy never reach Applications
+/// unmarked: Gatekeeper would otherwise have assessed them on the next open. An unverified copy, or one
+/// whose mark can't be removed, is removed again, as a failed copy is, and answers `MOVE_QUARANTINE_KEPT`.
+/// The window offers the move once more, and after a second such answer in a row it offers the installer
+/// instead, since a lasting cause won't pass by moving the same copy again. If that removal fails too, the
+/// copy that remains is named. The attribute being absent already is not a failure.
+pub fn clear_moved_quarantine(bundle: &Path, verify: impl FnOnce(&Path) -> Result<(), QuarantineError>, remove: impl FnOnce(&Path) -> Result<(), QuarantineError>) -> Result<(), String> {
+    match verify(bundle).and_then(|()| remove(bundle)) {
+        Ok(()) | Err(QuarantineError::Absent) => Ok(()),
+        Err(_) => match std::fs::remove_dir_all(bundle) {
+            Ok(()) => Err("MOVE_QUARANTINE_KEPT: Cotal was copied, but the copy could not be confirmed and opened as this app, so it was removed again.".into()),
+            Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be moved. A copy remains in Applications; remove it in Finder before trying again.".into()),
+        },
+    }
+}
+
+/// Checks that `bundle` satisfies the running app's own designated requirement (same signer and identity),
+/// validating every architecture strictly. Any failure, including no requirement for the running app,
+/// is `Unverified`.
+#[cfg(target_os = "macos")]
+pub fn same_signed_app(bundle: &Path) -> Result<(), QuarantineError> {
+    use core_foundation::{base::TCFType, url::CFURL};
+    use security_framework::os::macos::code_signing::{Flags, SecCode, SecRequirement, SecStaticCode};
+    use security_framework_sys::code_signing::{SecRequirementRef, SecStaticCodeRef};
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        // Security.framework, CSCommon.h; not exposed by security-framework-sys.
+        fn SecCodeCopyDesignatedRequirement(code: SecStaticCodeRef, flags: u32, requirement: *mut SecRequirementRef) -> i32;
+    }
+    let unverified = |_| QuarantineError::Unverified;
+    let running = SecCode::for_self(Flags::NONE).map_err(unverified)?;
+    let mut requirement: SecRequirementRef = std::ptr::null_mut();
+    // SecCodeCopyDesignatedRequirement takes a static code; a dynamic SecCode is accepted as one.
+    let status = unsafe { SecCodeCopyDesignatedRequirement(running.as_concrete_TypeRef() as SecStaticCodeRef, 0, &mut requirement) };
+    if status != 0 || requirement.is_null() { return Err(QuarantineError::Unverified); }
+    let requirement = unsafe { SecRequirement::wrap_under_create_rule(requirement) };
+    let url = CFURL::from_path(bundle, true).ok_or(QuarantineError::Unverified)?;
+    let copy = SecStaticCode::from_path(&url, Flags::NONE).map_err(unverified)?;
+    copy.check_validity(Flags::CHECK_ALL_ARCHITECTURES | Flags::STRICT_VALIDATE, &requirement).map_err(unverified)
+}
+
+/// Removes `com.apple.quarantine` from `bundle` itself, the folder the move just made. Its files are left
+/// as they are: macOS judges an app by the attribute on its bundle, which is what `xattr -d` on the
+/// bundle removes. `XATTR_NOFOLLOW` keeps it from following a symlink anywhere else. Apple documents
+/// neither this attribute nor App Translocation, and `NSURL`'s quarantine key documents no removal either,
+/// so this rests on observed behaviour; the macOS reproduction step re-measures it on every run.
+#[cfg(target_os = "macos")]
+pub fn remove_quarantine(bundle: &Path) -> Result<(), QuarantineError> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(bundle.as_os_str().as_bytes()).map_err(|_| QuarantineError::Other)?;
+    let name = CString::new("com.apple.quarantine").expect("a constant name");
+    if unsafe { libc::removexattr(path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW) } == 0 { return Ok(()); }
+    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR) { Err(QuarantineError::Absent) } else { Err(QuarantineError::Other) }
+}
+
+/// Copy into `destination`, which this call creates exclusively, so another installation is never
+/// replaced. A copy that fails leaves nothing behind: this call made the folder a moment before, so it
+/// removes it, and the next Move works. Only a removal that fails too leaves a partial copy.
+pub fn copy_into_new(destination: &Path, copy: impl FnOnce() -> bool) -> Result<(), String> {
+    std::fs::create_dir(destination).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "MOVE_DESTINATION_EXISTS: Cotal is already in Applications. Quit this copy and open Cotal from Applications.".to_string(),
+        std::io::ErrorKind::PermissionDenied => "MOVE_NOT_PERMITTED: This account can't add apps to Applications. Ask an administrator to install Cotal.".to_string(),
+        _ => "MOVE_COPY_FAILED: Cotal could not be copied to Applications. Try again.".to_string(),
+    })?;
+    if copy() { return Ok(()); }
+    match std::fs::remove_dir_all(destination) {
+        Ok(()) => Err("MOVE_COPY_FAILED: Cotal could not be copied to Applications. Try again.".into()),
+        Err(_) => Err("MOVE_COPY_INCOMPLETE: Cotal could not be copied. A partial copy remains in Applications; remove it in Finder before trying again.".into()),
+    }
+}
+
+/// The moved copy is reopened with this exact argument so setup can continue.
+pub fn launched_relocated<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == "--relocated")
 }
 
 /// A verified inventory retains login startup during a manager restart, not after disconnect.
@@ -215,14 +364,140 @@ mod tests {
             assert_eq!(has_connected_space(&json!({"managers": [{"state":"stopped"}, {"state": state}]})), Some(true));
         }
     }
+    /// The same rows as the `temporaryCopy` table in bin/smoke/daemon-repair-plan.smoke.ts.
     #[test]
-    fn relocation_is_restricted_to_transient_packaged_apps() {
+    fn a_temporary_copy_is_translocation_or_a_read_only_volume() {
+        let image = Mount { at: "/Volumes/Cotal".into(), read_only: true };
+        let disk = Mount { at: "/Volumes/Work".into(), read_only: false };
+        let data = Mount { at: "/System/Volumes/Data".into(), read_only: false };
+        let sealed = Mount { at: "/".into(), read_only: true };
+        let rows: [(&str, Option<&Mount>, bool); 9] = [
+            ("/private/var/folders/ab/xyz/T/AppTranslocation/C0FFEE/d/Cotal.app", Some(&data), true),
+            ("/Volumes/Cotal/Cotal.app", Some(&image), true),
+            ("/Volumes/Work/Cotal.app", Some(&disk), false),
+            ("/Users/a/Downloads/Cotal.app", Some(&data), false),
+            // A writable volume, in a folder this user can't write: an admin or .pkg install.
+            ("/Applications/Cotal.app", Some(&data), false),
+            ("/Users/a/Applications/Cotal.app", Some(&data), false),
+            ("/Applications/Cotal.app", Some(&sealed), false),
+            // Gone, or its mount can't be read: never temporary on a guess.
+            ("/Volumes/Cotal/Cotal.app", None, false),
+            ("/Volumes/Cotal/cotal", Some(&image), false),
+        ];
+        for (bundle, mount, temporary) in rows {
+            assert_eq!(temporary_copy(Path::new(bundle), mount), temporary, "{bundle} on {mount:?}");
+        }
+    }
+    #[test]
+    fn the_updater_keeps_its_own_location_rule() {
+        // An update is refused only where it was before: a mounted volume or this account's Downloads.
         let downloads = Path::new("/Users/a/Downloads");
         for source in ["/Volumes/Cotal/Cotal.app", "/Users/a/Downloads/Cotal.app"] {
-            assert!(relocation_source(Path::new(source), downloads));
+            assert!(update_refused_location(Path::new(source), downloads), "{source}");
         }
-        for source in ["/Applications/Cotal.app", "/Users/a/Downloads-foreign/Cotal.app", "/Volumes/Cotal/cotal", "/Users/a/Applications/Cotal.app"] {
-            assert!(!relocation_source(Path::new(source), downloads));
+        // A translocated copy is a temporary copy for the move, but its update is not newly refused.
+        for source in ["/Applications/Cotal.app", "/private/var/folders/ab/xyz/T/AppTranslocation/C0FFEE/d/Cotal.app", "/Users/a/Downloads-foreign/Cotal.app", "/Volumes/Cotal/cotal", "/Users/a/Applications/Cotal.app"] {
+            assert!(!update_refused_location(Path::new(source), downloads), "{source}");
         }
+    }
+    #[test]
+    fn the_move_clears_only_the_quarantine_on_the_copy_it_made() {
+        let root = std::env::temp_dir().join(format!("cotal-quarantine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let source = root.join("image").join("Cotal.app");
+        let destination = root.join("Applications").join("Cotal.app");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        // Copy with the attribute, as ditto does, then clear it on the copy only.
+        let mut cleared = Vec::new();
+        let copied = copy_into_new(&destination, || { std::fs::write(destination.join("Info.plist"), b"x").is_ok() });
+        assert_eq!(copied, Ok(()));
+        let ok = |_: &Path| Ok(());
+        let result = clear_moved_quarantine(&destination, ok, |path| { cleared.push(path.to_path_buf()); Ok(()) });
+        assert_eq!(result, Ok(()));
+        assert_eq!(cleared, vec![destination.clone()], "only the bundle the move just made, and only once");
+        // The attribute is already absent: nothing to clear is not a failure.
+        assert_eq!(clear_moved_quarantine(&destination, ok, |_| Err(QuarantineError::Absent)), Ok(()));
+        // A copy that does not satisfy this app's own signing requirement keeps its mark: it is never touched,
+        // and it is removed again with the same one step.
+        let mut touched = false;
+        let unverified = clear_moved_quarantine(&destination, |_| Err(QuarantineError::Unverified), |_| { touched = true; Ok(()) });
+        assert!(unverified.unwrap_err().starts_with("MOVE_QUARANTINE_KEPT: "));
+        assert!(!touched, "an unverified copy's mark is never removed");
+        assert!(!destination.exists(), "and the unverified copy is not left in Applications");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move works");
+        // Any other failure removes the copy this move made, so the next Move starts clean, and names its code.
+        let refused = clear_moved_quarantine(&destination, ok, |_| Err(QuarantineError::Other));
+        assert!(refused.unwrap_err().starts_with("MOVE_QUARANTINE_KEPT: "));
+        assert!(!destination.exists(), "the quarantined copy is not left to reopen translocated");
+        assert!(source.is_dir(), "the source is never touched");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move works");
+        // A copy that cannot be removed either (here the path is no longer a folder, so removing it as one
+        // fails) is named as a copy left in Applications, never as moved.
+        std::fs::write(destination.join("Info.plist"), b"x").unwrap();
+        let stuck = clear_moved_quarantine(&destination, ok, |path| { std::fs::remove_dir_all(path).unwrap(); std::fs::write(path, b"not a folder").unwrap(); Err(QuarantineError::Other) });
+        assert!(stuck.unwrap_err().starts_with("MOVE_COPY_INCOMPLETE: "));
+        assert!(destination.exists(), "what remains is reported, not hidden");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_the_real_attribute_is_removed_from_the_bundle_folder_only() {
+        let root = std::env::temp_dir().join(format!("cotal-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("Cotal.app");
+        let inside = bundle.join("Contents");
+        std::fs::create_dir_all(&inside).unwrap();
+        let other = root.join("Other.app");
+        std::fs::create_dir_all(&other).unwrap();
+        let set = |path: &Path| assert!(std::process::Command::new("/usr/bin/xattr").args(["-w", "com.apple.quarantine", "0083;00000000;Safari;"]).arg(path).status().unwrap().success());
+        let has = |path: &Path| std::process::Command::new("/usr/bin/xattr").args(["-p", "com.apple.quarantine"]).arg(path).output().unwrap().status.success();
+        set(&bundle); set(&inside); set(&other);
+        assert_eq!(remove_quarantine(&bundle), Ok(()));
+        assert!(!has(&bundle), "the moved bundle no longer carries it");
+        assert!(has(&other), "another app is never touched");
+        assert!(has(&inside), "only the bundle folder itself, as xattr -d on the bundle does");
+        assert_eq!(remove_quarantine(&bundle), Err(QuarantineError::Absent), "nothing to remove is reported as absent");
+        assert_eq!(clear_moved_quarantine(&bundle, |_| Ok(()), remove_quarantine), Ok(()), "and absent is not a failure of the move");
+        // An unsigned folder never satisfies a signing requirement, so the real check refuses it.
+        assert_eq!(same_signed_app(&bundle), Err(QuarantineError::Unverified));
+        assert_eq!(remove_quarantine(&root.join("gone.app")), Err(QuarantineError::Other));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn a_failed_copy_leaves_nothing_so_the_next_move_works() {
+        let root = std::env::temp_dir().join(format!("cotal-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("Cotal.app");
+        // The copy fails partway: it wrote a file, then stopped.
+        let failed = copy_into_new(&destination, || { std::fs::write(destination.join("partial"), b"x").unwrap(); false });
+        assert!(failed.unwrap_err().starts_with("MOVE_COPY_FAILED: "));
+        assert!(!destination.exists(), "the folder this move made is gone");
+        assert_eq!(copy_into_new(&destination, || true), Ok(()), "the next Move succeeds");
+        // An existing installation is never replaced, and its copy never runs.
+        let mut ran = false;
+        let existing = copy_into_new(&destination, || { ran = true; true });
+        assert!(existing.unwrap_err().starts_with("MOVE_DESTINATION_EXISTS: "));
+        assert!(!ran);
+        assert!(destination.is_dir(), "the existing copy is kept");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn only_setups_move_continues_setup_after_a_reopen() {
+        assert!(launched_relocated(["--background", "--relocated"]));
+        assert!(!launched_relocated(["--background", "--relocated-later"]));
+        assert!(!launched_relocated(std::iter::empty::<&str>()));
+        let now = 10 * RELOCATED_SETUP_TTL_MS;
+        let record = |space: &str, written_ms: u64| serde_json::to_vec(&RelocatedSetup { space: space.into(), written_ms }).unwrap();
+        let fresh = record("team", now - 1000);
+        let fresh = fresh.as_slice();
+        assert_eq!(relocated_setup(["--relocated"], Some(fresh), now), Some("team".into()));
+        assert_eq!(relocated_setup(["--relocated"], None, now), None, "--relocated typed by hand has no record");
+        assert_eq!(relocated_setup(std::iter::empty::<&str>(), Some(fresh), now), None, "a record alone is not a reopen");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("team", now - RELOCATED_SETUP_TTL_MS - 1).as_slice()), now), None, "a stale record");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("team", now + 1).as_slice()), now), None, "a record from the future");
+        assert_eq!(relocated_setup(["--relocated"], Some(record("", now).as_slice()), now), None);
+        assert_eq!(relocated_setup(["--relocated"], Some(&b"{"[..]), now), None);
     }
 }

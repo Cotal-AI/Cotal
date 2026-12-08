@@ -1,4 +1,5 @@
 /** Crash/concurrency smoke for update-owned extension mutations (no NATS). */
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -374,6 +375,8 @@ if (process.platform !== "win32") {
   const fixture = join(root, "fixture");
   const fakeBin = join(root, "bin");
   const counter = join(root, "npm-count");
+  const probes = join(root, "npm-probes");
+  const unexpected = join(root, "npm-unexpected");
   const ready = join(root, "npm-ready");
   const releaseNpm = join(root, "npm-release");
   const secondStarted = join(root, "npm-second-started");
@@ -394,9 +397,26 @@ if (process.platform !== "win32") {
     const fakeNpm = join(fakeBin, "npm");
     writeFileSync(fakeNpm, `#!/usr/bin/env node
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-const count = existsSync(process.env.FAKE_NPM_COUNT) ? Number(readFileSync(process.env.FAKE_NPM_COUNT, "utf8")) + 1 : 1;
-writeFileSync(process.env.FAKE_NPM_COUNT, String(count));
-if (count > 1) {
+const bump = (file) => {
+  const next = existsSync(file) ? Number(readFileSync(file, "utf8")) + 1 : 1;
+  writeFileSync(file, String(next));
+  return next;
+};
+const args = process.argv.slice(2);
+const [verb] = args;
+const probe = ["config", "get", "globalconfig", "--cache"];
+if (args.length === 9 && probe.every((word, i) => args[i] === word) &&
+    args.slice(5).join(" ") === "--json=false --logs-max=0 --timing=false --update-notifier=false") {
+  bump(process.env.FAKE_NPM_PROBES);
+  console.log(process.env.FAKE_NPM_GLOBALCONFIG);
+  process.exit(0);
+}
+if (verb !== "install" && verb !== "remove") {
+  writeFileSync(process.env.FAKE_NPM_UNEXPECTED, JSON.stringify(args));
+  console.error("fake npm: unexpected call " + args.join(" "));
+  process.exit(2);
+}
+if (bump(process.env.FAKE_NPM_COUNT) > 1) {
   writeFileSync(process.env.FAKE_NPM_SECOND, String(process.pid));
   process.exit(1);
 }
@@ -409,16 +429,21 @@ const timer = setInterval(() => {
 }, 20);
 `);
     chmodSync(fakeNpm, 0o755);
+    mkdirSync(join(root, "npm-global"));
+    writeFileSync(join(root, "npm-global", "npmrc"), "");
 
     process.env.XDG_CONFIG_HOME = xdg;
     releasePass = claimExtensionUpdatePass();
     const cli = join(import.meta.dirname, "..", "..", "..", "bin", "cotal.ts");
     const env = {
-      ...process.env,
+      ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== "npm_config_globalconfig")),
       COTAL_SKIP_CONNECTOR_SEED: "1",
       [EXT_UPDATE_PARENT_ENV]: String(process.pid),
       PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ""}`,
       FAKE_NPM_COUNT: counter,
+      FAKE_NPM_PROBES: probes,
+      FAKE_NPM_UNEXPECTED: unexpected,
+      FAKE_NPM_GLOBALCONFIG: join(root, "npm-global", "npmrc"),
       FAKE_NPM_READY: ready,
       FAKE_NPM_RELEASE: releaseNpm,
       FAKE_NPM_SECOND: secondStarted,
@@ -428,9 +453,14 @@ const timer = setInterval(() => {
       [...process.execArgv, cli, "ext", "__update-add", pkg, fixture],
       { env, stdio: "ignore" },
     );
-    await waitFor(() => existsSync(ready), "the first npm child");
+    await waitFor(() => existsSync(ready), "the first npm child", 60_000);
     npmPid = Number(readFileSync(ready, "utf8"));
     assert.ok(pidAlive(npmPid), "the fake npm mutator is live");
+    assert.equal(readFileSync(counter, "utf8"), "1", "the parked npm is the first mutating call");
+    assert.equal(readFileSync(probes, "utf8"), "1", "one read-only globalconfig probe precedes the install");
+    const journal = (): { phase: string; pid?: number } => JSON.parse(readFileSync(extensionNpmMutationPath(), "utf8"));
+    await waitFor(() => journal().phase !== "pending", "the wrapper to publish its npm child");
+    assert.deepEqual([journal().phase, journal().pid], ["live", npmPid], "the install is journaled live before the wrapper dies");
 
     wrapper.kill("SIGKILL");
     await waitForExit(wrapper);
@@ -442,7 +472,11 @@ const timer = setInterval(() => {
       { env, encoding: "utf8", timeout: 60_000 },
     );
     assert.equal(second.status, 1, second.stderr);
+    assert.ok(second.stderr.includes(`extension npm mutation is still running (pid ${npmPid})`), `the replay refuses on the orphan's live journal: ${second.stderr}`);
     assert.equal(existsSync(secondStarted), false, "the next replay must stop before spawning npm");
+    assert.equal(readFileSync(counter, "utf8"), "1", "the replay starts no mutating npm");
+    assert.equal(readFileSync(probes, "utf8"), "1", "the replay refuses before probing npm");
+    assert.equal(existsSync(unexpected), false, "no unexpected npm call ran");
 
     releasePass();
     releasePass = undefined;

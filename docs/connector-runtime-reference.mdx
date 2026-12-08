@@ -121,6 +121,10 @@ A connector serving several host sessions, such as Hermes, can assign each quest
 An answer returns to the asking session only when the runtime recognizes that ID and authenticates
 the expected peer, or a holder of the requested role for an anycast question.
 A copied conversation ID alone is not sender proof.
+When a reply names a recent DM or channel post sent by the same connector session, the delivery
+includes a short excerpt and the original send time. A private excerpt appears only in a DM from
+the original recipient. The connector keeps these excerpts in memory for the current session.
+It does not look up missing excerpts in message history.
 See [Hermes answer routing](hermes-connector-reference.mdx#answer-routing) and
 [`cotal_dm`](mcp-tools.mdx#cotal_dm).
 
@@ -283,6 +287,8 @@ A connector hands `MeshAgent` a dispatcher as the `commands` option:
 - `usage()`, optional, resolves what the harness reports now: `context` as `{ used, size }` in tokens and `cost` as `{ amount, currency }`, each left out until the harness reported it. A rejection, or no answer in 10 seconds, reaches the caller as `unavailable`. Without it, or while `unsupported()` names a cause, `usage` answers `{ supported: false }`.
 - `setModel(model, variant)`, optional, switches the harness from its next turn at the latest: `model` undefined keeps the model it runs, and `variant` undefined leaves the variant to the harness. It resolves once the harness took the switch, with `{ model, variant? }` as the harness names what it runs. It throws `CommandRefused` with `not-found` for a model the harness does not offer, or `failed-precondition` for any other refusal, when nothing changed. Any other throw reaches the caller as `internal` with the outcome unknown. Without it, `set-model` is `unimplemented`. The runtime runs one switch at a time, and puts the answer on the agent's card as `meta.model`, `meta.variant` and `meta["ai.cotal.model-set"]`, which a later model report from the harness does not replace. An agent launched under a role its launcher's `modelPolicy` governs refuses every switch as `failed-precondition`.
 
+- `listModelChoices(signal)`, optional, reads selectable model IDs and explicit variants from the running harness. It must not infer, start a process, change any setting or return provider configuration. On an authenticated mesh the owner can search those choices with `model-choices` while the connector supports `set-model`. A launch model policy that locks switching also refuses this read.
+
 The runtime sends only those four fields of an entry. It leaves out a name `command` cannot carry and shortens a longer description or hint.
 Without a dispatcher, `commands` answers `{ supported: false }` and `command` is `unimplemented`.
 In this release [OpenCode](opencode-connector-reference.mdx) 1.x and 2.x, [pi](pi-connector-reference.mdx#agent-commands) 0.84.2 or later and [Claude Code](claude-connector-reference.mdx#agent-commands) 2.1.330 or later with mods on have one, [Codex](codex-connector-reference.mdx#agent-commands) has one that runs skills, and [Jcode](jcode-connector-reference.mdx#agent-commands) has one that runs its native session operations.
@@ -291,7 +297,7 @@ Pi's also takes `turn` with images and answers `usage`, on every Pi version, and
 Jcode's, Codex's and OpenCode's also take `turn` with images and answer `usage`.
 Codex's, OpenCode's, Jcode's, pi's from 0.84.3 and Claude Code's while its mod runs also switch the model, and so does Hermes's on a managed profile.
 
-The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel }` while it serves the endpoint, so a caller can pick its path before it sends anything.
+The agent's presence carries `agentEndpoint: { interrupt, turn, images, usage, setModel, sent, steer, options, setOption, nativeControls, nativeActions }` while it serves the endpoint, so a caller can pick its path before it sends anything.
 `MeshAgent` derives it from the dispatcher, and a connector declares nothing:
 
 - `interrupt` is true when the dispatcher has `interrupt()` and `unsupported()` names no cause.
@@ -309,6 +315,28 @@ At most 8 commands and turns are queued. A queued command has no time bound: it 
 Stopping the agent moves every queued command to `refused` with `unavailable`. A command the harness is still being asked to start stays `taken`, and its outcome leaves with the process.
 The agent remembers the last 32 commands to end, and an older id is `not-found`.
 The states, codes and outcomes are in [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
+
+## Native controls [#native-controls]
+
+The agent's owner reads its harness's native controls with `native-controls`, acts on one offered row with `native-action`, and reads how far an action got with `native-action-state`.
+The rows are typed per kind: `mcp`, `extensions`, `sessions`, `history`, `checkpoints`, `tasks`, `accounts`, `limits`, `rules`, `hooks` and `settings`. `kind: "catalog"` lists the kinds a seat serves.
+They are served only on a mesh that authenticates the owner, and only the owner calls them.
+
+A connector opts in with a `native` dispatcher on its `commands` option:
+
+- `kinds` names the kinds it reads, and `actions` the actions it carries out. A row may offer only an action of its own kind that `actions` lists.
+- `read({ kind, resourceId?, position?, limit })` returns one page, `{ snapshot, items, next? }`. `snapshot` names the native view the page came from, and `next` is the connector's own position for the following page. The runtime turns them into the wire's revision and cursor, and refuses a page whose rows break the row schema as `internal`. A rejection reaches the caller as `unavailable`, never as an empty page.
+- `act(request, settle)`, optional, carries out one action on a row of the latest revision. It resolves `applied`, `applying`, `authorizing` with a sign-in link, or `preview` for `checkpoint-preview`. It throws `NativeRefused` when the harness proved nothing changed. Any other throw leaves the outcome `unknown`. For `applying`, `authorizing` or an unknown outcome, it later calls `settle` once with `applied` or a typed refusal. A sign-in link must match `AGENT_NATIVE_SIGN_IN_URL_PATTERN`: lowercase `https`, a plain host, printable ASCII, no fragment.
+- `unsupported()`, optional, names why the connector serves no native controls now.
+- `watchNative(changed)`, optional, is called once. The connector calls `changed` after each native change it can detect. Every earlier revision is then stale.
+
+The runtime checks the runtime pin, the latest revision, the row and its offer before it calls `act`, and runs one action per seat at a time.
+It validates a whole page before it keeps anything, keeps its own copy of each row's offers and choices, and refuses a page that arrives after a native change.
+The connector owes the projection of native data into rows: no path, secret, account detail or raw native id in any field, history text included.
+No text the connector gives (a `NativeRefused` message, an error, an `unsupported()` cause) reaches a caller or the log; a refusal carries its typed code.
+An action that the harness has not answered within 10 seconds reads `unknown` and keeps that slot until `settle` is called.
+Presence shows `nativeControls` while `read` serves at least one kind, `nativeActions` while `act` serves at least one action, and a `nativeControls: { seq }` counter that moves on every detected change and every action state change.
+Read `kind: "catalog"` to discover what the seat serves. The [OpenCode connector](opencode-connector-reference.mdx#native-controls) serves native controls on OpenCode 2.4.3, the [Codex connector](codex-connector-reference.mdx#native-controls) on its seat's own app-server, and the [Jcode connector](jcode-connector-reference.mdx#native-controls) serves session, history and skill reads and a session rename.
 
 ## Commands before launch [#commands-before-launch]
 

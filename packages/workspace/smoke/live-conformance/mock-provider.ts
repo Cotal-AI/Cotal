@@ -38,6 +38,7 @@ export interface SeenRequest {
   /** Tool names the request offered. */
   tools: string[];
   images: number;
+  lastImages: number;
   /** The request's own ask for reasoning, as it sent it, when it sent one. */
   asked?: string;
 }
@@ -45,8 +46,11 @@ export interface SeenRequest {
 export interface MockProvider {
   readonly url: string;
   requests(): SeenRequest[];
+  delayNextReply(ms: number): void;
   close(): Promise<void>;
 }
+
+export const CODEX_HELD_TEST_WORKER = "cotal_fixture_hold";
 
 type Json = Record<string, unknown>;
 const asArray = (v: unknown): unknown[] => (Array.isArray(v) ? v : v === undefined || v === null ? [] : [v]);
@@ -85,6 +89,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
   const texts: string[] = [];
   const users: string[] = [];
   const images: string[] = [];
+  let lastImages = 0;
   let toolResult = false;
   if (api === "responses" && typeof body.instructions === "string") texts.push(body.instructions);
   if (api === "messages") texts.push(...contentParts(body.system).texts);
@@ -101,8 +106,9 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const parts = contentParts(content);
     texts.push(...parts.texts);
     images.push(...parts.images);
-    if (msg.role === "user" && parts.texts.length && !carriesResult) {
+    if ((msg.role === "user" || t === "agent_message") && parts.texts.length && !carriesResult) {
       users.push(parts.texts.join("\n"));
+      lastImages = parts.images.length;
       toolResult = false;
     }
   }
@@ -110,7 +116,7 @@ function read(api: SeenRequest["api"], body: Json): SeenRequest {
     const tool = t as Json;
     return String((tool.function as Json | undefined)?.name ?? tool.name ?? tool.type ?? "");
   }).filter(Boolean);
-  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, asked: reasoningAsked(body) };
+  return { at: Date.now(), api, model: String(body.model ?? ""), text: texts.join("\n"), last: users.at(-1) ?? "", toolResult, tools, images: images.length, lastImages, asked: reasoningAsked(body) };
 }
 
 /** Whether the request asked the model for its reasoning: Anthropic `thinking`, OpenAI `reasoning`. */
@@ -185,10 +191,16 @@ function shellAlias(name: string, args: string, offered: string[]): { name: stri
 }
 
 function plan(seen: SeenRequest, imageUrls: string[]): Plan {
+  if (seen.last.includes("Do not include the <template> tags") && seen.last.includes("Return only the structured summary")) {
+    return { chunks: ["## Objective\n- Retain the disposable fixture context."], delayMs: 0, hold: false };
+  }
   // A harness's side call (a title or a summary) quotes the transcript as "User: ... Assistant: ...".
   // The directives it quotes were for the turn that already ran, so it gets a plain answer.
   if (/^User: /.test(seen.last) && /\nAssistant: /.test(seen.last)) return { chunks: ["OK"], delayMs: 0, hold: false };
   const last = seen.last;
+  // The worker's payload can be wrapped separately from its visible task envelope.
+  if (last.startsWith(`Message Type: NEW_TASK\nTask name: /root/${CODEX_HELD_TEST_WORKER}\n`))
+    return { chunks: Array.from({ length: 40 }, () => "Worker reply. "), delayMs: 350, hold: false };
   const echo = /ECHO:([A-Za-z0-9_-]+)/.exec(last)?.[1];
   const slow = Number(/SLOW:(\d+)/.exec(last)?.[1] ?? 0);
   const toolMatch = /TOOL:([A-Za-z0-9_.-]+):(\{.*?\})(?:\s|$)/.exec(last) ?? namedTool(last, seen.tools) ?? imageRead(last, seen.tools);
@@ -233,7 +245,8 @@ async function responses(res: ServerResponse, body: Json, p: Plan): Promise<void
     sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: rid, summary: [{ type: "summary_text", text: p.think }] } });
   }
   if (p.tool) {
-    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${Date.now()}`, name: p.tool.name, arguments: p.tool.args };
+    const [namespace, name] = p.tool.name.startsWith("collaboration.") ? p.tool.name.split(".") : [undefined, p.tool.name];
+    const item = { type: "function_call", id: `fc_${n}`, call_id: `call_${Date.now()}`, name, ...(namespace ? { namespace } : {}), arguments: p.tool.args };
     sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: n, item });
   } else {
     const mid = `msg_${Date.now()}`;
@@ -316,6 +329,7 @@ async function messages(res: ServerResponse, body: Json, p: Plan): Promise<void>
 /** Start the provider on 127.0.0.1. `models` is what `GET /v1/models` lists. */
 export async function startMockProvider(models: readonly string[]): Promise<MockProvider> {
   const seen: SeenRequest[] = [];
+  let nextReplyDelay = 0;
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = "";
     req.setEncoding("utf8");
@@ -338,6 +352,12 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
         if (!api) return void res.writeHead(404).end();
         const r = read(api, body);
         seen.push(r);
+        const delay = nextReplyDelay;
+        nextReplyDelay = 0;
+        if (delay > 0) {
+          await sleep(delay);
+          if (res.destroyed) return;
+        }
         const imageUrls = (api === "responses" ? asArray(body.input) : asArray(body.messages)).flatMap((m) => contentParts((m as Json).content).images);
         const p = plan(r, imageUrls);
         if (api === "responses") await responses(res, body, p);
@@ -354,6 +374,7 @@ export async function startMockProvider(models: readonly string[]): Promise<Mock
   return {
     url: `http://127.0.0.1:${port}/v1`,
     requests: () => [...seen],
+    delayNextReply(ms) { nextReplyDelay = ms; },
     close: () => new Promise<void>((r) => { server.closeAllConnections(); server.close(() => r()); }),
   };
 }

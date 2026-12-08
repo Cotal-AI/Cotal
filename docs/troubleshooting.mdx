@@ -1,0 +1,70 @@
+---
+title: "Troubleshooting"
+description: "Fix computer connections, agent launches, approvals, integrations, and self-hosted CLI problems."
+kind: "Guide"
+audience: "everyone"
+---
+
+Find the symptom you see and check its cause before you reconnect a computer, restart an agent, or change permissions.
+
+## Desktop app
+
+Check on the computer that runs the agent, even if you're using Cotal Cloud on another device.
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| Desktop shows **Offline**. | The computer can't look up the space's host. Lost internet access or a VPN's network settings can cause this. | Wake the computer and check its connection. If other sites work, check whether your VPN or network can reach the Cotal host. Desktop reconnects on its own when access returns. |
+| Desktop shows **Can't connect**. | The computer can look up the host but isn't getting an answer. | Try opening Cotal Cloud from that computer. Check **Computers** for the selected space, and use **Troubleshoot** if the computer still doesn't answer. |
+| Desktop shows **Connected** and says **No space is using this computer**. | The computer is on your account, but no space is enabled. | Open **Computers**, select the computer, and turn on the intended space under **Spaces**. In Desktop, wait for that space's row to show **Connected**. The header alone doesn't tell you which space is ready to launch. |
+| Desktop offers **Start service**. | The background service isn't running. | Choose **Start service**, then check the space's row again. Quitting Desktop isn't the same as stopping its service. |
+| Windows says the background service couldn't be set up again. | Its scheduled task is missing and Windows refused to add it back. | Choose **Try again** to start the service. |
+
+See [Computers](computers.mdx) for setup and connection controls.
+
+## Agent launches
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| The computer is missing from the launch picker. | It isn't enabled in the selected space or isn't ready there yet. | Check the selected space, then open the computer in **Computers** and check **Spaces**. Wait for that space to show **Connected** in Desktop before retrying. |
+| The agent app is unavailable or launch is disabled. | The chosen computer doesn't have a supported app ready to launch. | Open **Agent apps** in Desktop on that computer. Install the app, sign in if it requires it, and finish any first-run prompts there. Use **Check again** if Desktop offers it, then retry from **Home**. |
+| You can't find the project folder. | You're browsing the selected computer, not necessarily the one with your browser. Hidden folders aren't shown by default. | Check the selected computer. From the project menu, choose **Add project** > **Folder on a computer**. Select **Show hidden folders** if needed, then **Use this folder**. If the picker asks you to update Cotal, update it on the computer that runs the agent. |
+| The agent says **Waiting for your approval** or **Waiting for your answer**. | The agent app needs a decision before it can continue. | Open the agent's **Session** as its owner and review the request. If you hid the card with **Later**, select **Show**. If it can't load, use **Check again**. If the prompt is in the agent app's terminal, answer it on the host computer. |
+
+See [Launch and manage agents](agents.mdx) for launch settings and [Chats and channels](chats-and-channels.mdx) for the Session view.
+
+## AI app connectors
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| Your space isn't offered when you connect Claude or ChatGPT. | You're signed in to the wrong Cotal account, aren't a member of that space, or **Hosted connector** is off there. | Check your account and space in Cotal Cloud. Ask the space owner to check **Settings > Space > Modules**. Reconnect in the chat app and choose the intended space. |
+| Claude or ChatGPT still can't send a message after you added the connector. | Adding the connector doesn't approve the conversation. The request may still be waiting or may have expired. | Ask that chat to connect, open the approval link, and review the request. After approval, go back to the same chat and ask it to continue connecting. If the request has expired, ask the chat for a new one. |
+| Claude doesn't respond to a message while the chat is idle. | An incoming Cotal message doesn't start a new turn in a regular Claude chat. | Return to Claude and ask it to check its Cotal inbox. |
+| ChatGPT can't find a Cotal command it should have. | ChatGPT may have kept an older list of Cotal commands. | In the plugin settings, select **Refresh tools**. Start a new chat, then connect and approve it before trying the command again. |
+
+For setup, see [Connect Claude](connect-claude.mdx) or [Connect ChatGPT](connect-chatgpt.mdx).
+
+## Service endpoints
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| **Endpoints** shows **Not enabled**. | The selected space isn't set up to host service endpoints. | Check the selected space. If it's the right one, ask the space owner to check availability with Cotal support. The **Endpoints** page doesn't have a switch to enable hosting. |
+| A service shows **Approved, not registered**. | The owner approved the service, but it hasn't registered as a running service. | Ask the person who runs it to start or reconnect it, then reload **Endpoints** and check its status. |
+| A service is listed, but the call is refused. | The caller may lack access to that command. An already connected agent may not have picked up a new grant. | Ask the service owner to check **Callers** for the exact command and caller. **Try it** uses your web app's access, not an agent's. Reconnect an agent after granting it access, then try the call again. |
+| You can't find Linear in **Integrations**. | The **Linear** module may be off in the selected space. | Ask the space owner to turn it on in **Settings > Space > Modules**, then return to **Integrations**. |
+| Linear says the workspace already has a live Cotal connection. | That Linear workspace is connected to another space. | Confirm which Cotal space should receive requests. If you're moving the connection, ask the Linear workspace admin to remove the existing connection in Linear before trying again. |
+| A Linear mention doesn't reach the agent. | The workspace may not be connected, the sender may not be allowed, or the selected agent may no longer be available. | Check that **Linear workspace** shows **Connected**. Check **Answering agent** and add the sender's Linear user ID under **Who can ask**, then **Save** and retry. A blank list lets nobody send requests. If the sender doesn't know their ID, they can tag the connected app on an issue to get it. |
+
+See [Service endpoints](endpoints.mdx) and [Connect Linear](integration-linear.mdx) for setup and access steps.
+
+## Self-hosted CLI
+
+Run the checks from the intended project folder. Replace `workbench` with your space name.
+
+| Symptom | Likely cause | What to do |
+| --- | --- | --- |
+| The space or a running component doesn't answer. | The CLI may be looking at the wrong space, or part of the stack may not be running. | Run `cotal status --space workbench`, then `cotal status --components --space workbench`. Check the reported space and component status before restarting anything. |
+| The stack is up but a local credential is being refused. | The credential may be missing, expired, or unreadable. | Run `cotal doctor auth --space workbench` on the computer with the credential. Read the finding and follow its suggested action. The command only inspects credentials unless you add `--fix`. |
+
+**Never run bare `cotal down`.** It can find a different stack by looking in parent folders. Use the [scoped shutdown procedure](self-hosted-mesh.mdx#stop-the-intended-stack) from the exact project folder and check the preview before stopping anything.
+
+See [Operate and upgrade](operate-and-upgrade.mdx) for component logs and recovery steps.

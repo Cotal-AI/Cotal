@@ -149,7 +149,7 @@ try {
   await dnc.flush();
 
   // --- run the feed and force a reconcile ---
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.account.pub, observerCreds, rwCreds, intervalMs: 60_000 });
+  feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId: auth.account.pub, observerCreds, rwCreds, intervalMs: 60_000 });
   await feed.poll();
   await wait(400);
 
@@ -273,7 +273,7 @@ try {
   await feed.stop();
   const before = await readFeed();
   const beforeKeys = [...before.out.keys()].sort().join(",");
-  feed = await startMembershipFeed({ servers: SERVERS, space, accountId: auth.sys.pub /* wrong acct → CONNZ pub denied */, observerCreds, rwCreds, intervalMs: 60_000, maxWaitMs: 500 });
+  feed = await startMembershipFeed({ servers: SERVERS, tls: false, space, accountId: auth.sys.pub /* wrong acct → CONNZ pub denied */, observerCreds, rwCreds, intervalMs: 60_000, maxWaitMs: 500 });
   await feed.poll();
   await wait(300);
   const afterBad = await readFeed();
@@ -293,7 +293,7 @@ try {
   await feed.stop();
   const logged: string[] = [];
   const td = await startMembershipFeed({
-    servers: SERVERS, space, accountId: auth.account.pub, observerCreds, rwCreds,
+    servers: SERVERS, tls: false, space, accountId: auth.account.pub, observerCreds, rwCreds,
     intervalMs: 60_000, log: (m) => logged.push(m),
   });
   void td.poll();

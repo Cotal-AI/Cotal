@@ -12,10 +12,11 @@ Add a changeset with each package change. These packages are 0.x, so a breaking 
 minor bump. Write its first sentence as a headline a user can understand on its own. The GitHub
 Release and Discord announcement lead with that sentence; put the mechanism after it.
 
-Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow opens
-or updates the version PR and packs its head with all native binaries. That pack is the release.
-Runs take turns in push order. A run whose commit is no longer the head of `main` when its turn
-comes leaves the version PR alone and packs nothing, because the run for the newer commit follows it.
+Every push to `main` that leaves changesets there runs the Changesets workflow. The workflow selects
+or builds the native binaries, opens or updates the version PR, and packs its head. That pack is the
+release. The version PR includes both verified Windows bindings in the Claude Code Git marketplace
+tree. Version PR writes are serialized. A run whose commit is no longer the head of `main` leaves
+the version PR alone and packs nothing.
 
 Unchanged native inputs can reuse a complete, unexpired artifact set from a successful `main` push
 of this repository's Changesets workflow. Source files, SDK pins, build scripts, install inputs and
@@ -74,9 +75,15 @@ second upload of that version. The patch in `patches/` makes Changesets treat th
 already published version. A re-run of a failed publish job therefore skips what npm already holds
 and publishes the rest.
 
-A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload, and the same
-upload passes on a re-run. For that reason, `pnpm release:cut` re-runs a failed publish job up to
-twice. If the job still fails, inspect the registry before you retry again.
+A transparency-log conflict (`TLOG_CREATE_ENTRY_ERROR`, HTTP 409) fails an upload before npm
+receives the package, and the same upload passes on a second try. For that reason, the publish job
+publishes a package again, up to twice and 20 seconds apart, when its transparency log entry could
+not be created. Each try signs the same packed file again, and the packages of later tiers go on
+once it succeeds. Any other failure, such as a refusal by the registry, fails the job without a
+retry.
+
+`pnpm release:cut` also re-runs a failed publish job up to twice. If the job still fails, inspect
+the registry before you retry again.
 
 To publish again from a dispatch, run:
 

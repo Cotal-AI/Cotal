@@ -111,7 +111,7 @@ export function validateCleanArguments(args: ParsedArgs): void {
 
 /** `cotal clean <history|store|all>` - one configurable cleanup verb.
  *   - `history`: purge the retained message backlog on the RUNNING broker (CHAT, plus DMs with
- *     `--dms`) via the least-privilege purger cred. `cotal history clear` is a thin alias.
+ *     `--dms`) via the least-privilege purger cred. `cotal history clear` is the structured history command.
  *   - `store`: delete the STOPPED mesh's JetStream store (`.cotal/nats` or `--store-dir`) - streams,
  *     durables, and messages. The reset for stale on-disk state (e.g. durables minted by an older,
  *     incompatible protocol generation). A store directory that holds anything else is refused.
@@ -308,6 +308,8 @@ export async function clean(args: ParsedArgs): Promise<void> {
     if (lock) releaseMaintenanceLock(lock);
     stopReporting?.();
   }
+  if (dryRun && values.force)
+    stderrLine("! ", "Preview only: --force is ignored when --dry-run is set. Use --force without --dry-run to apply.", c.yellow);
   if (removed.length === 0) {
     console.log(c.dim("nothing to clean - no local state found"));
     return;
@@ -383,7 +385,7 @@ function checkCleanStorePath(root: string, requested: string): void {
   });
 }
 
-/** The live-purge half, shared with the `cotal history clear` alias. Resolves the running mesh (from
+/** The live-purge half of `cotal clean history`. Resolves the running mesh (from
  *  any dir) + a least-privilege PURGER cred - `--creds` is a raw off-registry connect. Purge-only and
  *  destructive, so it mints exactly the purge grant (STREAM.PURGE on CHAT + DM), not the broad
  *  operator cred. In USER MODE the purge rides a one-shot "purger" VIEW bearer, exchange-gated on
@@ -396,6 +398,7 @@ export async function purgeHistory(values: { server?: string; space?: string; cr
   const result = await clearSpaceHistory({
     servers: server,
     space,
+    tls: conn.tls,
     ...(user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds } : { creds }),
     includeDms: values.dms,
   });

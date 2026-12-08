@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1214,
+    "total": 1248,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
-    "command-ack": 24,
-    "non-render/control": 970
+    "command-ack": 25,
+    "non-render/control": 1003
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -24,6 +24,27 @@
     }
   ],
   "entries": [
+    {
+      "path": "implementations/cli/src/lib/extension-remove-cache.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "Names the npm configuration setting that disables registry requests, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "mesh={mesh}",
+      "class": "non-render/control",
+      "rationale": "The prop identifies the mesh for a transport diagnostic, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "{mesh}",
+      "class": "non-render/control",
+      "rationale": "The expression forwards the mesh name to the space picker for a transport diagnostic."
+    },
     {
       "path": "extensions/connector-core/src/tool-overview.ts",
       "kind": "status-token",
@@ -472,6 +493,41 @@
       "anchor": "`Windows npm intermediary exited ${closed.status}; descendant completion is unproved`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "This is the npm configuration key for cache-only operations, not a peer presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "copyCachedArchive(local, cache, digests)",
+      "class": "non-render/control",
+      "rationale": "This selects an npm archive source and does not render peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "`archive for ${spec} could not be verified${code ? `: npm ${code}` : \"\"}`",
+      "class": "non-render/control",
+      "rationale": "This reports npm archive verification failure, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "not be verified${code ? `: npm ${code}` : \"\"}`);\n    }\n  }\n  co",
+      "class": "non-render/control",
+      "rationale": "This controls archive verification after an npm exit status, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "archiveMatchesIntegrity(path, digests)",
+      "class": "non-render/control",
+      "rationale": "This checks the archived bytes before install and does not render peer presence."
     },
     {
       "path": "implementations/cli/src/commands/join.ts",
@@ -3921,7 +3977,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "derived-output",
-      "anchor": "this.ep.setStatus(status, activity)",
+      "anchor": "this.ep.setStatus(status, activity === undefined ? undefined : this.withActivityNote(activity))",
       "class": "non-render/control",
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
@@ -4566,6 +4622,20 @@
       "rationale": "Static chat control path: reports a session-open request that was not sent, with the reply's error; no presence is rendered."
     },
     {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`cotal status --space${mesh.space.startsWith(\"-\") ? \"=\" : \" \"}${shellPath(mesh.space)}`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: builds the cotal status command span a remedy names; the value is a command, not a presence status."
+    },
+    {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`run ${status} to check whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: remedy text that names the status command to run; it makes no claim about an agent's work progress."
+    },
+    {
       "path": "implementations/cli/src/chat/stdio.ts",
       "kind": "status-token",
       "anchor": "tring; readonly status: \"idle\" | \"working\" | \"waiting\"",
@@ -4900,6 +4970,20 @@
       "anchor": "return selected;",
       "class": "non-render/control",
       "rationale": "Attach picker control flow: returns the chosen attach target to the caller; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": "ould not be loaded\");\n  process.exit(status);\n}\n\n/** An ACP client t",
+      "class": "non-render/control",
+      "rationale": "Exits with the status of the ACP load-failure answer after recording a fixed telemetry class; an exit status is not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": " (status !== undefined) process.exit(status);\n}\n\nasync function runS",
+      "class": "non-render/control",
+      "rationale": "Exits with the status the ACP missing-extension answer returned; a process exit code, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/backup-read.ts",
@@ -5973,13 +6057,6 @@
       "rationale": "Looks up a local broker store path and optional byte cap from the stack journal or registry, with a default path under the project root. It reads no peer presence."
     },
     {
-      "path": "implementations/cli/src/lib/broker-store-health.ts",
-      "kind": "derived-output",
-      "anchor": "storeLocation(root, entry)",
-      "class": "non-render/control",
-      "rationale": "Supplies a store path and optional byte cap for a send refusal from the matching local broker registration. It reads no peer presence."
-    },
-    {
       "path": "implementations/cli/src/lib/controller-preserve.ts",
       "kind": "status-token",
       "anchor": "\"idle\"",
@@ -6339,6 +6416,41 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
+      "anchor": "trust(mergedOriginal)",
+      "class": "non-render/control",
+      "rationale": "Hashes the original registration merged with the discovered pins and adopts it only when it matches saved trust; an authority comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "spaceSegment(space)",
+      "class": "non-render/control",
+      "rationale": "Derives the space's folder name under the auth directory to look for the original sentinel credentials; a path segment, not display output."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "join(canonicalStateDir, leaf)",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "nonicalStateDir, leaf), join(canonicalStateDir, \"sentinel.creds\"));\n                }\n   ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "sentinelCandidates.push(join(canonicalStateDir, \"sentinel.creds\"));\n              }\n     ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
       "anchor": "ord.retirementTarget && trust(target) !== record.trust)\n     ",
       "class": "non-render/control",
       "rationale": "Guards retirement by comparing explicit retirement pins with the saved trust hash and refuses a mismatch before sending; it does not render presence."
@@ -6353,7 +6465,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "try { authority = await discoverConversationAuthority(target); }\n        catch (error",
+      "anchor": "discoverConversationAuthority(target, signal)",
       "class": "non-render/control",
       "rationale": "Discovers the retirement authority and marks it unavailable on failure so credentials stay recoverable; the call renders no peer status."
     },
@@ -6374,7 +6486,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote))",
+      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), \"retire\")",
       "class": "non-render/control",
       "rationale": "Revalidates recovered credentials, request binding, selection and approval against the retirement authority; no presence or progress text is produced."
     },
@@ -6664,6 +6776,13 @@
       "anchor": "`the owned process did not answer its HTTP readiness check on ${host} with status ${definition.readiness.expectedStatus} within ${definition.readiness.timeoutMs} ms; the last check saw ${seen?.failure ?? \"no completed request\"}. The process was left running, not relaunched or killed`",
       "class": "non-render/control",
       "rationale": "HTTP response plumbing: the owned process's readiness check status code; no agent presence is rendered."
+    },
+    {
+      "path": "implementations/cli/src/lib/service-systemd.ts",
+      "kind": "derived-output",
+      "anchor": "mainExit.exit = { code: code === \"1\" ? status : null, signal: signal ?? null }",
+      "class": "non-render/control",
+      "rationale": "Records the process exit code or signal from systemd's ExecMainStatus. This assignment reads no peer presence."
     },
     {
       "path": "implementations/cli/src/lib/stack-journal.ts",
@@ -7701,6 +7820,13 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
+      "anchor": "return status;",
+      "class": "non-render/control",
+      "rationale": "Returns the exit status of settling the recovery archive check as the update's exit code, not an agent presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update.ts",
+      "kind": "derived-output",
       "anchor": "rt.claimGlobalUpdate(root, () => rt.out(\"Waiting for another updater to release npm's global root\"))",
       "class": "non-render/control",
       "rationale": "Global installation custody is acquired before a package replacement begins, not peer presence."
@@ -7785,7 +7911,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n\n  rt.out(\"Veri",
+      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n  rt.out(\"Verif",
       "class": "non-render/control",
       "rationale": "The recovery reason formats an npm child process failure before verification, not peer presence."
     },
@@ -7902,6 +8028,20 @@
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
     {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "`extension set npm install failed: ${npmInstallFailure(result.output, result.scrub, reason)}`",
+      "class": "non-render/control",
+      "rationale": "Wraps an npm install failure in the extension set error; the text reports an npm child outcome, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "npmInstallFailure(result.output, result.scrub, reason)",
+      "class": "non-render/control",
+      "rationale": "Formats the npm install output and registry reason for a diagnostic; it reports a child process outcome, not peer presence."
+    },
+    {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
       "anchor": "of wedging.\n            abortMaintenanceCut(lock);\n            clearPrese",
@@ -7939,7 +8079,7 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "writeMaintenanceResumeDocument(lock, {\n            version: MAINTENANCE_RESUME_DOCUMENT_VERSION,\n            inventory: replan.inventory as JsonValue,\n            launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },\n          })",
+      "anchor": "writeMaintenanceResumeDocument(lock, {\n            version: maintenanceResumeVersion(replan.inventory),\n            inventory: replan.inventory as JsonValue,\n            launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },\n          })",
       "class": "non-render/control",
       "rationale": "Preserve control flow: writes the resume document through the maintenance lock handle; the inventory is stored, not rendered."
     },
@@ -7974,7 +8114,7 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "writeMaintenanceResumeDocument(lock, {\n        version: MAINTENANCE_RESUME_DOCUMENT_VERSION,\n        inventory: plan.inventory as JsonValue,\n        launch: {\n          attemptId,\n          space: mesh.space,\n          server: mesh.server,\n          storeDir,\n          ...cap,\n          mode: mesh.mode,\n        },\n      })",
+      "anchor": "writeMaintenanceResumeDocument(lock, {\n        version: maintenanceResumeVersion(plan.inventory),\n        inventory: plan.inventory as JsonValue,\n        launch: {\n          attemptId,\n          space: mesh.space,\n          server: mesh.server,\n          storeDir,\n          ...cap,\n          mode: mesh.mode,\n        },\n      })",
       "class": "non-render/control",
       "rationale": "Preserve control flow: writes the resume document through the maintenance lock handle; the inventory is stored, not rendered."
     },
@@ -8454,9 +8594,107 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "receipt + `\\nmessage_id: ${sent.id}`",
+      "class": "command-ack",
+      "rationale": "The published message ID is part of the storage receipt. It does not confirm delivery or report work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.records.set(input.key, record)",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.slot = record",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "d.act!(request, settle)",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "`native-action ${r.action}: the sign-in answer was refused: ${why ?? \"its expiry is not a time\"}`",
+      "class": "non-render/control",
+      "rationale": "Native action state: a connector-fault warning for the operator log naming the broken rule; not a presence claim."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "Math.min(until, this.wall() + AGENT_NATIVE_SIGN_IN_TTL_MS)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "us: \"unknown\" });\n      r.expiresAt = at;\n      this.mark(r, { s",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "rl: res.url, expiresAt: iso(at) });\n      this.expireAt",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.expireAt(r, at)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "Math.min(until, this.wall() + AGENT_NATIVE_PREVIEW_TTL_MS)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": ".restorable, expiresAt: iso(at),\n        ...(res.filesA",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "nown\" });\n      }\n      r.expiresAt = at;\n      return this.end(",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.end(r, state)",
+      "class": "non-render/control",
+      "rationale": "Native action state: moves the revision 11 action record between its own states (applying, applied, refused, unknown, authorizing, preview); this is the action state, not presence."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.expiry = setTimeout(() => {\n      if (!r.settled && r.state.status === \"authorizing\") this.mark(r, { status: \"unknown\" });\n    }, Math.max(0, at - this.wall()))",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
     },
     {
       "path": "implementations/cli/src/commands/join.ts",

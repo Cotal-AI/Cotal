@@ -369,7 +369,7 @@ export async function ensureAdmissionStore(jsm: JetStreamManager, _kvm: Kvm, spa
   if (existing === undefined) {
     await jsm.streams.add(spaceResourceCreationConfig({ kind: "kv", stream, ...definition, verification: "admission" }));
   }
-  const cfg = (await jsm.streams.info(stream)).config;
+  const cfg = (existing ?? await jsm.streams.info(stream)).config;
   assertAdmissionStoreConfig(cfg, space);
 }
 
