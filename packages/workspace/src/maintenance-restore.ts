@@ -1059,7 +1059,7 @@ export function restoreLeftOutReason(record: LeftOutRecord): string | undefined 
     const label = uninspected ? "the previous store could not be inspected for display label history" : "the previous store was not proved to have no additional display label history";
     if (Array.isArray(restored) && restored.includes(displayLabelStream(record.space)))
       return [...(why.length ? [`this restore's artifact ${why.join(" and ")}`] : []), label].join(" and ");
-    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : parts.known ? "did not restore display labels and the previous store holds display label rows" : "did not restore display labels and the previous store was not proved empty of them");
+    why.push(uninspected ? "did not restore display labels and the previous store could not be inspected for display label history" : parts.known ? "did not restore display labels and the previous store's display label stream was written to" : "did not restore display labels and the previous store was not proved empty of them");
   }
   return `this restore's artifact ${why.join(" and ")}`;
 }
