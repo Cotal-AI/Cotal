@@ -1,5 +1,14 @@
 # @cotal-ai/auth
 
+## 0.199.3
+
+### Patch Changes
+
+- e375c43: The auth service now refuses a Manager prepare request for an instance that has been retired.
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/lang@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
 ## 0.199.2
 
 ### Patch Changes
