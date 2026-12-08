@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { assertValidChannel, displayLabelBucket, displayLabelStream, DISPLAY_LABEL_KEY_PREFIX, isConcreteChannel } from "@cotal-ai/core";
 import type { NatsConnection } from "@nats-io/transport-node";
@@ -49,4 +49,18 @@ export async function validateStoredLabelSubjects(nc: NatsConnection, space: str
     }
     if (seen.size === offset || count > messages) throw new Error(`${name}: broker did not account for all stored label rows`);
   }
+}
+
+/** An interrupted restore of an earlier release: its commit intent records no label cut. */
+export function isEarlierReleaseIntent(journal: { readonly state: string; readonly launch?: { readonly [key: string]: unknown } }): boolean {
+  return journal.state === "commit-intent" && journal.launch?.displayLabelCut === undefined;
+}
+
+/** Whether the stopped target holds files for the space's label stream in any account, read from its
+ *  directory listing alone. */
+export function labelFilesListed(targetPath: string, space: string): boolean {
+  let accounts: string[];
+  try { accounts = readdirSync(join(targetPath, "jetstream")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  return accounts.some((account) => hasDisplayLabelFiles(targetPath, account, displayLabelStream(space)));
 }

@@ -531,6 +531,7 @@ async function missingSourceJson(path: string): Promise<void> {
 const RECOVERY_SMOKE = "backup-display-labels-recovery-live.smoke.ts";
 const FAULT_SMOKE = "backup-display-labels-faults.smoke.ts";
 const WORDING = "backup-display-labels-wording.smoke.ts";
+const WAYOUT = "backup-display-labels-wayout.smoke.ts";
 const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] = [
   [["--crash-only"], 3, FAULT_SMOKE],
   [["--unlisted-only"], 1, FAULT_SMOKE],
@@ -595,6 +596,18 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--warning-codes-only", "--plain"], 1, WORDING],
   [["--warning-codes-only", "--newer-cut", "--json"], 1, WORDING],
   [["--warning-codes-only", "--newer-cut", "--plain"], 1, WORDING],
+  [["--earlier-refused-only"], 1, WAYOUT],
+  [["--active-dead-end-only"], 2, WAYOUT],
+  [["--dry-run-only"], 1, WAYOUT],
+  [["--dry-run-only", "--sealed"], 1, WAYOUT],
+  [["--removes-only"], 1, WAYOUT],
+  [["--removes-only", "--rows"], 1, WAYOUT],
+  [["--permissions-only"], 1, WAYOUT],
+  [["--same-as-base-only", "pre-commit"], 1, WAYOUT],
+  [["--same-as-base-only", "earlier-absent"], 1, WAYOUT],
+  [["--same-as-base-only", "earlier-sealed-empty"], 1, WAYOUT],
+  [["--same-as-base-only", "this-release-drifted"], 1, WAYOUT],
+  [["--same-as-base-only", "active"], 1, WAYOUT],
 ];
 
 function runFocusedModes(): void {
@@ -728,9 +741,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 63);
+    assert.equal(FOCUSED_MODES.length, 75);
     assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 103);
-    assert.equal(counted(), 58 + 103);
+    assert.equal(counted(), 58 + 116);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

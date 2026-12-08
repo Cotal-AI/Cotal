@@ -96,8 +96,8 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { hasDisplayLabelFiles } from "./display-label-store.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels } from "./restore-streams.js";
+import { hasDisplayLabelFiles, labelFilesListed } from "./display-label-store.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels, DriftedDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -197,7 +197,7 @@ async function startTargetBroker(root: string, journal: RecoverableRestoreRecord
 /** Runs `work` on a private broker over the stopped target. Whether the label stream's files are on disk
  *  is read before the broker opens and handed to `work`. The first failure is the one reported, and
  *  every failure names the label stream. */
-async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
+export async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
   const stream = displayLabelStream(journal.space);
   const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was started`, { cause: error });
   let broker: IsolatedBroker;
@@ -215,10 +215,12 @@ async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, w
   if (failure) throw failure;
 }
 
+const LABEL_STORAGE_MISSING = "the restored display label storage is missing from this root's store, and this release has no command that repairs it. The other restored data and the backup archive are untouched";
+
 async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
-  await onTargetBroker(root, journal, async (broker) => {
+  await onTargetBroker(root, journal, async (broker, labelFiles) => {
     try { await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state); }
-    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}; nothing was started`, { cause: error }); }
+    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}${journal.state === "active" && !labelFiles ? `; ${LABEL_STORAGE_MISSING}` : ""}; nothing was started`, { cause: error }); }
   });
 }
 
@@ -229,7 +231,7 @@ async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord
   await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
 }
 
-function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord): void {
+export function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord): void {
   if (!attemptProcessesGone(root))
     throw new Error(`${displayLabelStream(journal.space)}: a maintenance broker this root started may still hold ${journal.restore.target.path}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
@@ -238,7 +240,11 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
  *  listener opens, its label stream is sealed empty (or accepted when that is exactly what a crash left),
  *  reopened cold and recorded in the journal; main's recovery then continues. */
 async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<void> {
-  await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
+  try { await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
+  catch (error) {
+    if (!(error instanceof DriftedDisplayLabels) || journal.state !== "commit-intent") throw error;
+    throw new Error(`${error.message}; it holds ${error.rows} ${error.rows === 1 ? "row" : "rows"}; remove it with ${codeSpan(`${displayCmd()} backup recover ${journal.restore.attemptId} --yes`)}`, { cause: error });
+  }
   await coldLabelSealCheck(root, journal, null, undefined);
   const sealedFor = { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path };
   if (journal.state === "degraded") recordEarlierReleaseDegradedLabelSeal(lock, sealedFor);
@@ -690,9 +696,10 @@ const OLDER_FORMAT_NO_RUNS = "This backup was made before full backups held work
 /** The step that moves a restore attempt on from `state`. A committed or degraded attempt goes
  *  forward through bare `up`. A preview can carry an explicit discard flag without deleting data.
  *  `cleanupRoot` is the project to enter when an active restore was started from another root. */
-export function restoreNextStep(state: string, attemptId: string, journal?: Parameters<typeof restoreLeftOut>[0], { cleanupRoot, cmd = "cotal", previewDiscard = false }: { cleanupRoot?: string | undefined; cmd?: string; previewDiscard?: boolean } = {}): string {
+export function restoreNextStep(state: string, attemptId: string, journal?: Parameters<typeof restoreLeftOut>[0], { cleanupRoot, cmd = "cotal", previewDiscard = false, forwardOnly = false }: { cleanupRoot?: string | undefined; cmd?: string; previewDiscard?: boolean; forwardOnly?: boolean } = {}): string {
   if (state === "restore-ready") return `roll the pre-commit attempt back with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run`;
   if (state === "active") {
+    if (journal && labelStorageGone(journal)) return `the restore completed, but its display label storage is missing from the target and this release has no command that repairs it`;
     const leftOut = journal?.restore.previousSource ? restoreLeftOut(journal) : undefined;
     const cleanup = `${cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : ""}${cmd} backup cleanup-fallback ${attemptId}`;
     if (leftOut || previewDiscard) {
@@ -703,7 +710,25 @@ export function restoreNextStep(state: string, attemptId: string, journal?: Para
     const note = journal?.restore.selection === "registry" ? ". Chat and DM history and workflow runs start empty after a registry-only restore." : "";
     return `the restore completed: retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
   }
+  if (!forwardOnly && state === "commit-intent" && journal && earlierReleaseLabelFiles(journal))
+    return `remove the target's display label stream if it is not the sealed empty one with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
   return `recover forward with bare ${codeSpan(`${cmd} up`)} from this root, which continues attempt ${attemptId}; fallback cleanup follows once it is active`;
+}
+
+type LabelRecord = { launch?: { displayLabelCut?: unknown }; restore?: { targetPath?: string }; space?: string };
+
+/** An earlier release's commit intent whose stopped target holds label stream files: `cotal up` refuses it
+ *  unless the stream is the sealed empty one, and `backup recover` removes the stream that is not. */
+function earlierReleaseLabelFiles(journal: object): boolean {
+  const { launch, restore, space } = journal as LabelRecord;
+  return launch !== undefined && launch.displayLabelCut === undefined && restore?.targetPath !== undefined && space !== undefined && labelFilesListed(restore.targetPath, space);
+}
+
+/** An active restore that recorded its label seal and whose label stream folder is gone from the target:
+ *  `cotal up` refuses it and nothing in this release repairs it. */
+function labelStorageGone(journal: object): boolean {
+  const { launch, restore, space } = journal as LabelRecord;
+  return launch?.displayLabelCut !== undefined && restore?.targetPath !== undefined && space !== undefined && !labelFilesListed(restore.targetPath, space);
 }
 
 /** A ready journal's next step. Resume and backup use the store at its recorded path, so a folder
