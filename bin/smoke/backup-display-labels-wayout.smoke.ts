@@ -265,13 +265,14 @@ function activeFixture(): Fixture {
   return { attemptId: journal.restore.attemptId, artifact, journal };
 }
 
-function treeHash(path: string, skip?: string): string {
+function treeHash(path: string, skip?: string, seen?: { entries: number }): string {
   const hash = createHash("sha256");
   const walk = (dir: string, rel: string): void => {
     for (const entry of readdirSync(dir).sort()) {
       const full = join(dir, entry), here = `${rel}/${entry}`;
       if (full === skip) continue;
       const stat = lstatSync(full);
+      if (seen) seen.entries++;
       hash.update(`${here}\0${stat.isDirectory() ? "d" : stat.isSymbolicLink() ? "l" : "f"}\0`);
       if (stat.isDirectory()) walk(full, here);
       else if (stat.isFile()) hash.update(readFileSync(full));
@@ -286,6 +287,16 @@ function storage(journal: Restoring, skip?: string): { journal: string; target: 
   const previous = journal.restore.previousSource?.identity.path;
   assert.ok(previous, "the attempt records its previous store");
   return { journal: createHash("sha256").update(readFileSync(journalPath)).digest("hex"), target: treeHash(journal.restore.targetPath, skip), previous: treeHash(previous) };
+}
+
+/** Everything a preview could write: the whole root (journal, lock files, the attempts folder, the store and the restore
+ *  target) and the home, with the restore target and the previous store each on its own, and how many entries were walked. */
+function everything(journal: Restoring): { hashes: Record<string, string>; entries: number } {
+  const previous = journal.restore.previousSource?.identity.path;
+  assert.ok(previous, "the attempt records its previous store");
+  const seen = { entries: 0 };
+  const hashes = { root: treeHash(root, undefined, seen), home: treeHash(home, undefined, seen), target: treeHash(journal.restore.targetPath, undefined, seen), previous: treeHash(previous, undefined, seen) };
+  return { hashes, entries: seen.entries };
 }
 
 /** Every command a refusal names, as the backticked `cotal ...` spans of what it printed. */
@@ -419,15 +430,31 @@ async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   const { preload, trace } = spawnTrace();
   const fixture = sealed ? await stateFixture("earlier-sealed-empty") : await earlierReleaseFixture();
   const before = storage(fixture.journal);
+  const maintenance = join(root, ".cotal", "maintenance");
+  const untouched = everything(fixture.journal);
+  const control = join(maintenance, "attempts", "hash-control.tmp");
+  assert.equal(existsSync(join(maintenance, "attempts")), true, "the attempts folder exists before the preview");
+  writeFileSync(control, "x");
+  const touched = everything(fixture.journal);
+  rmSync(control);
+  assert.notEqual(touched.hashes.root, untouched.hashes.root, "a file written in the attempts folder changes the root hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "and removing it restores the hash");
   const held = acquireMaintenanceLock(root);
+  const lockedBefore = everything(fixture.journal);
+  assert.notEqual(lockedBefore.hashes.root, untouched.hashes.root, "the lock file the test holds is inside the root hash");
   let result: Run;
-  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); }
+  let lockedAfter: ReturnType<typeof everything>;
+  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); lockedAfter = everything(fixture.journal); }
   finally { releaseMaintenanceLock(held); }
   assert.equal(result.status, 0, `a dry run answers while another process holds the maintenance lock\n${output(result)}`);
   assert.ok(output(result).replace(/\s+/g, " ").includes(`If the target is stopped, apply opens it privately and removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses, removes nothing, and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`), output(result));
   assert.doesNotMatch(output(result), /\brows?\b/i, "a dry run prints no row count");
   assert.equal(spawns(trace), 0, "the dry run started no broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by hash");
+  assert.deepEqual(lockedAfter, lockedBefore, "while the lock was held, the root, the home, the target and the previous store are identical by hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "once the lock is released, nothing but the lock file differs from before the preview");
+  assert.ok(untouched.entries > 50, `the hashes walked ${untouched.entries} entries`);
+  console.log(`dry run: ${untouched.entries} entries hashed in root, home, target and previous store, identical before and after`);
   console.log(`dry run (${sealed ? "sealed empty" : "drifted"}): exit 0 while this process held the lock, ${spawns(trace)} private broker starts`);
   pass(`--dry-run in the ${sealed ? "sealed empty" : "drifted"} earlier-release state takes no lock, starts no broker and changes no storage`);
 }
