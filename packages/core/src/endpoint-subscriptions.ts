@@ -42,8 +42,15 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   }
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
-/** The kind of a failure: the name, code and first words of the message of the innermost error in its cause chain, so two
- *  plain errors with different messages are different kinds. Digits and ids in the message are ignored. */
+/** How long a reconnect check leaves a watch to the client library while the library is recreating its consumer. The library
+ *  retries a failed create after 0, 250, 250, 500, 500, 3000 and then 5000 ms, each jittered by 0.5 to 1.5 times, so ten
+ *  failed creates take about 30 s (21 to 44 s) and a recreate that works does so within the first few. A watch still being
+ *  recreated after 30 s has had ten failures, which is not a recreate in flight but one that is not going to finish. */
+export const MEMBERSHIP_RECREATE_GRACE_MS = 30_000;
+
+/** The kind of a failure: the name, code and operation of the innermost error in its cause chain and the first six words of
+ *  its message, so two plain errors with different messages are different kinds. A word that contains a digit is replaced by
+ *  `#`, so counts and most ids do not make a new kind; a word without a digit is kept as it is. */
 function errorClass(err: unknown): string {
   let inner = err as { name?: string; code?: unknown; message?: unknown; operation?: unknown; cause?: unknown } | undefined;
   for (let i = 0; i < 6 && inner?.cause !== undefined && inner.cause !== null; i++) inner = inner.cause as typeof inner;
@@ -64,6 +71,9 @@ export type MembershipFeedWatch = {
   retired?: { stream: string; name: string }[];
   dirty?: boolean;
   retiredEpoch?: object;
+  recreatingSince?: number;
+  recheckAt?: number;
+  recreatingName?: string;
   running?: boolean;
   wake?: AbortController;
   reportedClass?: string;
@@ -596,6 +606,13 @@ export class EndpointSubscriptions {
       // Report the fault without ending the follower when the endpoint has no error listener.
       await watch.arm.catch((err) => this.emit("error", err)).catch(() => {});
     }
+    // The library ends its status iterator when it gives up recreating the consumer (after 30 failed creates when it never
+    // received anything) and when the consumer is stopped. A watch that was not stopped and still holds this consumer is not
+    // alive: mark it so that a pass replaces it.
+    if (!watch.stopped && watch.consumer === consumer) {
+      watch.iter = undefined;
+      this.requestMembershipWatchPass(watch);
+    }
   }
 
   /** Delete identity retained across a failed/closed-epoch consumer object using the CURRENT connection. */
@@ -736,6 +753,15 @@ export class EndpointSubscriptions {
           this.reportRearmFailure(watch, err);
         }
         if (watch.dirty) { failures = 0; continue; }
+        if (!failed && watch.recheckAt !== undefined) {
+          // A pass left the watch to the client library, which is recreating its consumer: check again when the grace ends.
+          const wait = Math.max(0, watch.recheckAt - Date.now());
+          watch.recheckAt = undefined;
+          watch.dirty = true;
+          watch.wake = new AbortController();
+          await this.parts.reconnection.membershipPause(0, watch.wake.signal, wait);
+          continue;
+        }
         if (!failed) continue;
         watch.dirty = true;
         watch.wake = new AbortController();
@@ -755,7 +781,8 @@ export class EndpointSubscriptions {
     const kind = errorClass(err);
     if (watch.reportedClass === kind) return;
     watch.reportedClass = kind;
-    this.warn(new Error(`membership watch not fully re-armed after the reconnect, retrying: ${(err as Error).message}`, { cause: err }));
+    const pendingDelete = watch.retired?.length && !watch.dirty ? " (the watch is armed; a retired consumer is still waiting to be deleted)" : "";
+    this.warn(new Error(`membership watch not fully re-armed after the reconnect${pendingDelete}, retrying: ${(err as Error).message}`, { cause: err }));
   }
 
   private warn(err: Error): void {
@@ -775,6 +802,7 @@ export class EndpointSubscriptions {
       if (!(await this.membershipWatchIntact(watch))) await this.replaceMembershipWatch(watch);
       if (leftover !== undefined) throw leftover;
       if (watch.retired?.length) throw new Error("a retired membership consumer could not be deleted yet");
+      if (watch.recreatingSince !== undefined) watch.recheckAt = watch.recreatingSince + MEMBERSHIP_RECREATE_GRACE_MS;
     });
     return watch.arm;
   }
@@ -786,8 +814,16 @@ export class EndpointSubscriptions {
     const { streamInfo: { created } } = await (await this.membershipFeedRegistry()).status();
     if (created !== streamCreated) return false;
     // The client library renames its consumer when it starts to recreate it and reports the new name only once the broker
-    // has answered the create. A different name is a recreate in flight on this store, which the follower reconciles.
-    if ((watch.consumer as { name?: string } | undefined)?.name !== undefined && (watch.consumer as { name?: string }).name !== consumerName) return true;
+    // has answered the create. A different name is a recreate in flight on this store, which the follower reconciles, and it
+    // is left to the library for MEMBERSHIP_RECREATE_GRACE_MS. After that the lookup below decides, so a recreate that keeps
+    // failing ends in a replacement.
+    // The library renames the consumer again on every retry, so the clock is keyed on the recorded name, which stays.
+    const libraryName = (watch.consumer as { name?: string } | undefined)?.name;
+    if (libraryName === undefined || libraryName === consumerName) watch.recreatingSince = watch.recreatingName = undefined;
+    else {
+      if (watch.recreatingName !== consumerName) { watch.recreatingSince = Date.now(); watch.recreatingName = consumerName; }
+      if (Date.now() - (watch.recreatingSince ?? Date.now()) < MEMBERSHIP_RECREATE_GRACE_MS) return true;
+    }
     try { await (await jetstreamManager(this.conn.nc, { checkAPI: false })).consumers.info(consumerStream, consumerName); return true; }
     catch (err) {
       if (isJetStreamMissing(err, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) return false;
