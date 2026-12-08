@@ -151,7 +151,11 @@ Manager running, the cell records that handoff and waits up to 330 seconds for a
 nothing to move to the target by itself. For a Manager that still hosts something after that, it runs
 `cotal daemon stop --yes` and `cotal daemon start` in the same home. This exercises the target with
 the existing broker records.
-A failed scheduler attempt stays red. The cell also replaces the separate desktop runtime. For a candidate, the verified npm
+A failed scheduler attempt stays red. On a published phase the cell first reads the desktop package digest
+from the release. The desktop build attaches that package after the release is cut, so the step reads the
+release every 30 seconds, up to 70 times, and fails with the missing-digest message and the time it waited
+if the digest is still not listed. A failed read is never skipped and no unchecked package is used. The job
+limit for this cell is 60 minutes, 30 more than the other Linux cells. The cell also replaces the separate desktop runtime. For a candidate, the verified npm
 closure is arranged in the desktop runtime layout. Both services use the runner's systemd user
 manager. The desktop control space makes its connector result observable even when the aged
 space cannot start.

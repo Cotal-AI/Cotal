@@ -376,7 +376,8 @@ jobs:
     name: upgrade-${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
     # The Windows project-trust-migration cells take 23 to 26 minutes when they pass.
-    timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || 30 }}
+    # The aged-state cell on a published phase can wait up to 34.5 minutes for the desktop package digest.
+    timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}
     strategy:
       fail-fast: false
       max-parallel: 56
@@ -530,7 +531,26 @@ jobs:
         run: |
           set -euo pipefail
           name="Cotal_${TARGET_VERSION}_amd64.deb"
-          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION" | jq -r --arg name "$name" '[.assets[] | select(.name == $name) | .digest] | first // ""')
+          # The desktop build attaches this package after the release is cut. Wait for it: 70 reads, 30 seconds apart.
+          limit=70
+          interval=30
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          for ((attempt = 1; ; attempt++)); do
+            digest=""
+            last=""
+            if release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION" 2>"$errors"); then
+              digest=$(jq -r --arg name "$name" '[(.assets // [])[] | select(.name == $name) | .digest] | first // ""' <<< "$release")
+            else
+              last=$(tr '\n' ' ' < "$errors")
+            fi
+            [[ -z "$digest" ]] || break
+            if (( attempt >= limit )); then
+              echo "release v$TARGET_VERSION has no sha256 digest for $name after waiting $(( (limit - 1) * interval ))s${last:+ (last gh error: $last)}" >&2
+              exit 1
+            fi
+            sleep "$interval"
+          done
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "release v$TARGET_VERSION has no sha256 digest for $name" >&2; exit 1; }
           echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
       - name: Run one real product upgrade coordinate
