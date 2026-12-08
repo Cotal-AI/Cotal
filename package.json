@@ -732,6 +732,7 @@
     "smoke:sent-store": "tsx extensions/connector-core/smoke/sent-store.smoke.ts",
     "smoke:command-catalogs": "tsx bin/smoke/command-catalogs.smoke.ts",
     "smoke:catalog-one-owner": "tsx implementations/cli/smoke/catalog-one-owner.smoke.ts",
+    "smoke:catalog-lock-refusal": "tsx implementations/cli/smoke/catalog-lock-refusal.smoke.ts",
     "smoke:first-command:live": "tsx implementations/manager/smoke/first-command-live.smoke.ts",
     "smoke:agent-set-name:auth": "tsx extensions/connector-core/smoke/agent-set-name-auth.smoke.ts",
     "smoke:agent-naming": "tsx extensions/connector-core/smoke/agent-naming.smoke.ts",

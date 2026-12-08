@@ -76,7 +76,7 @@ import { isAuthenticSeedChild, readCursor, reconcileLockActive, recoveryPending,
 import { printHelpPath, printEntry } from "./help.js";
 import { historySetupFailureRecords, membershipSetupFailureRecords, watchSetupFailureRecords } from "./lib/stream-setup-failure.js";
 import { HISTORY_LIMIT_FLAGS } from "./commands/history-limit.js";
-import { CatalogPreparationError, prepareCatalogCommand } from "./commands/sync.js";
+import { CatalogLockRefusal, CatalogPreparationError, prepareCatalogCommand } from "./commands/sync.js";
 import { keepStartupNotice, type StartupNotice } from "./lib/interrupt-notice.js";
 import { metadataPositionals, parserOptions } from "./lib/command-path.js";
 import { chooseMeshTarget, spaceChoiceRemedy } from "./lib/choose-target.js";
@@ -1413,10 +1413,12 @@ async function executeDispatchedCommand(
     // contract is "denied, not absent", not a crash. The full stack stays available under
     // COTAL_DEBUG for diagnosis.
     const msg = e instanceof Error ? e.message : String(e);
+    // A catalog sync another process held keeps this exit 1; telemetry still records its code.
+    if (e instanceof CatalogLockRefusal) recordTelemetryFailure("refused", e.code);
     stderrLine("✗ ", msg, c.red);
     // Known failure signatures get a one-line operator hint (e.g. a stale-store durable
     // collision names the `cotal clean` reset) - the error itself stays verbatim.
-    const hint = staleStoreHint(msg);
+    const hint = e instanceof CatalogLockRefusal ? e.remedy : staleStoreHint(msg);
     if (hint) stderrLine("  ↳ ", hint, c.dim);
     if (debugFlag("COTAL_DEBUG") && e instanceof Error && e.stack) console.error(c.dim(e.stack));
     process.exit(1);

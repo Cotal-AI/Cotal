@@ -34,7 +34,7 @@ import {
 } from "@cotal-ai/core";
 import { activateTerminalSeat, defaultPersonaRef, homeCotalDir, isWorkspaceTargetError, issueTerminalSeat, resolveTargetOrThrow, retireTerminalSeat, type MeshTarget } from "@cotal-ai/workspace";
 import { withProvisioner } from "../lib/provisioner.js";
-import { prepareCatalogCommand } from "./sync.js";
+import { CatalogLockRefusal, prepareCatalogCommand } from "./sync.js";
 import { shellWord } from "../lib/endpoint-errors.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { defaultPersonaFix } from "../lib/default-persona.js";
@@ -153,7 +153,9 @@ async function provision(values: FlagValues<typeof appIdentityFlags>): Promise<A
     if (values.space !== undefined && cause.code === "unknown-space") {
       // A conversation can name a space created since the computer last synced. Refresh on a
       // registry miss only; do not retry an identity or approval operation.
-      await prepareCatalogCommand({ positionals: [], raw: [], values: { space: values.space } }, false, "app-identity");
+      // A held catalog lock keeps the lock's own text here, which names the file a person may remove.
+      await prepareCatalogCommand({ positionals: [], raw: [], values: { space: values.space } }, false, "app-identity")
+        .catch((e: unknown) => { throw e instanceof CatalogLockRefusal ? e.cause : e; });
       t = await target(values.space);
     } else {
       if (values.space !== undefined || cause.code !== "ambiguous-target" || !cause.details.spaces?.length) throw error;
