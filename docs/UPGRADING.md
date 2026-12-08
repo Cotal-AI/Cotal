@@ -8,7 +8,7 @@ An embedder that calls the channel clear (`clearChannel`) on a user-auth space m
 
 A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
 
-Every user-auth space gets a label store at its first signed-in channel delete, tags used or not, and from then on a credentials-file purge without signing material refuses there. Run the purge on the machine that holds the space's signing material.
+Every user-auth space gets a label store at its first signed-in delete of a channel that exists, tags used or not, and from then on a purge with a channel-purger credentials file is refused there. Delete the channel signed in instead. On a space with no Auth service that has a display label store, run the purge on the machine that holds the space's signing material.
 
 `cotal actor grant --full` now includes `tags` for people.
 
