@@ -1,5 +1,11 @@
 # @cotal-ai/lang
 
+## 0.199.7
+
+### Patch Changes
+
+- 859632f: When a workflow passes a bare channel name to `message()`, the wait error now shows how to wrap the name in `channel()`.
+
 ## 0.199.6
 
 No changes in this release.
