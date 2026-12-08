@@ -470,9 +470,15 @@ export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, spa
   const name = displayLabelStream(space);
   const found = await labelStreamInfo(broker, name);
   assertLabelFilesListed(name, found, labelFiles, "started");
-  if (!found) return sealRestoredDisplayLabels(broker, space, null, undefined);
+  if (!found) return sealWithoutStarting(broker, space, undefined);
   if (await assertEmptyDisplayLabels(broker, space, found) === "sealed") return;
-  return sealRestoredDisplayLabels(broker, space, null, undefined, false);
+  return sealWithoutStarting(broker, space, false);
+}
+
+/** The seal step of `cotal up`: a failure of it ends with what that command did not do. */
+async function sealWithoutStarting(broker: IsolatedBroker, space: string, create: false | undefined): Promise<void> {
+  try { await sealRestoredDisplayLabels(broker, space, null, undefined, create); }
+  catch (error) { throw new Error(`${(error as Error).message}; nothing was started`, { cause: error }); }
 }
 
 /** The step `cotal backup recover` takes for such a target: a label stream that is not an empty one

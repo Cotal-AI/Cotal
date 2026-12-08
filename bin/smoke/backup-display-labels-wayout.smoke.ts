@@ -356,6 +356,30 @@ async function unlistedFolder(): Promise<void> {
   pass("a label stream folder the broker does not list is refused by the removal step as nothing removed, and nothing changes");
 }
 
+/** An earlier release's commit intent with no label stream, and the seal step failing after it created the stream (the
+ *  smoke hook): `cotal up` refuses and ends the sentence with what it did not do, starts no listener, and the next `up`
+ *  accepts the unsealed empty stream the failure left. */
+async function sealFailsInUp(): Promise<void> {
+  const fixture = await stateFixture("earlier-absent");
+  const result = invoke(["up", "--detach"], { COTAL_SMOKE_FAIL_RESTORE_STREAM: `seal-update:${name}` });
+  console.log(`$ cotal up --detach\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.notEqual(result.status, 0, output(result));
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes(`${name}: could not establish read-only restore storage: smoke-injected failure between creating and sealing ${name}; nothing was started`), `the whole sentence ends with nothing was started\n${text}`);
+  assert.equal(text.split(`${name}:`).length - 1, 1, "the stream is named once");
+  assert.equal(await broker(async () => true).catch(() => false), false, "no listener was started");
+  assert.equal(readMaintenanceJournal(root)?.state, "commit-intent", "the journal is still the commit intent");
+  must("up", "--detach");
+  await broker(async (manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, true);
+    assert.equal(state.messages, 0);
+  });
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "active" && journal.restore.attemptId === fixture.attemptId, "the next up continued the attempt");
+  pass("a failed seal in up ends with nothing was started, starts no listener, and the next up accepts the unsealed empty stream and goes on");
+}
+
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
 function activeFixture(): Fixture {
   const artifact = absentArtifact();
@@ -770,6 +794,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--first-read-only": [firstReadFails, 1],
   "--error-answer-only": [errorAnswer, 1],
   "--first-answer-only": [errorAnswerOnFirstRead, 1],
+  "--seal-fails-only": [sealFailsInUp, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
   "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
