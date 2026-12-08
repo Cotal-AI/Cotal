@@ -1,5 +1,9 @@
 # @cotal-ai/web
 
+## 0.199.2
+
+No changes in this release.
+
 ## 0.199.1
 
 No changes in this release.
