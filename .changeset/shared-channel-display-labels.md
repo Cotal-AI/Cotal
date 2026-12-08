@@ -17,4 +17,4 @@ A channel-purger credentials file minted by an earlier release must be minted ag
 While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
 An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
 `cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.
-A channel purge of a name that never existed on a user-auth space is refused as an unknown channel and writes no label row.
+A channel purge of a name that never existed on a user-auth space writes no label row: the command line refuses it as an unknown channel, and the dashboard and console delete answer that there were no labels to clear.
