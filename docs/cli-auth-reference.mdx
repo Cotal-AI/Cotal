@@ -712,7 +712,10 @@ spawn-time secret; you never run it directly either, so `cotal help` leaves it o
 capability-gated loopback service. A remotely enrolled, already-granted agent instead receives
 `--exchange-url <https://base>` in its launch argv: that arm sends `{owner, actor, actorToken}` to the
 pinned public exchange with no local capability, follows no redirects, and refuses every non-HTTPS
-URL because the actor token is the credential in the request body. Because a seat execs it on every
+URL because the actor token is the credential in the request body. Both arms send the request once more,
+unchanged and to the same address, when the first attempt gets no answer within 15 seconds or is
+answered 503 with a `Retry-After` of 1 to 10 whole seconds, which they wait out. The two attempts and
+the pause between them take at most 28 seconds, and any other failure or answer is not retried. Because a seat execs it on every
 bearer refresh, it skips the connector-seed boot gate entirely: it reads one 0600 token file,
 exchanges it and prints the bearer without consulting or writing the operator-global seed store, so
 a newer store generation cannot refuse a live seat's refresh. For the same reason the seat's command
