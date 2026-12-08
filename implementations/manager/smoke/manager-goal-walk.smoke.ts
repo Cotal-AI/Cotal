@@ -42,8 +42,9 @@ for (const key of Object.keys(process.env)) if (key.startsWith("COTAL_")) delete
 process.env.DO_NOT_TRACK = "1";
 process.env.COTAL_TELEMETRY = "off";
 const home = mkdtempSync(join(tmpdir(), "cotal-goalwalk-home-"));
+process.env.COTAL_HOME = home;
 Object.assign(process.env, {
-  HOME: home, USERPROFILE: home, COTAL_HOME: home,
+  HOME: home, USERPROFILE: home,
   XDG_CONFIG_HOME: join(home, "xdg-config"), XDG_STATE_HOME: join(home, "xdg-state"), XDG_DATA_HOME: join(home, "xdg-data"), XDG_CACHE_HOME: join(home, "xdg-cache"),
 });
 const seatRoot = makeSeatRoot("goalwalk-seats-");
