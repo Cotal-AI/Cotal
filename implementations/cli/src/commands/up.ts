@@ -139,7 +139,7 @@ import {
   type PreparedRestore,
   type RestoreFlags,
 } from "../lib/restore.js";
-import { assertNoUnboundRestoreListener, freezeSmokeRestoreListener, spawnMarkedListener } from "../lib/restore-listener-spawn.js";
+import { assertRestoreStoreOpenable, freezeSmokeRestoreListener, spawnMarkedListener } from "../lib/restore-listener-spawn.js";
 import { attemptProcessesGone } from "../lib/isolated-broker.js";
 import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { freshStackServer, legacyUpRetry, retryRecordedStackAddress, retryStackAddress, serverWithFreePort } from "../lib/up-broker-address.js";
@@ -1377,31 +1377,17 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (interrupted)
       throw new CommandFailure("refused", "CONFLICT", `the broker this folder started for "${interrupted.space}" still runs at ${interrupted.server} (pid ${interrupted.pid}), and no space is registered for it because the start that launched it did not finish; nothing was started`, { target: { root: cotalRoot(), space: interrupted.space, server: interrupted.server, pid: interrupted.pid }, remedy: "stop it with `cotal down`, then repeat your startup command with the same options from this folder" });
     const restoredAttempt = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
-    if (restoredAttempt?.reentry) {
-      if (!restoredAttempt.listenerProof)
-        throw new Error(`restore attempt ${resumeAttempt} re-entry has no bound listener proof; preserving recovery state`);
-      const ownerStatus = localProcessOwnerStatus(restoredAttempt.listenerProof.processOwner);
-      if (ownerStatus === "alive") {
+    if (restoredAttempt) {
+      if (await assertRestoreStoreOpenable(restoredAttempt) === "adopt") {
         await provePreparedRestoreListener(restoredAttempt);
         deferRestoreLabelSeal(restoredAttempt, startupLock!);
         await adoptProvenListener(restoredAttempt, restoredAttempt.targetPath, "proven restore listener", startupLock);
         if (!restoreSinks.has(restoredAttempt.attemptId)) printRestoreReceipt(restoredAttempt, values.__invokedRoot);
         return;
       }
-      if (ownerStatus === "unknown")
-        throw new Error(`restore attempt ${resumeAttempt} listener ownership is ambiguous; refusing replacement`);
-      if (restoredAttempt.managerCommit)
-        throw new Error(`restore attempt ${resumeAttempt} is manager-committed but its bound listener is dead; preserving the commit token and retained suppression`);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
       await completeRestoreLabelRecovery(restoredAttempt, startupLock);
-      replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
-    } else if (restoredAttempt) {
-      assertNoUnboundRestoreListener(restoredAttempt);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
-      await completeRestoreLabelRecovery(restoredAttempt, startupLock);
-      rearmUnboundRestore(restoredAttempt, startupLock);
+      if (restoredAttempt.reentry) replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
+      else rearmUnboundRestore(restoredAttempt, startupLock);
     }
     const ordinaryAttempt = resumeAttempt ? pendingOrdinaryResumes.get(resumeAttempt) : undefined;
     if (ordinaryAttempt?.adoptProof) {

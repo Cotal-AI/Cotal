@@ -19,8 +19,8 @@ export function takesLabelStep(recorded: Recorded): recorded is CommitIntentReco
 
 /** `cotal backup recover` for an earlier release's interrupted restore whose stopped target holds label
  *  stream files. `--dry-run` reads the journal and the directory listing alone. `--yes` takes the root's
- *  lock, opens the target as `cotal up` would and removes the label stream only if it is not the sealed
- *  empty one. Returns false when the answer is the usual refusal: no label files, or nothing to remove. */
+ *  lock, opens the target as `cotal up` would and removes the label stream only if it is not an empty one
+ *  that `cotal up` accepts (sealed, or left unsealed and empty by a crash). Returns false when the answer is the usual refusal: no label files, or nothing to remove. */
 export async function recoverLabelStep(args: ParsedArgs, root: string, recorded: CommitIntentRecord, attemptId: string, presentation: Presentation): Promise<boolean> {
   const stream = displayLabelStream(recorded.space);
   const target = { root, space: recorded.space, attemptId, revision: recorded.revision };
@@ -28,13 +28,13 @@ export async function recoverLabelStep(args: ParsedArgs, root: string, recorded:
   if (args.values["dry-run"]) {
     writeResult(presentation, { command: "backup recover", target, result: { kind: "backup-maintenance-preview", operation: "recover", ...target, state: recorded.state, restoreTarget: recorded.restore.targetPath, labelStream: stream, effectAttempted: false } }, (data): Report => ({ sections: [{ title: "Maintenance operation plan", blocks: [
       { kind: "fields", rows: [["Operation", data.operation], ["Root", data.root], ["Space", data.space], ["Restore attempt", data.attemptId], ["Journal revision", String(data.revision)], ["Recorded state", data.state], ["Restore target", data.restoreTarget], ["Label stream", data.labelStream]] },
-      { kind: "lines", lines: [`Apply opens the stopped target privately and removes ${data.labelStream} only if it is not the sealed empty display label stream; if it is that stream, apply refuses, removes nothing and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`] },
+      { kind: "lines", lines: [`If the target is stopped, apply opens it privately and removes ${data.labelStream} only if it is not an empty display label stream that \`cotal up\` accepts (sealed, or left unsealed and empty by a crash). For such a stream it refuses, removes nothing, and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`] },
     ] }] }));
     return true;
   }
   if (!args.values.yes) {
     if (!canPrompt() || presentation === "json") throw new ConfirmationRequired("scripted maintenance recovery/cleanup requires --yes after reviewing the exact attempt and paths", { target, remedy: `review it with \`cotal backup recover ${attemptId} --dry-run\`, then run \`cotal backup recover ${attemptId} --yes\`` });
-    const confirmed = await prompts.confirm({ message: `Open the stopped target of ${oneLine(attemptId)} in ${oneLine(recorded.space)} and remove ${stream} if it is not the sealed empty display label stream? Root ${oneLine(root)}.`, initialValue: false });
+    const confirmed = await prompts.confirm({ message: `Open the stopped target of ${oneLine(attemptId)} in ${oneLine(recorded.space)} and remove ${stream} only if it is not an empty display label stream that \`cotal up\` accepts (sealed, or left unsealed and empty by a crash)? Root ${oneLine(root)}.`, initialValue: false });
     if (prompts.isCancel(confirmed) || !confirmed) {
       writeResult(presentation, { command: "backup recover", target, result: { kind: "backup-maintenance-cancelled", operation: "recover", changed: false }, noOp: true }, () => ({ sections: [{ title: "Maintenance state kept", blocks: [{ kind: "lines", lines: ["No recovery, cleanup or process signal was requested."] }] }] }));
       return true;

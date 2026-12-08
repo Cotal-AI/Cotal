@@ -794,24 +794,31 @@ export function restoreNextStep(state: string, attemptId: string, journal?: Para
     return `the restore completed: ${sealFirst}retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
   }
   if (!forwardOnly && state === "commit-intent" && journal && earlierReleaseLabelFiles(journal))
-    return `remove the target's display label stream if it is not the sealed empty one with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
+    return `remove the target's display label stream, unless it is an empty one that ${codeSpan(`${cmd} up`)} accepts, with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
   return `recover forward with bare ${codeSpan(`${cmd} up`)} from this root, which continues attempt ${attemptId}; fallback cleanup follows once it is active`;
 }
 
 type LabelRecord = { launch?: { displayLabelCut?: unknown }; restore?: { targetPath?: string }; space?: string };
 
+/** The next-step text is built inside refusals and never throws: a target folder that cannot be listed reads as
+ *  unknown, which gives the sentence printed before the label step existed. Every command's own read stays strict. */
+function listedForText(targetPath: string, space: string): boolean | undefined {
+  try { return labelFilesListed(targetPath, space); } catch { return undefined; }
+}
+
 /** An earlier release's commit intent whose stopped target holds label stream files: `cotal up` refuses it
- *  unless the stream is the sealed empty one, and `backup recover` removes the stream that is not. */
+ *  unless the stream is an empty one it accepts (sealed, or left unsealed and empty by a crash), and
+ *  `backup recover` removes the stream that is not. */
 function earlierReleaseLabelFiles(journal: object): boolean {
   const { launch, restore, space } = journal as LabelRecord;
-  return launch !== undefined && launch.displayLabelCut === undefined && restore?.targetPath !== undefined && space !== undefined && labelFilesListed(restore.targetPath, space);
+  return launch !== undefined && launch.displayLabelCut === undefined && restore?.targetPath !== undefined && space !== undefined && listedForText(restore.targetPath, space) === true;
 }
 
 /** An active restore that recorded its label seal and whose label stream folder is gone from the target:
  *  `cotal up` refuses it and nothing in this release repairs it. */
 function labelStorageGone(journal: object): boolean {
   const { launch, restore, space } = journal as LabelRecord;
-  return launch?.displayLabelCut !== undefined && restore?.targetPath !== undefined && space !== undefined && !labelFilesListed(restore.targetPath, space);
+  return launch?.displayLabelCut !== undefined && restore?.targetPath !== undefined && space !== undefined && listedForText(restore.targetPath, space) === false;
 }
 
 /** A ready journal's next step. Resume and backup use the store at its recorded path, so a folder

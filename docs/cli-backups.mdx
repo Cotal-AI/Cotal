@@ -192,9 +192,10 @@ receipt names `cotal up`, which resumes the space from its preserved state, and
 `cotal backup restore <directory>`, which tries the restore again, as its next steps.
 For an interrupted restore that an earlier release began, whose commit intent recorded no label cut and
 whose stopped target holds a display label stream, `backup recover` takes one other step. `--dry-run` reads
-the journal and the stream's folder, names the stream, says what `--yes` does on the sealed empty stream (it refuses, removes nothing and names `cotal up`) and opens nothing. `--yes` opens the stopped target
+the journal and the stream's folder, names the stream, says what `--yes` does on an empty stream that `cotal up` accepts (it refuses, removes nothing and names `cotal up`) and opens nothing. `--yes` opens the stopped target
 privately under the lock, prints the stream name and the rows it holds, and removes that one stream only if it
-is not the sealed empty display label stream. Its result kind is `backup-label-stream-removed`. It changes no
+is not an empty display label stream that `cotal up` accepts (sealed, or left unsealed and empty by a crash).
+For such a stream it refuses, removes nothing, and the next step is `cotal up`. Its result kind is `backup-label-stream-removed`. It changes no
 other stream, the journal or the previous store, and `cotal up` then creates the stream sealed and empty and
 continues the attempt. In every other state `recover` answers as before.
 `backup cleanup-fallback <full-attempt-id>` selects the fallback recorded for that attempt. It does

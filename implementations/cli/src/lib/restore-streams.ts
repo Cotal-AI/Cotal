@@ -45,7 +45,7 @@ import { jetstreamManager, type StreamInfo } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import { artifactDisplayLabelCut, declaredArtifactStreams, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { connectIsolatedBroker, type IsolatedBroker } from "./isolated-broker.js";
-import { assertNoLostLabels, validateStoredLabelSubjects } from "./display-label-store.js";
+import { assertNoLostLabels, DisplayLabelVerdict, validateStoredLabelSubjects } from "./display-label-store.js";
 
 export const RESTORE_TIMEOUT_MS = 30 * 60 * 1000;
 const CHUNK_BYTES = 1024 * 1024;
@@ -385,10 +385,12 @@ export async function assertPersistedDisplayLabelSeal(broker: IsolatedBroker, sp
     await assertNoLostLabels(nc, space, RESTORE_TIMEOUT_MS);
     const manager = await jetstreamManager(nc, { checkAPI: false });
     const { config, state } = await manager.streams.info(name);
-    validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
-    if (config.sealed !== true || config.description !== wanted.description || state.consumer_count !== 0)
-      throw new Error("broker did not confirm the expected seal and restore description");
-    assertRestoredState(name, { ...expected }, { ...state });
+    try {
+      validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels: true });
+      if (config.sealed !== true || config.description !== wanted.description || state.consumer_count !== 0)
+        throw new Error("broker did not confirm the expected seal and restore description");
+      assertRestoredState(name, { ...expected }, { ...state });
+    } catch (error) { throw new DisplayLabelVerdict((error as Error).message, { cause: error }); }
   } finally { await drainAndClose(nc).catch(() => {}); }
 }
 
@@ -435,16 +437,21 @@ async function labelStreamInfo(broker: IsolatedBroker, name: string): Promise<St
 }
 
 /** Whether a stream under the label name is the sealed empty one or the unsealed empty one a crash left;
- *  anything else throws {@link DriftedDisplayLabels}. */
+ *  anything else throws {@link DriftedDisplayLabels}. Only a check's own verdict is drift: a failed connect
+ *  or read of the persisted seal propagates as it is. */
 async function assertEmptyDisplayLabels(broker: IsolatedBroker, space: string, found: StreamInfo): Promise<"sealed" | "unsealed"> {
   const name = displayLabelStream(space);
+  const drifted = (error: unknown) => new DriftedDisplayLabels(name, found.state.messages, (error as Error).message, error);
+  if (found.config.sealed === true) {
+    try { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); return "sealed"; }
+    catch (error) { throw error instanceof DisplayLabelVerdict ? drifted(error) : error; }
+  }
   try {
-    if (found.config.sealed === true) { await assertPersistedDisplayLabelSeal(broker, space, null, undefined); return "sealed"; }
     validateCanonicalBackupStreamConfig(space, name, { ...found.config });
     if (found.state.consumer_count !== 0) throw new Error(`the unsealed stream has ${found.state.consumer_count} consumers`);
     assertRestoredState(name, { ...displayLabelSeal(space, null, undefined).expected }, { ...found.state });
     return "unsealed";
-  } catch (error) { throw new DriftedDisplayLabels(name, found.state.messages, (error as Error).message, error); }
+  } catch (error) { throw drifted(error); }
 }
 
 function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean): void {
@@ -467,8 +474,8 @@ export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, spa
   return sealRestoredDisplayLabels(broker, space, null, undefined, false);
 }
 
-/** The step `cotal backup recover` takes for such a target: a label stream that fails the sealed empty
- *  check is deleted, announced first with its name and rows. A stream that is absent or passes the check
+/** The step `cotal backup recover` takes for such a target: a label stream that is not an empty one
+ *  `cotal up` accepts (sealed, or left unsealed and empty by a crash) is deleted, announced first with its name and rows. A stream that is absent or passes the check
  *  is left alone and the result is undefined. The caller holds the stopped store. */
 export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
   const name = displayLabelStream(space);
