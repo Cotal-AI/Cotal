@@ -1152,7 +1152,7 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
-  /** The signed-in session that discovers whether the Auth service can issue a purge caller. */
+  /** The signed-in session that discovers whether the Auth service can issue a purge caller. Required on a user-auth space. */
   labelDiscoveryBearer?: string;
   /** Separate direct label-store credential minted from the static space's local trust. */
   staticLabelCreds?: string;
