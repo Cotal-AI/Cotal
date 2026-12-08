@@ -499,6 +499,11 @@ const accountTargets = new Map<string, string>();
 const declinedProposal = process.argv.includes("--account-declined-proposal");
 const closedProposal = declinedProposal || process.argv.includes("--account-closed-proposal");
 const assertedProposal = process.argv.includes("--account-asserted-proposal");
+const nativeAssertionLegacyOwner = process.argv.includes("--native-assertion-legacy-owner");
+const nativeAssertionWorkerDeath = process.argv.includes("--native-assertion-worker-death");
+if (nativeAssertionLegacyOwner || nativeAssertionWorkerDeath) {
+  assert.ok(accountOnly && assertedProposal && realManagerUnits, "native assertion cells require account assertions and real worker units");
+}
 const assertedAskAgain = process.argv.includes("--account-asserted-ask-again");
 if (assertedAskAgain) assert.ok(assertedProposal, "the Ask again cell requires account assertions");
 let assertedRegisterChallenged = false;
@@ -532,7 +537,7 @@ async function fixtureComputerAssertions(raw: unknown, proof: string | undefined
   for (const { space, instanceId } of request.computerAssertion.spaces) {
     if (space !== catalogSpace) continue;
     if (assertedBackoff && !repairAssertion && refusedAssertion) return [refusedAssertion];
-    const exp = now + (shortComputerAssertions ? 2 : assertedBackoff && !repairAssertion ? 150 : proxyBackoff ? 90 : 24);
+    const exp = now + (shortComputerAssertions ? 2 : assertedBackoff && !repairAssertion ? 150 : proxyBackoff || nativeAssertionWorkerDeath ? 90 : 24);
     const token = await new SignJWT({ idp_iss: idpOrigin, computer_id: machineId, registration_id: 1, space, account_public_key: computerAccountKey,
       endpoint: "ai.cotal.machine", instance_id: instanceId, cnf: { jkt } }).setProtectedHeader({ alg: "EdDSA", typ: "cotal-computer-assertion+jwt", kid: "fixture-computer" })
       .setIssuer(`${idpOrigin}/computer-assertion`).setAudience("ai.cotal.machine").setSubject("machine-owner").setIssuedAt(now).setExpirationTime(exp).setJti(randomUUID()).sign(assertedBackoff && !proxyBackoff && !repairAssertion ? key.privateKey : computerSigner.privateKey);
@@ -3978,6 +3983,21 @@ process.stdin.once('data', () => {
           try {
             accountDesired = true;
             const pending = await waitAccount(s => accountRow(s)?.observed === "connected" && accountRow(s)?.lastRefusal === undefined && accountRow(s)?.machineService === (hostedShape ? undefined : "approval-pending"), "A0 desired space is launch-ready and reports an unapproved machine service apart", detail);
+            if (nativeAssertionLegacyOwner) {
+              setComputerAssertionPin(ctx[0]!.stateDir);
+              computerEnabled = true;
+              const pollsBefore = accountPolls, putsBefore = accountHeartbeatPuts;
+              await waitAccount(s => accountPolls > pollsBefore && accountHeartbeatPuts > putsBefore && accountRow(s)?.machineService === "approval-pending",
+                "the negotiated legacy path keeps polling and the legacy proposal stays open", detail);
+              assert.ok(accountRegisters.some(row => row.status === 202), "the worker opens a legacy registration proposal");
+              const { stdout } = await promisify(execFile)("/usr/bin/journalctl", ["--user", "-u", fixtureDaemonUnit, "--no-pager", "-o", "cat"], { env: realNativeEnv });
+              const protocols = [...stdout.matchAll(/^smoke worker protocol (.+)$/gm)].map(([, row]) => JSON.parse(row!) as { version: number; offered: number[] });
+              const methods = [...stdout.matchAll(/^smoke worker method (.+)$/gm)].map(([, method]) => JSON.parse(method!) as string);
+              assert.ok(protocols.some(row => row.version === 2 && row.offered.some(version => version > 2)), "the new worker must negotiate protocol 2 with the legacy owner");
+              assert.ok(methods.includes("register"), "the fixture must observe real owner registration calls");
+              assert.equal(methods.filter(method => method.startsWith("computer-assertion")).length, 0, "the worker must not attempt an assertion hand-off on protocol 2");
+              return;
+            }
             if (closedProposal || assertedProposal) {
               const { requestId, proposalId } = accountRegisters.find(r => r.status === 202) ?? {};
               assert.ok(proposalId);
@@ -4005,8 +4025,28 @@ process.stdin.once('data', () => {
                 computerAccountKey = ctx[0]!.auth.account.pub;
                 const pinState = ctx[0]!.stateDir;
                 const proxyAuthority = `${idpOrigin}/space/${ON}/service-endpoint-authority`;
+                const workerBeforeAssertion = nativeAssertionWorkerDeath ? (await fixtureWorkers())[0] : undefined;
+                if (nativeAssertionWorkerDeath) assert.ok(workerBeforeAssertion && workerBeforeAssertion.pid !== pending.pid, "the account worker must be a separate native process");
                 setComputerAssertionPin(pinState);
                 computerEnabled = true;
+                if (workerBeforeAssertion) {
+                  const live = await waitAccount(s => assertedCredentialExp > 0 && liveComputer(s), "the native worker's assertion reaches the lifetime process and registers", detail);
+                  assert.ok(assertedCredentialExp > 0 && liveComputer(live), "the native asserted service must connect before testing worker death");
+                  const instance = identityOf(ON)?.instanceId;
+                  assert.ok(instance && regRecord(ON)?.requestId === requestId, "asserted registration keeps the original selector and request");
+                  await promisify(execFile)("/usr/bin/systemctl", ["--user", "kill", "--kill-who=main", "--signal=SIGKILL", workerBeforeAssertion.unit], { env: realNativeEnv });
+                  let replacement = (await fixtureWorkers()).find(row => row.unit === workerBeforeAssertion.unit && row.pid !== workerBeforeAssertion.pid);
+                  for (let i = 0; i < 120 && !replacement; i++) {
+                    await sleep(250);
+                    replacement = (await fixtureWorkers()).find(row => row.unit === workerBeforeAssertion.unit && row.pid !== workerBeforeAssertion.pid);
+                  }
+                  assert.ok(replacement, "the native unit did not replace its worker");
+                  const previousExpiry = assertedCredentialExp;
+                  const renewed = await waitAccount(s => assertedCredentialExp > previousExpiry && liveComputer(s), "asserted credential renews after native worker death", detail);
+                  assert.equal(renewed.pid, live.pid, "the lifetime process must not restart");
+                  assert.equal(identityOf(ON)?.instanceId, instance);
+                  return;
+                }
                 if (assertedAskAgain) {
                   try {
                     await waitAccount(s => Boolean(heldAssertedRegister) && accountRow(s)?.lastRefusal === "unconfirmed",

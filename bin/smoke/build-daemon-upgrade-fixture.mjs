@@ -206,6 +206,21 @@ for (const version of versions) {
     if (source === changed) throw new Error('The incompatible worker fixture could not set protocol 99');
     writeFileSync(protocol, changed);
   }
+  if (version === versions[0] && process.env.COTAL_SMOKE_LEGACY_OWNER_PROTOCOLS === '1') {
+    const protocol = join(build, 'dist/daemon/worker-protocol.js');
+    const source = readFileSync(protocol, 'utf8');
+    const advertised = /DAEMON_OWNER_PROTOCOLS = \[[\d, ]+\]/;
+    if (!advertised.test(source)) throw new Error('The legacy owner fixture could not locate its protocol list');
+    writeFileSync(protocol, source.replace(advertised, 'DAEMON_OWNER_PROTOCOLS = [1, 2]'));
+    const owner = join(build, 'dist/daemon/worker-owner.js');
+    const ownerSource = readFileSync(owner, 'utf8');
+    const negotiation = 'const version = negotiateDaemonWorkerProtocol(DAEMON_OWNER_PROTOCOLS, workerProtocolVersions(message.protocols));';
+    const dispatch = 'return async (peer, method, args) => {';
+    if (!ownerSource.includes(negotiation) || !ownerSource.includes(dispatch)) throw new Error('The legacy owner fixture could not locate its worker dispatch');
+    writeFileSync(owner, ownerSource
+      .replace(negotiation, `${negotiation}\n        process.stderr.write("smoke worker protocol " + JSON.stringify({ version, offered: message.protocols }) + "\\n");`)
+      .replace(dispatch, `${dispatch}\n        process.stderr.write("smoke worker method " + JSON.stringify(method) + "\\n");`));
+  }
   const broken = process.env.COTAL_TEST_UPGRADE_FIXTURE_BREAK;
   if (broken && version === versions[1]) {
     const serve = ['dist/daemon/command.js', 'async function serve(args) {'];
