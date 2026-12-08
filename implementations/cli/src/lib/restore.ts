@@ -290,7 +290,7 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
     assertMaintenanceLock(lock, root);
     for (const record of blocking) {
       rmSync(record.path);
-      console.log(c.dim(`removed the leftover record of an interrupted start: ${record.path}`));
+      process.stderr.write(`${c.dim(`removed the leftover record of an interrupted start: ${record.path}`)}\n`);
     }
     if (attemptProcessesGone(root)) return;
     blocking = blockingBrokerRecords(root);

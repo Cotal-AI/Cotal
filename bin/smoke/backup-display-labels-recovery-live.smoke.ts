@@ -679,8 +679,10 @@ async function clearedStart(what: string): Promise<string[]> {
     result = invoke(["up", "--detach"]);
   }
   if (result.status !== 0) found.push(`${what}: up exited ${result.status}`);
-  const line = output(result).split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
-  if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the printed line is ${JSON.stringify(line)}`);
+  const notice = (text: string) => text.split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
+  const line = notice(result.stderr);
+  if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the line on stderr is ${JSON.stringify(line)}`);
+  if (notice(result.stdout).length) found.push(`${what}: the line is on stdout`);
   if (existsSync(record)) found.push(`${what}: the record is still there`);
   if (readFileSync(conf, "utf8") !== "{}\n" || !existsSync(log) || statSync(log).size !== 0) found.push(`${what}: the files beside the record were changed`);
   if (readMaintenanceJournal(root)?.state !== "active") found.push(`${what}: the journal is ${readMaintenanceJournal(root)?.state}`);
@@ -738,9 +740,9 @@ async function orphanRecordCleared(): Promise<void> {
   interruptAtCommitIntent(absent);
   const interrupted = await clearedStart("interrupted restore at commit intent");
   assert.deepEqual(activeStopped, []);
-  pass("an old empty record is removed by the next up of an active restore, with one line naming it, and the restore starts");
+  pass("an old empty record is removed by the next up of an active restore, with one line on stderr naming it, and the restore starts");
   assert.deepEqual(interrupted, []);
-  pass("an old empty record is removed by the next up of an interrupted restore, with one line naming it, and the restore starts");
+  pass("an old empty record is removed by the next up of an interrupted restore, with one line on stderr naming it, and the restore starts");
 
   must("down", "--yes");
   const young = leave("restore-young.pids", "", false);
