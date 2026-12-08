@@ -46,6 +46,12 @@ export function assertManagerGatePrincipal(gate: Pick<EpGateState, "principal">,
     throw new EpEnvelopeError("permission-denied", `${what} gate belongs to ${gate.principal}, not serve principal ${servePrincipal}`);
 }
 
+/** A retired manager gate is terminal: nothing is issued against it again. */
+export function assertManagerGateNotRetired(gate: Pick<EpGateState, "state">, instanceId: string, what: string): void {
+  if (gate.state === "retired")
+    throw new EpEnvelopeError("failed-precondition", `${what} found the manager gate for instance ${instanceId} retired; a retired instance is never issued again`);
+}
+
 /**
  * The gate half of the current-registration check, on a gate the door has observed: open, then the
  * owner's serve principal, then the current epoch (#3495). The retirement policy calls it alone,
