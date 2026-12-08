@@ -2341,6 +2341,13 @@ export const scenarios = [
     const agent = page.locator("#agent-list .agent-row").filter({ hasText: "writer-1" });
     const apply = { explicit: false, version: "0.161.0" };
     const applies = () => page.evaluate(() => window.__renderState.appApplies);
+    const expectNoMoreApplies = async (count, message) => {
+      const extra = await page.waitForFunction(count => window.__renderState.appApplies.length > count, count, { timeout: 500 }).then(() => true, error => {
+        if (error.name !== "TimeoutError") throw error;
+        return false;
+      });
+      assert.equal(extra, false, message);
+    };
     const setInventory = (agents, unreadable = false) => page.evaluate(({ agents, unreadable }) => {
       window.__renderState.agents[0].agents = agents;
       if (unreadable) window.__renderState.agents.push({ space: "research", state: "unreadable" });
@@ -2354,7 +2361,7 @@ export const scenarios = [
     await agent.waitFor({ state: "detached" });
     if (visible || unreadable || timeout) {
       if (unreadable) await page.locator("#agents-unavailable").waitFor();
-      assert.deepEqual(await applies(), [apply], "the empty frame must not bypass the deadline in this state");
+      await expectNoMoreApplies(1, "the empty frame must not bypass the deadline in this state");
       if (timeout) {
         await page.evaluate(() => { window.__renderState.fixedDateNow += 600_000; window.__pushStatus(); });
         await page.waitForFunction(() => window.__renderState.appApplies.length === 2, null, { timeout: 5000 });
@@ -2369,6 +2376,7 @@ export const scenarios = [
       await agent.waitFor();
       await setInventory([]);
       await agent.waitFor({ state: "detached" });
+      await expectNoMoreApplies(2, "another empty frame must not spend a second early retry");
     }
     assert.deepEqual(await applies(), [apply, apply]);
   } })),
