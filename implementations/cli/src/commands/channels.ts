@@ -198,7 +198,9 @@ export async function channels(args: ParsedArgs): Promise<void> {
         throw new CommandFailure(cause.outcome === "unknown" ? "unknown" : "partial", cause.outcome === "unknown" ? "OPERATION_UNKNOWN" : "OPERATION_PARTIAL",
           error.message, { target, changed, remedy: labelListCommand({ space: connection.space, channel }, values.server), remedyIsCommand: true });
       throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed,
-        remedy: "Verify the display labels and channel state before reusing this name." });
+        remedy: error.labelStore === "lost"
+          ? "Check the channel state before reusing this name. The display labels cannot be listed while the broker reports lost messages in the label store."
+          : "Verify the display labels and channel state before reusing this name." });
     }
     if (error instanceof Error && error.cause instanceof Error && error.cause.message === "server does not support 'tls'") {
       if (purged === undefined) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });

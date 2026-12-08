@@ -53,7 +53,7 @@ for (const [endpoint, document, values] of sources) {
     } else if (endpoint === 'auth' && ['label-add', 'label-remove', 'label-set'].includes(command.name)) {
       lines.push('After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.', '');
     } else if (endpoint === 'auth' && command.name === 'label-purge') {
-      lines.push('The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The success reply member `result` is `cleared` or `restored-empty`.', '');
+      lines.push('The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The success reply member `result` is `cleared`, `restored-empty` or `lost`.', '');
     }
     count++;
   }

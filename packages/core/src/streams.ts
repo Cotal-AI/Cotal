@@ -1099,7 +1099,8 @@ export class ChannelHistoryRemovalFailed extends Error {
 /** The history and registry steps finished, but the display label fence was not confirmed. */
 export class ChannelLabelCleanupUnconfirmed extends Error {
   constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown,
-    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, readonly readback?: string) {
+    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, readonly readback?: string,
+    readonly labelStore?: "lost") {
     super(message, { cause });
   }
 }
@@ -1209,6 +1210,9 @@ export async function clearChannel(opts: {
       // channel listed, so it must not read as a removal that found nothing to remove.
       if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared" ? "before-removal" : undefined);
     }
+    if (labels === "lost")
+      throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, undefined,
+        "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.", undefined, "lost");
     const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
     // An edit admitted between the first fence and the deletions can still commit. Nothing was there to
     // edit when discovery found no card and no history, so that purge has no window to close.

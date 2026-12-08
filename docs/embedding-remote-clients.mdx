@@ -288,7 +288,7 @@ labels throws `unimplemented`; update the Auth service.
 
 `label-purge` takes `{ channel }` and returns `{ channel, result }`. It requires a signed-in caller
 with the live `admin` purge grant. The reply gives no label content, count or version. `result` is
-`cleared` or `restored-empty`. The second value confirms that the sealed store needed no write. A restored non-empty set is refused with `failed-precondition`
+`cleared`, `restored-empty` or `lost`. The second value confirms that the sealed store needed no write. The third means the broker reports lost messages in the label store, nothing was written and the labels were not cleared. A restored non-empty set is refused with `failed-precondition`
 and `not-executed`.
 
 On a restored mesh, both reads return `reply.data.restore` once at the top level of the result,

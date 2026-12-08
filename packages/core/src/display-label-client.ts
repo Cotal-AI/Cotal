@@ -45,10 +45,12 @@ function assertSupportedContract(declared: ResolvedCommand, command: keyof typeo
     throw new EpEnvelopeError("failed-precondition", "The auth service offers an unsupported display label contract.", undefined, "not-executed");
 }
 
+type PurgeResult = "cleared" | "restored-empty" | "lost";
+
 export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
   servers: string; space: string; tls?: boolean; channel: string; bearer: string; sentinelCreds?: string;
   labelDiscoveryBearer?: string;
-}, connId: string): Promise<"cleared" | "restored-empty"> {
+}, connId: string): Promise<PurgeResult> {
   const { space, channel, bearer } = opts;
   const caller = purgeCaller(bearer);
   let invoked = false;
@@ -75,7 +77,7 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
       throw new ChannelLabelPurgeError(outcome, reply.error.code, outcome === "unknown"
         ? "Display label clearing could not be confirmed." : reply.error.message, undefined, outcome === "unknown" ? labelReadback(space, channel) : undefined);
     }
-    return (reply.data as { result: "cleared" | "restored-empty" }).result;
+    return (reply.data as { result: PurgeResult }).result;
   } catch (error) {
     if (error instanceof ChannelLabelPurgeError) throw error;
     const native = error instanceof EpEnvelopeError ? error : undefined;

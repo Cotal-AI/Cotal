@@ -174,7 +174,7 @@ async function purgeFences({ nc, open }: Fixture, labels: Store, servers: string
 function purgeReplyShape() {
   const { validate } = DISPLAY_LABEL_CONTRACTS["label-purge"].output;
   const verdicts = [
-    [{ channel: "c", result: "cleared" }, true], [{ channel: "c", result: "restored-empty" }, true],
+    [{ channel: "c", result: "cleared" }, true], [{ channel: "c", result: "restored-empty" }, true], [{ channel: "c", result: "lost" }, true],
     [{ channel: "c" }, false], [{ channel: "c", result: "removed" }, false], [{ channel: "c", result: "cleared", labelVersion: 1 }, false],
   ].map(([reply, ok]) => {
     let refusal: { code?: string; message?: string } | undefined;
@@ -182,7 +182,7 @@ function purgeReplyShape() {
     return { reply, ok, refused: refusal?.code === "internal" && !!refusal.message?.startsWith("output does not validate against the pinned output schema") };
   });
   suite.check("the label-purge reply is accepted exactly as {channel, result} and every other shape is refused by the output validator",
-    verdicts.length === 5 && verdicts.every(v => v.ok !== v.refused), verdicts);
+    verdicts.length === 6 && verdicts.every(v => v.ok !== v.refused), verdicts);
 }
 
 async function setRace({ cell, hook }: Fixture, labels: Store) {
