@@ -27,6 +27,7 @@ import {
 import {
   c,
   connectOrExit,
+  connectUserControlOrThrow,
   inputDisabledByFlag,
   localProcessPath,
   parsePid,
@@ -37,7 +38,6 @@ import {
   readWebSession,
   staticLabelPurgerCreds,
   removePidPair,
-  userSignInAuth,
   userViewAuth,
   userViewAuthOrExit,
   WEB_PIDFILE,
@@ -423,6 +423,13 @@ async function connectWithoutSeed(
   // post, so it is not on the roster before then.
   const poster = post.mode === "participant" ? operatorPoster({ space: conn.space, server: conn.server, tls: conn.tls }, operator) : undefined;
   return { conn, user, pidPath, purgeCreds, staticLabelCreds, post, poster };
+}
+
+/** The sign-in bearer the stored login yields now, for the mesh this dashboard was started for. */
+async function currentSignIn(conn: Omit<Connection, "auth">): Promise<string> {
+  const fresh = await connectUserControlOrThrow({ space: conn.space, server: conn.server, readOnly: true });
+  if (fresh.root !== conn.root) throw new Error(`the stored sign-in now belongs to another mesh root (${fresh.root}); restart the dashboard`);
+  return fresh.bearer!;
 }
 
 /** Trusted native service embedding. The supplied connection is explicitly scoped by its
@@ -834,9 +841,10 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         const target = { servers: server, space, tls: conn.tls, channel };
         // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
+        // The label discovery bearer is the sign-in as it stands at this click, so a re-grant is followed.
         const result = user
           ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
-              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await userSignInAuth(conn).source() }),
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await currentSignIn(conn) }),
             )
           : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
         return json(res, { ok: true, ...result });
