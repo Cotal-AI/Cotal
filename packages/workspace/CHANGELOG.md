@@ -1,5 +1,13 @@
 # @cotal-ai/workspace
 
+## 0.199.7
+
+### Patch Changes
+
+- a368b45: Cotal reserves its Linux update environment directory and receipt for its own records, so under a redirected Cotal home it now refuses project starts at or below `<Cotal home>/update-linux-environment` and `<Cotal home>/update-linux.json`.
+- @cotal-ai/core@0.199.7
+  - @cotal-ai/owner-session@0.199.7
+
 ## 0.199.6
 
 ### Patch Changes

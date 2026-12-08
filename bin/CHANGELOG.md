@@ -1,5 +1,27 @@
 # cotal-ai
 
+## 0.199.7
+
+### Patch Changes
+
+- 185e230: `cotal ext add` and `cotal ext remove` now start the npm call that looks up npm's global configuration under the same umask as the rest of their npm calls, with group and other write removed, instead of under the shell's own umask. The lookup ran before the install, so a shell umask of 002 reached it.
+- 2753fa9: The background service now tells a space whose agent host keeps exiting while it starts apart from an ordinary start, and no longer reports that space as waiting for an approval that nobody can give. It reports how many times in a row the host exited at start, and the reason only when every one of those exits had it. The agent list says a host that is still starting is not running yet, instead of "could not read". The desktop app now says a space's agent host keeps stopping while it starts once that has happened twice in a row, with no Check again, and the agent list says its agents show once the space has started.
+- Updated dependencies [1e1637a]
+- Updated dependencies [a368b45]
+- Updated dependencies [91705c5]
+- Updated dependencies [185e230]
+  - @cotal-ai/connector-core@0.199.7
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/manager@0.199.7
+  - @cotal-ai/cli@0.199.7
+  - @cotal-ai/auth@0.199.7
+  - @cotal-ai/delivery@0.199.7
+  - @cotal-ai/runtime@0.199.7
+  - @cotal-ai/registry@0.199.7
+  - @cotal-ai/core@0.199.7
+  - @cotal-ai/owner-session@0.199.7
+  - @cotal-ai/seat@0.199.7
+
 ## 0.199.6
 
 ### Patch Changes
