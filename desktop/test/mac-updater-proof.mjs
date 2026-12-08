@@ -8,6 +8,7 @@ import { homedir, userInfo } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { closedWindowCase } from './mac-updater-closed-case.mjs';
 
 const execute = promisify(execFile);
 assert.equal(process.platform, 'darwin');
@@ -15,6 +16,7 @@ assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
 const root = join(process.env.RUNNER_TEMP, 'mac-updater-build');
 const hiddenApply = process.argv[2] === 'hidden';
+const closedWindow = process.argv[2] === 'closed-window';
 const out = join(process.env.RUNNER_TEMP, 'mac-updater-result');
 mkdirSync(out, { mode: 0o700, recursive: true });
 const build = JSON.parse(readFileSync(join(root, 'build-result.json'), 'utf8'));
@@ -144,6 +146,10 @@ try {
   await until('cotal command N in a new login shell', terminalCotal, text => text.includes('0.164.8'), 30_000);
   await ax('settings');
   await until('initial publication gap', () => ax('text', 'settings-update-summary'), text => text.includes('still being prepared'));
+  if (closedWindow) {
+    seat = undefined; // No agent runs in this case, so cleanup has no seat to stop.
+    await closedWindowCase({ requests, record, ax, run, until, diagnostic, setMode: value => { mode = value; }, installed, target: '0.164.9', out, source: build.source, node, cli, app, firstApp });
+  } else {
   mode = 'valid';
   await ax('click', 'check-updates');
   await until('visible candidate remains uninstalled', () => ax('text', 'settings-update-summary'), text => text.includes('0.164.9') && text.includes('Download update'));
@@ -385,6 +391,7 @@ try {
   assert.ok(Object.values(connectorVersions).every(version => version === '0.164.9'));
   record('target bundled graph', { version: installed(), connectorVersions, checkedRuntimeFiles: inventory.files.length });
   writeFileSync(join(out, 'result.json'), JSON.stringify({ schema: 1, source: build.source, passed: true, debug: true, realLaunchd: true, realFixturePty: true, publication: false, applyMode: hiddenApply ? 'hidden-automatic' : 'explicit', controls: ['visible-waits', 'off', 'open-during-download', 'quit-during-download', 'hidden-permission-refusal', 'second-start-result-retired', 'missing-signature', 'bad-signature', 'interrupted-download', 'install-error', 'explicit-restart', 'occupied-seat', 'target-service-ready'] }, null, 2));
+  }
 } catch (error) {
   writeFileSync(join(out, 'failure.json'), JSON.stringify({ message: diagnostic(error), code: error.code ?? error.observation?.code, signal: error.signal ?? error.observation?.signal }, null, 2));
   try { writeFileSync(join(out, 'app-ax.json'), JSON.stringify(await ax('dump'), null, 2)); } catch (error) { writeFileSync(join(out, 'app-ax-error.txt'), diagnostic(error)); }
