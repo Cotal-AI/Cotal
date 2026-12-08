@@ -288,8 +288,10 @@ try {
       const snapshot = await ax('dump').catch(() => undefined);
       if (snapshot && snapshot.pid !== preApplyApp.pid) {
         const sidebar = snapshot.nodes.find(item => item.id === 'sidebar-status-word')?.text;
+        const title = snapshot.nodes.find(item => item.id === 'connection-title')?.text;
         const updated = snapshot.nodes.find(item => item.id === 'applied-update')?.text;
-        if (sidebar) windowSamples.push({ pid: snapshot.pid, sidebar, updated });
+        // The per-space fixture's Home agent list does not reflect its inventory. The service read proves the agent survives instead.
+        if (sidebar) windowSamples.push({ pid: snapshot.pid, sidebar, title, updated });
       }
       await delay(100);
     }
@@ -321,7 +323,7 @@ try {
     record('seat survives service handover', { name: started.name, pid: started.pid, birth: seatBirth, daemon: updated.pid, manager: retained.instanceId });
     const targetApp = await until('target app restored visibility', () => ax('describe'), value => value.visible === !hiddenApply && value.pid !== firstApp.pid && value.pid !== preApplyApp.pid);
     if (hiddenApply) { await run('/usr/bin/open', [app]); await until('target shown after requested reopen', () => ax('describe'), value => value.visible && value.pid === targetApp.pid); }
-    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.length >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
+    await until('connected target window sampled repeatedly', async () => windowSamples.filter(item => item.pid === targetApp.pid), samples => samples.length >= 3 && samples.at(-1).sidebar === 'Connected' && samples.at(-1).title === 'This computer is connected' && samples.at(-1).updated === 'Updated to Cotal 0.164.9.');
   } finally {
     sampling = false;
     await sampleWindow;
