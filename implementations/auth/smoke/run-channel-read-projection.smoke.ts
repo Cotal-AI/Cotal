@@ -9,7 +9,8 @@ import {
   type IssuedSubjectPermission,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
-import { grantActor } from "../src/ledger.js";
+import { grantActor, ledgerAclResolver } from "../src/ledger.js";
+import { calloutPermissions } from "../src/permissions.js";
 import { snapshotRunChannelRead } from "../src/run-channel-admission.js";
 
 /** Independently measure the rows a channel list adds at a fixed caller and chosen nonce. */
@@ -36,10 +37,13 @@ try {
   grant([">"]);
   // The same builder the callout uses. Routed permissions express native denies even though
   // enabled routing is currently refused by the space-state reader.
-  const permissions = importNativeSubjectPermissions(permissionsFor("manager-caller", space, { owner, actor, connId: uid, lifecycleUid: uid }, {
-    capabilities: ["run"], managerInstanceId: mintLifecycleUid(), issued: { generation: caller.generation, acceptedToken: mintAcceptedToken() },
-    ledgerKind: "interactive", pluginChannelsEnabled: true,
-  }));
+  const projectCallout = calloutPermissions(ledgerAclResolver(dir), async () => {}, undefined,
+    async ({ mint }) => mint({ generation: caller.generation, acceptedToken: mintAcceptedToken(), listing: true }),
+    undefined, undefined, async () => ({ enabled: true }));
+  const permissions = importNativeSubjectPermissions(await projectCallout({
+    owner, space, scope: [], ver: 1, exp: Math.floor(Date.now() / 1000) + 600,
+    act: { owner, actor, lifecycleUid: uid, scope: ["run"], view: "manager-caller", managerInstanceId: mintLifecycleUid() },
+  }, uid, uid));
   const evidence: IssuedEvidence = { version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, actor, uid)], permissions };
   const resolveRouting = async () => ({ enabled: true });
   const projected = await snapshotRunChannelRead(dir, space, evidence, caller, resolveRouting);
