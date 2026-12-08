@@ -598,6 +598,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--orphan-record-edges-only"], 2, RECOVERY_SMOKE],
   [["--orphan-future-only"], 1, RECOVERY_SMOKE],
   [["--orphan-future-link-only"], 1, RECOVERY_SMOKE],
+  [["--orphan-young-recover-only"], 1, RECOVERY_SMOKE],
   [["--only-copy-wording-only"], 1, WORDING],
   [["--only-copy-wording-only", "--identical"], 1, WORDING],
   [["--discard-wording-only"], 1, WORDING],
@@ -638,6 +639,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--removes-only", "--rows"], 1, WAYOUT],
   [["--permissions-only"], 1, WAYOUT],
   [["--unlistable-only"], 1, WAYOUT],
+  [["--unlisted-only"], 1, WAYOUT],
   [["--same-as-base-only", "pre-commit"], 1, WAYOUT],
   [["--same-as-base-only", "earlier-absent"], 1, WAYOUT],
   [["--same-as-base-only", "earlier-sealed-empty"], 1, WAYOUT],
@@ -784,9 +786,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 108);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 171);
-    assert.equal(counted(), 58 + 171);
+    assert.equal(FOCUSED_MODES.length, 110);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 173);
+    assert.equal(counted(), 58 + 173);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

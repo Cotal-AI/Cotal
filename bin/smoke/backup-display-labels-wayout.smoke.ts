@@ -324,6 +324,29 @@ async function firstReadFails(): Promise<void> {
   pass("a first read of the label stream that fails is named by up as nothing started and by the removal step as nothing removed");
 }
 
+/** An earlier release's commit intent whose target holds the label stream's folder with damaged metadata, which the broker
+ *  does not list: the removal step refuses by name as nothing removed, and the folder, the journal and the target stay as they were. */
+async function unlistedFolder(): Promise<void> {
+  const fixture = await earlierReleaseFixture(0, {});
+  const label = labelDirOf(fixture.journal);
+  const metadata = join(label, "meta.sum");
+  const damaged = Buffer.from(readFileSync(metadata));
+  damaged[0] = damaged[0] === 48 ? 49 : 48;
+  writeFileSync(metadata, damaged);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const result = transcript(["backup", "recover", fixture.attemptId, "--yes"]);
+  assert.equal(result.status, 2, output(result));
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was removed`), `the whole sentence ends with nothing was removed\n${text}`);
+  assert.doesNotMatch(text, /nothing was started/, "a command that starts nothing does not say so");
+  assert.match(text, /Code:\s+LIFECYCLE_BLOCKED/);
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  pass("a label stream folder the broker does not list is refused by the removal step as nothing removed, and nothing changes");
+}
+
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
 function activeFixture(): Fixture {
   const artifact = absentArtifact();
@@ -715,6 +738,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
   "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
   "--unlistable-only": [unlistableStore, 1],
+  "--unlisted-only": [unlistedFolder, 1],
 };
 
 try {

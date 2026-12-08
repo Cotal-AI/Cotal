@@ -100,7 +100,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { BrokerAnsweredError, hasDisplayLabelFiles, labelFilesListed } from "./display-label-store.js";
+import { BrokerAnsweredError, hasDisplayLabelFiles, labelFilesListed, startsStack, type BrokerCheckCaller } from "./display-label-store.js";
 import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels, DriftedDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
@@ -297,7 +297,7 @@ function blockingBrokerRecords(root: string): BrokerRecord[] {
  *  right after reading it, `backup recover` takes no label step on it, and the callers of this check need a
  *  commit-intent, degraded or active journal, which only `writeRestoreCommitIntent` moves it on to, after
  *  the inspection and under the lock. */
-export function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): void {
+export function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock, caller: BrokerCheckCaller): void {
   if (attemptProcessesGone(root)) return;
   let blocking = blockingBrokerRecords(root);
   if (blocking.length && blocking.every((record) => record.shape === "leftover")) {
@@ -311,12 +311,12 @@ export function assertNoMaintenanceBroker(root: string, journal: RecoverableRest
   }
   const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
   const unreadable = blocking.find((record) => record.shape !== "names");
-  if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
-  if (unreadable?.shape === "special") throw new Error(`${stream}: the entry at ${unreadable.path} is not a regular file, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
-  if (unreadable?.shape === "future") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty and its time lies in the future, so its age cannot be told; nothing was started; remove that file once no broker of this root runs, or wait: this ends by itself once this computer's clock passes the record's time`);
-  if (unreadable?.shape === "young") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty; it was written less than ${INTERRUPTED_START_AGE_MS / 1000} seconds ago, so a start may still be under way; run \`${displayCmd()} up\` again in half a minute; nothing was started`);
-  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; remove that file once no broker of this root runs`);
-  throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
+  if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was ${caller.ending}; this release has no command that clears it`);
+  if (unreadable?.shape === "special") throw new Error(`${stream}: the entry at ${unreadable.path} is not a regular file, so it cannot be shown that no maintenance broker holds ${store}; nothing was ${caller.ending}; this release has no command that clears it`);
+  if (unreadable?.shape === "future") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty and its time lies in the future, so its age cannot be told; nothing was ${caller.ending}; remove that file once no broker of this root runs, or wait: this ends by itself once this computer's clock passes the record's time`);
+  if (unreadable?.shape === "young") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty; it was written less than ${INTERRUPTED_START_AGE_MS / 1000} seconds ago, so a start may still be under way; run ${caller.again} again in half a minute; nothing was ${caller.ending}`);
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was ${caller.ending}; remove that file once no broker of this root runs`);
+  throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run ${caller.again} again; nothing was ${caller.ending}`);
 }
 
 /** An interrupted restore of an earlier release journaled no label cut. On the stopped target, before any
@@ -350,7 +350,7 @@ async function checkRestoreLabelRecovery(prepared: PreparedRestore, lock: Mainte
   const journal = readMaintenanceJournal(prepared.root);
   if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
     throw new Error(`restore attempt ${prepared.attemptId}: its journal changed before its display label storage was checked; nothing was started`);
-  assertNoMaintenanceBroker(prepared.root, journal, lock);
+  assertNoMaintenanceBroker(prepared.root, journal, lock, startsStack());
   if (journal.launch.displayLabelCut !== undefined) await recordedSealCheck(prepared.root, journal);
   else await recoverEarlierReleaseRestore(prepared.root, journal, lock);
 }
@@ -371,7 +371,7 @@ export async function assertActiveRestoreLabels(root: string, journal: RestoreAc
       throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`);
     return;
   }
-  assertNoMaintenanceBroker(root, journal, lock);
+  assertNoMaintenanceBroker(root, journal, lock, startsStack());
   if (!owed) return recordedSealCheck(root, journal);
   try { await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
   catch (error) {

@@ -454,9 +454,9 @@ async function assertEmptyDisplayLabels(broker: IsolatedBroker, space: string, f
   } catch (error) { throw drifted(error); }
 }
 
-function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean): void {
+function assertLabelFilesListed(name: string, found: StreamInfo | undefined, labelFiles: boolean, ending: "started" | "removed"): void {
   if (!found && labelFiles)
-    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was started`);
+    throw new Error(`${name}: the target holds label stream files that the broker does not list, so the stream cannot be taken as absent; nothing was ${ending}`);
 }
 
 /** The stopped target of an interrupted restore that an earlier release began holds no label stream,
@@ -468,7 +468,7 @@ function assertLabelFilesListed(name: string, found: StreamInfo | undefined, lab
 export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean): Promise<void> {
   const name = displayLabelStream(space);
   const found = await labelStreamInfo(broker, name);
-  assertLabelFilesListed(name, found, labelFiles);
+  assertLabelFilesListed(name, found, labelFiles, "started");
   if (!found) return sealRestoredDisplayLabels(broker, space, null, undefined);
   if (await assertEmptyDisplayLabels(broker, space, found) === "sealed") return;
   return sealRestoredDisplayLabels(broker, space, null, undefined, false);
@@ -480,7 +480,7 @@ export async function sealOrAcceptEmptyDisplayLabels(broker: IsolatedBroker, spa
 export async function removeDriftedDisplayLabels(broker: IsolatedBroker, space: string, labelFiles: boolean, announce: (stream: string, rows: number) => void): Promise<{ stream: string; rows: number } | undefined> {
   const name = displayLabelStream(space);
   const found = await labelStreamInfo(broker, name);
-  assertLabelFilesListed(name, found, labelFiles);
+  assertLabelFilesListed(name, found, labelFiles, "removed");
   if (!found) return undefined;
   try { await assertEmptyDisplayLabels(broker, space, found); return undefined; }
   catch (error) { if (!(error instanceof DriftedDisplayLabels)) throw error; }
