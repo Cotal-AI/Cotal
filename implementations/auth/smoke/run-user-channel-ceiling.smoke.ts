@@ -10,12 +10,12 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator, tokenAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import {
-  chatStream, chatSubject, createSpaceAuth, DEV_OWNER, epCall, invokeCommand, issuedUserCaller,
+  actorLedgerSource, chatStream, chatSubject, createSpaceAuth, DEV_OWNER, epCall, invokeCommand, issuedUserCaller,
   mintAcceptedToken, mintCreds, mintGeneration, mintLifecycleUid, newIdentity, registry, resolveService,
-  setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
+  permissionsFor, setupSpaceStreams, standaloneConnectOpts, withIssuerSession,
   type CotalMessage, type IssuedCaller, type RemoteManagerAuthorityMaterial,
   type RemoteManagerAuthorityRequest, type RemoteRunAdmissionResult, type RemoteRunAttemptResult,
-  type RunStatusView, type RuntimeProvider,
+  type RemoteRunSubmissionResult, type RunStatusView, type RunSubmissionView, type RuntimeProvider, type SpaceAuth,
 } from "@cotal-ai/core";
 import { emitSentinel } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -24,7 +24,7 @@ import { Manager, managerClusterArtifacts, registerRemoteManagerAuthority } from
 import * as remote from "../../manager/src/remote-authority.js";
 import "../../runtime/src/index.js";
 import { openAuthorityClient, remoteManagerRegistrationProof } from "../src/authority-client.js";
-import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, startAuthService, type AuthServiceHandle } from "../src/index.js";
+import { deriveOwnerForIdpSubject, grantActor, loadOwnerSecret, revokeActor, startAuthService, type AuthServiceHandle } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 
 const allowed = "build", forbidden = "private", text = "wake the run";
@@ -53,7 +53,8 @@ async function cell(name: string, check: () => Promise<void>): Promise<void> {
 type Client = Awaited<ReturnType<typeof managerClient>>;
 async function managerClient(nc: NatsConnection, space: string, caller: IssuedCaller, instanceId?: string) {
   const service = await resolveService(nc, space, "manager", caller, {
-    ...(instanceId !== undefined ? { instanceId } : {}), commands: ["run-start", "run-status"], deadlineMs: 10_000,
+    ...(instanceId !== undefined ? { instanceId, optionalCommands: ["run-start-keyed"] } : {}),
+    commands: ["run-start", "run-status"], deadlineMs: 10_000,
   });
   return { nc, space, caller, service, call: async (command: string, args: Record<string, unknown>) =>
     (await invokeCommand(nc, space, service, command, args, { deadlineMs: 10_000 })).reply };
@@ -73,31 +74,45 @@ async function postMessage(nc: NatsConnection, space: string, owner: string, act
 }
 
 /** DeliverPolicy.New skips history. Publish only after the actual wait consumer exists. */
-async function driveWait(client: Client, observer: NatsConnection, channel: string, post: () => Promise<void>): Promise<RunStatusView> {
-  const started = await client.call("run-start", { source: program(channel) });
+async function startRun(client: Client, source: string, keyed = false): Promise<string> {
+  const command = keyed ? "run-start-keyed" : "run-start";
+  const started = keyed
+    ? (await invokeCommand(client.nc, client.space, client.service, command, { source }, { id: mintLifecycleUid(), deadlineMs: 10_000 })).reply
+    : await client.call(command, { source });
   assert.ok(started.ok, `run-start must succeed (${started.error?.code})`);
-  const { runId } = started.data as { runId: string };
-  const jsm = await jetstreamManager(observer, { checkAPI: false });
-  const stream = chatStream(client.space), filter = chatSubject(client.space, "*", "*", channel);
+  const { runId } = started.data as RunSubmissionView;
+  assert.ok(runId, "run-start must return a run id");
+  return runId;
+}
+
+async function observeRun(client: Client, runId: string, onRunning?: () => Promise<void>): Promise<RunStatusView> {
   const deadline = performance.now() + 15_000;
-  let posted = false;
   while (performance.now() < deadline) {
     const reply = await client.call("run-status", { runId });
     if (!reply.ok && reply.error?.code === "not-found") { await delay(50); continue; }
     assert.ok(reply.ok, `run-status must succeed (${reply.error?.code})`);
     const view = reply.data as RunStatusView;
-    if (view.status && view.status.state !== "running") {
-      assert.ok(view.status.state !== "completed" || posted, "the run cannot complete before the fixture sends the message");
-      if (!posted) await post();
-      return view;
-    }
+    if (view.status && view.status.state !== "running") return view;
+    await onRunning?.();
+    await delay(50);
+  }
+  throw new Error("run did not reach a terminal outcome");
+}
+
+async function driveWait(client: Client, observer: NatsConnection, channel: string, post: () => Promise<void>, keyed = false): Promise<RunStatusView> {
+  const runId = await startRun(client, program(channel), keyed);
+  const jsm = await jetstreamManager(observer, { checkAPI: false });
+  const stream = chatStream(client.space), filter = chatSubject(client.space, "*", "*", channel);
+  let posted = false;
+  const view = await observeRun(client, runId, async () => {
     if (!posted && (await jsm.consumers.list(stream).next()).some(c => c.name.startsWith("wfw_") && c.config.filter_subject === filter)) {
       await post();
       posted = true;
     }
-    await delay(50);
-  }
-  throw new Error("run did not reach a terminal outcome");
+  });
+  assert.ok(view.status?.state !== "completed" || posted, "the run cannot complete before the fixture sends the message");
+  if (!posted) await post();
+  return view;
 }
 
 function waitRefusal(view: RunStatusView, channel: string): string | undefined {
@@ -106,6 +121,25 @@ function waitRefusal(view: RunStatusView, channel: string): string | undefined {
   const expected = `run ${view.runId} is not admitted to read channel "${channel}" (SPEC 14.8)`;
   // Only print the known admission refusal, never arbitrary endpoint or authentication errors.
   return [wait.errorMessage, view.status?.failure?.message].some(message => message?.includes(expected)) ? expected : undefined;
+}
+
+const generatedRoom = 'await conclave([], async (room) => room.channel, { name: "room" });';
+
+async function assertGeneratedRoomDenied(client: Client, direction: "read" | "publish to"): Promise<void> {
+  const view = await observeRun(client, await startRun(client, generatedRoom));
+  assert.equal(view.status?.state, "failed");
+  assert.ok(new RegExp(`is not admitted to ${direction} channel "conclave-[a-f0-9]{12}"`).test(view.status.failure?.message ?? ""));
+}
+
+function assertWaitCompleted(view: RunStatusView, channel: string): void {
+  const refusal = waitRefusal(view, channel);
+  if (refusal) console.error(`  channel wait refusal: ${refusal}`);
+  assert.equal(view.status?.state, "completed", `expected a completed run, got ${view.status?.state ?? "no status"}`);
+}
+
+function assertWaitDenied(view: RunStatusView, channel: string): void {
+  assert.equal(view.status?.state, "failed");
+  assert.ok(waitRefusal(view, channel), "the wait must fail at the channel admission check");
 }
 
 async function assertSuppliedCeilingRefused(client: Client): Promise<void> {
@@ -164,6 +198,7 @@ async function hostedManager(
     },
     runHosting: remote.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: account.accountPublicKey, processEpoch: registered.processEpoch,
       requestRunAdmission: request => authPost<RemoteRunAdmissionResult>(service, "/manager-service-authority", { idpToken, request }),
+      requestRunSubmission: request => authPost<RemoteRunSubmissionResult>(service, "/manager-service-authority", { idpToken, request }),
       requestRunAttempt: request => authPost<RemoteRunAttemptResult>(service, "/manager-service-authority", { idpToken, request }),
       call: authority,
     }),
@@ -185,6 +220,32 @@ async function authPost<T>(service: AuthServiceHandle, path: string, body: unkno
 async function observerFor(servers: string, auth: Awaited<ReturnType<typeof createSpaceAuth>>, space: string) {
   return openAuthorityClient({ server: servers, space, dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed },
     label: "run-ceiling-observer", grants: id => ({ publish: [`$JS.API.CONSUMER.LIST.${chatStream(space)}`], subscribe: [`_INBOX_${id}.>`] }), log: () => {} });
+}
+
+/** A native deny is expressible in issued permissions, but not in an actor ledger row. */
+async function callerWithDeny(auth: SpaceAuth, servers: string, instanceId: string, owner: string, actor: string, uid: string) {
+  const { space } = auth;
+  const caller: IssuedCaller = { owner, actor, uid, generation: mintGeneration(Math.floor(Date.now() / 1000) + 600) };
+  const issued = { generation: caller.generation, acceptedToken: mintAcceptedToken() };
+  const native = permissionsFor("manager-caller", space, { owner, actor, lifecycleUid: uid, connId: actor }, {
+    managerInstanceId: instanceId, capabilities: ["run"], issued, ledgerKind: "interactive",
+  });
+  const pub = (native.pub as { allow: string[] }).allow;
+  const sub = (native.sub as { allow: string[] }).allow.slice(1);
+  const deny = chatSubject(space, "*", "*", "team.secret");
+  const fixture = await openAuthorityClient({ server: servers, space, dataAccount: { pub: auth.account.pub, signingSeed: auth.account.signingSeed },
+    label: "run-ceiling-native-deny", grants: id => ({ publish: pub, subscribe: [`_INBOX_${id}.>`, ...sub] }), log: () => {} });
+  try {
+    await withIssuerSession({ servers, space, auth, tls: false }, async session => {
+      const prepared = await session.store.stage({ version: 1, ref: { space, ...caller }, sources: [actorLedgerSource(space, owner, actor, uid)],
+        permissions: { publish: { allow: { mode: "patterns", patterns: pub }, deny: [] }, subscribe: { allow: { mode: "patterns", patterns: sub }, deny: [deny] } } });
+      await session.store.release(prepared, async () => {});
+    });
+    return { fixture, client: await managerClient(fixture.nc, space, caller, instanceId) };
+  } catch (error) {
+    await fixture.close();
+    throw error;
+  }
 }
 
 async function userAuthCells(): Promise<void> {
@@ -212,7 +273,7 @@ async function userAuthCells(): Promise<void> {
     // The participant manager's registering actor can read both channels; the actual starter cannot.
     grantActor(stateDir, { owner, actor: "cli", scope: ["admin", "spawn", "run", "supervise"], allowSubscribe: [">"], allowPublish: [">"] });
     const runner = grantActor(stateDir, { owner, actor: "runner", scope: ["run"], allowSubscribe: [allowed], allowPublish: [] });
-    grantActor(stateDir, { owner: posterOwner, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [allowed, forbidden] });
+    grantActor(stateDir, { owner: posterOwner, actor: "cli", scope: [], allowSubscribe: [], allowPublish: [allowed, forbidden, "team.>"] });
     const idpToken = await signIn("runner"), posterToken = await signIn("poster");
     await setupSpaceStreams({ servers, space, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     const active = service = await startAuthService({ context: { accountPublicKey, lifecycleUid: mintLifecycleUid() }, space,
@@ -229,23 +290,23 @@ async function userAuthCells(): Promise<void> {
       connections.push(nc);
       return { nc, nonce };
     };
-    const { nc, nonce } = await dial({ idpToken, actor: runner.actor, ...callerView });
-    const caller = await issuedUserCaller(nc, space, nonce, { owner, actor: runner.actor, uid: runner.lifecycleUid! });
-    const client = await managerClient(nc, space, caller, state.instanceId);
+    const dialMember = async (row: typeof runner) => {
+      const { nc, nonce } = await dial({ idpToken, actor: row.actor, ...callerView });
+      const caller = await issuedUserCaller(nc, space, nonce, { owner, actor: row.actor, uid: row.lifecycleUid! });
+      return managerClient(nc, space, caller, state.instanceId);
+    };
+    const client = await dialMember(runner);
     const { nc: poster } = await dial({ idpToken: posterToken, actor: "cli" });
     const observer = await observerFor(servers, auth, space);
     try {
-      const run = (channel: string) => driveWait(client, observer.nc, channel, () => postMessage(poster, space, posterOwner, "cli", channel));
+      const post = (channel: string) => postMessage(poster, space, posterOwner, "cli", channel);
+      const run = (channel: string, from = client, keyed = false) =>
+        driveWait(from, observer.nc, channel, () => post(channel), keyed);
       await cell("user-auth: a ledger-authorized channel wait completes on another member's post", async () => {
-        const view = await run(allowed);
-        const refusal = waitRefusal(view, allowed);
-        if (refusal) console.error(`  user-auth wait refusal: ${refusal}`);
-        assert.equal(view.status?.state, "completed", `expected a completed run, got ${view.status?.state ?? "no status"}`);
+        assertWaitCompleted(await run(allowed), allowed);
       });
-      await cell("user-auth: the same member's wait outside its read grant is refused", async () => {
-        const view = await run(forbidden);
-        assert.equal(view.status?.state, "failed");
-        assert.ok(waitRefusal(view, forbidden));
+      await cell("user-auth: the manager's read reach does not admit a channel denied to the starter", async () => {
+        assertWaitDenied(await run(forbidden), forbidden);
       });
       await cell("user-auth: manager-caller exchange refuses an authenticated principal with no ledger row", async () => {
         const response = await authRequest(active, "/exchange", { idpToken: await signIn("ungranted"), actor: "cli", ...callerView });
@@ -255,6 +316,55 @@ async function userAuthCells(): Promise<void> {
         assert.ok(body.error?.includes('actor "cli" is not granted for this user'));
       });
       await cell("user-auth: the run-start endpoint refuses a caller-supplied ceiling", () => assertSuppliedCeilingRefused(client));
+      await cell("user-auth keyed: the starter's allowed channel wakes the run", async () => {
+        assertWaitCompleted(await run(allowed, client, true), allowed);
+      });
+      await cell("user-auth keyed: the starter's out-of-grant channel is refused", async () => {
+        assertWaitDenied(await run(forbidden, client, true), forbidden);
+      });
+      const grant = (actor: string, allowSubscribe: string[], lifecycleUid?: string) =>
+        grantActor(stateDir, { owner, actor, scope: ["run"], allowSubscribe, allowPublish: [">"],
+          ...(lifecycleUid !== undefined ? { lifecycleUid } : {}) });
+      await cell("user-auth: a same-lifecycle narrowing before admission removes the channel", async () => {
+        const row = grant("narrowed", [allowed, forbidden]);
+        const oldConnection = await dialMember(row);
+        grant(row.actor, [allowed], row.lifecycleUid);
+        assertWaitDenied(await run(forbidden, oldConnection), forbidden);
+      });
+      const team = grant("team-reader", ["team.>"]);
+      const wildcard = await dialMember(team);
+      await cell("user-auth: a wildcard grant admits a concrete channel within its pattern", async () => {
+        assertWaitCompleted(await run("team.build", wildcard), "team.build");
+      });
+      const denied = await callerWithDeny(auth, servers, state.instanceId, owner, team.actor, team.lifecycleUid!);
+      try {
+        await cell("user-auth: a native issued deny overrides the ledger wildcard for one channel", async () => {
+          assertWaitDenied(await run("team.secret", denied.client), "team.secret");
+        });
+        await cell("user-auth: the same native deny leaves a sibling within the ledger wildcard readable", async () => {
+          assertWaitCompleted(await run("team.build", denied.client), "team.build");
+        });
+      } finally { await denied.fixture.close(); }
+      await cell("user-auth: a generated room still cannot exercise channel publish authority", async () => {
+        await assertGeneratedRoomDenied(wildcard, "publish to");
+      });
+      await cell("user-auth: removing the starter's grant after wait open does not revoke the run", async () => {
+        const row = grant("departing", [allowed]);
+        const departing = await dialMember(row);
+        const id = await startRun(departing, program(allowed));
+        const jsm = await jetstreamManager(observer.nc, { checkAPI: false });
+        let removed = false;
+        const view = await observeRun(client, id, async () => {
+          if (removed) return;
+          const ready = (await jsm.consumers.list(chatStream(space)).next()).some(c => c.name.startsWith("wfw_") && c.config.filter_subject === chatSubject(space, "*", "*", allowed));
+          if (!ready) return;
+          assert.ok(revokeActor(stateDir, owner, row.actor));
+          removed = true;
+          await post(allowed);
+        });
+        assertWaitCompleted(view, allowed);
+        assert.ok(removed);
+      });
     } finally { await observer.close(); }
   } finally {
     try {
@@ -292,16 +402,15 @@ async function staticCell(): Promise<void> {
     const issued = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 172_800), acceptedToken: mintAcceptedToken() };
     const creds = await withIssuerSession({ servers, space, auth, tls: false }, session =>
       mintCreds(auth, identity, "agent", { lifecycleUid: uid, capabilities: ["run"], expiresInSeconds: 300, issued,
-        allowSubscribe: [allowed], allowPublish: [], issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] } }));
+        allowSubscribe: [allowed], allowPublish: [">"], issuance: { mode: "issue", store: session.store, accepted: session.accepted, sources: [] } }));
     const client = await managerClient(await open(creds), space, { owner: DEV_OWNER, actor: identity.id, uid, generation: issued.generation });
     const poster = newIdentity();
     const posterNc = await open(await mintCreds(auth, poster, "agent", { lifecycleUid: mintLifecycleUid(), allowSubscribe: [], allowPublish: [allowed] }));
     const observer = await observerFor(servers, auth, space);
     try {
       const view = await driveWait(client, observer.nc, allowed, () => postMessage(posterNc, space, DEV_OWNER, poster.id, allowed));
-      const refusal = waitRefusal(view, allowed);
-      if (refusal) console.error(`  static wait refusal: ${refusal}`);
-      assert.equal(view.status?.state, "completed");
+      assertWaitCompleted(view, allowed);
+      await cell("static: a generated room gains no read grant from a concrete channel grant", () => assertGeneratedRoomDenied(client, "read"));
     } finally { await observer.close(); }
   } finally {
     try { await manager?.stop(); }
