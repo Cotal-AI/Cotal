@@ -71,7 +71,7 @@ type Internals = {
   renewRemoteStandingBundle(force?: boolean): Promise<void>;
   ep: { refreshCredsRequestSafe(): Promise<void> };
   credentialRenewal: { remoteSupervisorCreds?: string; remoteExecutorCreds?: string; remoteRenewalDebt?: { processEpoch: number; reason: string; unadoptedSubjects: string[] }; };
-  servePlane: { sessionLedgerCreds?: string; sessionLedgerConn?: { nc: NatsConnection; creds?: string }; serviceServe?: { nc: NatsConnection; identity: Identity; grant: { epoch: number }; creds?: string }; };
+  servePlane: { sessionLedgerCreds?: string; sessionLedgerConn?: { nc: NatsConnection; creds?: string }; serviceServe?: { nc: NatsConnection; identity: Identity; grant: { epoch: number }; creds?: string }; syncClassSpawn(): void; };
   goalWriterComponent: { goalWriterCreds?: string; goalWriter?: { nc: NatsConnection; creds?: string }; };
 };
 
@@ -167,6 +167,9 @@ try {
   Object.assign(m.servePlane.serviceServe, { handle: { stop: async () => {} } });
   // This fixture tests family adoption, not branded endpoint authorization or dispatch.
   // Keep its transport-only seam explicit. The continuity smoke covers native serving.
+  // Serve replacement is a transport seam, not an authorization or dispatch test, and the serve grant above is a
+  // plain object that no registered service authorized, so re-serving the class rails on it would refuse.
+  m.servePlane.syncClassSpawn = () => {};
   m.dialServeConnection = async (_state, readCreds) => {
     const nc = await live(readCreds, held.serve);
     await nc.flush();
