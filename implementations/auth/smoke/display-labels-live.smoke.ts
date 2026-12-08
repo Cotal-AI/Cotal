@@ -402,7 +402,7 @@ try {
   };
   if (backupCase) {
     const caller = grant(alpha, "cli", ["admin", "tags", "spawn", "role:default"], [">"], undefined,
-      backupCase === "paired" ? [channel, "purge.empty"] : backupCase === "owed" ? [channel] : []);
+      backupCase === "paired" ? [channel, "purge.empty"] : backupCase === "owed" ? [channel] : backupCase === "lost" ? [channel, "purge.healthy", "purge.lossy"] : []);
     const limited = backupCase === "paired" ? grant(beta, "limited", ["tags"], ["elsewhere"]) : undefined;
     await checkBackupCase(caller, limited && (async () => {
       const person = await connectAs(beta, limited);
@@ -427,7 +427,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 203;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase === "lost" ? 10 : backupCase ? 4 : 203;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();
@@ -594,6 +594,10 @@ async function checkBackupCase(caller: EpCaller, refused?: () => Promise<import(
     const { checkOwedLabels } = await import("./_display-label-owed.js");
     assert.ok(direct);
     await checkOwedLabels({ ...options, root, caller, cliWith, idpUrl: base, direct });
+  } else if (backupCase === "lost") {
+    const { checkLostLabels } = await import("./_display-label-lost.js");
+    assert.ok(direct);
+    await checkLostLabels({ ...options, root, caller, idpUrl: base, direct });
   } else if (backupCase === "paired") {
     assert.ok(refused && purge);
     await checkPairedLabelRestore({ ...options, root, caller, refused, purge, idpUrl: base });

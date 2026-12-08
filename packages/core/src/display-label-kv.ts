@@ -35,11 +35,13 @@ function validateLabelInfo(space: string, name: string, config: StreamConfig, al
 
 export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
   const name = displayLabelStream(space);
-  const info = await jsm.streams.info(name).catch(error => {
+  // Only the INFO request that asks for deleted details carries the broker's loss record.
+  const info = await jsm.streams.info(name, { deleted_details: true }).catch(error => {
     if (!isStreamNotFound(error)) throw error;
     return undefined;
   });
   if (!info) return undefined;
+  if (info.state.lost !== undefined) throw new Error("display labels: the broker reports lost messages in the label stream");
   const { config } = info;
   validateLabelInfo(space, name, config, true);
   const cut = restoredDisplayLabelCut({ ...config });
