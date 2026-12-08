@@ -352,7 +352,11 @@ export function deferRestoreLabelSeal(prepared: PreparedRestore, heldLock: Maint
  *  of an earlier release that owes its seal is sealed empty and recorded; any other starts as it always did. */
 export async function assertActiveRestoreLabels(root: string, journal: RestoreActiveRecord, lock: MaintenanceLock): Promise<void> {
   const owed = journal.launch.displayLabelSealOwed === true;
-  if (journal.launch.displayLabelCut === undefined && !owed) return;
+  if (journal.launch.displayLabelCut === undefined && !owed) {
+    if (journal.launch.displayLabelState !== undefined)
+      throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`);
+    return;
+  }
   assertNoMaintenanceBroker(root, journal, lock);
   if (!owed) return recordedSealCheck(root, journal);
   await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));

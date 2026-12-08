@@ -886,6 +886,32 @@ async function orphanRecordCleared(): Promise<void> {
   pass("a private broker that started has written its log, so an empty log is what a start that died before any broker leaves");
 }
 
+/** An active journal that records a label state and no cut is a half-written or edited record, not an earlier release's. */
+async function stateWithoutCut(): Promise<void> {
+  must("backup", "restore", absentArtifact());
+  must("down", "--yes");
+  const active = readMaintenanceJournal(root);
+  assert.ok(active?.state === "active" && active.launch.displayLabelCut === null && active.launch.displayLabelState !== undefined);
+  const launch: Record<string, unknown> = { ...active.launch };
+  delete launch.displayLabelCut;
+  writeFileSync(journalPath, JSON.stringify({ ...active, launch }));
+  const edited = readFileSync(journalPath, "utf8");
+  const half = readMaintenanceJournal(root);
+  assert.ok(half?.state === "active" && half.launch.displayLabelCut === undefined && half.launch.displayLabelState !== undefined);
+  const refused = invoke(["up", "--detach"]);
+  assert.notEqual(refused.status, 0, output(refused));
+  assert.match(output(refused), new RegExp(`${name}: restore attempt ${active.restore.attemptId} recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`));
+  assert.equal(await isReachable(server), false, "no listener opened");
+  assert.equal(readFileSync(journalPath, "utf8"), edited, "the journal bytes are unchanged");
+  pass("an active journal that records a label state without its cut is refused by name before any listener starts");
+  asEarlierRelease();
+  const started = invoke(["up", "--detach"]);
+  assert.equal(started.status, 0, output(started));
+  assert.equal(await isReachable(server), true);
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  pass("an active journal with neither a label cut nor a state still starts as it does on main");
+}
+
 const MODES: Record<string, [() => Promise<void>, number]> = {
   "--order-no-mark-only": [orderNoSpawnMark, 1],
   "--order-watchdog-only": [orderWatchdogAlive, 1],
@@ -903,6 +929,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--owed-then-recovered-only": [owedThenRecovered, 1],
   "--orphan-handshake-only": [orphanHandshake, 2],
   "--orphan-record-cleared-only": [orphanRecordCleared, 8],
+  "--state-without-cut-only": [stateWithoutCut, 2],
   "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 
