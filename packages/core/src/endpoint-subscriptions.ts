@@ -783,6 +783,9 @@ export class EndpointSubscriptions {
     if (!watch.iter || !consumerStream || !consumerName || !this.conn.nc) return false;
     const { streamInfo: { created } } = await (await this.membershipFeedRegistry()).status();
     if (created !== streamCreated) return false;
+    // The client library renames its consumer when it starts to recreate it and reports the new name only once the broker
+    // has answered the create. A different name is a recreate in flight on this store, which the follower reconciles.
+    if ((watch.consumer as { name?: string } | undefined)?.name !== undefined && (watch.consumer as { name?: string }).name !== consumerName) return true;
     try { await (await jetstreamManager(this.conn.nc, { checkAPI: false })).consumers.info(consumerStream, consumerName); return true; }
     catch (err) {
       if (isJetStreamMissing(err, JetStreamApiCodes.ConsumerNotFound, JetStreamApiCodes.StreamNotFound)) return false;
