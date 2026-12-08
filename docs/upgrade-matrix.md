@@ -147,8 +147,10 @@ The Linux `aged-state` cell seeds the published 0.192.0 CLI and the legacy deskt
 folder before seeding the published 0.194.0 desktop runtime. The native CLI scheduler installs the
 target on its normal tick. The cell ages the release hold and next-attempt times to make that tick
 due, as in the other scheduler cells. If the scheduler succeeds but leaves a source-generation
-Manager running, the cell records that handoff and runs `cotal daemon stop --yes` and
-`cotal daemon start` in the same home. This exercises the target with the existing broker records.
+Manager running, the cell records that handoff and waits up to 330 seconds for a Manager that hosts
+nothing to move to the target by itself. For a Manager that still hosts something after that, it runs
+`cotal daemon stop --yes` and `cotal daemon start` in the same home. This exercises the target with
+the existing broker records.
 A failed scheduler attempt stays red. The cell also replaces the separate desktop runtime. For a candidate, the verified npm
 closure is arranged in the desktop runtime layout. Both services use the runner's systemd user
 manager. The desktop control space makes its connector result observable even when the aged
