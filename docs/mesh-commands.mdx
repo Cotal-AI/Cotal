@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 62. 48 commands.
+Cluster `ai.cotal.manager`, revision 63. 48 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -213,7 +213,7 @@ Registered declaration:
   "targeted": false,
   "capability": "manager.read",
   "inputDigest": "sha256:1db0472aaee8e6b9d8d3d430ee021a1b6efc559ab7c0b99186898c972c53dd2d",
-  "outputDigest": "sha256:82d53146f22aacb20b44a14de0a0d19e979c2fc66ef345cfa7eab19dfebd4421"
+  "outputDigest": "sha256:7e71ebd3e4ae2259daa70c74c7c9911e9f3c87db1e4527d7ecf7be878dc16c33"
 }
 ```
 
@@ -350,6 +350,10 @@ Output schema:
           "prompts": {
             "type": "boolean"
           },
+          "promptsReason": {
+            "type": "string",
+            "minLength": 1
+          },
           "askPermissions": {
             "type": "boolean"
           },
@@ -358,6 +362,25 @@ Output schema:
           },
           "reason": {
             "type": "string"
+          }
+        },
+        "if": {
+          "properties": {
+            "prompts": {
+              "const": false
+            }
+          }
+        },
+        "then": {
+          "required": [
+            "promptsReason"
+          ]
+        },
+        "else": {
+          "not": {
+            "required": [
+              "promptsReason"
+            ]
           }
         }
       }
