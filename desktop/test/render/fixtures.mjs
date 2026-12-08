@@ -102,6 +102,7 @@ export function nativeStub(scenario) {
       const request = args.request; let index = 0;
       (state.daemonOps ??= []).push(request.op);
       // run_request refuses every request while setup is interrupted or running, before it starts a bridge (app.rs).
+      if (state.holdInterruptedPortrait && request.op === "service") await new Promise(resolve => { window.__releaseInterruptedPortrait = resolve; });
       if (["SETUP_INTERRUPTED", "SETUP_RUNNING"].includes(state.statusRefusal?.code)) return fail(state.statusRefusal.code, state.statusRefusal.message);
       if (request.op === "status" && state.powerRequests?.length) state.powerStatusReads = (state.powerStatusReads ?? 0) + 1;
       if (request.op === "status" && state.stopReadyForMs && state.stopRequestedAt && Date.now() - state.stopRequestedAt >= state.stopReadyForMs) {
@@ -1982,6 +1983,175 @@ export const scenarios = [
     assert.equal(await page.locator("#recovery-panel").isVisible(), false, "no Repair");
     assert.equal(await page.locator("#recovery-panel").getByRole("button", { name: "Repair", exact: true }).count(), 0);
   } },
+  ...[false, true].map(cap => ({ name: cap ? "windows-restart-bounds-wait-for-portrait" : "windows-restart-waits-for-portrait", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true, holdNextServiceRead: true,
+  }, expect: async page => {
+    await page.waitForFunction(() => window.__pushStatus && !document.querySelector(".app").classList.contains("loading"));
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__releaseServiceRead && window.__renderState.daemonOps.includes("update-policy"));
+    const calls = () => page.evaluate(() => window.__renderState.appApplies ?? []);
+    const policies = () => page.evaluate(() => window.__renderState.daemonOps.filter(op => op === "update-policy").length);
+    if (cap) {
+      const time = new Date();
+      await page.clock.install({ time });
+      await page.clock.pauseAt(new Date(time.getTime() + 1000));
+    }
+    const before = await policies();
+    // Click through the DOM in the same clock turn as the wait begins.
+    await page.locator("#restart-update").evaluate(button => button.click());
+    assert.deepEqual(await calls(), [], "Restart must wait for the in-flight service portrait");
+    if (cap) {
+      await page.clock.runFor(29_999);
+      assert.deepEqual(await calls(), [], "Restart must wait for the full thirty-second bound");
+      await page.clock.runFor(1);
+      await page.clock.resume();
+    } else {
+      await page.evaluate(() => {
+        document.querySelector("#view-connection").click();
+        document.querySelector("#view-settings").click();
+      });
+      assert.equal(await policies(), before, "a new policy read stays behind the pending Restart");
+      await page.evaluate(() => window.__releaseServiceRead());
+    }
+    await page.waitForFunction(() => window.__releaseApply, null, { timeout: 5000 });
+    await page.evaluate(() => {
+      document.querySelector("#view-connection").click();
+      document.querySelector("#view-settings").click();
+    });
+    assert.equal(await policies(), before, "a new policy read stays behind the pending Restart");
+    if (cap) await page.evaluate(() => window.__releaseServiceRead());
+    await page.evaluate(() => window.__releaseApply());
+    await page.waitForFunction(expected => window.__renderState.daemonOps.filter(op => op === "update-policy").length === expected, before + (cap ? 1 : 2));
+    assert.deepEqual(await calls(), [{ explicit: true }], "the original press invokes apply once");
+  } })),
+  { name: "windows-restart-does-not-hold-persons-update-preference", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true, holdNextServiceRead: true,
+  }, expect: async page => {
+    await page.waitForFunction(() => window.__pushStatus && !document.querySelector(".app").classList.contains("loading"));
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__releaseServiceRead && !document.querySelector("#update-preference").disabled);
+    await page.click("#restart-update");
+    await page.locator("#update-preference").check();
+    assert.deepEqual(await page.evaluate(() => ({ auto: window.__renderState.autoUpdates, applies: window.__renderState.appApplies ?? [] })),
+      { auto: true, applies: [] }, "the preference change reaches native immediately while Restart still waits");
+    await page.evaluate(() => window.__releaseServiceRead());
+    await page.waitForFunction(() => window.__releaseApply);
+    await page.evaluate(() => window.__releaseApply());
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies), [{ explicit: true }]);
+  } },
+  { name: "windows-install-again-waits-for-portrait", state: {
+    installed: true, signedIn: true, platform: "win32", autoUpdates: false, holdInterruptedPortrait: true,
+    finishedStoppedUpdate: "0.161.0", statusRefusal: { code: "SETUP_INTERRUPTED", message: "Run the installer again to finish updating Cotal." },
+    appReceipt: { schema: 1, from: "0.156.0", target: "0.161.0", phase: "failed", reopen: true, reason: "Setup code 25: Setup stopped partway." },
+    appUpdate: { phase: "available", version: "0.161.0" }, applyHold: true,
+  }, expect: async page => {
+    await page.locator("#recover").waitFor();
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__releaseInterruptedPortrait);
+    await page.click("#view-connection");
+    await page.click("#recover");
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), [], "Install again must wait for the portrait");
+    await page.evaluate(() => window.__releaseInterruptedPortrait());
+    await page.waitForFunction(() => window.__releaseApply);
+    await page.evaluate(() => window.__releaseApply());
+  } },
+  { name: "windows-restart-persons-apps-check-supersedes-background", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true,
+    refreshService: { state: "pending", reason: "agents-running" },
+    agents: [{ ...auditAgents[0], agents: auditAgents[0].agents.slice(0, 1) }],
+  }, expect: async page => {
+    await page.click("#view-apps");
+    await page.locator('[data-app="claude"]').waitFor();
+    await page.click("#apps-refresh");
+    await page.waitForFunction(() => document.querySelector("#apps-message").textContent.includes("running agents finish"));
+    await page.click("#view-settings");
+    await page.click("#restart-update");
+    await page.waitForFunction(() => window.__releaseApply);
+    const reads = () => page.evaluate(() => window.__renderState.appsRequests.length);
+    const before = await reads();
+    await page.click("#view-apps");
+    assert.equal(await reads(), before, "the background read is deferred");
+    const check = page.locator("#apps-refresh");
+    assert.equal(await check.isEnabled(), true, "the person's Check stays available");
+    await check.click();
+    assert.equal(await reads(), before + 1, "the person's Check goes first");
+    await page.evaluate(() => window.__releaseApply());
+    await page.waitForFunction(() => !document.querySelector("#restart-update").disabled);
+    assert.equal(await reads(), before + 1, "the superseded read never reaches native");
+  } },
+  { name: "windows-restart-persons-connection-check-keeps-its-origin", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true,
+  }, expect: async page => {
+    await page.waitForFunction(() => window.__closeStatusWatch && document.querySelector("#space").value);
+    await page.evaluate(() => {
+      window.__renderState.statusRefusal = { code: "UNREACHABLE", message: "The background service did not answer." };
+      window.__closeStatusWatch({ v: 1, event: "result", ok: true, result: { closed: true } });
+    });
+    await page.locator("#recover").waitFor();
+    await page.click("#view-settings");
+    await page.click("#restart-update");
+    await page.waitForFunction(() => window.__releaseApply);
+    const calls = await page.evaluate(() => {
+      const state = window.__renderState;
+      delete state.statusRefusal;
+      state.connected = false;
+      state.account = undefined;
+      const before = state.daemonOps.length;
+      document.querySelector("#view-connection").click();
+      document.querySelector("#recover").click();
+      return before;
+    });
+    await page.waitForFunction(before => window.__renderState.daemonOps.slice(before).includes("service-status"), calls, { timeout: 5000 }).catch(() => {
+      assert.fail("the person's connection check must send its scoped service-status without waiting for apply");
+    });
+    await page.evaluate(() => window.__releaseApply());
+  } },
+  { name: "windows-restart-throw-releases-background-reads-in-order", state: {
+    installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true, applyError: "The update did not start.",
+    servicePortrait: { availability: "unknown", version: null, identityKnown: false, busy: true },
+  }, expect: async page => {
+    await page.click("#view-settings");
+    await page.click("#restart-update");
+    await page.waitForFunction(() => window.__releaseApply);
+    const before = await page.evaluate(() => {
+      const before = window.__renderState.daemonOps.length;
+      document.querySelector("#view-connection").click();
+      document.querySelector("#view-settings").click();
+      return before;
+    });
+    const reads = () => page.evaluate(before => window.__renderState.daemonOps.slice(before).filter(op => ["service", "update-policy"].includes(op)), before);
+    assert.deepEqual(await reads(), []);
+    assert.equal(await page.locator("#service-manage-action").isDisabled(), true);
+    await page.evaluate(() => window.__releaseApply());
+    await page.waitForFunction(before => window.__renderState.daemonOps.slice(before).includes("update-policy"), before);
+    assert.deepEqual(await reads(), ["service", "update-policy"]);
+    await page.click("#service-manage-action");
+    assert.deepEqual(await reads(), ["service", "update-policy", "service"], "the deferred portrait cleared loading after apply threw");
+  } },
+  ...["darwin", "linux"].map(platform => ({ name: `${platform}-restart-does-not-defer-window-reads`, state: {
+    installed: true, signedIn: true, connected: true, platform, autoUpdates: false, holdNextServiceRead: true,
+    appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true,
+  }, expect: async page => {
+    await page.click("#view-settings");
+    await page.waitForFunction(() => window.__releaseServiceRead);
+    if (platform === "darwin") {
+      await page.click("#restart-update");
+      await page.waitForFunction(() => window.__releaseApply);
+    }
+    const before = await page.evaluate(() => window.__renderState.daemonOps.length);
+    await page.evaluate(() => {
+      document.querySelector("#view-connection").click();
+      document.querySelector("#view-settings").click();
+    });
+    await page.waitForFunction(before => window.__renderState.daemonOps.slice(before).includes("update-policy"), before);
+    await page.evaluate(() => { window.__releaseServiceRead(); window.__releaseApply?.(); });
+    assert.deepEqual(await page.evaluate(() => window.__renderState.appApplies ?? []), platform === "darwin" ? [{ explicit: true }] : []);
+  } })),
   { name: "windows-update-cancelled-reads-stay-quiet-and-status-returns", state: {
     installed: true, signedIn: true, connected: true, platform: "win32", autoUpdates: false,
     appUpdate: { phase: "ready", version: "0.161.0" }, applyHold: true, recordPaints: true, relaunchWithOccupiedReceipt: true,

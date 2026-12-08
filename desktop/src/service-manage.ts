@@ -119,7 +119,7 @@ function shownLines(current: ServicePortrait): ServiceLine[] {
 }
 
 type Deps = {
-  request: (body: Request) => Promise<Record<string, unknown>>;
+  request: (body: Request, background?: boolean) => Promise<Record<string, unknown>>;
   action: (message: string, fn: () => Promise<void>) => Promise<void>;
   busy: () => boolean;
   start: () => Promise<void>;
@@ -209,12 +209,12 @@ function syncPowerButtons(): void {
   start.hidden = unknown || retrying || !shown.start;
 }
 
-async function load(): Promise<void> {
+async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
   try {
-    portrait = readPortrait(await deps.request({ op: "service" }));
+    portrait = readPortrait(await deps.request({ op: "service" }, background));
     if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
     shown = true;
   } catch (error) {
@@ -222,7 +222,7 @@ async function load(): Promise<void> {
     outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
   } finally {
     loading = false;
-    if (reloadInventory) { reloadInventory = false; void load(); }
+    if (reloadInventory) { reloadInventory = false; void load(true); }
     else paint();
   }
 }
@@ -284,7 +284,7 @@ export function clearServiceReview(): void {
   if (document.getElementById("service-portrait")) paint();
 }
 
-export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>): void {
+export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false): void {
   if (!document.getElementById("service-portrait")) return;
   if (!settingsOpen) { shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; return; }
   const snapshot = serviceInventorySnapshot(status);
@@ -294,7 +294,7 @@ export function renderServiceManagement(settingsOpen: boolean, status?: Record<s
   }
   inventorySnapshot = snapshot;
   paint();
-  if (!shown && !loading) void load();
+  if (!shown && !loading && !skipLoad) void load(true);
 }
 
 /** Ignore timestamps and other observations that cannot change the service's running list. */
