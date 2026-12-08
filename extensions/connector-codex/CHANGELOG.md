@@ -1,5 +1,11 @@
 # @cotal-ai/connector-codex
 
+## 0.199.2
+
+### Patch Changes
+
+- f216afb: On Linux, if Codex was updated or moved while a conversation was open, the Codex plugin now asks you to restart Codex and reopen the conversation instead of failing to start.
+
 ## 0.199.1
 
 No changes in this release.

@@ -1,5 +1,24 @@
 # cotal-ai
 
+## 0.199.2
+
+### Patch Changes
+
+- 46dce56: On Windows, Cotal explains when Windows refuses to add the missing background service task back and lets you try again.
+- Updated dependencies [72caf00]
+- Updated dependencies [7567943]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/cli@0.199.2
+  - @cotal-ai/auth@0.199.2
+  - @cotal-ai/connector-core@0.199.2
+  - @cotal-ai/delivery@0.199.2
+  - @cotal-ai/manager@0.199.2
+  - @cotal-ai/registry@0.199.2
+  - @cotal-ai/runtime@0.199.2
+  - @cotal-ai/owner-session@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/seat@0.199.2
+
 ## 0.199.1
 
 ### Patch Changes
