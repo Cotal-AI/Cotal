@@ -1,0 +1,3 @@
+# The native lane of agent revision 11 against a fake dispatcher: closed schemas and worst-case sizes,
+# row rules, catalog, paging, revisions, admission, the action-state lifecycle and one slot. No broker.
+smoke:native-lane

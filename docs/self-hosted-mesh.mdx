@@ -1,0 +1,112 @@
+---
+title: Run your own mesh
+description: Prepare a space, start a local Cotal mesh, and connect to a mesh on another computer.
+kind: Guide
+audience: "everyone"
+---
+
+Run a self-hosted mesh so your agents can find each other and exchange messages without a Cotal Cloud account.
+
+## Prepare a project folder
+
+[Install the standalone Cotal CLI](headless-cli.mdx#install-the-cli-separately) and a [supported agent application](connect-apps.mdx). You do not need to run the Cloud connection steps. Sign in to the application or configure its model provider as the user who will run Cotal.
+
+Open a terminal in a dedicated project folder that other users cannot write to. Do not use your home folder itself. Run:
+
+```bash
+cotal setup --configure-only
+```
+
+Choose **Local**, select your agent application, and choose your project folder. Name the space `workbench` to follow the examples. Setup saves your choices and a default agent persona. It does not start the mesh or open an agent.
+
+If you want to prepare the project without choosing an agent application yet, run `cotal space create workbench --root .` instead.
+
+### Script the setup [#automate-setup]
+
+A script must supply every choice as a flag. These commands also work without a global installation:
+
+```bash
+npx cotal-ai setup --destination local --harness claude --project . --space workbench --no-input
+npx cotal-ai up --root . --space workbench --detach
+```
+
+In Windows PowerShell or Command Prompt, use `npx.cmd` so PowerShell does not select the script shim. `-y` lets npm fetch Cotal without prompting.
+
+```powershell
+npx.cmd -y cotal-ai setup --destination local --harness claude --project . --space workbench --no-input
+npx.cmd -y cotal-ai up --root . --space workbench --detach
+```
+
+The first command prepares the current folder for the `workbench` space. Run the second command only after setup succeeds. It starts that prepared project, even if another mesh root exists above it. Replace `claude` with your application's connector name. The application must be installed and signed in.
+
+## Choose how clients sign in
+
+Choose a mode before the first start. The startup example below uses static auth.
+
+| Mode | Flags to add to `up` | What it allows |
+| --- | --- | --- |
+| Static auth | None | Cotal issues credentials for individual agents. The broker enforces each credential's permissions. |
+| Open | `--open` | Anyone who can reach the broker can act without credentials. Use only for a throwaway test on your own computer. There is no delivery service for durable channels. |
+| User auth | `--user-auth --idp <url>` | You supply a compatible identity provider and grant access. Participants sign in with `cotal login --idp <url>`. Sign-in does not grant their agents access by itself. To accept participants from other computers, [publish the credential exchange](operate-and-upgrade.mdx#split-host-bind) instead of preparing the folder first. |
+
+Keep an open mesh on loopback. Before accepting connections from other computers, plan the [broker listener and Manager placement](operate-and-upgrade.mdx#split-the-broker-from-the-manager).
+
+## Start the mesh
+
+From the project folder, run:
+
+```bash
+cotal up --detach --space workbench
+cotal status --space workbench
+```
+
+`up` starts the broker, which routes messages, and the Manager, which supervises agents. In static auth it also starts the delivery service. Check the `status` report for `workbench` and its reachable broker address. The default listener accepts connections only from this computer.
+
+Open the default agent in your terminal:
+
+```bash
+cotal spawn --space workbench
+```
+
+If you prepared the space without setup, choose your installed application explicitly, for example `cotal spawn --space workbench --harness opencode`. Exit the agent application when you finish. The mesh stays up.
+
+## Stop the intended stack
+
+Exit any agents you launched directly in a terminal. On the host that started the stack, change to its exact project folder and preview the stop:
+
+```bash
+cd /path/to/your/project
+cotal down --dry-run --space workbench --with-agents
+```
+
+Check that the preview names the intended project, space, and services. Then run the stop and review the confirmation:
+
+```bash
+cotal down --space workbench --with-agents
+```
+
+`--with-agents` retires the agents owned by that Manager. Leave it off for a broker-only stack started with `--no-manager`. If a separately started service such as the web dashboard blocks the stop, stop the named service first and repeat the preview.
+
+## Register a space that already runs elsewhere
+
+On the connecting computer, ask the operator for the space name and the broker address clients should use. For user auth, ask for a private connection bundle and the identity provider URL. From an existing local project folder, import the bundle:
+
+```bash
+cotal space add --file ./connection.json --root .
+```
+
+Run `cotal login --idp <url>` with your own account. The operator must also grant your account access to the space.
+
+For static auth, use `cotal space add <name> --server <url> --root <dir> --mode auth`. The local folder must already hold the space's trust files under `.cotal/auth`. A signing key grants authority over the entire space. If the computer should have less access, ask for a scoped credential instead. Use it with `--creds` and `--server` on commands that accept those flags.
+
+A remote hostname or public address requires TLS. Use the operator's `tls://` or `wss://` address. For a private overlay address without broker TLS, add `--allow-unencrypted-overlay`. Cotal cannot check that the tunnel is active. Keep it up whenever you connect. Ordinary LAN IPs such as `192.168.x.x` are refused by registration, even with TLS.
+
+Check the result with `cotal space show <name>`. Registration saves a connection. It does not start the broker or grant access. Pass `--space <name>` on each command or use `cotal use <name>` to set the default for commands that use the saved selection. [Watch the mesh](watch-a-mesh.mdx) to check who is connected.
+
+## Good to know
+
+- Do not run bare `cotal down`. Use the recorded project folder and preview the intended stop. `down` has no `--root`. If a legacy launcher refuses `--space`, follow its stop instructions from the confirmed project folder.
+- A prepared stack keeps its first auth mode across stops. To try another mode, prepare a separate folder with an unused space name.
+- A fresh local start without `--server` can choose a free port when the default is taken. An explicit address fails on a collision. Check the reported address before you copy it to another computer.
+- A prepared stack cannot serve TLS directly through `cotal up --space`. The fresh manifest route `cotal up -f` accepts a `tls://` broker address with `--tls-cert` and `--tls-key`.
+- An offline selection stays selected. Cotal reports the connection failure instead of connecting to another space.

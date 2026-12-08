@@ -7,9 +7,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
+import { countedAssert, emitSentinel, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { createSpaceAuth, registry, type Command, type SecretStore } from "@cotal-ai/core";
-import { isCommandFailure, recordMesh, recordPreparedSpace, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
+import { connectUserControlOrThrow, isCommandFailure, isConnectRefusal, recordMesh, recordPreparedSpace, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { cotalAuthProvider, ensureCalloutAuth, ensureOwnerSecret, ensurePinnedIdp, findInteractiveActor, grantActor, saveAuthServiceInfo, saveIdpSession } from "../dist/index.js";
 
 const counted = countedAssert(nodeAssert);
@@ -47,7 +47,7 @@ const decodeFailure = (code: number, face: string) => (error: unknown) => error 
 async function bearer(local: boolean): Promise<{ code: number | null; out: string; err: string }> {
   const child = spawn(process.execPath, ["--import", join(repo, "node_modules/tsx/dist/loader.mjs"), join(repo, "bin/cotal.ts"), "agent-bearer",
     ...(local ? ["--dir", dir] : ["--exchange-url", origin]), "--space", space, "--owner", owner, "--actor", actor, "--token-file", tokenFile, "--health-file", healthFile],
-    { cwd: root, env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, COTAL_HOME: process.env.COTAL_HOME, COTAL_NO_PROMPT: "1" }, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, killSignal: "SIGKILL" });
+    { cwd: root, env: { PATH: process.env.PATH, HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, COTAL_HOME: process.env.COTAL_HOME, COTAL_NO_PROMPT: "1", ...smokeTelemetryOff }, stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, killSignal: "SIGKILL" });
   let out = "", err = "";
   child.stdout.on("data", chunk => { out += chunk; }); child.stderr.on("data", chunk => { err += chunk; });
   const code = await new Promise<number | null>((done, reject) => { child.on("error", reject); child.on("close", done); });
@@ -93,6 +93,16 @@ try {
     set(403, {}); await assert.rejects(credentials(), local ? /HTTP 403/ : /withheld the reason \(HTTP 403\)/, `${face} preserves readable refusal without reason`);
   }
 
+  for (const code of [502, 503, 504]) {
+    for (const body of ["<html>private gateway text</html>", { error: "private gateway text" }]) {
+      set(code, body);
+      await assert.rejects(connectUserControlOrThrow({ space: remoteSpace }), (e: unknown) => isConnectRefusal(e) &&
+        e.kind === "transient" && e.code === "DEPENDENCY_UNAVAILABLE" && e.target?.space === remoteSpace &&
+        e.parts?.message.includes(`HTTP ${code}`) === true && !!e.parts.remedy && !e.message.includes("private gateway text"),
+      `remote exchange reports HTTP ${code} as unavailable regardless of body format`);
+    }
+  }
+
   // The manager list carries the login proof in its body, so neither arm follows a redirect.
   for (const local of [true, false]) {
     const list = () => cotalAuthProvider.listManagerInstances!({ store: local ? store : emptyStore, dir: local ? dir : remoteDir, space: local ? space : remoteSpace });
@@ -120,6 +130,12 @@ try {
       const health = JSON.parse(readFileSync(healthFile, "utf8")); assert.equal(health.state, "failed", `${face} records failure`); assert.match(health.reason, unreadable(code), `${face} records decode reason`);
     }
     set(403, { error: "fixture-denial" }); assert.match((await bearer(local)).err, /exchange refused: fixture-denial/, `${face} preserves readable refusal`);
+    const missing = `agent "${actor}": spawner "${owner}.parent" (an ancestor) is no longer granted`;
+    set(401, { error: `${missing} - re-grant it, then respawn (\`cotal spawn\`)` });
+    const refused = await bearer(local);
+    const diagnosis = `agent-bearer: exchange refused: ${missing}. Renewal requires that spawner's grant in space "${space}".`;
+    assert.deepEqual(refused, { code: 1, out: "", err: `${diagnosis}\n` }, `${face} strips older authority recovery instructions from stderr`);
+    assert.equal(JSON.parse(readFileSync(healthFile, "utf8")).reason, diagnosis, `${face} records only the command-free reason`);
   }
 
   const command = registry.all<Command>("command").find(c => c.name === "actor")!;

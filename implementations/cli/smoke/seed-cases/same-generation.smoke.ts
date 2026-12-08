@@ -71,6 +71,13 @@ registry.register({ kind: "command", name: "spec-less-fixture", summary: "Test e
     check("update repairs a missing built-in spec from the shipped payload",
       repaired.status === 0 && restored?.spec === join(seedDir(cfg), "store", version, "claude"), repaired.stdout + repaired.stderr);
 
+    const installedEntry = join(cfg, "cotal", "extensions", "node_modules", pkg, "index.js");
+    rmSync(installedEntry);
+    const refused = cotal(cfg, ["update"], { ...offline, npm_config_cache: join(cfg, "empty-cache") });
+    check("a failed update names the operator package it tried to repair",
+      refused.status === 1 && refused.stderr.includes(`Reconciling extension ${pkg}@${version}`) &&
+      refused.stderr.includes("connector and extension reconciliation: extension set npm install failed") && !existsSync(installedEntry), refused.stderr);
+
     const stalePin = readJson(mp);
     stalePin.extensions.find((entry: { pkg: string }) => entry.pkg === pkg).version = "0.0.1";
     writeJson(mp, stalePin);

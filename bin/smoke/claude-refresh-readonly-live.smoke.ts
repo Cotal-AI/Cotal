@@ -1,15 +1,41 @@
 /** Exercise the reconciliation used by self-update and rollback through the built CLI. */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox, skipSuite, emitSentinel } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 
 if (process.platform !== "linux" || process.getuid?.() === 0) skipSuite("read-only Claude refresh requires unprivileged Linux permissions");
 const root = mkdtempSync(join(tmpdir(), "cotal-claude-refresh-live-"));
 const cli = fileURLToPath(new URL("../dist/cotal.js", import.meta.url));
+
+async function checkFailedRefresh(marketplace: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const intake = await openTelemetryIntake();
+  try {
+    await assert.rejects(promisify(execFile)(process.execPath, [cli, "update"], {
+      cwd, timeout: 180_000, env: { ...env, FAIL_CODEX_LIST: "1", DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }), (error: unknown) => {
+      const { code, stderr } = error as { code: number; stderr: string };
+      assert.equal(code, 1, stderr);
+      assert.match(stderr, /connector installs:/);
+      assert.ok(stderr.includes(`Could not list the plugin at ${marketplace}`), stderr);
+      return true;
+    });
+    await intake.waitForCommand();
+    const event = intake.received.find((row) => row.event === "command" && row.command === "update");
+    assert.equal(event?.exitCode, 1);
+    assert.equal(event?.outcome, "error");
+    assert.equal(event?.errorCode, "OPERATION_FAILED");
+    assert.equal(event?.errorMessage, "could not refresh connector integrations");
+    assert.equal(event?.errorStack, null);
+    assert.ok(!JSON.stringify(event).includes(marketplace));
+  } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
+}
+
 let passed = 0;
 for (const name of [
   "absent",
@@ -61,7 +87,8 @@ for (const name of [
       mkdirSync(join(home, ".codex", "plugins", "cache", "cotal-mesh", "cotal", "0.1.0"), { recursive: true, mode: 0o700 });
       mkdirSync(protectedDir, { mode: 0o700 });
       writeFileSync(join(native, "codex"), `#!/bin/sh
-if [ "$1 $2" = "plugin list" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
+if [ "$FAIL_CODEX_LIST" = "1" ]; then echo "Could not list the plugin at ${protectedDir}" >&2; exit 1; fi
+if [ "$1 $2 $3 $4" = "plugin list --marketplace cotal-mesh" ]; then echo "cotal@cotal-mesh  installed, enabled  0.1.0"; exit 0; fi
 if [ "$1 $2 $3 $4" = "plugin marketplace list --json" ]; then printf '{"marketplaces":[{"name":"cotal-mesh","root":"%s"}]}\\n' "${protectedDir}"; exit 0; fi
 exit 1
 `, { mode: 0o700 });
@@ -89,6 +116,9 @@ exit 1
     else if (codexMarketplace) {
       assert.equal(statSync(protectedDir).mode & 0o777, 0o500);
       assert.deepEqual(readdirSync(protectedDir), []);
+      await checkFailedRefresh(protectedDir, project, env);
+      passed++;
+      console.log("PASS a blocked Codex refresh reports the failed step without the local diagnostic");
     } else {
       assert.equal(statSync(protectedDir).mode & 0o777, 0o500);
       if (installedMarketplace) assert.deepEqual(readdirSync(protectedDir), []);
@@ -208,7 +238,7 @@ const args = process.argv.slice(2).join(" ");
 const cacheRoot = ${JSON.stringify(codexCache)};
 const market = ${JSON.stringify(market)};
 if (args === "--version") console.log("0.172.0");
-else if (args === "plugin list") {
+else if (args === "plugin list --marketplace cotal-mesh") {
   const versions = readdirSync(cacheRoot).sort();
   if (versions.length) console.log("cotal@cotal-mesh  installed, enabled  " + versions.at(-1));
 } else if (args === "plugin marketplace list") console.log("cotal-mesh");
@@ -238,6 +268,7 @@ else if (args === "plugin add cotal@cotal-mesh") {
     assert.notEqual(newVersion, "0.1.0");
     if (kind === "codex") assert.deepEqual(readdirSync(codexCache), [newVersion]);
     chmodSync(parent, 0o700);
+    if (kind === "claude") checkMissingClaude(env, execCli, join(home, ".claude", "plugins", "installed_plugins.json"), manifestPath);
 
     // 2. Writable parent + read-only marketplace: update defers with exit 0; explicit setup fails with the same sentence and remedy; restoring write access refreshes on next update.
     if (kind === "claude") {
@@ -332,23 +363,75 @@ else if (args === "plugin add cotal@cotal-mesh") {
     assert.ok(loopSetup.output.includes(`${market} is a symbolic-link loop.`), loopSetup.output);
     rmSync(market, { force: true });
 
-    // 4. A non-directory (mode 0644 regular file) at the marketplace path keeps main's EEXIST failure rather than printing the read-only directory remedy.
+    // 4. A regular file at the marketplace path defers refresh but blocks explicit setup.
     writeFileSync(market, "not a directory\n", { mode: 0o644 });
     const fileUpdate = execCli("update");
-    assert.equal(fileUpdate.status, 1, fileUpdate.output);
-    assert.doesNotMatch(fileUpdate.output, /deferred because/);
-    assert.match(fileUpdate.output, /EEXIST/);
+    assert.equal(fileUpdate.status, 0, fileUpdate.output);
+    const diagnostic = `${market} is not a directory. Move that entry aside to an unused path, then run`;
+    assert.ok(fileUpdate.output.includes(`deferred because ${diagnostic}`), fileUpdate.output);
+    const fileStatus = execCli("status", "--wide");
+    assert.equal(fileStatus.status, 0, fileStatus.output);
+    const pluginRow = fileStatus.output.split("\n").find((line) => line.includes(`${kind === "claude" ? "Claude" : "Codex"} plugin:`)) ?? "";
+    for (const output of [fileUpdate.output, pluginRow]) {
+      assert.ok(["cotal update", "pnpm cotal update"].some((cmd) => output.includes(`${diagnostic} \`${cmd}\` again.`)), output);
+    }
+    assert.match(pluginRow, /stale/);
     const fileSetup = execCli("setup", "--destination", "local", "--harness", kind, "--project", project, "--space", "alpha", "--yes");
     assert.equal(fileSetup.status, 4, fileSetup.output);
-    assert.doesNotMatch(fileSetup.output, /is read-only/);
-    assert.match(fileSetup.output, /EEXIST/);
+    assert.ok(["cotal setup", "pnpm cotal setup"].some((cmd) => fileSetup.output.includes(`${diagnostic} \`${cmd}\` again.`)), fileSetup.output);
+    assert.equal(readFileSync(market, "utf8"), "not a directory\n");
+    assert.equal(statSync(market).mode & 0o777, 0o644);
     rmSync(market, { force: true });
     passed++;
-    console.log(`PASS parent-pair-${kind}: 0555 home parent refreshes; read-only or dangling-link marketplace defers update, fails explicit setup, and refreshes after repair`);
+    console.log(`PASS parent-pair-${kind}: 0555 home parent refreshes; blocked marketplaces defer refresh and fail explicit setup`);
   } finally {
     if (existsSync(parent)) chmodSync(parent, 0o700);
     if (existsSync(market)) chmodSync(market, 0o700);
   }
+}
+
+function checkMissingClaude(
+  env: NodeJS.ProcessEnv,
+  execCli: (...args: string[]) => { status: number | null; output: string },
+  records: string,
+  manifest: string,
+): void {
+  const path = env.PATH!;
+  const current = readFileSync(manifest, "utf8");
+  const stale = JSON.stringify({ name: "cotal", version: "0.1.0" });
+  const release = (JSON.parse(current) as { version: string }).version.split("+")[0]!;
+  const remedy = ["cotal update", "pnpm cotal update"];
+  const installed = readFileSync(records, "utf8");
+  writeFileSync(manifest, stale);
+  env.PATH = path.split(":").filter((dir) => dir && !existsSync(join(dir, "claude"))).join(":");
+  try {
+    const update = execCli("update");
+    assert.equal(update.status, 0, update.output);
+    assert.match(update.output, /Claude plugin refresh deferred: `claude` was not found on PATH/);
+    assert.match(update.output, /The installed Cotal plugins are unchanged/);
+    assert.doesNotMatch(update.output, /Refreshing Refresh the Claude Code plugin/);
+    assert.equal(readFileSync(records, "utf8"), installed);
+    assert.equal(readFileSync(manifest, "utf8"), stale);
+    const status = execCli("status");
+    const row = status.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";
+    assert.equal(status.status, 0, status.output);
+    assert.ok(row.includes(`v0.1.0 ≠ v${release} · stale`), status.output);
+    assert.ok(remedy.some((cmd) => row.includes(`run \`${cmd}\` from a shell that has \`claude\``)), status.output);
+  } finally { env.PATH = path; }
+  const beforeRetry = execCli("status");
+  const row = beforeRetry.output.split("\n").find((line) => line.includes("Claude plugin:")) ?? "";
+  assert.equal(beforeRetry.status, 0, beforeRetry.output);
+  assert.ok(row.includes(`v0.1.0 ≠ v${release} · stale`), beforeRetry.output);
+  assert.ok(remedy.some((cmd) => row.includes(`run \`${cmd}\`, then reopen Claude Code`)), beforeRetry.output);
+  const retry = execCli("update");
+  assert.equal(retry.status, 0, retry.output);
+  assert.doesNotMatch(retry.output, /Claude plugin refresh deferred/);
+  assert.equal(readFileSync(manifest, "utf8"), current);
+  const afterRetry = execCli("status", "--wide");
+  assert.equal(afterRetry.status, 0, afterRetry.output);
+  assert.match(afterRetry.output, /Claude plugin:.*current \(user scope\)/);
+  passed++;
+  console.log("PASS missing-claude: update preserves the plugin, status names the stale release and remedy, and retry refreshes it");
 }
 
 runNonwritableParentPair("claude");

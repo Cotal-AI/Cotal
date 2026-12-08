@@ -113,6 +113,7 @@ export async function runPending(args: ParsedArgs): Promise<void> {
       space,
       servers: server,
       creds: conn.creds,
+      tls,
       channels: [],
       consume: false,
       registerPresence: false,

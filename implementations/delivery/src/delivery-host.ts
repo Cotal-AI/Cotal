@@ -14,10 +14,13 @@
  * host's kick authority and none opens a kick credential of its own.
  *
  * The manifest grammar and the reconcile lifecycle are `runSpaceHost` in `@cotal-ai/workspace`,
- * shared with the auth callout host.
+ * shared with the auth callout host. The manifest is version 1 (a list of space names: no lane serves
+ * an endpoint) or version 2 (one object per space, `{"space": "<s>", "serve": ["artifacts"]}`), read by
+ * the one shared parser. `serve` is that lane's `--serve`: an unknown name refuses that lane alone, at
+ * its open, and a changed `serve` reopens that lane alone.
  */
 import type { ParsedArgs } from "@cotal-ai/core";
-import { runSpaceHost } from "@cotal-ai/workspace";
+import { parseSpaceManifest, runSpaceHost, type SpaceSettings, type SpaceSettingsManifest } from "@cotal-ai/workspace";
 import { openDeliveryLane, type DeliveryLog } from "./delivery.js";
 import { daemonRoot } from "./delivery-creds.js";
 import { hostKickAuthority } from "./kick-authority.js";
@@ -27,8 +30,35 @@ import { retainedBrokerSeed } from "./sys-creds.js";
  *  row left behind is the bucket TTL's to expire, as it is for a single-space daemon's 2s bound. */
 const STOP_BOUND_MS = 10_000;
 
-/** The flags of a single-space daemon. Each would be ignored or wrong for every other lane. */
-const SINGLE_SPACE_FLAGS = ["creds", "dev-mint", "shard", "shards"] as const;
+/** The flags of a single-space daemon. Each would be ignored or wrong for every other lane. `--serve`
+ *  is per space, so it is the manifest's `serve` field instead. */
+const SINGLE_SPACE_FLAGS = ["creds", "dev-mint", "shard", "shards", "serve"] as const;
+
+/** One lane's settings: the endpoints it serves besides delivery. */
+export interface DeliveryLaneSettings { serve: string[] }
+
+/** A version 2 entry takes `serve`, a list of endpoint names. Only the shape is checked here: the names
+ *  are checked when the lane opens, so an unknown one refuses that lane and not the whole manifest. */
+export const deliveryLaneSettings: SpaceSettings<DeliveryLaneSettings> = {
+  parse(_space, fields) {
+    const extra = Object.keys(fields).filter((k) => k !== "serve");
+    if (extra.length) throw new Error(`unknown field(s) ${extra.join(", ")}; an entry takes space and serve`);
+    if (!("serve" in fields)) return { serve: [] };
+    const serve = fields.serve;
+    // The shape only: a list of non-empty strings. Each element is one name, taken as it is and checked
+    // at the lane's open, so a name nobody serves refuses that lane and not the whole manifest.
+    if (!Array.isArray(serve) || !serve.every((n) => typeof n === "string" && n !== ""))
+      throw new Error(`serve must be a list of endpoint names, got ${JSON.stringify(serve)}`);
+    return { serve: [...new Set(serve as string[])].sort() };
+  },
+  version1: { serve: [] },
+};
+
+/** Parse a delivery host manifest with the host's own rules, or throw naming what is wrong, with the
+ *  message the host logs. A writer checks a manifest with it before renaming the file into place. */
+export function parseDeliveryHostManifest(text: string): SpaceSettingsManifest<DeliveryLaneSettings> {
+  return parseSpaceManifest(text, deliveryLaneSettings);
+}
 
 /** Refuse a `--spaces` run that is not one complete host invocation. Nothing is read or dialed yet. */
 function validateDeliveryHost(args: ParsedArgs): { manifest: string; server: string } {
@@ -41,7 +71,7 @@ function validateDeliveryHost(args: ParsedArgs): { manifest: string; server: str
     throw new Error("deliver: --space and --spaces are alternatives - name one space or a manifest of spaces, not both");
   const single = SINGLE_SPACE_FLAGS.filter((flag) => v[flag] !== undefined);
   if (single.length)
-    throw new Error(`deliver: ${single.map((f) => `--${f}`).join(" and ")} belong${single.length === 1 ? "s" : ""} to a single-space daemon and cannot be combined with --spaces; every lane reads its own space's credential from the root and runs one shard`);
+    throw new Error(`deliver: ${single.map((f) => `--${f}`).join(" and ")} belong${single.length === 1 ? "s" : ""} to a single-space daemon and cannot be combined with --spaces; every lane reads its own space's credential from the root and runs one shard${single.includes("serve") ? ", and a lane serves the endpoints its manifest entry names in \"serve\" (version 2)" : ""}`);
   if (manifest.trim() === "") throw new Error("deliver: --spaces needs the path of a space manifest");
   const server = v.server;
   if (!server) throw new Error("deliver: --spaces requires --server <url>; every lane of one host dials that one broker");
@@ -73,7 +103,8 @@ export async function runDeliveryHost(args: ParsedArgs): Promise<void> {
     console.error("! delivery host: no space on this root retained its system-account signing seed, so this process holds no kick authority; a lane kicks with its own connection evictor, and a lane without one refuses a live eviction");
   const host = await runSpaceHost({
     manifest,
-    open: (space) => openDeliveryLane({ space, server, root, rootNamed: v.root !== undefined, tls, log: laneLog(space), ...(kickAuthority !== undefined ? { kickAuthority } : {}) }),
+    settings: deliveryLaneSettings,
+    open: (space, lane) => openDeliveryLane({ space, server, root, rootNamed: v.root !== undefined, tls, serve: lane.serve, log: laneLog(space), ...(kickAuthority !== undefined ? { kickAuthority } : {}) }),
     startup: "servable",
     label: "delivery host",
     entry: "deliver --spaces",

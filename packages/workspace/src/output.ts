@@ -189,8 +189,8 @@ export function isCommandFailure(e: unknown): e is CommandFailure {
  *  {@link recordOperationSpaceNote} recorded on how it was chosen, and the warnings
  *  {@link recordOperationWarning} recorded. {@link recordOperationContext} names the selected command
  *  and its resolved target. `reportedFailure` holds the classification of a failure the command
- *  reported itself instead of throwing. `quiet` keeps warnings off stderr. */
-export interface OperationScope { command?: string; target?: unknown; space?: string; spaceNote?: { space: string; text: string }; warnings?: OutputWarning[]; quiet?: boolean; reportedFailure?: Pick<CommandFailure, "outcome" | "code"> }
+ *  reported itself instead of throwing, with an optional fixed telemetry diagnostic. `quiet` keeps warnings off stderr. */
+export interface OperationScope { command?: string; target?: unknown; space?: string; spaceNote?: { space: string; text: string }; warnings?: OutputWarning[]; quiet?: boolean; reportedFailure?: Pick<CommandFailure, "outcome" | "code"> & { diagnostic?: string } }
 
 // Kept on a global key so two copies of this module share one scope, as the failure brand does.
 const operationScope = ((globalThis as { [key: symbol]: unknown })[Symbol.for("cotal.operationScope")] ??= new AsyncLocalStorage<OperationScope>()) as AsyncLocalStorage<OperationScope>;

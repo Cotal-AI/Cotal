@@ -6,12 +6,13 @@
  *  signal path then re-teardowned the same stack with none of it (#1307). The helpers live here so
  *  the two teardown verbs cannot drift apart again. */
 import { c } from "../ui.js";
-import { loadMeshes, probeLiveness, type LocalProcessContext, type ManagerSpareSeats, resolveControlTarget } from "@cotal-ai/workspace";
+import { loadManagerInstanceIdentity, loadMeshes, probeLiveness, type LocalProcessContext, type ManagerSpareSeats, resolveControlTarget } from "@cotal-ai/workspace";
 import { askManager } from "@cotal-ai/workspace/control";
 import { cliControl } from "./control.js";
 
 export type SpareSeatRow = {
   name: string;
+  lifecycleUid?: string;
   mode?: string;
   pid?: number;
   agent?: string;
@@ -23,10 +24,13 @@ export type SpareSeatRow = {
  *  established by the exact-process capability marker, so a down broker cannot make the local
  *  manager unstoppable. A failure here is reported before that marker is read, so it promises
  *  nothing about the seats: a `stop` manager stops its in-process seats either way. */
-export async function listManagerSeatsForSpare(context: LocalProcessContext): Promise<SpareSeatRow[] | undefined> {
+export async function listManagerSeatsForSpare(context: LocalProcessContext, exact = false): Promise<SpareSeatRow[] | undefined> {
+  const explain = (text: string) => { if (!exact) console.error(c.dim(text)); };
+  const instanceId = exact ? loadManagerInstanceIdentity(context.root, context.space)?.instanceId : undefined;
+  if (exact && !instanceId) return undefined;
   const mesh = loadMeshes().find((candidate) => candidate.root === context.root && candidate.space === context.space);
   if (!mesh) {
-    console.error(c.dim("could not list managed agents (this root has no recorded mesh)"));
+    explain("could not list managed agents (this root has no recorded mesh)");
     return undefined;
   }
   let target;
@@ -38,15 +42,15 @@ export async function listManagerSeatsForSpare(context: LocalProcessContext): Pr
       { onRefusal: "throw" },
     );
   } catch (e) {
-    console.error(c.dim(`could not list managed agents (${(e as Error).message})`));
+    explain(`could not list managed agents (${(e as Error).message})`);
     return undefined;
   }
-  const reply = await askManager(cliControl, target.space, target.server, "ps", undefined, target.auth, "any");
+  const reply = await askManager(cliControl, target.space, target.server, "ps", undefined, target.auth, "any", undefined, instanceId ? { instanceId } : undefined);
   if (!reply.ok || !Array.isArray(reply.data)) {
     const reason = reply.code === "permission-denied"
       ? "access denied; continuing shutdown checks without an agent inventory. To inspect agents before stopping, run `cotal ps` with an authorized account"
       : reply.error ?? "invalid ps reply";
-    console.error(c.dim(`could not list managed agents (${reason})`));
+    explain(`could not list managed agents (${reason})`);
     return undefined;
   }
   return reply.data as SpareSeatRow[];

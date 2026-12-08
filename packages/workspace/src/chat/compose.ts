@@ -3,7 +3,7 @@
  * send or a slash command's result says, and how people and a session's end are named. Nothing here
  * holds state. A front end keeps its own state and folds these decisions into it.
  */
-import { assertValidRole, mentionsIn, oneLine } from "@cotal-ai/core";
+import { assertValidRole, mentionsIn, oneLine, sleepingDmNotice } from "@cotal-ai/core";
 import type { AttentionMode, ChannelMode } from "@cotal-ai/core";
 import { concreteChannelProblem, offlineRecipientNotice, shownTime } from "../messaging.js";
 import type { AdmittedChatSession, CloseReport, ConnectionReport, ConnectionState, PublishResult, Result, SessionIdentity } from "./session.js";
@@ -142,7 +142,7 @@ export async function publish(session: AdmittedChatSession, to: Recipient, text:
 /**
  * What a publish outcome leaves. Stored clears the draft only when it still holds what was sent, and
  * answers a reply once: a recipient not changed during the send (the same object) drops its
- * `replyTo`. Stored to an offline agent, or an unknown outcome, adds a notice; an unknown outcome is
+ * `replyTo`. Stored to an asleep or offline agent, or an unknown outcome, adds a notice; an unknown outcome is
  * never resent. A refusal changes nothing.
  */
 export function settlePublish(
@@ -155,9 +155,9 @@ export function settlePublish(
   const to = sent.to;
   const recipient: Recipient | undefined = now.recipient === to && (to.kind === "channel" || to.kind === "peer") && to.replyTo ? withoutReply(to) : now.recipient;
   const draft = now.draft === sent.draft ? "" : now.draft;
-  return result.recipientStatusAtSend === "offline" && result.recipient
-    ? { recipient, draft, notice: { tone: "waiting", text: offlineRecipientNotice(result.recipient.name) } }
-    : { recipient, draft };
+  const notice = sleepingDmNotice(result.recipientStatusAtSend) ?? (result.recipientStatusAtSend === "offline" && result.recipient
+    ? offlineRecipientNotice(result.recipient.name) : undefined);
+  return notice ? { recipient, draft, notice: { tone: "waiting", text: notice } } : { recipient, draft };
 }
 
 function withoutReply(to: Extract<Recipient, { replyTo?: string }>): Recipient {

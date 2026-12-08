@@ -19,18 +19,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { encodeUser } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   CotalEndpoint,
+  channelBucket,
   createSpaceAuth,
   credsClaims,
+  credsFromJwt,
+  isPublishPermissionDenied,
   isReachable,
   mintCreds,
   mintLifecycleUid,
   newIdentity,
+  presenceBucket,
   provisionAgent,
   probeConnect,
+  readChannelRegistry,
   registry,
   seedChannelRegistry,
   serverConfig,
@@ -39,6 +46,7 @@ import {
 import { createSuite, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal, teardownPathOnSignal } from "@cotal-ai/smoke-kit";
 import { agentGrants, authDir, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, userAuthStateDir } from "@cotal-ai/workspace";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -241,7 +249,15 @@ try {
     check(`a ${fault} roster cannot rule out managers for the seats it saw`,
       read.envelope?.result?.managers === "unread" && (fault === "unpopulated" ? rows.length === 0 : rows.length > 0 && rows.every((row) => row.managed === null)), shown(read));
   }
-  const partialPlain = await run(["who", "--plain"], { SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload);
+  const presenceIntake = await openTelemetryIntake();
+  const partialPlain = await run(["who", "--space", space, "--plain"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: presenceIntake.url, SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "partial-plain.json") }, faultPreload)
+    .finally(async () => {
+      await presenceIntake.waitForCommand();
+      await new Promise<void>(resolve => presenceIntake.server.close(() => resolve()));
+    });
+  const presenceEvents = presenceIntake.received.filter(row => row.event === "command");
+  check("an incomplete presence read records a fixed diagnostic without local details", presenceEvents.length === 1 && presenceEvents[0]?.errorCode === "OPERATION_PARTIAL" &&
+    presenceEvents[0].errorMessage === "the presence roster could not be read completely" && presenceEvents[0].errorStack === null && !JSON.stringify(presenceIntake.received).includes(space));
   check("a partial roster with no rows does not declare the space empty", partialPlain.status === 4 && partialPlain.stdout.includes("partial roster has no agent rows") && !partialPlain.stdout.includes("no agents present"), shown(partialPlain));
 
   const diagnosticMarker = "fixture: probe module failed";
@@ -273,8 +289,10 @@ try {
     (liveRows.carol?.condition as { code?: string } | null)?.code === "auth" && liveRows.bob?.activity === "reviewing the change" && stamp(liveRows.bob?.activitySince) && liveRows.alice?.activitySince === null,
     { status: live.status, bob: liveRows.bob, carol: liveRows.carol });
   const livePlain = await run(["endpoints", "--plain"]);
+  // The live fixture may outlast the seconds display on a busy host.
   check("the endpoints report words the condition and the ages from those values",
-    livePlain.status === 0 && /carol\s.*idle \(auth for \d+s\) - unchanged for \d+s/.test(livePlain.stdout) && /reviewing the change \(set \d+s ago\)/.test(livePlain.stdout), shown(livePlain));
+    livePlain.status === 0 && /carol\s.*idle \(auth for \d+[smhd]\) - unchanged for \d+[smhd]\b/.test(livePlain.stdout) &&
+    /reviewing the change \(set \d+[smhd] ago\)/.test(livePlain.stdout), shown(livePlain));
   const targetedPresence = await run(["endpoints", "--space", space, "--server", servers, "--plain"]);
   const rosterCommand = /^  (cotal who[^\r\n]*?)(?: {2,}Read the agent roster|$)/m.exec(targetedPresence.stdout)?.[1];
   const rosterRetry = rosterCommand && await run(rosterCommand.split(" ").slice(1));
@@ -282,6 +300,64 @@ try {
     targetedPresence.status === 0 && rosterCommand === `cotal who --plain --space ${space} --server ${servers}` &&
     !!rosterRetry && rosterRetry.status === 0 && rosterRetry.stdout.startsWith(`Mesh: ${space}\n`) && rosterRetry.stdout.includes("bob/reviewer"),
     { presence: shown(targetedPresence), rosterCommand, rosterRetry: rosterRetry && shown(rosterRetry) });
+
+  // Force the watch-backed presence read, and deny the unrelated channel registry at the broker.
+  const watcher = join(home, "endpoint-watcher.creds");
+  const watchIdentity = newIdentity();
+  const { pub, sub } = credsClaims(await mintCreds(auth, watchIdentity, "observer")).nats!;
+  const channelStream = `KV_${channelBucket(space)}`;
+  const signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  try {
+    const jwt = await encodeUser("observer", fromPublic(watchIdentity.id), fromPublic(auth.account.pub), {
+      pub: { ...pub, deny: [...(pub?.deny ?? []), `$JS.API.DIRECT.GET.KV_${presenceBucket(space)}`,
+        `$JS.API.STREAM.INFO.${channelStream}`, `$JS.API.CONSUMER.CREATE.${channelStream}.>`] }, sub,
+    }, { signer, exp: Math.floor(Date.now() / 1000) + 600 });
+    writeFileSync(watcher, credsFromJwt(jwt, watchIdentity), { mode: 0o600 });
+  } finally { signer.clear(); }
+  let channelDenied = false;
+  try { await readChannelRegistry({ servers, space, creds: readFileSync(watcher, "utf8"), directGet: true }); }
+  catch (error) { channelDenied = isPublishPermissionDenied(error); }
+  check("the broker denies the scoped observer's channel registry read", channelDenied);
+  const watchTarget = ["--space", space, "--server", servers];
+  const watchScope = [...watchTarget, "--creds", watcher];
+  const endpointScope = ["endpoints", ...watchScope];
+  const healthyWatch = await run([...endpointScope, "--json"]);
+  check("endpoints reads a healthy watch as complete", healthyWatch.status === 0 && healthyWatch.envelope?.completeness === "complete" && !!rowsOf(healthyWatch).alice, {
+    exit: healthyWatch.status, code: healthyWatch.envelope?.error?.code,
+  });
+  const whoWatch = await run(["who", ...watchScope, "--json"]);
+  check("who returns the authorized roster without channel registry access", whoWatch.status === 0 &&
+    whoWatch.envelope?.outcome === "ok" && whoWatch.envelope.completeness === "complete" && whoWatch.envelope.result?.view === "current" && !!rowsOf(whoWatch).alice,
+    { exit: whoWatch.status, code: whoWatch.envelope?.error?.code, hasAlice: !!rowsOf(whoWatch).alice });
+
+  const catalog = join(meshRoot, ".cotal", "agents");
+  mkdirSync(catalog, { mode: 0o700 });
+  writeFileSync(join(catalog, "alice.md"), "---\nname: alice\nsubscribe: []\n---\nFixture only.\n", { mode: 0o600 });
+  const personaOverlay = ["personas", "list", "--running", ...watchTarget];
+  const ordinaryOverlay = await run(personaOverlay);
+  check("the ordinary persona overlay marks the live catalog name as running",
+    ordinaryOverlay.status === 0 && /^alice\s+● running$/m.test(ordinaryOverlay.stdout), { exit: ordinaryOverlay.status });
+  const scopedOverlay = await run([...personaOverlay, "--creds", watcher]);
+  check("the persona overlay marks the authorized agent running without channel registry access",
+    scopedOverlay.status === 0 && /^alice\s+● running$/m.test(scopedOverlay.stdout), { exit: scopedOverlay.status });
+
+  for (const [fault, code] of [["unpopulated", "ROSTER_INCOMPLETE"], ["stale", "ROSTER_STALE"], ["error", "ROSTER_ERROR"]] as const) {
+    const trace = join(home, `endpoints-${fault}.json`);
+    const read = await run([...endpointScope, "--json"], { SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: fault, SMOKE_WHO_WATCH_TRACE: trace }, faultPreload);
+    const observed = existsSync(trace) ? JSON.parse(readFileSync(trace, "utf8")) as { fault: string; events: string[] } : undefined;
+    const expectedRows = fault === "unpopulated" ? Object.keys(rowsOf(read)).length === 0 : !!rowsOf(read).alice;
+    check(`endpoints reports a live ${fault} watch as partial`, observed?.fault === fault && observed.events.some(e => e.startsWith("observed "))
+      && expectedRows && read.status === 4 && read.envelope?.outcome === "partial" && read.envelope.completeness === "partial"
+      && read.envelope.warnings.some(w => w.code === code) && read.stderr === "", {
+        observed: observed?.events.some(e => e.startsWith("observed ")) === true, expectedRows, exit: read.status, completeness: read.envelope?.completeness,
+      });
+  }
+  const partialEndpoints = await run([...endpointScope, "--plain"], {
+    SMOKE_WATCH_ENDPOINT: "endpoints", SMOKE_WHO_WATCH_FAULT: "unpopulated", SMOKE_WHO_WATCH_TRACE: join(home, "endpoints-partial-plain.json"),
+  }, faultPreload);
+  check("a partial endpoints report does not declare the snapshot empty", partialEndpoints.status === 4
+    && partialEndpoints.stdout.includes("The partial presence snapshot returned no participant rows.")
+    && !partialEndpoints.stdout.includes("No participants in this presence snapshot."), { exit: partialEndpoints.status });
 
   const plain = await run(["who", "--plain"], { FORCE_COLOR: "1" });
   const rich = await run(["who"], { FORCE_COLOR: "1" });
@@ -299,8 +375,18 @@ try {
   // ── a manager on the roster that does not answer: the managed column is unknown, the read partial ─
   await join_("manager", { role: "manager", kind: "endpoint" });
   await wait(800);
-  const unread = await run(["who", "--json"]);
+  const censusIntake = await openTelemetryIntake();
+  const unread = await run(["who", "--json"], { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: censusIntake.url })
+    .finally(async () => {
+      await censusIntake.waitForCommand();
+      await new Promise<void>((resolve) => censusIntake.server.close(() => resolve()));
+    });
   check("a manager that does not answer makes who partial with exit 4", unread.status === 4 && unread.envelope?.outcome === "partial" && unread.envelope.completeness === "partial" && unread.envelope.error?.code === "OPERATION_PARTIAL", shown(unread));
+  const censusEvents = censusIntake.received.filter(row => row.event === "command");
+  const censusEvent = censusEvents[0];
+  check("who records the unread Manager census without space or stack details", censusEvents.length === 1 && censusEvent?.errorCode === "OPERATION_PARTIAL" &&
+    censusEvent?.errorMessage === "the Manager census could not be read during the roster check" && censusEvent?.errorStack === null && !JSON.stringify(censusIntake.received).includes(space),
+    { exit: unread.status, code: censusEvent?.errorCode, diagnosticPresent: Boolean(censusEvent?.errorMessage) });
   check("the warning names the unread census and every agent's managed is unknown", unread.envelope?.warnings.some((w) => w.code === "MANAGERS_UNREAD") === true && unread.envelope.result?.managers === "unread" && Object.values(rowsOf(unread)).every((r) => r.managed === null), { warnings: unread.envelope?.warnings, managers: unread.envelope?.result?.managers });
   const unreadPlain = await run(["who", "--plain"]);
   check("the report still prints, with managed shown as unknown", unreadPlain.status === 4 && /alice\/builder\s+working.*unknown/.test(unreadPlain.stdout) && /MANAGERS_UNREAD|could not ask the managers/.test(unreadPlain.stderr), shown(unreadPlain));
@@ -324,6 +410,15 @@ try {
   writeFileSync(probe, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
   const denied = await run(["who", "--json", "--creds", probe, "--space", space, "--server", servers]);
   check("a credential that may not read presence is a PERMISSION_DENIED refusal, exit 2, not an empty roster", denied.status === 2 && denied.envelope?.outcome === "refused" && denied.envelope.error?.code === "PERMISSION_DENIED" && denied.envelope.result === null, shown(denied));
+  const endpointsDenied = await run(["endpoints", "--json", "--creds", probe, "--space", space, "--server", servers]);
+  const endpointRefusal = endpointsDenied.envelope?.error;
+  check("endpoints still refuses a denied presence read and asks only for presence access", endpointsDenied.status === 2 && endpointRefusal?.code === "PERMISSION_DENIED" &&
+    endpointRefusal.remedy?.includes("read the presence bucket") === true && endpointsDenied.envelope?.result === null,
+    { exit: endpointsDenied.status, code: endpointRefusal?.code });
+  const personaDenied = await run([...personaOverlay, "--creds", probe]);
+  check("the persona overlay still refuses a credential denied presence without marking the catalog",
+    personaDenied.status === 2 && personaDenied.stderr.includes("may not read") && !/^alice\s+[●○]/m.test(personaDenied.stdout),
+    { exit: personaDenied.status });
 
   // ── a --creds credential that may read the roster, with the manager still on it ──────────────────
   const reader = join(home, "reader.creds");

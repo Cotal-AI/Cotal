@@ -24,12 +24,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createSpaceAuth, isReachable, mintCreds, mintLifecycleUid, newIdentity, principalKey,
-  registry, serverConfig, setupSpaceStreams, DEV_OWNER,
+  createSpaceAuth, inspectCredHealth, isReachable, mintCreds, mintLifecycleUid, newIdentity,
+  principalKey, registry, serveIssuanceGateKv, serverConfig, setupSpaceStreams, DEV_OWNER,
   type AgentHandle, type Connector, type LaunchSpec, type Presence, type SecretStore,
 } from "@cotal-ai/core";
-import { authDir, saveSpaceAuth, workspaceSecretStore, agentSecretKeyForFile } from "@cotal-ai/workspace";
+import { authDir, deliveryCredsKey, saveSpaceAuth, workspaceSecretStore, agentSecretKeyForFile } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
+import { MANAGER_ENDPOINT } from "../src/manager-service-contract.js";
 import { bootDeliveryDaemon, type DeliveryDaemon } from "./_boot-delivery.js";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
@@ -156,6 +157,57 @@ try {
     await M.renewDaemonCreds();
     check("the renewal pass READ the managed credential through the injected store (a scan that reads a different store silently renews nothing)",
       store.sawSince(before, "get", credKey), store.seen.slice(before).filter((x) => x.op === "get"));
+  }
+
+  console.log("B.2. a refused delivery renewal claim leaves manager credentials eligible for renewal");
+  {
+    const manager = mgr;
+    const serving = manager["servePlane"].serviceServe;
+    if (!serving || !a.seed) throw new Error("fixture needs serve and managed-static identities");
+    const deliveryKey = deliveryCredsKey(space, { injected: true });
+    const stagedDelivery = await mintCreds(auth, newIdentity(), "delivery", { expiresInSeconds: 30 });
+    await store.put(deliveryKey, stagedDelivery);
+
+    async function checkRenewal(label: string, ownsDeliveryRenewal: boolean): Promise<void> {
+      const expiresAt = Math.floor(Date.now() / 1000) + 20;
+      const stagedServe = await manager["withEndpointServeExecutor"](({ authKv }) =>
+        mintCreds(auth, serving!.identity, "endpoint-serve", {
+          endpointServe: serving!.grant,
+          serveIssuance: serveIssuanceGateKv(authKv, space, {
+            endpoint: MANAGER_ENDPOINT, instanceId: serving!.grant.instanceId,
+          }),
+          expiresAt,
+        }));
+      const stagedStatic = await mintCreds(auth, { id: a.id, seed: a.seed! }, "agent", {
+        lifecycleUid: a.lifecycleUid, expiresAt,
+      });
+      serving!.creds = stagedServe;
+      await store.put(credKey, stagedStatic);
+      const renewAt = Math.max(inspectCredHealth(stagedServe).renewAt!, inspectCredHealth(stagedStatic).renewAt!);
+      await wait(Math.max(0, renewAt * 1000 - Date.now()));
+      check(`${label}: both staged credentials are near expiry`,
+        inspectCredHealth(stagedServe).state === "near-expiry" && inspectCredHealth(stagedStatic).state === "near-expiry");
+      await M.renewDaemonCreds();
+      check(`${label}: the manager's daemon renewal ownership is ${ownsDeliveryRenewal}`,
+        manager["credentialRenewal"].daemonRenewalOwner === ownsDeliveryRenewal);
+      const renewedStatic = await store.get(credKey);
+      check(`${label}: the managed-static credential was renewed`,
+        renewedStatic !== undefined && renewedStatic !== stagedStatic && inspectCredHealth(renewedStatic).state === "healthy");
+      const renewedServe = serving!.creds;
+      check(`${label}: the endpoint-serve credential was renewed`,
+        renewedServe !== undefined && renewedServe !== stagedServe && inspectCredHealth(renewedServe).state === "healthy");
+      check(`${label}: delivery credentials change only with daemon renewal ownership`,
+        (await store.get(deliveryKey) !== stagedDelivery) === ownsDeliveryRenewal);
+    }
+
+    // The live holder keeps its lease but takes its admin responder off the rail.
+    await delivery.ep.quiescePlane3();
+    try {
+      await checkRenewal("refused claim", false);
+    } finally {
+      await delivery.ep.rearmPlane3();
+    }
+    await checkRenewal("shared store control", true);
   }
 
   // ── SITE launchPreparedResume: the adopted-credential seed recovery must READ through the seam ─

@@ -11,12 +11,16 @@ import { RECONNECT_COMMAND } from "./reconnect-command.js";
 import { COMMAND_ROUTES, LISTS_LOAD_MS, readCommandLists } from "./command-routes.js";
 import { OpenCodeHttpError, type OpenCodeApi } from "./opencode2-http.js";
 import { opencode2ModelSwitch } from "./model-switch.js";
+import type { OwnerMessages } from "./sent-runs.js";
+import { COMPACT2, compactOpenCode2, supportsCompact2 } from "./compact2.js";
 
 const isReconnect = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === RECONNECT_COMMAND.name;
+const isCompact = (c: { target: CommandTarget; name: string }) => c.target === "command" && c.name === COMPACT2.name;
 
-async function readLists(opencodeApi: OpenCodeApi): Promise<CommandEntry[]> {
+async function readLists(opencodeApi: OpenCodeApi, compact: boolean): Promise<CommandEntry[]> {
   // The launch's own `/reconnect` runs only at the agent's terminal (reconnect-command.ts).
-  return (await readCommandLists((path) => opencodeApi(path))).filter((e) => !isReconnect(e));
+  const entries = (await readCommandLists((path) => opencodeApi(path))).filter((e) => !isReconnect(e) && !(compact && isCompact(e)));
+  return compact ? [...entries, COMPACT2] : entries;
 }
 
 /** A record of the session's message list, as far as `usage` reads it. An assistant record is one
@@ -33,18 +37,22 @@ export interface Commands2Deps {
   ensureSession(): Promise<string | undefined>;
   /** The owned session, or undefined before there is one. */
   session(): string | undefined;
-  /** The `system` field of the first turn the plugin submits, or undefined once one went out. */
-  firstTurnSystem(): string | undefined;
-  /** A turn carrying the first-turn `system` field went out. */
-  primed(): void;
+  /** Only the launch-created session is eligible for the fixed Compact operation. */
+  compactSession(): string | undefined;
+  version?: string;
   /** Aborted when teardown begins. */
   signal: AbortSignal;
   /** The model the launch pinned, absent when it pinned none. */
   launchModel?: string;
+  /** The owner turns' message ids, so each turn's run ties back to it (sent-runs.ts). Absent:
+   *  OpenCode picks the id. */
+  owned?: OwnerMessages;
 }
 
 export interface Commands2 {
   readonly dispatcher: CommandDispatcher;
+  /** The owner turns' message ids the deps passed in. */
+  readonly owned?: OwnerMessages;
   /** Each event the plugin's event loop reads: a list's `loaded` event ends the first list's wait. */
   event(type: string): void;
   /** OpenCode's `model.request` hook named the model a primary request runs on. */
@@ -55,24 +63,24 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   // Each model's context window. A window does not change while the server runs.
   const windows = new Map<string, number | undefined>();
   const models = opencode2ModelSwitch({ api: deps.api, ensureSession: deps.ensureSession, launchModel: deps.launchModel });
+  const compact = supportsCompact2(deps.version);
 
   /** The owner's words as the user's own prompt. The route answers once OpenCode stored it. */
-  async function turn({ text, images }: AgentTurn): Promise<void> {
+  async function turn({ text, images, id: owned }: AgentTurn): Promise<void> {
     const id = await deps.ensureSession();
     if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
-    const system = deps.firstTurnSystem();
     const files = images.map(({ mimeType, data }) => ({ uri: `data:${mimeType};base64,${data}` }));
+    const messageId = owned !== undefined ? deps.owned?.send(owned) : undefined;
     try {
       await deps.api(
         `/api/session/${encodeURIComponent(id)}/prompt`,
-        { method: "POST", body: JSON.stringify({ text, ...(files.length ? { files } : {}), ...(system ? { system } : {}) }) },
+        { method: "POST", body: JSON.stringify({ ...(messageId ? { id: messageId } : {}), text, ...(files.length ? { files } : {}) }) },
         10_000,
       );
     } catch (e) {
       if (e instanceof OpenCodeHttpError && e.status >= 400 && e.status < 500) throw new CommandRefused("failed-precondition", e.message);
       throw e;
     }
-    if (system) deps.primed();
   }
 
   /** The window T3 Code shows: the model's input limit, else its context limit. */
@@ -117,27 +125,27 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
     targets: new Set(Object.keys(COMMAND_ROUTES) as CommandTarget[]),
     async list() {
       const loaded = listsLoading.size === 0;
-      const first = await readLists(deps.api);
+      const first = await readLists(deps.api, compact);
       if (loaded) return first;
       await (listsWait ??= new Promise<void>((resolve) => {
         const late = setTimeout(resolve, LISTS_LOAD_MS);
         void listsLoaded.then(() => { clearTimeout(late); resolve(); });
       }).then(() => listsLoading.clear()));
-      return readLists(deps.api);
+      return readLists(deps.api, compact);
     },
     async dispatch(command) {
       if (isReconnect(command))
         throw new CommandRefused("failed-precondition", `/${RECONNECT_COMMAND.name} recovers this agent's own mesh link and runs only at its terminal`);
+      if (compact && isCompact(command)) return compactOpenCode2(deps.api, deps.compactSession, deps.signal, command.args);
       const id = await deps.ensureSession();
       if (!id) throw new CommandRefused("failed-precondition", "this agent has no OpenCode session yet");
-      const system = deps.firstTurnSystem();
       const [path, body] = COMMAND_ROUTES[command.target].run(command.name, command.args);
       try {
         // No client timeout: OpenCode answers only once the template's shell snippets finish, and a
         // client that leaves first cancels the command (measured on 2.2.5).
         await deps.api(`/api/session/${encodeURIComponent(id)}/${path}`, {
           method: "POST",
-          body: JSON.stringify({ ...body, ...(system ? { system } : {}) }),
+          body: JSON.stringify(body),
           signal: deps.signal,
         });
       } catch (e) {
@@ -149,7 +157,6 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
         if (unknown) throw new CommandRefused("not-found", `OpenCode has no ${command.target} named "${command.name}"`);
         throw new CommandRefused("failed-precondition", e.message);
       }
-      if (system) deps.primed();
     },
     // Measured on OpenCode 2.2.5: the route answers `{ interrupted }`, false when no execution ran, and
     // a stopped execution ends as `session.execution.interrupted`, which completes the turn in plugin2.ts. Without
@@ -168,6 +175,7 @@ export function opencode2Commands(deps: Commands2Deps): Commands2 {
   };
   return {
     dispatcher,
+    ...(deps.owned ? { owned: deps.owned } : {}),
     modelRan: models.ran,
     event(type) {
       if (listsLoading.delete(type) && listsLoading.size === 0) markListsLoaded();

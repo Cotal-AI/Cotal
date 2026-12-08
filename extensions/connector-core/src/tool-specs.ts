@@ -8,7 +8,7 @@
  * truth, so the cotal_* surface can't drift across adapters.
  */
 import { z } from "zod";
-import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
+import { isConcreteChannel, isChannelFamily, assertValidChannel, MAX_CHANNEL_LENGTH, channelInAllow, patternInAllow, AmbiguousPeerError, peerLabel, sharedNameIds, assertLifecycleToken, isPermissionDenied, EpEnvelopeError, EP_UNANSWERED, REGISTRY_PAGE_LIMIT, formatAge, presenceAges, presenceText, sleepingDmNotice, isAnycastSeq, type AnycastStatus, type PresenceStatus } from "@cotal-ai/core";
 import type { MeshAgent, InboxItem } from "./agent.js";
 // The neutralization and the per-item rendering live in `framing.ts`, one convention shared with
 // the auto-injected block, and are used here rather than restated. See that file for the rule.
@@ -18,6 +18,7 @@ import { buildOrientation, presenceLiveness, renderOrientation, type Orientation
 import { runDocs } from "./docs.js";
 import { ok, err, type CotalToolInput, type CotalToolSpec, type CotalToolSpecDecl, type ToolResult } from "./tool-specs-shared.js";
 import { inboxToolSpecs } from "./tool-specs-inbox.js";
+import { overviewToolSpec } from "./tool-overview.js";
 import { managerToolSpecs } from "./tool-specs-manager.js";
 export type { CotalToolInput, CotalToolSpec, ToolCall, ToolResult } from "./tool-specs-shared.js";
 
@@ -175,8 +176,12 @@ export function refuseAnyArgs(name: string, args: unknown): string | undefined {
   return keys.length ? `${name}: unknown argument(s): ${keys.join(", ")} — this tool takes no arguments` : undefined;
 }
 
+const STATUS_GLYPH: Record<PresenceStatus, string> = {
+  working: "●", waiting: "◐", idle: "○", asleep: "☾", offline: "·",
+};
+
 function statusGlyph(s: PresenceStatus): string {
-  return s === "working" ? "●" : s === "waiting" ? "◐" : s === "idle" ? "○" : "·";
+  return Object.hasOwn(STATUS_GLYPH, s) ? STATUS_GLYPH[s] : "·";
 }
 
 /** The endpoint-instance pin of `cotal_describe` and `cotal_invoke`, for any endpoint. */
@@ -583,6 +588,7 @@ export function cotalToolSpecs(
         return ok(`${preface}Present in "${config.space}" (${roster.length}):\n${lines.join("\n")}`);
       },
     },
+    overviewToolSpec,
     ...inboxToolSpecs(emptyInboxNote),
     {
       name: "cotal_send",
@@ -625,7 +631,7 @@ export function cotalToolSpecs(
             );
           const receipt = await agent.describeSendChannel(target);
           const m = await agent.send(msg, target, mentions);
-          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay));
+          return ok(sendResult(m.channel ?? target, m.mentions ?? [], receipt, agent.channelInfo(m.channel ?? target).replay) + `\nmessage_id: ${m.id}`);
         } catch (e) {
           return err(`Couldn't send: ${(e as Error).message}`);
         }
@@ -649,7 +655,7 @@ export function cotalToolSpecs(
       },
       async run(agent, _config, { to, text: msg, replyTo }: { to: string; text: string; replyTo?: string }) {
         try {
-          const { recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
+          const { msg: sent, recipient, ack, recipientStatusAtSend } = await agent.dm(to, msg, { replyTo });
           const dup = ack.duplicate ? " duplicate publication." : "";
           const who = recipient.name.trim() ? recipient.name : shownParticipant(recipient.name, recipient.id);
           const unrostered = recipientStatusAtSend === "unrostered"
@@ -658,7 +664,10 @@ export function cotalToolSpecs(
           const offline = recipientStatusAtSend === "offline"
             ? ` ${who} is offline. The message is stored, but delivery is not confirmed. Only the same lifecycle can receive it, and only if its inbox still exists. A new session with the same name does not receive it.`
             : "";
-          return ok(`Sent to ${who}.${unrostered}${offline} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`);
+          const unobserved = recipientStatusAtSend === "unobserved" ? " The message is stored; delivery is not confirmed." : "";
+          const asleep = sleepingDmNotice(recipientStatusAtSend === "unobserved" ? undefined : recipientStatusAtSend);
+          const receipt = `Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : ""} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`;
+          return ok(receipt + `\nmessage_id: ${sent.id}`);
         } catch (e) {
           if (e instanceof AmbiguousPeerError) {
             const who = e.candidates

@@ -37,7 +37,7 @@ async function scenario(name: "silent" | "refused", port: number, connections: (
   const project = join(home, "project");
   mkdirSync(join(home, ".cotal"), { recursive: true });
   mkdirSync(project);
-  async function run(args: string[]) {
+  async function run(args: string[], interruptOn?: Server) {
     const before = connections();
     const started = Date.now();
     const child = spawn(process.execPath, [bin, ...args], {
@@ -48,11 +48,13 @@ async function scenario(name: "silent" | "refused", port: number, connections: (
     let stdout = "", stderr = "";
     child.stdout.on("data", chunk => { stdout += String(chunk); });
     child.stderr.on("data", chunk => { stderr += String(chunk); });
+    const interrupt = () => child.kill("SIGTERM");
+    interruptOn?.once("connection", interrupt);
     const timer = setTimeout(() => child.kill("SIGKILL"), 45_000);
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);
       child.once("close", resolve);
-    }).finally(() => clearTimeout(timer));
+    }).finally(() => { clearTimeout(timer); interruptOn?.off("connection", interrupt); });
     const result = { args, code, ms: Date.now() - started, probes: connections() - before, stdout, stderr };
     console.log(JSON.stringify({ scenario: name, ...result }));
     return result;
@@ -91,12 +93,26 @@ async function scenario(name: "silent" | "refused", port: number, connections: (
   }
   // A silent observation must never delete the manual registration.
   assert.equal((await run(["space", "show", name, "--json"])).code, 0);
+  const chat = ["chat", "--stdio", "--space", name];
+  const normal = await run(chat);
+  check(`${name} chat reports the broker refusal without an interrupt`, normal.code === 2 && normal.stderr.includes("TARGET_UNAVAILABLE") && normal.stdout === "");
+  if (name === "silent" && process.platform !== "win32") {
+    const stopped = await run(chat, silent);
+    check("SIGTERM during chat preflight keeps exit 143 when the probe fails", stopped.code === 143);
+    check("interrupted chat reports no admission and emits no session records", stopped.stderr.includes("interrupted before admission; no session was opened") && stopped.stdout === "");
+  }
+  // Stop accepting after both preflight attempts. Only a second dial can see a refused port.
+  if (name === "silent") closeAfter = connections() + 2;
+  const components = await run(["status", "--components"]);
+  const [inventory, health = ""] = components.stdout.split("Component Health");
+  check(`${name} component report records the selected connection`, inventory.includes(name === "silent" ? "not answering" : "unreachable"));
+  check(`${name} broker row uses the same observation`, /broker\s+not-serving/.test(health) && health.includes(name === "silent" ? "accepted the connection but is not answering" : "no broker answered"));
 }
 
 const sockets = new Set<Socket>();
-let connections = 0;
+let connections = 0, closeAfter = Infinity;
 const silent = createServer(socket => {
-  connections++;
+  if (++connections === closeAfter) silent.close();
   sockets.add(socket);
   socket.on("error", () => {});
   socket.on("close", () => sockets.delete(socket));
@@ -107,7 +123,7 @@ try {
   await scenario("silent", port, () => connections);
 } finally {
   for (const socket of sockets) socket.destroy();
-  await close(silent);
+  if (silent.listening) await close(silent);
 }
 const refused = createServer();
 const port = await listen(refused);

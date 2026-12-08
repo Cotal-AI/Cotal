@@ -3,16 +3,27 @@ import { countedAssert, emitSentinel } from './sentinel.mjs';
 const { assert, cells } = countedAssert(strictAssert);
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, existsSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, writeFileSync, readFileSync, readdirSync, mkdtempSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
+import { mock } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { restampRetainedWorkerVersion } from './fixtures/retained-worker-version.mjs';
 for (const key of Object.keys(process.env)) if (key.startsWith('COTAL_')) delete process.env[key];
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const previous = JSON.parse(readFileSync(join(repo, 'bin/package.json'), 'utf8')).version;
 const originalEnv = { ...process.env }, originalCwd = process.cwd();
 const terminal = process.argv.includes('--terminal-output');
+const retiringRetry = process.argv.includes('--retiring-retry');
+if (process.platform === 'linux' && (retiringRetry || !terminal && !process.argv.includes('--release-hold') && !process.argv.includes('--legacy-unit-rollback'))) {
+ await checkRetiringRetry();
+}
+if (retiringRetry) {
+ emitSentinel({ passed: cells(), failed: 0 });
+ process.exit(0);
+}
 for (const scenario of terminal ? ['terminal'] : process.argv.includes('--release-hold') ? ['release-hold'] : process.argv.includes('--legacy-unit-rollback') ? ['legacy-unit-rollback'] : ['retry', 'rollback', 'paused', 'preflight', 'notarget-manual', 'notarget-auto', 'closure-auto', 'release-hold', ...(process.platform === 'linux' ? ['legacy-unit-rollback'] : [])]) {
  const root = mkdtempSync(join(tmpdir(), 'autoupd-repair-'));
  const home = join(root, 'home'), prefix = join(root, 'prefix');
@@ -50,6 +61,7 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
        for (const k of Object.keys(m[field] ?? {})) if (k.startsWith('@cotal-ai/')) m[field][k] = ver;
       }
       writeFileSync(mf, JSON.stringify(m, null, 2) + '\n');
+      if (m.name === '@cotal-ai/lang') restampRetainedWorkerVersion(pkgRoot, ver);
      }
      if (existsSync(join(pkgRoot, 'node_modules'))) walkFirstParty(join(pkgRoot, 'node_modules'));
     }
@@ -155,7 +167,7 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
     writeFileSync(attempt, JSON.stringify({ version: first, failures: 1, result: 'due', next: 0 }));
     if (!releaseHold) writeFileSync(cache, JSON.stringify({ v: 1, latest: first, attemptedAt: Date.now(), checkedAt: Date.now(), firstSeenAt: Date.now() - hour - 1000 }));
     const { automaticUpdates } = await import('../dist/daemon/auto-update.js');
-    updater = automaticUpdates({ version: previous, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: () => {} });
+    updater = automaticUpdates({ version: previous, testDetachedUpdater: true, eligible: () => true, prepare: async () => {}, abort: async () => {}, report: () => {} });
     async function settled(expected, version = first) {
      const deadline = Date.now() + 90000;
      while (Date.now() < deadline) {
@@ -385,12 +397,15 @@ for (const data of [[[argv[0], argv, [], 0, 0, 0, 0, pid, 0, 0]], [], []]) conso
    daemon.stdout.on('data', b => daemonOut += b);
    daemon.stderr.on('data', b => daemonOut += b);
    try {
-    for (let i = 0; i < 100; i++) {
-     if (daemonOut.includes('daemon ready at') && daemonOut.includes('native ownership owned: verified')) break;
-     if (daemon.exitCode !== null) throw new Error(`daemon exited early: ${daemonOut}`);
-     await new Promise(r => setTimeout(r, 100));
+    // The native ownership worker has a 65-second timeout and starts after readiness.
+    for (const [line, timeout] of [['daemon ready at', 10_000], ['native ownership owned: verified', 70_000]]) {
+     const deadline = performance.now() + timeout;
+     while (!daemonOut.includes(line) && performance.now() < deadline) {
+      if (daemon.exitCode !== null || daemon.signalCode !== null) throw new Error(`daemon exited early: ${daemonOut}`);
+      await new Promise(r => setTimeout(r, 100));
+     }
+     assert.ok(daemonOut.includes(line), `daemon did not log ${line}: ${daemonOut}`);
     }
-    assert.match(daemonOut, /native ownership owned: verified/);
     // Drive the automatic update child the way auto-update.ts spawns it (COTAL_AUTO_UPDATE=1, COTAL_NO_UPDATE_CHECK=1).
     const autoEnv = { ...env, COTAL_NO_UPDATE_CHECK: '1', COTAL_AUTO_UPDATE: '1', NODE_OPTIONS: `--import=${pathToFileURL(cgroupPreload).href}` };
     const autoRun = await new Promise((resolve, reject) => {
@@ -464,3 +479,137 @@ for (const data of [[[argv[0], argv, [], 0, 0, 0, 0, pid, 0, 0]], [], []]) conso
  }
 }
 emitSentinel({ passed: cells(), failed: 0 });
+
+async function checkRetiringRetry() {
+ const root = mkdtempSync(join(tmpdir(), 'retire-retry-'));
+ const home = join(root, 'home'), state = join(home, '.cotal'), prefix = join(root, 'prefix');
+ const installed = join(prefix, 'lib/node_modules/cotal-ai'), entry = join(installed, 'dist/cotal.js');
+ const store = join(prefix, 'lib/.cotal-generations'), payload = join(root, 'payload/package');
+ const config = join(root, 'config'), temp = join(root, 'tmp'), runtime = join(root, 'runtime');
+ const log = join(state, 'update-attempt.log'), attempt = join(state, 'update-attempt.json');
+ const recovery = join(state, 'update-recovery.json'), cache = join(state, 'update-check.json');
+ const marker = join(root, 'child-config'), hour = 3_600_000;
+ const first = '99.0.0', second = '99.0.1';
+ const meta = { name: 'cotal-ai', type: 'module', bin: { cotal: './dist/cotal.js' } };
+ const json = (path, value) => writeFileSync(path, JSON.stringify(value), { mode: 0o600 });
+ const read = path => JSON.parse(readFileSync(path, 'utf8'));
+ const archives = {};
+ let latest = first, origin, server, updater;
+ const identity = Symbol.for('cotal.execution.identity');
+ try {
+  for (const dir of [state, join(prefix, 'bin'), join(installed, 'dist'), join(payload, 'dist'), config, temp, runtime]) {
+   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  symlinkSync(entry, join(prefix, 'bin/cotal'));
+  symlinkSync(join(repo, 'bin/node_modules'), join(installed, 'node_modules'));
+  for (const dest of [installed, payload]) copyFileSync(join(repo, 'bin/dist/cotal.js'), join(dest, 'dist/cotal.js'));
+  for (const name of readdirSync(join(repo, 'bin/dist'))) {
+   if (!['cotal.js', 'cotal-program.js', 'cotal-npm'].includes(name)) symlinkSync(join(repo, 'bin/dist', name), join(installed, 'dist', name));
+  }
+  json(join(installed, 'package.json'), { ...meta, version: previous });
+  writeFileSync(marker, '0');
+  writeFileSync(join(installed, 'dist/cotal-program.js'), `
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+if (process.argv[2] === '--version') console.log('cotal-ai ${previous}');
+else if (!process.argv.includes('--self')) process.exitCode = 1;
+else {
+  const marker = ${JSON.stringify(marker)};
+  const n = Number(readFileSync(marker, 'utf8')) + 1;
+  writeFileSync(marker, String(n));
+  process.env.XDG_CONFIG_HOME = join(${JSON.stringify(root)}, 'updater-' + n);
+  mkdirSync(join(process.env.XDG_CONFIG_HOME, 'cotal', 'seed'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(process.env.XDG_CONFIG_HOME, 'cotal', 'seed', 'fixture'), 'seed snapshot payload');
+  await import('./run.js');
+}`);
+  writeFileSync(join(payload, 'dist/preinstall.js'), `
+const { installedEntry, nonce } = JSON.parse(process.argv[2]);
+console.log('COTAL_PREINSTALL_RESULT ' + JSON.stringify({ v: 1, nonce, installedEntry, hostedSpaces: [], occupied: 0, admission: { disposition: 'restart-empty', occupied: 0, hostedSpaces: [] } }));`);
+  for (const version of [first, second]) {
+   json(join(payload, 'package.json'), { ...meta, version, cotalPreinstall: { v: 1, entry: './dist/preinstall.js' } });
+   writeFileSync(join(payload, 'dist/cotal-program.js'), `if (process.argv[2] === '--version') console.log('cotal-ai ${version}'); else process.exitCode = 1;`);
+   const archive = join(root, `${version}.tgz`);
+   assert.equal(spawnSync('tar', ['-czf', archive, '-C', join(root, 'payload'), 'package']).status, 0);
+   archives[version] = readFileSync(archive);
+  }
+  server = createServer((req, res) => {
+   if (req.url?.endsWith('.tgz')) return res.end(archives[req.url.slice(1, -4)]);
+   if (req.url !== '/cotal-ai') return res.writeHead(404).end('{}');
+   res.setHeader('content-type', 'application/json');
+   const versions = Object.fromEntries(Object.entries(archives).map(([version, bytes]) => [version, {
+    ...meta, version, dist: { tarball: `${origin}/${version}.tgz`, integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}` },
+   }]));
+   res.end(JSON.stringify({ name: 'cotal-ai', 'dist-tags': { latest }, versions }));
+  });
+  await new Promise((ready, reject) => server.once('error', reject).listen(0, '127.0.0.1', ready));
+  origin = `http://127.0.0.1:${server.address().port}`;
+  Object.assign(process.env, {
+   HOME: home, COTAL_HOME: state, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, TMPDIR: temp, DO_NOT_TRACK: '1', NO_COLOR: '1',
+   npm_config_prefix: prefix, npm_config_cache: join(root, 'cache'), npm_config_registry: origin,
+   npm_config_audit: 'false', npm_config_fund: 'false', npm_config_offline: 'false', npm_config_globalconfig: join(root, 'npm-global'), npm_config_userconfig: join(root, 'npm-user'),
+  });
+  const { automaticUpdates } = await import('../dist/daemon/auto-update.js');
+  const { readUpdateRecovery, recoveryDisposition } = await import('../node_modules/@cotal-ai/workspace/dist/index.js');
+  Reflect.set(globalThis, identity, Object.freeze({ logicalEntry: entry, loadedEntry: entry }));
+  const start = Date.now();
+  const writeCache = () => json(cache, { v: 1, latest, firstSeenAt: start - hour - 1000, attemptedAt: start, checkedAt: start });
+  json(recovery, { v: 1, previous, target: first, installed: previous, phase: 'paused', reason: 'fixture',
+   owner: { pid: process.pid, start: 'reused', nonce: 'fixture' }, snapshot: join(root, 'old-config/cotal/.update-snapshot-old'), recordedAt: new Date(start).toISOString() });
+  json(attempt, { version: first, failures: 0, result: 'due after the hold', next: start + hour });
+  writeCache();
+  assert.equal(recoveryDisposition(readUpdateRecovery()).action, 'retire');
+  let starts = 0, finishes = 0;
+  const reports = [];
+  mock.timers.enable({ apis: ['setInterval'] });
+  const schedule = () => automaticUpdates({ version: previous, testDetachedUpdater: true, eligible: () => true, prepare: async () => { starts++; }, abort: async () => { finishes++; }, report: line => reports.push(line) });
+  updater = schedule();
+  const expectFailure = async (count, failures) => {
+   mock.timers.tick(30_000);
+   for (let n = 0; finishes < count && n < 2000; n++) await delay(25);
+   const output = existsSync(log) ? readFileSync(log, 'utf8') : reports.join('\n');
+   assert.equal(starts, count, output);
+   assert.equal(finishes, count, output);
+   assert.match(output, /reconcile failed: process exited 1; repair failed: previous generation reconciliation failed/);
+   assert.equal(read(attempt).failures, failures, JSON.stringify(read(attempt)));
+   assert.equal(recoveryDisposition(readUpdateRecovery()).action, 'retire', 'the scheduler cannot use the updater’s config snapshot');
+  };
+  const artifacts = () => [
+   readdirSync(root).filter(name => /^updater-\d+$/.test(name)).flatMap(name => readdirSync(join(root, name), { recursive: true }).filter(path => path.split('/').at(-1).startsWith('.update-snapshot-'))).length,
+   readdirSync(store).filter(name => /^[a-f0-9]{32}$/.test(name)).length,
+   readdirSync(state).filter(name => name.startsWith('update-recovery-retained-')).length,
+  ];
+  const nextTick = () => { mock.timers.tick(30_000); return delay(50); };
+  await expectFailure(1, 1);
+  const failed = read(attempt);
+  assert.ok(failed.next > Date.now());
+  await nextTick();
+  assert.equal(starts, 1, 'a retire record cannot bypass the failure backoff');
+  assert.deepEqual(artifacts(), [1, 1, 1]);
+  json(attempt, { ...failed, next: Date.now() - 1 });
+  await expectFailure(2, 2);
+  const stopped = `version ${first} failed twice; waiting for a newer version or manual update`;
+  assert.equal(updater.status().lastResult, stopped);
+  assert.equal(updater.status().nextAttempt, undefined);
+  await updater.close();
+  updater = schedule();
+  assert.equal(updater.status().lastResult, stopped, 'a restart preserves the stopped state');
+  json(attempt, { ...read(attempt), next: Date.now() - 1 });
+  await nextTick();
+  await nextTick();
+  assert.equal(starts, 2, 'the exhausted budget prevents further installations even after the deadline');
+  assert.deepEqual(artifacts(), [2, 2, 2], 'snapshots, generations and retained folders stop growing for this release');
+  latest = second;
+  writeCache();
+  await expectFailure(3, 1);
+  assert.equal(read(attempt).version, second, 'a new release owns a fresh failure budget');
+  console.log('Retiring update recovery: one failure per attempt, no immediate retry, two attempts per release, bounded retained artifacts');
+ } finally {
+  await updater?.close();
+  mock.timers.reset();
+  Reflect.deleteProperty(globalThis, identity);
+  if (server?.listening) await new Promise(resolve => server.close(resolve));
+  for (const key of Object.keys(process.env)) if (!(key in originalEnv)) delete process.env[key];
+  Object.assign(process.env, originalEnv);
+  rmSync(root, { recursive: true, force: true });
+ }
+}

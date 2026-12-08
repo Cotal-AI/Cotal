@@ -146,6 +146,7 @@ export class EndpointConsumers {
    *  and acking one unseen on the work queue would delete the only copy of the request. */
   private async pump(stream: string, durable: string, opts: { inbox?: boolean; takeRole?: string } = {}): Promise<void> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const nc = this.conn.nc;
     const consumer = opts.takeRole === undefined
       ? await this.conn.js.consumers.get(stream, durable)
       : await this.bindTaskConsumer(stream, durable);
@@ -155,6 +156,7 @@ export class EndpointConsumers {
     if (opts.inbox) this.watchInbox(msgs, stream, durable);
     void (async () => {
       for await (const m of msgs) {
+        if (this.conn.nc !== nc) break;
         const authed = this.authenticateStreamMsg(m);
         if (!authed) continue;
         const { msg, parsed } = authed;

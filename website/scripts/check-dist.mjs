@@ -21,45 +21,26 @@ const fail = (msg) => {
 const llms = readFileSync(join(dist, 'llms.txt'), 'utf8');
 if (!llms.includes('## Route by task') || llms.indexOf('## Route by task') > llms.indexOf('## All pages'))
   fail('llms.txt lost task routing above its complete page list');
-for (const needle of ['/prompt.md', '/getting-started.md', '/mcp-tools.md', '/spec.md', '/cotal.schema.json']) {
+for (const needle of ['/prompt.md', '/docs/getting-started.md', '/api-reference/mcp-tools.md', '/cotal.schema.json']) {
   if (!llms.includes(needle)) fail(`llms.txt lost its task link to ${needle}`);
 }
 
-// The agent setup runbook must ship, keep its commands, and stay in step with
-// the Quickstart (same commands, so neither can drift alone).
+// The agent setup runbook must ship and keep its self-hosted commands.
 const runbook = readFileSync(join(dist, 'prompt.md'), 'utf8');
 for (const cmd of ['npx cotal-ai setup --destination local --harness claude --project . --space main --no-input', 'npx cotal-ai up --root . --space main --detach']) {
   if (!runbook.includes(cmd)) fail(`prompt.md lost its command: ${cmd}`);
 }
 
-const quickstartHtml = readFileSync(join(dist, 'docs', 'getting-started', 'index.html'), 'utf8');
-const landingHtml = readFileSync(join(dist, 'docs', 'what-is-cotal', 'index.html'), 'utf8');
-const textOf = node => node.nodeName === '#text' ? node.value : (node.childNodes ?? []).map(textOf).join('');
-function find(node, predicate) {
-  if (predicate(node)) return node;
-  for (const child of node.childNodes ?? []) {
-    const result = find(child, predicate);
-    if (result) return result;
-  }
-}
-const promptFigure = find(parse(quickstartHtml), node => node.nodeName === 'figure' &&
-  find(node, child => child.nodeName === 'pre' && textOf(child).trim() === AGENT_PROMPT));
-if (!promptFigure || !find(promptFigure, node => node.nodeName === 'button' && textOf(node) === 'Copy Text'))
-  fail('quickstart lost its native copyable setup prompt');
-if (!landingHtml.includes('Set up with your agent. Copy setup prompt') || !landingHtml.includes(AGENT_PROMPT))
-  fail('landing page lost its complete copyable setup card');
 const landingTwin = readFileSync(join(dist, 'docs/what-is-cotal.md'), 'utf8');
-if (!landingTwin.includes('```text wrap\n' + AGENT_PROMPT + '\n```'))
-  fail('landing Markdown lost its complete setup prompt');
+if (!landingTwin.includes('/docs/getting-started/'))
+  fail('landing Markdown lost its quickstart entry link');
 const quickstartTwin = readFileSync(join(dist, 'docs/getting-started.md'), 'utf8');
-if (!quickstartTwin.includes('```text wrap\n' + AGENT_PROMPT + '\n```'))
-  fail('quickstart Markdown does not contain the complete setup prompt fence');
-if (!quickstartTwin.includes('/docs/setup/')) fail('quickstart lost its link to setup instructions');
-const setupTwin = readFileSync(join(dist, 'docs/setup.md'), 'utf8');
-for (const cmd of ['npx cotal-ai setup --destination local --harness claude --project . --space main --no-input', 'npx cotal-ai up --root . --space main --detach']) {
-  if (!setupTwin.includes(cmd)) fail(`setup lost the runbook command: ${cmd}`);
-}
-for (const f of ['docs/getting-started.md', 'llms-full.txt', 'llms-small.txt']) {
+if (!quickstartTwin.includes('https://cotal.cloud') || !quickstartTwin.includes('/docs/computers/'))
+  fail('quickstart Markdown lost its Cotal Cloud or Desktop app links');
+const selfHostedTwin = readFileSync(join(dist, 'docs/self-hosted-mesh.md'), 'utf8');
+if (!selfHostedTwin.includes('cotal up'))
+  fail('self-hosted-mesh Markdown lost its mesh startup command');
+for (const f of ['docs/getting-started.md', 'docs/what-is-cotal.md', 'llms-full.txt', 'llms-small.txt']) {
   if (/<\/?AgentPrompt(?:\s|>|\/)|import \{ AgentPrompt \}/.test(readFileSync(join(dist, f), 'utf8')))
     fail(`AgentPrompt component leaked into ${f}`);
 }

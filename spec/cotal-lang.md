@@ -518,6 +518,9 @@ keys in a placement record are not projected, and key order never matters (§4.4
   branches turning the same agent) MUST be serialized at the dispatch: the second begins when the
   first settles, in dispatch order, so an agent is never asked to take two turns at once and no
   handler has to defend against it.
+  A fresh relay (`turn`, `ask`, or a checkpoint relay) to an asleep agent is refused with L4030
+  when no wake trigger applies. A refused checkpoint relay leaves the checkpoint answerable.
+  An asleep agent is not down: wake it or wait for it, rather than respawn it.
 - **`ask`** is the narrow case where the program needs a value: the agent publishes a record, the
   program awaits it, and the handler checks it against `schema`; `attempts` (default 1) bounds how
   many non-conforming replies are tolerated before the handler reports L4006. `schema` (here and
@@ -1344,6 +1347,7 @@ time, L5xxx durability, L6xxx simulation.
 | L4027 | At-most-once step's outcome was never settled |
 | L4028 | Effect not admitted inside `once` |
 | L4029 | Run per-kind effect ceiling reached |
+| L4030 | Agent asleep |
 | L5001 | Run divergence |
 | L5002 | Program hash not available |
 | L5003 | Orphaned `spawn` on migrate |
@@ -1424,3 +1428,4 @@ answer; simulation is a tool, not part of this language, and this document does 
 | 2026-11-04 | A client deadline is an instance of the NATS client's `TimeoutError`, not an error that carries that name. The client's request and API deadlines reject that class with no cause. `AbortSignal.timeout` raises a `DOMException` of the same name, and any error can be renamed to it; matching the name retried those and, after the bound, failed the step as L4026. They are not a client deadline, so they fail on the first attempt as `L4000`. |
 | 2026-11-04 | An inline persona takes `endpoints`, a list of `{ endpoint, commands, instanceId? }` records naming the endpoint commands handed to the helper (§6.1). A malformed entry is refused with L3049 before the step key is minted, and the list is hashed with the rest of the definition (§6.4). |
 | 2026-11-17 | The free `map`, `filter`, `find`, `some` and `every` read the array's length once, before the first call, as their methods do (§5.2). Measured before it: a callback that pushed onto the array it walked was called for the appended element, so `map([1, 2], f)` with a push in the first call answered `[10, 20, 30]` where `xs.map(f)` answered `[10, 20]`, and a callback that pushed on every call ran until the run failed with L4013. |
+| 2026-11-29 | A fresh relay to an asleep agent is refused with L4030 when no wake trigger applies (§6.5). L4002 still means the agent is down. |

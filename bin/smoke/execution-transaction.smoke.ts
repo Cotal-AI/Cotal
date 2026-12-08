@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -29,6 +30,8 @@ if (["linux", "darwin"].includes(process.platform)) {
     assert.equal(existsSync(executionDescriptorPath(installed)), false);
     rmSync(join(installed, "desktop-runtime.json"));
     const oldManifest = readFileSync(join(installed, "package.json"), "utf8");
+    const bootstrap = join(installed, "dist/cotal.js");
+    const npmBootstrap = readFileSync(bootstrap);
     const oldProgram = readFileSync(join(installed, "dist/cotal-program.js"), "utf8");
     writeFileSync(join(source, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.2.0", bin: { cotal: "./dist/cotal.js" } }));
     writeFileSync(join(source, "dist/cotal-program.js"), "console.log('new generation'); export const version = 'new';\n");
@@ -122,6 +125,8 @@ if (["linux", "darwin"].includes(process.platform)) {
     publishExecutionTransaction(installed, secondJournal, true);
     assert.equal(selectExecutionProgram(installed).root, generation.root, "second rollback restores previous selected generation, not npm original version");
     writeFileSync(join(installed, "package.json"), JSON.stringify({ name: "cotal-ai", version: "0.4.0", bin: { cotal: "./dist/cotal.js" } }));
+    assert.throws(() => selectExecutionProgram(installed), /cannot select the published Cotal program/, "a manifest-only replacement is incomplete");
+    writeFileSync(bootstrap, npmBootstrap);
     assert.equal(selectExecutionProgram(installed).retained, false, "in-place replacement takes over selection");
     const staleDescriptor = readFileSync(executionDescriptorPath(installed));
     repairExecutionInstallModes(installed, () => repairInstallModes(join(scratch, "prefix")));

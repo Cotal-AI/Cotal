@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { mkSecretDir } from "@cotal-ai/core";
-import { createSuite, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { createSuite, killAndAwaitExit, smokeTelemetryOff } from "@cotal-ai/smoke-kit";
 import { renderScheduledTask, scheduledTaskName } from "../daemon/install-win32.js";
 import { windowsUserSid } from "@cotal-ai/seat";
 
@@ -38,7 +38,7 @@ for (const [label, entry] of [["native", native], ["ordinary", cli]] as const) {
   mkSecretDir(home);
   const cotalHome = join(fixture, "operator");
   mkSecretDir(cotalHome);
-  Object.assign(env, { COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" });
+  Object.assign(env, { COTAL_HOME: cotalHome, COTAL_SKIP_CONNECTOR_SEED: "1", ...smokeTelemetryOff, NO_COLOR: "1" });
   if (process.platform === "win32" && label === "native") {
     const sid = windowsUserSid();
     const definition = renderScheduledTask({ sid, argv: [process.execPath, cli, "daemon", "serve", "--daemon-home", home], workingDirectory: fixture });

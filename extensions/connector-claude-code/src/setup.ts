@@ -2,9 +2,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMainThread, Worker } from "node:worker_threads";
+import { isMainThread, Worker, workerData } from "node:worker_threads";
 import {
   acquireLock,
   globalConfigPath,
@@ -22,6 +22,7 @@ import { ENV_REFERENCE, isConfigProtected, isDirectoryProtected } from "@cotal-a
 import { CLI_RECORD } from "./cli-record.js";
 import { desktopConfigPath, desktopEntryCurrent, desktopNameClash, readDesktopEntry, writeDesktopEntry, type DesktopEntry } from "./desktop-config.js";
 import { claudeUserMcpPath, claudeUserMcpServers } from "./user-mcp.js";
+import { win32CreationAsset } from "./win32-creation-asset.js";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -29,7 +30,10 @@ const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
 type PluginEntry = Record<string, unknown>;
 
 /** What the `cotal` plugin carries from this package. */
-const COTAL_ASSETS = [join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs"] as const;
+const COTAL_ASSETS = [
+  join(".claude-plugin", "plugin.json"), ".mcp.json", "hooks", "monitors", "dist/seat.cjs", "dist/mcp.cjs", "dist/docs-bundle.bin", "dist/docs-index.bin", "dist/hook.cjs", "dist/monitor.cjs", "dist/command-reader.cjs",
+  ...(process.platform === "win32" ? [win32CreationAsset] : []),
+] as const;
 
 /** The version the materialized `cotal` plugin carries: this release, then a digest of every file it
  *  holds, so `cotal status` can tell a copy an earlier release wrote. */
@@ -191,16 +195,20 @@ const DOCS_URL = "https://github.com/Cotal-AI/Cotal/blob/main/docs/connect-claud
 const MARKETPLACE = "cotal-mesh";
 
 /** Desktop includes a Code executable even when the person has not installed the terminal CLI. */
-function claudeCommand(): string {
-  const terminal = spawnSync("claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
-  if (terminal.status === 0) return "claude";
-  if ((terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
+function findClaudeCommand(): string | undefined {
+  // The wake worker gets the exact harness found by the retained Manager, even when it
+  // is outside the service's inherited PATH. Never fall back if that selected copy fails.
+  const pinned: string | undefined = workerData?.machineWakeClaude;
+  if (pinned !== undefined && !isAbsolute(pinned)) throw new Error("The machine Manager did not provide an absolute Claude Code executable path.");
+  const terminal = spawnSync(pinned ?? "claude", ["--version"], { stdio: "ignore", timeout: 5_000, killSignal: "SIGKILL", windowsHide: true });
+  if (terminal.status === 0) return pinned ?? "claude";
+  if (pinned !== undefined || (terminal.error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT")
     throw new Error("The installed Claude Code command could not run. Repair it before running `cotal setup`.");
   const config = desktopConfigPath();
   const app = config ? dirname(config) : process.platform === "linux"
     ? join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "Claude")
     : undefined;
-  if (!app || !existsSync(join(app, "claude-code"))) throw new Error("Claude Code is unavailable. Install it or open Desktop's Code tab, then retry setup.");
+  if (!app || !existsSync(join(app, "claude-code"))) return undefined;
   const cache = join(app, "claude-code");
   const versions = readdirSync(cache, { withFileTypes: true })
     .filter((entry) => entry.isDirectory() && /^\d+\.\d+\.\d+$/.test(entry.name))
@@ -221,13 +229,18 @@ function claudeCommand(): string {
       }
     }
   }
+  return undefined;
+}
+
+function claudeCommand(): string {
+  const command = findClaudeCommand();
+  if (command) return command;
   throw new Error("Claude Code is unavailable. Install it or open Desktop's Code tab, then retry setup.");
 }
 
 function claudeAvailable(): boolean {
   try {
-    claudeCommand();
-    return true;
+    return findClaudeCommand() !== undefined;
   } catch {
     return false;
   }
@@ -280,27 +293,34 @@ function assertRegistrationHome(): void {
   if (foreign) throw Object.assign(new Error(foreign), { name: "ForeignConnectorRegistrationError" });
 }
 
-function protectedMarketplaceCause(remedyCommand: string): string | undefined {
+function protectedMarketplaceCause(remedyCommand: string): { message: string; nonDirectory?: true } | undefined {
   const market = marketplaceDir();
-  if (!isDirectoryProtected(market)) return undefined;
+  if (!isDirectoryProtected(market)) {
+    const entry = statSync(market, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) return {
+      message: `${market} is not a directory. Move that entry aside to an unused path, then run \`${remedyCommand}\` again.`,
+      nonDirectory: true,
+    };
+    return undefined;
+  }
   try {
     const link = lstatSync(market, { throwIfNoEntry: false });
     if (link?.isSymbolicLink() && !statSync(market, { throwIfNoEntry: false })) {
       const target = readlinkSync(market);
-      return `${market} is a symbolic link to a missing target (${target}). Restore the link's target or replace the broken link, then run \`${remedyCommand}\`.`;
+      return { message: `${market} is a symbolic link to a missing target (${target}). Restore the link's target or replace the broken link, then run \`${remedyCommand}\`.` };
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") {
-      return `${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`${remedyCommand}\`.`;
+      return { message: `${market} is a symbolic-link loop. Replace the broken link with a writable and searchable directory, then run \`${remedyCommand}\`.` };
     }
   }
-  return `${market} is read-only. Make that directory writable and searchable, then run \`${remedyCommand}\`.`;
+  return { message: `${market} is read-only. Make that directory writable and searchable, then run \`${remedyCommand}\`.` };
 }
 
 /** Keep materialization, native registration and verification in one cross-process transaction. */
 function withPluginLock<T>(run: () => T): T {
   const blocked = protectedMarketplaceCause("cotal setup");
-  if (blocked) throw new Error(blocked);
+  if (blocked) throw new Error(blocked.message);
   const locks: ReturnType<typeof acquireLock>[] = [];
   try {
     const paths = [
@@ -440,32 +460,40 @@ function writeMarketplace(): void {
 }
 
 /** Read native records without creating directories or locks for an absent integration. */
-function installedPluginForRefresh(): string | undefined {
+function installedPluginRecords(): Record<string, unknown> {
   const path = join(pluginCacheDir(), "installed_plugins.json");
   let records: unknown;
   try {
     records = (JSON.parse(readFileSync(path, "utf8")) as { plugins?: unknown }).plugins;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new Error("Claude's plugin records could not be read, so Cotal cannot verify their upgrade");
   }
   if (!records || typeof records !== "object" || Array.isArray(records))
     throw new Error("Claude's plugin records have an unsupported shape, so Cotal cannot verify their upgrade");
+  return records as Record<string, unknown>;
+}
+
+function installedPluginForRefresh(): string | undefined {
+  const records = installedPluginRecords();
   for (const name of ["cotal", "cotal-skills"]) {
-    const entries = (records as Record<string, unknown>)[`${name}@${MARKETPLACE}`];
+    const entries = records[`${name}@${MARKETPLACE}`];
     if (entries !== undefined && (!Array.isArray(entries) || entries.length > 0)) return name;
   }
   return undefined;
 }
 
-/** A missing executable must not make an already installed integration disappear from an upgrade. */
-function installedForRefresh(): PluginEntry[] {
+function installedForRefresh(): PluginEntry[] | string {
   const name = installedPluginForRefresh();
-  if (name) {
-    if (!claudeAvailable()) throw new Error(`${name}@${MARKETPLACE} is installed, but Claude Code is unavailable. Restore Claude Code or open Desktop's Code tab, then retry the Cotal update.`);
-    return listPlugins();
+  if (!name) return [];
+  let executable: string | undefined;
+  try {
+    executable = findClaudeCommand();
+  } catch {
+    throw new Error(`${name}@${MARKETPLACE} is installed, but Claude Code is unavailable. Restore Claude Code or open Desktop's Code tab, then retry the Cotal update.`);
   }
-  return [];
+  if (!executable) return `Claude plugin refresh deferred: \`claude\` was not found on PATH. The installed Cotal plugins are unchanged. Run \`cotal update\` from a shell that has \`claude\`, then reopen Claude Code.`;
+  return listPlugins();
 }
 
 /** Every installed plugin, as `claude plugin list --json` reports it from `cwd`. It lists local-scope
@@ -671,28 +699,56 @@ function skillsRow(entries: PluginEntry[] | undefined, { version, skillsRemedy }
 /** The `cotal` plugin against the installed payload Claude resolves, including older cached installs. */
 function pluginRow(entries: PluginEntry[] | undefined, { version }: ConnectorStatusInput): ConnectorStatusRow {
   const row = (state: ConnectorStatusRow["state"], text: string): ConnectorStatusRow => ({ label: "Claude plugin", state, text });
-  if (entries === undefined) return row("off", "unknown");
-  const installs = entries.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
-  if (!installs.length) return row("off", "not installed");
+  const update = "run `cotal update`, then reopen Claude Code";
+  const releaseOf = (installed: unknown) => {
+    const release = typeof installed === "string" ? installed.split("+")[0] : undefined;
+    return release && /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(release) ? release : undefined;
+  };
+  const stale = (installed: unknown, remedy = update, recorded = false) => {
+    const release = releaseOf(installed);
+    const drift = release && release !== version ? `${recorded ? "recorded " : ""}v${release} ≠ v${version} · ` : "";
+    return row("warn", `${drift}stale · ${remedy}`);
+  };
+  const installs = entries?.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
+  let blocked: ReturnType<typeof protectedMarketplaceCause>;
+  try { blocked = protectedMarketplaceCause("cotal update"); } catch (error) { return row("error", (error as Error).message); }
+  const fileRemedy = blocked?.nonDirectory ? blocked.message : undefined;
+  if (!installs?.length) {
+    const absent = () => row("off", entries === undefined ? "unknown" : "not installed");
+    if (entries !== undefined && !fileRemedy) return absent();
+    let recorded: unknown;
+    try { recorded = installedPluginRecords()[`cotal@${MARKETPLACE}`]; } catch { return absent(); }
+    if (!Array.isArray(recorded) || !recorded.length) return absent();
+    if (fileRemedy) return stale((recorded[0] as PluginEntry | undefined)?.version, fileRemedy, true);
+    const remedy = "run `cotal update` from a shell that has `claude`, then reopen Claude Code";
+    const materialized = releaseOf(cotalPluginManifestVersion());
+    const release = materialized ?? releaseOf((recorded[0] as PluginEntry | undefined)?.version);
+    return release && release !== version ? stale(release, remedy, !materialized) : row("off", "unknown");
+  }
+  if (fileRemedy) return stale(installs[0]?.version, fileRemedy);
   if (installs.some((entry) => (Array.isArray(entry.errors) ? entry.errors.length > 0 : Boolean(entry.errors ?? entry.error))))
     return row("error", "load error · run `cotal setup`");
   try {
     const protectedScope = protectedPromotion(promotableInstalls(installs));
     if (protectedScope.length) return row("warn", protectedScope.join(" "));
   } catch (error) { return row("error", (error as Error).message); }
-  let materialized: unknown;
-  try {
-    materialized = (JSON.parse(readFileSync(join(marketplaceDir(), "cotal", ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown }).version;
-  } catch {
-    materialized = undefined;
-  }
-  if (typeof materialized !== "string" || !materialized.startsWith(`${version}+`)) return row("warn", "stale · run `cotal setup`");
+  const materialized = cotalPluginManifestVersion();
+  if (!materialized || !materialized.startsWith(`${version}+`)) return stale(materialized ?? installs[0]?.version);
   const active = installs.filter((entry) => entry.scope === "user" || typeof entry.projectPath !== "string" ||
     statSync(entry.projectPath, { throwIfNoEntry: false })?.isDirectory());
   if (active.some((entry) => !resolvedPluginCurrent(entry, materialized)))
-    return row("warn", "stale · run `cotal setup`");
+    return stale(undefined);
   if (installs.some((entry) => entry.scope === "user")) return row("ok", "current (user scope)");
   return row("ok", `current (${installs.length} install${installs.length === 1 ? "" : "s"})`);
+}
+
+function cotalPluginManifestVersion(): string | undefined {
+  try {
+    const { version } = JSON.parse(readFileSync(join(marketplaceDir(), "cotal", ".claude-plugin", "plugin.json"), "utf8")) as { version?: unknown };
+    return typeof version === "string" ? version : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Cotal's entry in Claude Desktop's config, where Desktop is installed. It must run the server setup
@@ -752,7 +808,7 @@ function materializeSkills({ skillsDir, version, stateDir }: ConnectorSkillsSetu
 }
 
 /** Late discovery uses the boot installer without blocking the Manager's other requests. */
-function installMachineWake(cotal: readonly string[]): Promise<string> {
+function installMachineWake(cotal: readonly string[], machineWakeClaude?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(`
       const { parentPort, workerData } = require('node:worker_threads');
@@ -760,7 +816,7 @@ function installMachineWake(cotal: readonly string[]): Promise<string> {
         const result = await claudeSetupProvider.connector.run({ cotal: workerData.cotal, machineHost: true });
         parentPort.postMessage({ result });
       }).catch(error => parentPort.postMessage({ error: error instanceof Error ? error.message : String(error) }));
-    `, { eval: true, workerData: { module: import.meta.url, cotal } });
+    `, { eval: true, workerData: { module: import.meta.url, cotal, machineWakeClaude } });
     worker.once("message", (reply: { result: string } | { error: string }) => {
       if ("error" in reply) reject(new Error(reply.error));
       else resolve(reply.result);
@@ -780,9 +836,9 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
     title: "Install the Claude Code plugin",
     explain: "Installs Cotal messaging for Claude Code, including supported local sessions in Desktop's Code tab. Reopen Claude after setup.",
     context: [DOCS_URL],
-    run({ cotal, signedIn, machineHost }) {
+    run({ cotal, signedIn, machineHost, resolvedBinaries }) {
       if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
-      if (machineHost && isMainThread) return installMachineWake(cotal);
+      if (machineHost && isMainThread) return installMachineWake(cotal, resolvedBinaries?.claude);
       return withPluginLock(() => {
         if (machineHost && claudeUserMcpServers().cotal !== undefined) return "user MCP entry cotal already declared";
         assertRegistrationHome();
@@ -811,7 +867,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       const blocked = protectedMarketplaceCause("cotal update");
       if (blocked) {
         const integration = installed === "cotal-skills" ? "Claude skills refresh" : "Claude integration refresh";
-        return `${integration} deferred because ${blocked}`;
+        return `${integration} deferred because ${blocked.message}`;
       }
       const protectedDir = [dirname(claudeUserMcpPath()), pluginCacheDir()]
         .find((dir) => isConfigProtected(join(dir, ".cotal-setup.lock")));
@@ -822,6 +878,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
       // Re-read installed state under the mutation locks before changing any integration.
       return withPluginLock(() => {
         const entries = installedForRefresh();
+        if (typeof entries === "string") return entries;
         const installs = entries.filter((entry) => entry.id === `cotal@${MARKETPLACE}`);
         const skillInstalls = entries.filter((entry) => entry.id === `cotal-skills@${MARKETPLACE}`);
         const path = desktopConfigPath();
@@ -841,7 +898,7 @@ export const claudeSetupProvider: ConnectorSetupProvider = {
           const warnings = refreshInstalls("cotal", current, version!);
           if (promoted !== undefined)
             parts.push(`cotal@${MARKETPLACE} (user scope${promoted ? `, replacing ${promoted} project install${promoted === 1 ? "" : "s"}` : ""})`);
-          parts.push(`cotal@${MARKETPLACE} ${version}; reload plugins or reopen Claude to load it in running sessions`, ...warnings);
+          parts.push(`cotal@${MARKETPLACE} ${version}; start a new Claude Code process to use the updated connector`, ...warnings);
           parts.push(...deferred, registerUserServer(cotal, true));
         }
         if (skillInstalls.length) {

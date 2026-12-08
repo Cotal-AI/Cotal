@@ -15,6 +15,7 @@
  * --server and --creds before it reads anything, and that a removal stopped inside the moved-aside
  * store names the folder that holds what is left.
  */
+import "@cotal-ai/smoke-kit";
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -61,6 +62,12 @@ const DERIVED = [
   "renewal.json",
 ];
 
+const seatFixture = (root: string, name: string) => join(root, ".cotal", "seat-records", "demo", `${name}.json`);
+const seatFixtures = {
+  live: '{"version":"cotal-seat-record/v2","state":"live"}\n',
+  asleep: '{"version":"cotal-seat-record/v2","state":"asleep"}\n',
+};
+
 /** A project root whose `.cotal/` looks like a CRASHED mesh's leftovers: store, identity, every
  *  derived cred, a stale (dead-pid) pidfile, and transient launch artifacts. */
 function meshRoot(): string {
@@ -78,6 +85,8 @@ function meshRoot(): string {
   mkdirSync(join(dot, "run"), { recursive: true });
   writeFileSync(join(dot, "run", "launch.json"), "{}");
   for (const f of [...DERIVED, "nats.log"]) writeFileSync(join(dot, f), "x");
+  mkdirSync(join(dot, "seat-records", "demo"), { recursive: true });
+  for (const [name, bytes] of Object.entries(seatFixtures)) writeFileSync(seatFixture(root, name), bytes, { mode: 0o600 });
   return root;
 }
 
@@ -104,6 +113,33 @@ function checkCleanStoreCli(): void {
     const loopA = join(root, "loop-a"), loopB = join(root, "loop-b");
     symlinkSync("loop-b", loopA);
     symlinkSync("loop-a", loopB);
+    // `clean` takes its root from the first folder at or above the working folder that holds a `.cotal`,
+    // so each run below gets a folder of its own with one, and whether the root holds space trust is
+    // decided here and never by a folder above the temp directory.
+    const backupWarning = "! full backups taken before this clean would no longer restore into this root: each is bound to the space trust it removes. Only their registry would restore, with backup restore <dir> --only registry, and chat and DM history would start empty\n";
+    const forceCells = [
+      { target: "store", trust: false, name: "clean store" },
+      { target: "all", trust: false, name: "clean all with no space trust" },
+      { target: "all", trust: true, name: "clean all with space trust" },
+    ];
+    for (const { target, trust, name } of forceCells) {
+      const folder = join(root, `force-${target}-${trust}`);
+      const folderStore = join(folder, fixture);
+      mkdirSync(join(folderStore, "jetstream"), { recursive: true });
+      mkdirSync(join(folder, ".cotal"), { recursive: true });
+      if (trust) {
+        mkdirSync(join(folder, ".cotal", "auth"));
+        writeFileSync(join(folder, ".cotal", "auth", "auth.json"), JSON.stringify({ space: "demo" }));
+      }
+      const here = { ...options, cwd: folder };
+      const preview = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run"], here);
+      const both = spawnSync(process.execPath, [cli, "clean", target, flag, "--dry-run", "--force"], here);
+      const warning = both.stderr.replace(/\s+/g, " ");
+      check(`${name} previews and warns that --force is ignored when both flags are set`,
+        preview.status === 0 && preview.stderr === (trust ? backupWarning : "") && both.status === 0 && both.stdout === preview.stdout
+          && both.stdout.includes(`would remove ${folderStore}`) && warning.includes("--force is ignored when --dry-run is set")
+          && warning.includes("Use --force without --dry-run to apply") && existsSync(join(folderStore, "jetstream")), both);
+    }
     for (const target of ["store", "all"]) {
       for (const mode of ["--dry-run", "--force"]) {
         const badPath = mode === "--dry-run" ? "./not-folder/child" : "./not-folder/nested/child";
@@ -246,6 +282,7 @@ try {
   check("store: auth + derived creds survive", existsSync(join(storeRoot, ".cotal", "auth", "auth.json")) && existsSync(join(storeRoot, ".cotal", "delivery.creds")));
   check("store: per-agent standing secrets survive", existsSync(join(storeRoot, ".cotal", "auth", "creds", "worker.creds")));
   check("store: personas survive", existsSync(join(storeRoot, ".cotal", "agents", "default.md")));
+  check("store: v2 seat files are left byte for byte", Object.entries(seatFixtures).every(([name, bytes]) => readFileSync(seatFixture(storeRoot, name), "utf8") === bytes));
   rmSync(storeRoot, { recursive: true, force: true });
 
   // --- `all` removes store + identity + derived creds + crash residue ------------------------
@@ -264,6 +301,7 @@ try {
   check("all: sweeps stale pidfiles", !existsSync(join(allRoot, ".cotal", "nats.pid")));
   check("all: sweeps run/ launch artifacts", !existsSync(join(allRoot, ".cotal", "run")));
   check("all: personas survive", existsSync(join(allRoot, ".cotal", "agents", "default.md")));
+  check("all: v2 seat files are left byte for byte", Object.entries(seatFixtures).every(([name, bytes]) => readFileSync(seatFixture(allRoot, name), "utf8") === bytes));
   check("all: logs are left alone", existsSync(join(allRoot, ".cotal", "nats.log")));
   check("all: reports what it removed", removedAll.length >= 9, removedAll);
 

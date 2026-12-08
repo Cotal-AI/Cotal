@@ -1,0 +1,36 @@
+import { homeCotalDir } from "@cotal-ai/workspace";
+import { automaticUpdates } from "./auto-update.js";
+import { watchDaemonGeneration } from "./generation.js";
+import { HostedWorkflowsActive } from "./manager-children.js";
+import { automaticUpdateOutsideDaemon } from "./update-scope.js";
+import { readWorkerTicket, serveWorkerProcess } from "./worker-process.js";
+import type { DaemonPaths } from "./endpoint.js";
+
+export async function runNativeDaemonWorker(paths: DaemonPaths, home: string | undefined, version: string, unit: string): Promise<void> {
+  const ticket = readWorkerTicket(unit, version);
+  const log = (line: string) => process.stderr.write(`${line}\n`);
+  let updates: ReturnType<typeof automaticUpdates> | undefined;
+  let stopWatching: (() => void) | undefined;
+  try {
+    await serveWorkerProcess({ paths, sessionDir: home, version, independentManagerUnits: true, log,
+      updateStatus: () => updates?.status() ?? { current: version, automatic: false, failures: 0, lastResult: "starting" },
+      updateCheck: async () => { if (!updates) throw new Error("Update controller is starting."); return updates.check(); },
+    }, home ?? homeCotalDir(), ticket, {
+      start(worker, activate, observeDiskFull, verifyOwner) {
+        let owned: boolean | "pending" = "pending";
+        void verifyOwner().then(value => { owned = value; }, () => { owned = false; });
+        const workflowWait = async () => {
+          try { await worker.generationSeats(); }
+          catch (error) { if (error instanceof HostedWorkflowsActive) return error.message; throw error; }
+        };
+        updates = automaticUpdates({ version, rollingWorker: true, eligible: () => home === undefined && owned, prepare: async () => {}, workflowWait, abort: async () => {}, report: log }, observeDiskFull);
+        stopWatching = watchDaemonGeneration(version, async next => {
+          if (!await verifyOwner()) throw new Error("no verified native launch marker; automatic activation is unavailable");
+          if (updates?.updating() && !automaticUpdateOutsideDaemon()) throw new Error("this daemon's update is still finishing");
+          await activate(next);
+        }, log, (next, reason) => worker.generationPending(next, reason), true, workflowWait);
+      },
+      async pause() { stopWatching?.(); stopWatching = undefined; await updates?.close(); updates = undefined; },
+    });
+  } finally { stopWatching?.(); await updates?.close(); }
+}

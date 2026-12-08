@@ -1,46 +1,48 @@
 ---
 title: "Connect OpenCode"
-description: "Launch OpenCode on a Cotal mesh and choose the model and options for your installed version."
-kind: "Guide (informative)"
-audience: "operators"
+description: "Start an OpenCode agent on your computer and choose one of its available models."
+kind: "Guide"
+audience: "everyone"
 ---
 
-import { Callout } from 'fumadocs-ui/components/callout';
+Launch OpenCode on your computer and connect it to a Cotal space with a model your computer can use.
 
-Run OpenCode with its own terminal interface and the shared `cotal_*` tools.
-The connector installs its plugin at launch and directs peer messages into the session you can see.
-First [start a mesh](run-a-mesh.mdx).
+## Prepare the computer
 
-<Callout type="warn" title="Beta connector">
-Session resume and selected MCP-server sharing are unsupported.
-Spawned OpenCode agents allow tool execution without approval and inherit the operator's configured MCP servers.
-A launch with `askPermissions`, or a persona that makes OpenCode ask through its `launchOptions` `permission`, has its asks and questions answered by the agent's owner from another client (see [prompts](opencode-connector-reference.mdx#prompts)).
-</Callout>
+Install [OpenCode](https://opencode.ai/docs/) and sign in to your model provider on the computer that will run the agent. Run `opencode --version` there to check the release. The Cotal connector is in beta and supports these lines:
 
-## Prepare OpenCode [#no-install-needed]
+| Package | Supported versions | Model catalog |
+| --- | --- | --- |
+| `opencode-ai` | 1.16 or later in the 1.x series | Add `--refresh` to update OpenCode's provider cache. |
+| `@opencode/cli` | 2.1.2 or later in the 2.x series | Cotal reads models from OpenCode after its plugins load. `--refresh` doesn't apply. |
 
-Install and authenticate `opencode` on the execution host using the [OpenCode documentation](https://opencode.ai/docs/).
-Cotal recognizes the OpenCode 1.x `opencode-ai` line and the 2.x `@opencode/cli` line.
-It rejects other major versions.
+Cotal loads its plugin at launch. You don't need to install or enable it in OpenCode yourself.
 
-No OpenCode-side Cotal installation is needed.
-The OpenCode choice in `cotal setup` records your preference, and the connector injects its plugin at launch.
-If `opencode` is missing from PATH, setup saves preparation and points to dependency repair before startup.
-A foreground spawn checks the executable before issuing launch credentials and refuses with
-`DEPENDENCY_UNAVAILABLE` if it is missing. The refusal links to this installation guide and prints the spawn command to retry.
-Install OpenCode on this machine, then run that command again.
+## Launch from Cotal Cloud
 
-## Launch OpenCode [#spawn-it]
+1. [Connect the computer](computers.mdx) and enable it for the space you want to use.
+2. Open **Home** in that space. Choose the computer and the folder where OpenCode should work.
+3. Under **Agent app**, select **OpenCode** and pick a model. Choose **Ask** under **Permissions** if offered and you want to review commands and edits.
+4. Enter a task and choose **Launch agent**. Open the agent's **Session** to follow the task.
 
-Run from the space's project folder:
+<ScreenshotPlaceholder title="Pick an OpenCode model" description="The Cotal Cloud launch form shows OpenCode and the models available on the selected computer." screen="cotal.cloud/home" />
+*Change the computer first if the model list isn't the one you expect.*
+
+If OpenCode is missing from **Agent app**, check **Computers > Agent apps** for the selected computer. A copy installed on the computer running your browser doesn't count unless that's where the agent will run.
+
+## Launch from your terminal
+
+Start a [self-hosted mesh](self-hosted-mesh.mdx). Run this from the space's project folder:
 
 ```bash
 cotal spawn --harness opencode
 ```
 
-A bare spawn runs OpenCode in this terminal. `--on <instance>` selects a manager and attaches when its runtime streams a terminal.
+The OpenCode terminal opens after the agent has joined. Ask which agents are in the space to check the connection.
+
+A bare spawn runs OpenCode in this terminal. Add `--detach` to launch through a manager without opening its terminal, then use `cotal ps` and `cotal attach <name>`. `--on <instance>` selects a manager and attaches when its runtime streams a terminal.
 Setup creates `.cotal/agents/default.md`, not a `researcher` persona.
-Before running the detached example, create `.cotal/agents/researcher.md` in the manager's project folder with these contents:
+To launch a named persona, create `.cotal/agents/researcher.md` in the manager's project folder:
 
 ```markdown
 ---
@@ -60,30 +62,27 @@ cotal attach researcher
 
 For direct execution, add `--foreground` instead of `--detach`.
 To select that persona file, use `--file ./.cotal/agents/researcher.md`.
-You can also set `agent: opencode` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx).
-See [Launch agents](launch-agents.mdx) for persona selection and terminal controls.
+You can also set `agent: opencode`, `model:` and `variant:` in an [agent file](agent-files.mdx) or a [team manifest](manifest.mdx). Explicit flags override those fields.
+See [Launch agents from the CLI](launch-agents.mdx) for persona selection and terminal controls.
 
-## Choose a model [#choose-a-model]
+## Choose a model
 
-Inspect the available catalog:
+From the space's project folder, list the models the space's manager can use:
 
 ```bash
 cotal models --harness opencode
 ```
 
-On 1.x, add `--refresh` to refresh OpenCode's provider cache first.
-On 2.x, the connector starts a private OpenCode server with `opencode serve --stdio`, waits until its plugins load, and reads its model list.
+If OpenCode takes too long to list its models, the catalog reports a read error. The Manager can still answer status requests while the read is in progress.
 
-Choose a `provider/model` ID and, when the model offers variants, a variant from that listing:
+Copy the full model ID, including the provider name before the slash. If a model lists a variant, such as a reasoning level, copy that value too. Replace `PROVIDER/MODEL` and `VARIANT` with values from the list:
 
 ```bash
-cotal spawn --harness opencode --model <provider/model> --variant <variant>
+cotal spawn --harness opencode --model PROVIDER/MODEL --variant VARIANT
 ```
 
-You can also set `model:` and `variant:` in the agent file.
-Explicit flags override those fields.
-Before joining the mesh, the connector checks an explicit model against the server that will run the session.
-A model visible only in the CLI catalog can still be refused.
+Omit `--variant` if you want the default. The model list isn't a launch guarantee. Cotal checks an explicitly selected model against the OpenCode session that's starting, and refuses the launch if the session can't see it. Check the provider sign-in on the execution computer before retrying.
+
 Cold startup waits up to two minutes for the Cotal session, with five more seconds for the manager to receive a boot failure.
 On OpenCode 1.19.5, a model-catalog lookup on a fresh home can leave dependency-install locks that OpenCode recovers after about a minute.
 Each launch keeps its server boot output in `<workspace>/.cotal/opencode/<name>/boot.<token>.log`, including failed launches.
@@ -99,6 +98,8 @@ To rebuild a wedged mesh connection from OpenCode, use `/reconnect`.
 
 The connector injects configuration through `OPENCODE_CONFIG_CONTENT` without writing your global config.
 This configuration merges with your existing settings, including MCP servers.
+OpenCode 2 seats require OpenCode 2.1.2 or later in the 2.x line. The connector disables idle location unloading for the seat's private server so it can receive messages while idle.
+If OpenCode unloads the Cotal plugin and does not reload it within a short grace period, the seat exits so the Manager can report the failure.
 Each managed agent stores its session database under `<workspace>/.cotal/opencode/<name>/`.
 See the [OpenCode connector reference](opencode-connector-reference.mdx) for configuration, message delivery, and shutdown behavior.
 
@@ -108,7 +109,7 @@ OpenCode publishes run boundaries, assistant text, and tool activity to `events.
 Assistant text streams there as OpenCode writes it.
 Each finished tool call is marked there with whether it failed.
 It excludes user text, tool arguments, and tool results.
-It publishes reasoning only for a seat launched with the [`reasoningEvents` field](connectors.mdx#opt-in-launch-fields).
+It publishes reasoning only for a seat launched with the [`reasoningEvents` field](connect-apps.mdx#opt-in-launch-fields).
 On 2.x it publishes the session the connector launched, and a session started with `/new` is not published.
 Use [Watch a mesh](watch-a-mesh.mdx) to observe agents and the [event reference](opencode-connector-reference.mdx#event-plane) for the stream's limits.
 
@@ -116,16 +117,16 @@ On a space that permits opting out, add `--no-events` to disable publication.
 
 ## Check the limits [#limits]
 
-- Session resume and exact-session continuation are unsupported.
+- Operator `cotal spawn --resume <id>` with a raw session ID is unsupported. On Linux, Cotal's saved-session launch picker lists your OpenCode 2.4.3 sessions for the launch folder while OpenCode's background service is running (`opencode service start`), and forks the one you choose into a new agent. See [Session lifecycle](opencode-connector-reference.mdx#session-lifecycle).
+- After connector 0.192.0, OpenCode 1.x and 2.x support continuing or reopening a recorded session and pausing and resuming mesh delivery. Sleeping or waking the seat's process also requires a manager with sleep and wake support. The checkpoint lives under `<workspace>/.cotal/opencode-sessions/`. On 1.x a `/new` cutover updates it. Continuing or reopening does not run the boot prompt again.
 - `connectors.opencode.mcpServers` is unsupported. Agents inherit the operator's MCP servers through the config merge, without a Cotal filter for selecting a subset.
 - Spawned agents use `permission: "allow"` unless the launch sets `askPermissions`. Without it, tool calls do not wait for human approval.
 - OpenCode 2.x has no `/new` session handoff.
 
-## Continue [#see-also]
+## Good to know
 
-- [Connector comparison](connectors.mdx)
-- [Define a team](define-a-team.mdx)
-- [MCP tools](mcp-tools.mdx)
-- [OpenCode connector reference](opencode-connector-reference.mdx)
-- [Connect Codex](connect-codex.mdx)
-- [Deploy against an external broker](deploy.mdx)
+- Cotal doesn't rewrite your OpenCode configuration. The launched agent inherits your configured MCP servers, so check which tools those servers make available before launch.
+- OpenCode runs tools without asking by default. In **Ask** mode, most tools prompt, including reads of `.env` files other than `.env.example`. You can answer in Cotal or the OpenCode terminal. The first reply wins.
+- **Allow always** lasts for the session on 1.x. On 2.x it saves a rule for the project, so use **Allow once** if you don't want that rule to persist.
+- OpenCode can take up to two minutes to start. If startup fails, open the `boot.<token>.log` path printed on the execution computer. A retry writes a new log instead of replacing the failed one.
+- On 1.x, `/new` resets the context and keeps the Cotal identity. On 2.x, Cotal stays with the session it launched rather than following `/new`. Launch another agent if you want a separate Cotal conversation.

@@ -2,6 +2,7 @@
  * Run after building the binary: pnpm smoke:watch-roster:live. Requires nats-server on PATH.
  * The private scratch directory is retained with the raw observer output for diagnosis. */
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { CotalEndpoint, isReachable, setupSpaceStreams } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { awaitBrokerReady, createSuite, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { clean, cotalPty, repoRoot, type Pty } from "./_console-pty.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const { check, finish } = createSuite();
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -35,8 +37,9 @@ const release = teardownOnSignal(broker);
 const children: { child: ChildProcess; out: string; err: string; name: string }[] = [];
 const endpoints: CotalEndpoint[] = [];
 let terminal: Pty | undefined, terminalOut = "", terminalExit: number | undefined;
-function cli(name: string, args: string[]) {
-  const child = spawn(process.execPath, [join(repoRoot, "bin/dist/cotal.js"), ...args, "--space", space, "--server", server], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"] });
+let intake: Awaited<ReturnType<typeof openTelemetryIntake>> | undefined;
+function cli(name: string, args: string[], childEnv = env) {
+  const child = spawn(process.execPath, [join(repoRoot, "bin/dist/cotal.js"), ...args, "--space", space, "--server", server], { cwd: root, env: childEnv, stdio: ["pipe", "pipe", "pipe"] });
   const run = { child, out: "", err: "", name };
   child.stdout.on("data", (data: Buffer) => { run.out += data.toString(); });
   child.stderr.on("data", (data: Buffer) => { run.err += data.toString(); });
@@ -50,9 +53,15 @@ try {
   await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 200 });
   await setupSpaceStreams({ servers: server, space });
   recordMesh({ space, server, root, mode: "open", ts: new Date().toISOString() });
-  const plain = cli("plain", ["watch", "--view", "roster", "--plain"]);
-  const json = cli("json", ["watch", "--view", "roster", "--json"]);
-  terminal = cotalPty(["watch", "--view", "roster", "--space", space, "--server", server], { cwd: root, env, cols: 180, rows: 40 });
+  // POSIX signals let the real CLI close the observer. Only these clients report to loopback.
+  if (process.platform !== "win32") intake = await openTelemetryIntake();
+  const watchEnv = intake ? { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: "0" } : env;
+  const plain = cli("plain", ["watch", "--view", "roster", "--plain"], watchEnv);
+  const json = cli("json", ["watch", "--view", "roster", "--json"], watchEnv);
+  // Ink's CI renderer waits until unmount to print. This PTY checks frames while the observer runs.
+  terminal = cotalPty(["watch", "--view", "roster", "--space", space, "--server", server], {
+    cwd: root, env: { ...env, CI: "false", CONTINUOUS_INTEGRATION: "false" }, cols: 180, rows: 40,
+  });
   terminal.onData((data) => { terminalOut += data; });
   terminal.onExit(({ exitCode }) => { terminalExit = exitCode; });
   if (!await until(() => snapshots(json).length > 0 && plain.out.includes("snapshot") && clean(terminalOut).includes("q leave"), 20_000)) throw new Error("observers did not start");
@@ -90,7 +99,25 @@ try {
   terminal.write("q");
   check("leaving the terminal observer exits normally", await until(() => terminalExit !== undefined) && terminalExit === 0);
   check("leaving the observer does not stop the agent", Boolean((await agent.multicast("observer left", { channel: "general" })).id));
+
+  if (intake) {
+    const events = intake.received;
+    for (const [run, signal, code] of [[plain, "SIGINT", 130], [json, "SIGTERM", 143]] as const) {
+      const closed = once(run.child, "close", { signal: AbortSignal.timeout(8_000) });
+      run.child.kill(signal);
+      const [status, killedBy] = await closed;
+      check(`${run.name} watch keeps the shell status for ${signal}`, status === code && killedBy === null);
+      await intake.waitForCommand(0, row => row.command === "watch" && row.exitCode === code);
+      const event = events.find(row => row.event === "command" && row.command === "watch" && row.exitCode === code);
+      check(`${run.name} watch records its handled signal without observer details`, event?.outcome === "error" && event.errorCode === null &&
+        event.errorMessage === `watch ended after ${signal}` && event.errorStack === null && !JSON.stringify(event).includes(space));
+    }
+    check("the signalled observers close without sending a stop request", plain.err.includes("No agent stop request was sent") &&
+      json.out.split("\n").some(line => line.includes('"type":"end"') && line.includes('"reason":"terminated"')) &&
+      Boolean((await agent.multicast("observers closed", { channel: "general" })).id));
+  }
 } finally {
+  intake?.server.close();
   if (terminal && terminalExit === undefined) {
     terminal.kill();
     if (!await until(() => terminalExit !== undefined)) throw new Error("owned terminal did not exit");

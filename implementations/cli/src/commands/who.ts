@@ -2,6 +2,7 @@ import { peerLabel, sharedNameIds, type FlagSpec, type FlagValues, type ParsedAr
 import { CommandFailure, recordOperationSpace, isCommandFailure, isConnectRefusal, isMeshRegistryError, jsonFlag, plainFlag, presentationOf, targetFlags, writeResult, type Cell, type Column, type OutputWarning, type Report, type Styled } from "@cotal-ai/workspace";
 import { openTransient } from "../lib/transient.js";
 import { registryFailure } from "../lib/registry-errors.js";
+import { recordTelemetryError } from "../telemetry.js";
 import { activityAge, c, presenceFacts } from "../ui.js";
 import { readSeats, type SeatCensus } from "./agents.js";
 import { managerLabel } from "@cotal-ai/workspace/control";
@@ -92,9 +93,10 @@ export async function who(args: ParsedArgs): Promise<void> {
   const errors: string[] = [];
   const { ep, space } = await openTransient(v, "who", {
     throwOnRefusal: true,
-    // Keep the watch states and permission diagnostics on credentialed meshes. On an open mesh,
-    // the transient endpoint reads once without creating the roster or channel registry.
+    // Keep the presence watch states and permission diagnostics on credentialed meshes. On an open
+    // mesh, the transient endpoint reads presence once without creating its bucket.
     watch: true,
+    presenceOnly: true,
     report: (level, e) => (level === "error" ? errors.push(e.message) : console.error(c.yellow(`! ${e.message}`))),
   }).catch((e: unknown) => {
     if (isMeshRegistryError(e)) throw registryFailure(e);
@@ -152,11 +154,13 @@ export async function who(args: ParsedArgs): Promise<void> {
         labels.push({ code: "MANAGERS_DENIED", target, message: "this identity may not ask the managers which seats they run, so every seat shows managed as unknown" });
       } else {
         managers = "unread";
+        recordTelemetryError("the Manager census could not be read during the roster check");
         warnings.push({ code: "MANAGERS_UNREAD", target, message: `could not ask the managers which seats they run: ${failure.message}` });
       }
     }
   }
 
+  if (!rosterComplete) recordTelemetryError("the presence roster could not be read completely");
   const shared = sharedNameIds(roster);
   const listed = roster.filter((p) => v.all || p.card.kind !== "endpoint" || isChatSession(p));
   const items = listed
@@ -201,8 +205,8 @@ export function whoLabel(name: string, id: string, role?: string | null): string
   return peerLabel({ name: name.trim() ? name : id, ...(role ? { role } : {}) });
 }
 
-const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, offline: "hint" };
-const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", offline: "⨯" };
+const STATUS_TONE: Record<Presence["status"], Styled["tone"]> = { working: "ok", waiting: "waiting", idle: undefined, asleep: "hint", offline: "hint" };
+const STATUS_MARK: Record<Presence["status"], string> = { working: "●", waiting: "◐", idle: "○", asleep: "☾", offline: "⨯" };
 
 function whoView(r: WhoResult, space: string, scope: "all" | "waiting" | "agents", shared: ReadonlySet<string>, roster: readonly Presence[], { waiting, rosterComplete }: { waiting: boolean; rosterComplete: boolean }): Report {
   const all = scope === "all";

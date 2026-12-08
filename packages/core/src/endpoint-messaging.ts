@@ -4,6 +4,7 @@ import type { ConnectionState } from "./endpoint-connection-state.js";
 import type { EndpointIdentity } from "./endpoint-identity.js";
 import type { EndpointParts } from "./endpoint-parts.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transport-node";
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
@@ -12,6 +13,8 @@ import { isCasLoss } from "./endpoint-records.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
+  dmAddressFenceSubject,
+  dmStream,
   assertValidOwnerToken,
   assertValidRole,
   chatStream,
@@ -22,6 +25,12 @@ import {
   unicastSubject,
 } from "./subjects.js";
 import type { CotalMessage, EndpointRef, HistoryMessage, Part } from "./types.js";
+
+const DM_PUBLISH_TIMEOUT_MS = 5_000;
+
+/** The options of a multicast: the concrete channel (default: the first concrete one joined), parts,
+ *  thread and context links, and mentions. */
+export interface MulticastOptions { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[] }
 
 /** What the messaging component reads from its endpoint. State is read when it is used, never
  *  copied, and every method is looked up on the endpoint at call time. */
@@ -41,10 +50,17 @@ export class EndpointMessaging {
   private emitRecoverable(err: Error) { this.deps.emitRecoverable(err); }
 
   /** Multicast: broadcast to everyone on a channel. */
-  async multicast(
-    text: string,
-    opts?: { channel?: string; parts?: Part[]; replyTo?: string; contextId?: string; mentions?: string[] },
-  ): Promise<CotalMessage> {
+  async multicast(text: string, opts?: MulticastOptions): Promise<CotalMessage> {
+    return (await this.multicastWithAck(text, opts)).msg;
+  }
+
+  /** {@link multicast}, plus the chat stream sequence the broker acknowledged for the entry it wrote.
+   *  A publisher that must later name its own entry uses the sequence: `confirm-attach` names the post
+   *  that referenced an artifact by it. It is learned from an ack the publish already receives, so it
+   *  grants nothing. `seq`, not the message id, is the handle, because JetStream reads by sequence or
+   *  by subject and never by message id. `duplicate` is true when the broker's dedupe window answered
+   *  a retry of the same message id with the earlier entry's sequence. */
+  async multicastWithAck(text: string, opts?: MulticastOptions): Promise<{ msg: CotalMessage; seq: number; duplicate: boolean }> {
     // Publish must target a concrete sub-channel — you can't broadcast to a
     // wildcard. Default to the first concrete channel we're on (channels[0] may
     // itself be a wildcard subscription like `team.>`). On no channels there is NO default: refuse
@@ -70,8 +86,8 @@ export class EndpointMessaging {
       replyTo: opts?.replyTo,
       contextId: opts?.contextId,
     };
-    await this.publishMsg(chatSubject(this.identity.space, this.identity.owner, this.identity.actor, channel), msg);
-    return msg;
+    const ack = await this.publishMsg(chatSubject(this.identity.space, this.identity.owner, this.identity.actor, channel), msg);
+    return { msg, seq: ack.seq, duplicate: ack.duplicate };
   }
 
   /** The broker's live `max_payload` — the CEILING a frame is measured against, not a budget for a
@@ -285,7 +301,7 @@ export class EndpointMessaging {
   }
 
   /** Publish a payload frame on this principal's forge-locked sibling event rail. */
-  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }): Promise<{ ack: { seq: number; duplicate: boolean } }> {
+  async publishEventPayload(opts: { parts: Part[]; id: string; expectedLastSubjectSeq: number }, retry = false): Promise<{ ack: { seq: number; duplicate: boolean } }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     assertIdToken(opts.id, "publish id");
     if (!Number.isSafeInteger(opts.expectedLastSubjectSeq) || opts.expectedLastSubjectSeq < 0)
@@ -293,9 +309,22 @@ export class EndpointMessaging {
     if (!opts.parts.length) throw new Error("payload frame requires parts");
     const message = this.casEnvelope({ ...opts, channel: `events.${this.identity.owner}.${this.identity.actor}` });
     assertPartsSerializable(message.parts);
-    const ack = await this.conn.js.publish(eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor), JSON.stringify(message),
-      { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
-    return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+    const subject = eventPayloadSubject(this.identity.space, this.identity.owner, this.identity.actor);
+    try {
+      const ack = await this.conn.js.publish(subject, JSON.stringify(message),
+        { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
+      return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+    } catch (error) {
+      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
+      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
+      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
+        undefined, AbortSignal.timeout(5000)).catch(() => []);
+      const row = rows.at(-1);
+      if (row?.seq !== tip || row.msg.id !== opts.id || !isDeepStrictEqual(row.msg.parts, opts.parts)) throw error;
+      // Recover the original successful acknowledgement, not an acknowledgement of a duplicate write.
+      return { ack: { seq: tip, duplicate: false } };
+    }
   }
 
   /** Read payload history through a single native-filtered consumer, never through CHAT. */
@@ -345,9 +374,10 @@ export class EndpointMessaging {
   async unicastAttributed(
     instanceId: string,
     text: string,
-    opts?: { parts?: Part[]; replyTo?: string; contextId?: string },
+    opts?: { parts?: Part[]; replyTo?: string; contextId?: string; addressFence?: { lifecycleUid: string; sequence: number } },
   ): Promise<{ msg: CotalMessage; ack: { seq: number; duplicate: boolean } }> {
-    if (!this.conn.js) throw new Error(this.notLiveMsg());
+    const js = this.conn.js;
+    if (!js) throw new Error(this.notLiveMsg());
     const msg: CotalMessage = {
       id: randomUUID(),
       ts: Date.now(),
@@ -366,16 +396,31 @@ export class EndpointMessaging {
     // Publish DIRECTLY rather than through publishMsg, the way multicastExpecting does: this path
     // must read the ack, and publishMsg deliberately discards it.
     const subject = unicastSubject(this.identity.space, recip.owner, recip.actor, this.identity.owner, this.identity.actor);
+    const fence = opts?.addressFence;
+    if (fence && (!Number.isSafeInteger(fence.sequence) || fence.sequence <= 0))
+      throw new Error("offline DM requires a positive address revision; nothing sent");
+    const expect = fence ? { streamName: dmStream(this.identity.space), lastSubjectSequence: fence.sequence,
+      lastSubjectSequenceSubject: dmAddressFenceSubject(this.identity.space, recip.owner, recip.actor, fence.lifecycleUid) } : undefined;
+    const payload = JSON.stringify(msg);
+    const publish = (timeout: number) => js.publish(subject, payload, { msgID: msg.id, ...(expect ? { expect } : {}), timeout });
+    const deadline = performance.now() + DM_PUBLISH_TIMEOUT_MS;
     try {
-      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await publish(DM_PUBLISH_TIMEOUT_MS / 2);
       return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (error instanceof TimeoutError)
-        throw new Error(
-          `${error.message} publishing to ${JSON.stringify(subject)}. The send outcome is unknown: the broker may have stored the message. Check before resending.`,
-          { cause: error },
-        );
-      throw error;
+      if (fence && isCasLoss(error)) throw new Error("the offline recipient address changed or expired; the message was not stored", { cause: error });
+      if (!(error instanceof TimeoutError)) throw error;
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining > 0) {
+        try {
+          const ack = await publish(remaining);
+          return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
+        } catch (retryError) {
+          // A refusal of the retry cannot prove that the original attempt failed to store.
+          throw unconfirmedDm(subject, msg.id, new AggregateError([error, retryError], "DM publish and retry were not acknowledged"));
+        }
+      }
+      throw unconfirmedDm(subject, msg.id, error);
     }
   }
 
@@ -410,8 +455,8 @@ export class EndpointMessaging {
       contextId: opts?.contextId,
     };
     assertPartsSerializable(msg.parts);
-    // Publish DIRECTLY rather than through publishMsg, the way unicastAttributed does: this path
-    // must read the ack, and publishMsg deliberately discards it.
+    // Publish DIRECTLY rather than through publishMsg, the way unicastAttributed does: this subject is
+    // not a chat subject and the msgID dedupe is the only expectation it carries.
     const ack = await this.conn.js.publish(
       anycastSubject(this.identity.space, service, this.identity.owner, this.identity.actor),
       JSON.stringify(msg),
@@ -420,12 +465,13 @@ export class EndpointMessaging {
     return { msg, ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
   }
 
-  private async publishMsg(subject: string, msg: CotalMessage): Promise<void> {
+  private async publishMsg(subject: string, msg: CotalMessage): Promise<{ seq: number; duplicate: boolean }> {
     if (!this.conn.js) throw new Error(this.notLiveMsg());
     assertPartsSerializable(msg.parts);
     // msgID = message id → free server-side dedup across JetStream redelivery.
     try {
-      await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      const ack = await this.conn.js.publish(subject, JSON.stringify(msg), { msgID: msg.id });
+      return { seq: ack.seq, duplicate: ack.duplicate === true };
     } catch (error) {
       if (error instanceof TimeoutError)
         throw new Error(
@@ -435,6 +481,13 @@ export class EndpointMessaging {
       throw error;
     }
   }
+}
+
+function unconfirmedDm(subject: string, id: string, cause: unknown): Error {
+  return new Error(
+    `Delivery is not confirmed: no storage acknowledgement was received for ${JSON.stringify(subject)}. If the broker stored the message, it remains subject to DM retention and can still be delivered. Check before resending.\nmessage_id: ${id}`,
+    { cause },
+  );
 }
 
 /** A `data` part value the wire can carry faithfully: a JSON value at EVERY depth (SPEC §5's

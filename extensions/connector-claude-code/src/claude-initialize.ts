@@ -17,6 +17,7 @@ export interface InitializeResponse {
   models?: unknown;
   commands?: unknown;
   claude_code_version?: unknown;
+  current_permission_mode?: unknown;
   account?: { tokenSource?: unknown; apiKeySource?: unknown };
   fast_mode_state?: unknown;
 }
@@ -27,17 +28,22 @@ interface ControlLine {
 }
 
 /** The control response on one line of claude's output, by the request it answers. */
-function replyOf(text: string): { id: string; error?: string; answer: Record<string, unknown> } | undefined {
-  let line: ControlLine | null;
-  try {
-    line = JSON.parse(text);
-  } catch {
-    return undefined;
-  }
+export function claudeControlReply(value: unknown): { id: string; error?: string; answer: Record<string, unknown> } | undefined {
+  const line = value as ControlLine | null;
   const reply = line?.response;
   if (line?.type !== "control_response" || typeof reply?.request_id !== "string") return undefined;
   if (reply.subtype === "error") return { id: reply.request_id, error: String(reply.error), answer: {} };
-  return { id: reply.request_id, answer: (reply.subtype === "success" ? reply.response : undefined) ?? {} };
+  if (reply.subtype !== "success") return undefined;
+  const answer = reply.response;
+  return { id: reply.request_id, answer: answer && typeof answer === "object" && !Array.isArray(answer) ? answer : {} };
+}
+
+function replyOf(text: string): ReturnType<typeof claudeControlReply> {
+  try { return claudeControlReply(JSON.parse(text)); } catch { return undefined; }
+}
+
+export function claudeControlRequest(id: string, request: Parameters<AskClaude>[0]) {
+  return { type: "control_request", request_id: id, request };
 }
 
 export interface InitializeProbe {
@@ -109,7 +115,7 @@ export async function claudeControl<T>(o: InitializeProbe, read: (ask: AskClaude
         if (ended !== undefined) return Promise.reject(new Error(ended));
         const id = `cotal-${++sent}`;
         const asked = new Promise<Record<string, unknown>>((resolve, reject) => waiting.set(id, { resolve, reject }));
-        claude.stdin.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
+        claude.stdin.write(JSON.stringify(claudeControlRequest(id, request)) + "\n");
         return asked;
       };
       read(ask).then(

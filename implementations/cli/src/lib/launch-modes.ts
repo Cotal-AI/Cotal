@@ -1,5 +1,6 @@
 import { catalogChoiceRefusal, readModelCatalog, rejectionText, type Connector, type LaunchModes, type LaunchOpts } from "@cotal-ai/core";
 import { CommandFailure, parseLaunchModes } from "@cotal-ai/workspace";
+import { recordTelemetryError } from "../telemetry.js";
 
 /** The modes a spawn in this terminal launches with, refused when the connector takes none. */
 export function launchModes(connector: Connector, flags: string[] | undefined, target: { space: string; path: string }): LaunchModes | undefined {
@@ -21,6 +22,13 @@ export async function checkLaunch(connector: Connector, launch: LaunchOpts, mana
   }
   if (managerChecked) return;
   const choice = { model: launch.model, variant: launch.variant, modes: launch.modes };
-  const refusal = await catalogChoiceRefusal(connector, choice, () => readModelCatalog(connector, { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) }));
+  let readFailed = false;
+  const refusal = await catalogChoiceRefusal(connector, choice, () =>
+    readModelCatalog(connector, { resolvedBinaries: launch.resolvedBinaries, ...(launch.envAllow ? { envAllow: launch.envAllow } : {}) })
+      .catch(error => { readFailed = true; throw error; }));
+  if (refusal && readFailed) {
+    recordTelemetryError("the foreground model catalog could not be read");
+    throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", refusal, { target, remedy: "retry once the local application can list its models" });
+  }
   if (refusal) throw new CommandFailure("refused", "USAGE_INVALID", refusal, { target, remedy: `\`cotal models -H ${connector.name}\` lists what each model takes` });
 }

@@ -66,7 +66,7 @@ if (!existsSync(BIN)) {
 interface Envelope {
   outcome: string;
   target: { space?: string | null } | null;
-  result: { kind?: string; selected?: { resolved: boolean; code?: string; message?: string; space?: string; recordedRoot?: string }; hints?: string[] } | null;
+  result: { kind?: string; current?: string | null; folder?: string | null; selected?: { resolved: boolean; code?: string; message?: string; space?: string; recordedRoot?: string }; hints?: string[] } | null;
   error?: { code: string; message: string; remedy?: string };
   warnings?: { code: string; message: string }[];
 }
@@ -602,6 +602,65 @@ for (const command of ["whoami", "ps", "who", "endpoints"]) {
   rmSync(join(home, ".cotal", "current-mesh"));
   rmSync(elsewhere, { recursive: true, force: true });
 }
+// A legacy broker with several accounts does not identify a single stopped folder space.
+{
+  const project = realpathSync(mkdtempSync(join(home, "legacy-multi-")));
+  const auth = join(project, ".cotal", "auth");
+  mkdirSync(auth, { recursive: true, mode: 0o700 });
+  writeFileSync(join(auth, "server.conf"), "host: 127.0.0.1\nport: 24714\n", { mode: 0o600 });
+  const accountFile = (space: string) => join(auth, `account.${Buffer.from(space).toString("hex")}.json`);
+  for (const space of ["a", "b"])
+    writeFileSync(accountFile(space), JSON.stringify({ space, account: { pub: "P", jwt: "J", signingSeed: "S", signingPub: "SP" } }), { mode: 0o600 });
+
+  const elsewhere = mkdtempSync(join(home, "legacy-multi-selected-"));
+  const selection = join(home, ".cotal", "current-mesh");
+  const record = join(home, ".cotal", "meshes", `space.${Buffer.from("alpha").toString("hex")}.json`);
+  mkdirSync(join(home, ".cotal", "meshes"), { recursive: true, mode: 0o700 });
+  writeFileSync(record, JSON.stringify({ space: "alpha", server: "nats://127.0.0.1:24713", root: elsewhere, mode: "open", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+  try {
+    const bare = run(["whoami", "--json"], project);
+    check("a legacy root with two accounts still refuses an unselected target",
+      bare.status === 2 && bare.envelope?.error?.code === "TARGET_AMBIGUOUS" && bare.envelope.error.remedy?.includes("--space") === true, shown(bare));
+
+    const supervisor = run(["supervise"], project);
+    check("supervise refuses an unselected legacy tenant with a typed code and an explicit-space remedy",
+      supervisor.status === 2 && /Code:\s+TARGET_AMBIGUOUS/.test(supervisor.stderr) &&
+      supervisor.stderr.includes(project) && supervisor.stderr.includes("--space"), shown(supervisor));
+
+    const use = run(["use", "alpha", "--json"], project);
+    check("use selects the registered space without naming a folder tenant",
+      use.status === 0 && use.envelope?.result?.current === "alpha" && use.envelope.result.folder === null, shown(use));
+
+    for (const source of ["explicit", "adopted"]) {
+      if (source === "adopted") writeFileSync(`${selection}.adopted`, "alpha", { mode: 0o600 });
+      const identity = run(["whoami", "--json"], project);
+      check(`whoami honors the ${source} selection without reporting a stopped folder tenant`,
+        identity.status === 0 && identity.envelope?.target?.space === "alpha" && !identity.envelope.warnings?.some((w) => w.code === "FOLDER_SPACE_NOT_RUNNING"), shown(identity));
+    }
+
+    const localRecord = join(home, ".cotal", "meshes", "space.61.json");
+    writeFileSync(localRecord, JSON.stringify({ space: "a", server: "nats://127.0.0.1:24714", root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }), { mode: 0o600 });
+    try {
+      const status = run(["status", "--space", "a", "--json"], project);
+      check("status --space targets the named and registered tenant in a multi-account legacy folder",
+        (status.status === 0 || status.status === 4) && status.envelope?.target?.space === "a" &&
+        status.envelope.result?.selected?.resolved === true && status.envelope.result.selected.space === "a", shown(status));
+    } finally { rmSync(localRecord); }
+
+    writeFileSync(selection, "previous\n", { mode: 0o600 });
+    const previous = readFileSync(selection, "utf8");
+    rmSync(accountFile("b"));
+    writeFileSync(accountFile("a"), "{", { mode: 0o600 });
+    const corrupt = run(["use", "alpha", "--json"], project);
+    check("use reports a typed refusal and a repair for an unreadable legacy account without changing the saved selection",
+      corrupt.status === 2 && corrupt.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" &&
+      corrupt.envelope.error.message.includes(project) && corrupt.envelope.error.remedy?.includes(accountFile("a")) === true &&
+      readFileSync(selection, "utf8") === previous, shown(corrupt));
+  } finally {
+    for (const path of [record, selection, `${selection}.adopted`]) rmSync(path, { force: true });
+  }
+}
+
 // A legacy root holding a space's records while this machine registers that space for ANOTHER
 // folder: a copy of that folder, the folder a later `up` took the name over from, or this folder
 // moved out of its recorded path. The legacy launcher writes no journal, so the registration is the

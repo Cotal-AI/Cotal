@@ -27,6 +27,7 @@
  *   manager.vitals read host CPU, memory and filesystem capacity on this exact Manager
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
+ *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
@@ -36,7 +37,26 @@
  *                    run-status / run-ps ride manager.read
  */
 import type { BrowserContractSource } from "@cotal-ai/core/browser-validators-build";
+import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
+import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
+import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import {
+  RUN_START_INPUT_SCHEMA,
+  RUN_RESUME_INPUT_SCHEMA,
+  RUN_SUBMISSION_INPUT_SCHEMA,
+  RUN_SUBMISSION_OUTPUT_SCHEMA,
+  RUN_CANCEL_INPUT_SCHEMA,
+  RUN_CANCEL_OUTPUT_SCHEMA,
+  RUN_STATUS_INPUT_SCHEMA,
+  RUN_ID_OUTPUT_SCHEMA,
+  RUN_PS_INPUT_SCHEMA,
+  RUN_PS_OUTPUT_SCHEMA,
+  RUN_STATUS_OUTPUT_SCHEMA,
+  RUN_ANSWER_INPUT_SCHEMA,
+  RUN_ANSWER_OUTPUT_SCHEMA,
+} from "./manager-run-contract.js";
+import { ATTEMPT_INPUT_SCHEMA, FINALIZE_INPUT_SCHEMA, PRESERVATION_PREPARE_INPUT_SCHEMA, RESUME_INPUT_SCHEMA } from "./maintenance-contract.js";
 import {
   AGENT_COMMAND_ENTRY_SCHEMA,
   AGENT_COMMAND_LIST_MAX,
@@ -183,6 +203,10 @@ const STATUS_OUTPUT_SCHEMA = {
     terminalSessions: { type: "boolean" },
     /** How many agents this manager currently supervises. */
     agentCount: { type: "integer", minimum: 0 },
+    slotLimit: {
+      type: "object", additionalProperties: false, required: ["maxAgents", "aboveLimit"],
+      properties: { maxAgents: { type: "integer", minimum: 1 }, aboveLimit: { type: "boolean" }, warning: { type: "string" } },
+    },
     /** Milliseconds since this manager process started serving. */
     uptimeMs: { type: "integer", minimum: 0 },
     /** Whether this instance takes unpinned `spawn`/`launch` on the class `one` rail.
@@ -283,6 +307,7 @@ export interface ManagerStatus {
   runHosting: boolean;
   terminalSessions: boolean;
   agentCount: number;
+  slotLimit?: { maxAgents: number; aboveLimit: boolean; warning?: string };
   uptimeMs: number;
   connectors: ManagerConnectorStatus[];
   classSpawn: boolean;
@@ -772,22 +797,6 @@ const LAUNCH_INPUT_SCHEMA = {
  *  are not part of the goal acceptance; the spawned outcome rides the goal terminal. */
 const LAUNCH_OUTPUT_SCHEMA = SPAWN_OUTPUT_SCHEMA;
 
-// The resume/preservation family (admin maintenance coordination). Inputs pin the coordination
-// keys; the INVENTORY payload and the plan/result outputs stay OPEN objects — their deep schema
-// is the SHARED `parseResumeControlArgs`/plan validation in the handlers (the ctl parser is the
-// single deep gate both doors run), and the action model reshapes these surfaces anyway.
-const ATTEMPT_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId"],
-  properties: { attemptId: { type: "string", minLength: 1 } },
-} as const;
-const RESUME_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "inventory"],
-  properties: { attemptId: { type: "string", minLength: 1 }, inventory: { type: "object" } },
-} as const;
-const FINALIZE_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["attemptId", "durableCommitToken"],
-  properties: { attemptId: { type: "string", minLength: 1 }, durableCommitToken: { type: "string", minLength: 1 } },
-} as const;
 // `transcript-receive` (#1499, docs/design/resume-transfer.md 5.1): the operator announces carried
 // bytes by digest; the answer is a claim on a staged copy, or a request to upload.
 const TRANSCRIPT_RECEIVE_INPUT_SCHEMA = {
@@ -831,251 +840,6 @@ const ATTEMPT_STATE_OUTPUT_SCHEMA = {
   properties: { attemptId: { type: "string" }, state: { type: "string" } },
 } as const;
 
-// The workflow-run family (SPEC 14.3): the manager hosts a run's driver. Inputs are closed; the
-// program SOURCE travels inline (a run's program is recorded beside it, so no host ever needs a
-// path), and `answer`'s value is an open payload because the checkpoint's own schema is the
-// program's, not this door's. A started run is recorded under THIS endpoint (the record's endpoint
-// is the one hosting the driver), so `run-start` takes no endpoint; the reads and `answer` take an
-// optional one because a run driven elsewhere (`cotal run --local`) may sit under another name.
-const RUN_START_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["source"],
-  properties: {
-    source: { type: "string", minLength: 1 },
-    file: { type: "string", minLength: 1 },
-    timeout: { type: "string", minLength: 1 },
-  },
-} as const;
-const RUN_RESUME_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string", minLength: 1 }, timeout: { type: "string", minLength: 1 } },
-} as const;
-const RUN_SUBMISSION_INPUT_SCHEMA = { type: "object", additionalProperties: false, required: ["submissionId"],
-  properties: { submissionId: { type: "string", minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9_-]+$" } } } as const;
-const RUN_SUBMISSION_OUTPUT_SCHEMA = { type: "object", additionalProperties: false,
-  required: ["submissionId", "state", "instanceId", "processEpoch"], properties: {
-    submissionId: { type: "string" }, state: { type: "string", enum: ["unbound", "binding-only", "admitted", "activated", "indeterminate"] },
-    instanceId: { type: "string" }, processEpoch: { type: "integer", minimum: 0 }, runId: { type: "string" },
-    fingerprint: { type: "string" }, callbackDeadline: { type: "integer", minimum: 1 }, reason: { type: "string" },
-  } } as const;
-const RUN_CANCEL_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "reason"],
-  properties: { runId: { type: "string", minLength: 1 }, reason: { type: "string", minLength: 1, maxLength: 512 } },
-} as const;
-const RUN_CANCEL_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "duplicate", "authority", "observed"],
-  properties: {
-    runId: { type: "string" }, duplicate: { type: ["boolean", "null"] },
-    authority: { enum: ["original", "owner-interactive", "admin"] },
-    revocation: { type: "object", additionalProperties: false, required: ["by", "reason", "revokedAt"],
-      properties: { by: { type: "string" }, reason: { type: "string" }, revokedAt: { type: "integer" } } },
-    observed: { type: "object", additionalProperties: false, required: ["processEpoch", "phase"], properties: {
-      processEpoch: { type: "integer", minimum: 0 },
-      phase: { enum: ["terminal", "launch-abandoned", "stop-requested", "stopped", "not-driven-here"] },
-      recordedState: { enum: ["running", "released", "completed", "failed"] },
-      runEpoch: { type: "integer", minimum: 0 }, fencingToken: { type: "integer", minimum: 0 }, holder: { type: "string" },
-      driveOutcome: { anyOf: [
-        { type: "object", additionalProperties: false, required: ["status", "steps"], properties: {
-          status: { const: "completed" }, steps: { type: "integer", minimum: 0 }, value: {},
-        } },
-        { type: "object", additionalProperties: false, required: ["status", "reason"], properties: {
-          status: { const: "released" }, reason: { type: "object", additionalProperties: false, required: ["name", "message"],
-            properties: { name: { type: "string" }, message: { type: "string" } } },
-        } },
-        { type: "object", additionalProperties: false, required: ["status", "error"], properties: {
-          status: { const: "failed" }, error: { type: "object", additionalProperties: false, required: ["name", "message"],
-            properties: { name: { type: "string" }, message: { type: "string" }, code: { type: "string" } } },
-        } },
-      ] },
-    } },
-  },
-} as const;
-const RUN_ID_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string", minLength: 1 }, endpoint: { type: "string", minLength: 1 } },
-} as const;
-/** With `journal`, the reply holds the journal rows from `offset` that fit in one reply. */
-const RUN_STATUS_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: {
-    ...RUN_ID_INPUT_SCHEMA.properties,
-    journal: { type: "object", additionalProperties: false, required: ["offset"], properties: { offset: { type: "integer", minimum: 0 } } },
-  },
-} as const;
-const RUN_ID_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId"],
-  properties: { runId: { type: "string" } },
-} as const;
-const RUN_PS_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false,
-  properties: {
-    endpoint: { type: "string", minLength: 1 },
-    page: {
-      type: "object", additionalProperties: false,
-      properties: {
-        limit: { type: "integer", minimum: 1, maximum: 16 },
-        cursor: { type: "string", minLength: 1, maxLength: 3072, pattern: "^[A-Za-z0-9_-]+$" },
-      },
-    },
-  },
-} as const;
-const RUN_ROW_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "endpoint"],
-  properties: {
-    runId: { type: "string" },
-    endpoint: { type: "string" },
-    state: { type: "string", enum: ["running", "released", "completed", "failed"] },
-    holder: { type: "string" },
-    epoch: { type: "integer", minimum: 0 },
-    journalHigh: { type: "integer", minimum: -1 },
-    failure: {
-      type: "object", additionalProperties: false, required: ["message"],
-      properties: { code: { type: "string", pattern: "^L[0-9]{4}$" }, message: { type: "string" } },
-    },
-    startedAt: { type: "number" },
-    programHash: { type: "string" },
-    forkedFrom: {
-      type: "object", additionalProperties: false, required: ["run", "step"],
-      properties: { run: { type: "string" }, step: { type: "string" } },
-    },
-    revoked: {
-      type: "object", additionalProperties: false, required: ["by", "reason"],
-      properties: { by: { type: "string" }, reason: { type: "string" } },
-    },
-    revocationUnreadable: { type: "string" },
-  },
-} as const;
-const RUN_PAGE_STATUS_SCHEMA = {
-  type: "object", additionalProperties: false,
-  required: ["v", "observedSpecRevision", "state", "holder", "epoch", "fencingToken", "journalHigh", "at", "statusRevision", "staleProjection"],
-  properties: {
-    v: { const: 1 }, observedSpecRevision: { type: "integer", minimum: 0 },
-    state: { type: "string", enum: ["running", "released", "completed", "failed"] },
-    holder: { type: "string" }, epoch: { type: "integer", minimum: 0 }, fencingToken: { type: "integer", minimum: 0 },
-    journalHigh: { type: "integer", minimum: -1 }, at: { type: "number", minimum: 0 },
-    statusRevision: { type: "integer", minimum: 1 }, staleProjection: { type: "boolean" },
-  },
-} as const;
-const RUN_PAGE_SCHEMA = {
-  type: "object", additionalProperties: false,
-  required: ["v", "semantics", "space", "endpointFilter", "responder", "cutSeq", "nextSeq", "items", "endObserved", "stopReason", "storageReads"],
-  properties: {
-    v: { const: 1 }, semantics: { const: "diagnostic" }, space: { type: "string" },
-    endpointFilter: { anyOf: [{ type: "null" }, { type: "string", minLength: 1, maxLength: 64 }] },
-    responder: {
-      type: "object", additionalProperties: false, required: ["instanceId", "epoch"],
-      properties: { instanceId: { type: "string", pattern: "^[a-z0-9]{26,32}$" }, epoch: { type: "integer", minimum: 0 } },
-    },
-    cutSeq: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER - 1 },
-    nextSeq: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
-    items: {
-      type: "array", maxItems: 16,
-      items: {
-        type: "object", additionalProperties: false,
-        required: ["endpoint", "runId", "specRevision", "startedAt", "observedAt", "status", "revocation"],
-        properties: {
-          endpoint: { type: "string", minLength: 1, maxLength: 64 },
-          runId: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" },
-          specRevision: { type: "integer", minimum: 1 }, startedAt: { type: "number", minimum: 0 }, observedAt: { type: "number", minimum: 0 },
-          status: { anyOf: [{ type: "null" }, RUN_PAGE_STATUS_SCHEMA] }, revocation: { enum: ["present", "not-observed"] },
-        },
-      },
-    },
-    nextCursor: { type: "string", minLength: 1, maxLength: 3072, pattern: "^[A-Za-z0-9_-]+$" },
-    endObserved: { type: "boolean" }, stopReason: { enum: ["end", "rows", "bytes", "read-budget"] },
-    storageReads: { type: "integer", minimum: 0, maximum: 64 },
-  },
-} as const;
-const RUN_PS_OUTPUT_SCHEMA = { anyOf: [{ type: "array", items: RUN_ROW_SCHEMA }, RUN_PAGE_SCHEMA] } as const;
-const RUN_STATUS_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "endpoint", "spec", "journal"],
-  properties: {
-    runId: { type: "string" },
-    endpoint: { type: "string" },
-    revoked: RUN_ROW_SCHEMA.properties.revoked,
-    revocationUnreadable: RUN_ROW_SCHEMA.properties.revocationUnreadable,
-    programHash: RUN_ROW_SCHEMA.properties.programHash,
-    programUnreadable: { type: "string" },
-    // The record halves are core's own closed shapes; they ride here as the values the store holds.
-    spec: { type: "object" },
-    status: { type: "object" },
-    journal: {
-      type: "array",
-      items: {
-        type: "object", additionalProperties: false, required: ["n", "kind"],
-        properties: {
-          n: { type: "integer", minimum: 0 },
-          kind: { type: "string", enum: ["activation", "step"] },
-          holder: { type: "string" },
-          epoch: { type: "integer", minimum: 0 },
-          replayedTo: { type: "integer", minimum: 0 },
-          step: { type: "string" },
-          effect: { type: "string" },
-          name: { type: "string" },
-          state: { type: "string", enum: ["pending", "settled"] },
-          outcome: { type: "string" },
-          status: { type: "string" },
-          errorCode: { type: "string" },
-          errorMessage: { type: "string" },
-          startedAt: { type: "number" },
-          endedAt: { type: "number" },
-          winner: { type: "string" },
-          lostRace: { type: "string" },
-          asks: { type: "string" },
-          schema: {},
-          addressee: { type: "string" },
-          deadlineAt: { type: "number" },
-          onExpiry: { type: "string" },
-          answer: {
-            type: "object", additionalProperties: false, required: ["answerId"],
-            properties: {
-              answerId: { type: "string" },
-              value: {},
-              by: { type: "string" },
-              artifact: { type: "string" },
-              at: { type: "number" },
-            },
-          },
-          amendments: {
-            type: "array",
-            items: {
-              type: "object", additionalProperties: false, required: ["answerId", "supersedes", "by", "at"],
-              properties: {
-                answerId: { type: "string" },
-                supersedes: { type: "string" },
-                value: {},
-                by: { type: "string" },
-                artifact: { type: "string" },
-                at: { type: "number" },
-              },
-            },
-          },
-        },
-      },
-    },
-    journalTotal: { type: "integer", minimum: 0 },
-  },
-} as const;
-/** No `by`: the answerer is the caller as the manager knows them, decided from the authenticated
- *  principal at the serve layer (SPEC 14.5), so a request cannot name someone else. `amend` files a
- *  later answer beside a SETTLED pause's accepted one instead of answering an open pause. */
-const RUN_ANSWER_INPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["runId", "stepKey"],
-  properties: {
-    runId: { type: "string", minLength: 1 },
-    endpoint: { type: "string", minLength: 1 },
-    stepKey: { type: "string", minLength: 1 },
-    value: {},
-    artifact: { type: "string", minLength: 1 },
-    amend: { type: "boolean" },
-  },
-} as const;
-/** An answer names its `settle`; an amendment names the accepted answer it `supersedes` and
- *  presents nothing. */
-const RUN_ANSWER_OUTPUT_SCHEMA = {
-  type: "object", additionalProperties: false, required: ["token", "answerId"],
-  properties: { token: { type: "string" }, answerId: { type: "string" }, settle: { type: "object" }, supersedes: { type: "string" } },
-} as const;
-
 // ---- the command table (ONE source for the document, the defs, the caller contracts, AND the
 // ---- published store artifacts) ----------------------------------------------------------------
 
@@ -1092,6 +856,15 @@ interface CommandRow {
   handler: keyof ManagerServiceHandlers;
 }
 
+const MAX_AGENTS_SCHEMA = { type: "integer", minimum: 1, maximum: MAX_MANAGER_MAX_AGENTS } as const;
+const SET_LIMITS_INPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents"], properties: { maxAgents: MAX_AGENTS_SCHEMA },
+} as const;
+const SET_LIMITS_OUTPUT = {
+  type: "object", additionalProperties: false, required: ["maxAgents", "occupied"],
+  properties: { maxAgents: MAX_AGENTS_SCHEMA, occupied: { type: "integer", minimum: 0 } },
+} as const;
+
 const ROWS: CommandRow[] = [
   { name: "vitals", capability: "manager.vitals", input: VOID_SCHEMA, output: VITALS_OUTPUT_SCHEMA, targeted: false, handler: "vitals" },
   { name: "status", capability: "manager.read", input: VOID_SCHEMA, output: STATUS_OUTPUT_SCHEMA, targeted: false, handler: "status" },
@@ -1103,6 +876,7 @@ const ROWS: CommandRow[] = [
   { name: "resolve-cwd", capability: "manager.spawn", input: RESOLVE_CWD_INPUT_SCHEMA, output: RESOLVE_CWD_OUTPUT_SCHEMA, targeted: false, handler: "resolveCwd" },
   { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
   { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
+  { name: "harness-sessions", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
   { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
@@ -1147,11 +921,12 @@ const ROWS: CommandRow[] = [
   { name: "list-personas", capability: "manager.read", input: VOID_SCHEMA, output: LIST_PERSONAS_OUTPUT_SCHEMA, targeted: false, handler: "listPersonas" },
   { name: "show-persona", capability: "manager.read", input: SHOW_PERSONA_INPUT_SCHEMA, output: SHOW_PERSONA_OUTPUT_SCHEMA, targeted: false, handler: "showPersona" },
   { name: "purge", capability: "manager.admin", input: PURGE_INPUT_SCHEMA, output: PURGE_OUTPUT_SCHEMA, targeted: false, handler: "purge" },
+  { name: MANAGER_SET_LIMITS_COMMAND, capability: "manager.admin", input: SET_LIMITS_INPUT, output: SET_LIMITS_OUTPUT, targeted: false, handler: "setLimits" },
   { name: "launch", capability: "manager.admin", input: LAUNCH_INPUT_SCHEMA, output: LAUNCH_OUTPUT_SCHEMA, targeted: false, handler: "launch" },
   { name: "resume-preserved", capability: "manager.admin", input: RESUME_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "resumePreserved" },
   { name: "commit-resume", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: COMMIT_RESUME_OUTPUT_SCHEMA, targeted: false, handler: "commitResume" },
   { name: "finalize-resume", capability: "manager.admin", input: FINALIZE_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "finalizeResume" },
-  { name: "prepare-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
+  { name: "prepare-preservation", capability: "manager.admin", input: PRESERVATION_PREPARE_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "preparePreservation" },
   { name: "commit-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: OPEN_OBJECT_SCHEMA, targeted: false, handler: "commitPreservation" },
   { name: "abort-preservation", capability: "manager.admin", input: ATTEMPT_INPUT_SCHEMA, output: ATTEMPT_STATE_OUTPUT_SCHEMA, targeted: false, handler: "abortPreservation" },
   { name: "transcript-receive", capability: "manager.admin", input: TRANSCRIPT_RECEIVE_INPUT_SCHEMA, output: TRANSCRIPT_RECEIVE_OUTPUT_SCHEMA, targeted: false, handler: "transcriptReceive" },
@@ -1369,9 +1144,20 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  58 = `spawn` takes `modes`, the launch's mode choices, which the Manager checks with its variant
  *  against the connector's model catalog. The input schema is closed, so a revision-57 contract
- *  rejects the field. */
+ *  rejects the field.
+ *
+ *  59 = `harness-sessions` lists a harness's saved sessions for a directory under opaque `ncs1_`
+ *  handles, and the seat modes its launch catalog offers, for the person this Manager runs for. A
+ *  new served command cannot fold into 58. Every earlier command keeps its schemas and digests.
+ *
+ *  60 = `status` reports the Manager slot limit to operators and `prepare-preservation` accepts
+ *  an optional resume inventory version for wide cuts.
+ *
+ *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
+ *
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 58, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1430,6 +1216,7 @@ interface ManagerServiceHandlers {
   slots(ctx: EpServeContext): unknown | Promise<unknown>;
   models(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
+  harnessSessions(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;
@@ -1461,6 +1248,7 @@ interface ManagerServiceHandlers {
   listPersonas(ctx: EpServeContext): unknown | Promise<unknown>;
   showPersona(ctx: EpServeContext): unknown | Promise<unknown>;
   purge(ctx: EpServeContext): unknown | Promise<unknown>;
+  setLimits(ctx: EpServeContext): unknown | Promise<unknown>;
   launch(ctx: EpServeContext): unknown | Promise<unknown>;
   resumePreserved(ctx: EpServeContext): unknown | Promise<unknown>;
   commitResume(ctx: EpServeContext): unknown | Promise<unknown>;

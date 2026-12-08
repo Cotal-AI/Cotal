@@ -20,13 +20,19 @@ import {
   type SecretStore,
   type TimerWriterHandle,
 } from "@cotal-ai/core";
-import { DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, isWorkspaceTargetError, listenForLocalStop, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import { DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, DELIVERY_PIDFILE, authDir, bootstrapDaemonEndpoint, canonicalLocalProcessPath, canonicalRoot, deliveryCredsKey, isWorkspaceTargetError, listenForLocalStop, loadSpaceAuth, resolveMeshTarget, soleSpaceOf, workspaceSecretStore, type MeshTarget } from "@cotal-ai/workspace";
+import type { JetStreamManager } from "@nats-io/jetstream";
 import { startMembership } from "./membership.js";
 import { mayServeOn, leaseAction } from "./watchdog.js";
 import { DeliveryTransportHealth } from "./transport-health.js";
 import { executeEviction, executeEvictions, executePlaneLiveness, executePrincipalLiveness, validateScanTargetAdmission, type ScanTarget } from "./evict-exec.js";
 import { healConnectionEvictor } from "./sys-creds.js";
 import { acquireShardLease, ownLeaseReader, requireReachableBroker } from "./delivery-startup.js";
+import { checkServeNames, parseServeFlag, resolveArtifactStore, SERVED_ENDPOINT_NAMES, ServedEndpoints } from "./served-endpoints.js";
+import { artifactsServedEndpoint } from "./artifacts-endpoint.js";
+// The default artifact store registers itself when this module loads, so every entry into the daemon
+// (index, this module, a hosted composition) finds it without importing the package index.
+import "./stores/jetstream-store.js";
 import type { KickAuthority } from "./kick-authority.js";
 import type { HostedContextInputs, HostedServiceHandle, HostedServiceState, SpaceLane } from "@cotal-ai/workspace";
 import {
@@ -81,6 +87,7 @@ export async function runDelivery(args: ParsedArgs, store?: SecretStore, onStart
   let releaseOnStartupFailure: (() => Promise<void>) | undefined;
   try {
     const started = await runStartedDelivery(args, store, (r) => { releaseOnStartupFailure = r; }, { kind: "cli" });
+    await devMintServedEndpoints(args, started);
     if (onStarted) await onStarted(started);
   } catch (e) {
     if (releaseOnStartupFailure !== undefined) {
@@ -92,10 +99,27 @@ export async function runDelivery(args: ParsedArgs, store?: SecretStore, onStart
   await new Promise<void>(() => {}); // CLI runs until signalled
 }
 
+/** `deliver --serve <names> --dev-mint`: a standalone dev daemon has nobody else to hold the signer, so
+ *  once it is up and its delivery-admin rail answers it registers each endpoint it was asked to serve
+ *  from the local signer, the way `cotal up --serve` does (E9). Without `--dev-mint` the daemon never
+ *  reads the signer and waits for the signer holder's adoption, as before. A failure is the start-up
+ *  failure: an asked-for endpoint that did not bind is never reported as served. */
+async function devMintServedEndpoints(args: ParsedArgs, started: Awaited<ReturnType<typeof runStartedDelivery>>): Promise<void> {
+  const { space, server, tls, root, serve, store } = started.target;
+  if (args.values["dev-mint"] === undefined || serve.length === 0) return;
+  const auth = loadSpaceAuth(authDir(root), space);
+  if (!auth) throw new Error(`delivery --dev-mint --serve: no .cotal/auth for space "${space}" here to register ${serve.join(", ")} with`);
+  console.error(`⚠ delivery: --dev-mint --serve — registering ${serve.join(", ")} from the LOCAL SIGNER (DEV ONLY; \`cotal up --serve\` registers them from the signer holder)`);
+  for (const name of serve)
+    await bootstrapDaemonEndpoint({ auth, servers: server, space, tls, store, log: (line) => console.error(line) }, DAEMON_ENDPOINT_BOOTSTRAPS[name]!());
+}
+
 /** One data-account connection a hosted delivery context holds. The label says which part of the
  *  context holds it and is not an authority. */
 export interface DeliveryNativeConnection extends NativeConnectionBinding {
-  label: "endpoint" | "membership-rw" | "timer-writer";
+  /** `endpoint` is the daemon's own connection; a served endpoint adds `<name>-serve` and the labels
+   *  of its own store connections (for `artifacts`: `artifact-data`, `artifact-sweeper`). */
+  label: "endpoint" | "membership-rw" | "timer-writer" | (string & {});
 }
 
 /** A hosted delivery context, with the native bindings of its data-account connections. */
@@ -163,6 +187,9 @@ export interface DeliveryLaneOptions {
    *  of an eviction is kicked through the host (`kick-authority.ts`). Without it, the lane kicks with
    *  the space's own stored connection evictor, as a single-space daemon does. */
   kickAuthority?: KickAuthority;
+  /** The endpoints this lane serves besides delivery, as `--serve` names them for one space. Checked at
+   *  open, so an unknown name refuses this lane alone. */
+  serve?: readonly string[];
 }
 
 /** A delivery lane, with the native bindings of its data-account connections. */
@@ -190,7 +217,7 @@ export async function openDeliveryLane(options: DeliveryLaneOptions): Promise<De
       { values, positionals: [], raw: [] } as unknown as ParsedArgs,
       undefined,
       (release) => { releaseOnStartupFailure = release; },
-      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}) },
+      { kind: "lane", root: options.root, log: options.log, ...(options.kickAuthority !== undefined ? { kickAuthority: options.kickAuthority } : {}), ...(options.serve !== undefined ? { serve: options.serve } : {}) },
     );
     // A release the close could not confirm is reported, never thrown at the host: the bucket TTL
     // expires a row left behind, as it does for a single-space daemon.
@@ -215,7 +242,7 @@ type DeliveryStatus = { state: "ready" | "draining" } | { state: "unavailable"; 
 type DeliveryOwner =
   | { kind: "cli" }
   | { kind: "hosted"; inputs: HostedContextInputs }
-  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority };
+  | { kind: "lane"; root: string; log: DeliveryLog; kickAuthority?: KickAuthority; serve?: readonly string[] };
 
 /** Every entry gets the same result, so a start-up path that hands back nothing fails to compile.
  * The hosted entry stamps the status with its context; the CLI runner owns its own wait; a lane
@@ -225,7 +252,7 @@ async function runStartedDelivery(
   store: SecretStore | undefined,
   publishReleaser: (release: () => Promise<void>) => void,
   owner: DeliveryOwner,
-): Promise<{ status(): DeliveryStatus; close(): Promise<void>; ended: Promise<string>; nativeConnections(): DeliveryNativeConnection[] }> {
+): Promise<{ status(): DeliveryStatus; close(): Promise<void>; ended: Promise<string>; nativeConnections(): DeliveryNativeConnection[]; target: { space: string; server: string; tls: boolean; root: string; serve: readonly string[]; store: SecretStore } }> {
   const hosted = owner.kind === "hosted" ? owner.inputs : undefined;
   const held = owner.kind !== "cli";
   const log = owner.kind === "lane" ? owner.log : consoleLog;
@@ -244,6 +271,12 @@ async function runStartedDelivery(
   // the source now needs the space that this check must precede; the check is therefore split out
   // and stays here, ahead of everything ambient.
   assertNoLocalCredSourceFlags(v, store);
+  // `--serve` (or hosted `endpoints`) is parsed here, before anything is read or dialed, so an unknown
+  // endpoint name is refused without touching the broker. Not asked means nothing new is served.
+  // A lane's names come from its manifest entry as a list and are checked element by element.
+  const serveNames = owner.kind === "lane"
+    ? checkServeNames(owner.serve ?? [], SERVED_ENDPOINT_NAMES)
+    : parseServeFlag(hosted?.endpoints !== undefined ? hosted.endpoints.join(",") || undefined : v.serve, SERVED_ENDPOINT_NAMES);
   // Every workstation read below (cred, registry, $SYS pair, membership feed, pidfile) uses this one
   // root. A hosted context names its own state directory and borrows no cwd.
   const root = hosted?.stateDir ?? (owner.kind === "lane" ? owner.root : daemonRoot(v, store));
@@ -251,6 +284,8 @@ async function runStartedDelivery(
   // Space comes from --space (the CLI passes it). Only --dev-mint may derive it from the local signer.
   const space = v.space ?? (v["dev-mint"] !== undefined ? soleSpaceOf(authDir(root)) : undefined);
   if (!space) throw new Error("delivery: --space is required (the scoped creds file does not encode it)");
+  // The artifact store, resolved from the space's binding before anything is dialed; a bad binding stops the daemon here.
+  const artifactStore = serveNames.includes("artifacts") ? await resolveArtifactStore(store ?? workspaceSecretStore(root), space, (line) => log.err(line), { installed: store === undefined }) : undefined;
   const credsSrc = resolveCredsStore(v, space, root, store);
   if (v.creds !== undefined)
     assertUninjectedCredsSharesCwdRoot({ injected: credsSrc.injected, credsPath: resolve(v.creds), cwdRoot: root, via: v.root !== undefined ? "--root" : "process cwd" });
@@ -314,7 +349,7 @@ async function runStartedDelivery(
   // filesystem, both of which report "workstation" for a hosted daemon and would emit a CLI repair
   // the host cannot run. It selects the REPAIR IDIOM only; failure semantics never fork on it.
   const scanTarget: ScanTarget = {
-    root,
+    root, tls,
     named: v.root !== undefined,
     expectedAccount: accountFromCreds(creds.initial),
     source: store === undefined
@@ -474,6 +509,9 @@ async function runStartedDelivery(
   /** Set once close() released the lease and proved every connection closed. */
   let closedClean = false;
   let membership: MembershipFeedHandle | undefined;
+  /** The endpoints this daemon was asked to serve; built once Plane-3 is about to bind. Declared here
+   *  so a close during start-up can read it before it exists. */
+  let served: ServedEndpoints | undefined;
   let membershipRetry: ReturnType<typeof setTimeout> | undefined;
   let membershipAttempt: Promise<void> | undefined;
   let timerWriter: { handle: TimerWriterHandle; nc: Awaited<ReturnType<ReturnType<typeof dialerFor>>>; native: ReturnType<typeof watchNativeConnection> } | undefined;
@@ -570,6 +608,7 @@ async function runStartedDelivery(
     unrecordPid?.();
     closePromise = (async () => {
       try { await ep.quiescePlane3(); } catch { /* stop still releases the connection */ }
+      try { await served?.close(); } catch { /* each serve connection closes on its own */ }
       // A release that did not commit rejects. Otherwise the row the broker holds afterwards is the
       // verdict: while one is there, a successor is refused.
       const release = async () => {
@@ -673,6 +712,16 @@ async function runStartedDelivery(
   // underneath the membership start and the lease watch that are still pending on it.
   let startedUp = false;
 
+  // Built only when asked. The signer holder writes each endpoint's material into the store the
+  // delivery credential comes from, and the daemon reads it back on every adoption.
+  served = serveNames.length === 0 ? undefined : new ServedEndpoints({
+    space, servers: server, tls, names: serveNames, catalog: artifactStore === undefined ? {} : { artifacts: (ctx) => artifactsServedEndpoint(ctx, artifactStore) },
+    store: store ?? workspaceSecretStore(root),
+    delivery: ep,
+    log: (line) => log.err(line),
+  });
+  const servedNow = served;
+
   // Host Plane-3 (fan-out writer + trusted reader) AND serve the ctl.delivery runtime durable ops. The
   // reader re-authorizes each entry against the durable ACL registry, read FRESH per entry. The
   // delivery-admin rail's `reloadCreds` (explicit class-2 adoption) also reloads the membership feed's
@@ -707,6 +756,7 @@ async function runStartedDelivery(
     reloadStoreIdentity: () => reloadStoreIdentity,
     onDeliveryCredsAdopted: () => health.adopted(),
     startupComplete: () => startedUp,
+    ...(servedNow !== undefined ? { servedEndpoints: { adopt: (endpoint: string, opId: string, jsm: JetStreamManager) => servedNow.adopt(endpoint, opId, jsm), state: (endpoint: string) => servedNow.state(endpoint), holders: (endpoint: string) => servedNow.holders(endpoint) } } : {}),
   });
   // The peer-readable liveness responder (#1577), bound BEFORE the ready flip below and
   // deliberately so. It answers from the lease at PROBE time, so during the window between binding
@@ -727,6 +777,9 @@ async function runStartedDelivery(
   log.out(owner.kind === "lane"
     ? `✓ delivery lane up (space ${space})`
     : `✓ delivery daemon up (space ${space}${shards > 1 ? `, shard ${shard}/${shards}` : ""}) — stop with: \`cotal down\``);
+  // Asked-for endpoints start unbound: the signer holder registers each one now that the eviction
+  // oracle answers, then asks this daemon to adopt the credential it minted.
+  log.err(servedNow === undefined ? "• delivery: serves no endpoint (not asked with --serve)" : `• delivery: asked to serve ${servedNow.describe()}`);
 
   // Broker-sourced graph membership: a SEPARATE module on its OWN connections (system-account CONNZ
   // reader + data-account feed writer), isolated from Plane-3. Retry a missing derived store
@@ -741,7 +794,7 @@ async function runStartedDelivery(
     // creds, so a wrong root was wrong for both) and a hosted composition has none.
     try {
       const { handle, down } = await startMembership(
-        { space, server, accountId: scanTarget.expectedAccount, root },
+        { space, server, tls, accountId: scanTarget.expectedAccount, root },
         store,
         log,
       );
@@ -889,6 +942,7 @@ async function runStartedDelivery(
       // token that may be out of date. No row, or not ours: nothing to release, and the TTL remains
       // the crash-safe authority for anything this path cannot reach.
       try { await releaseOwnLease(); } catch { /* broker may be gone - the bucket TTL is the crash-safe release authority */ }
+      try { await served?.close(); } catch { /* broker may be gone */ }
       try { await membership?.stop(); } catch { /* broker may be gone */ }
       try { await timerWriter?.handle.stop(); } catch { /* broker may be gone */ }
       try { if (timerWriter) await drainAndClose(timerWriter.nc); } catch { /* broker may be gone */ }
@@ -960,6 +1014,9 @@ async function runStartedDelivery(
     if (stopping) return;
     try { await ep.rearmPlane3(); }
     catch (e) { log.err(`! delivery: ${why} but could not resume Plane-3 (${(e as Error).message})`); return; }
+    // A served endpoint does not rebind by itself: ownership is proven again, and the signer holder's
+    // next adoption binds a credential at the current epoch.
+    served?.leaseRegained();
     // `ready` MEANS "THE RESPONDER IS UP", and it is what `ensureDelivery` waits on and what the
     // `cotal_channels` health surface reports. Startup flips it only after binding, for exactly that
     // reason, and a re-acquire creates the row afresh, which `acquireDeliveryLease` deliberately
@@ -1016,6 +1073,7 @@ async function runStartedDelivery(
      // durable with whoever took the row. Same edge announcement, same not-ready withdrawal.
      try {
        await ep.quiescePlane3();
+       await served?.quiesce("the daemon stopped serving its shard while it re-checks the lease");
        if (revision !== undefined) {
          try { revision = await ep.markDeliveryLeaseNotReady(shard, revision); }
          catch { /* the row has moved on; the ownership read below is what decides */ }
@@ -1108,6 +1166,7 @@ async function runStartedDelivery(
         // code did not have this window because it simply exited on the first renew failure.
         try {
           await ep.quiescePlane3();
+          await served?.quiesce("the daemon stopped serving its shard while it re-checks the lease");
           // WITHDRAW THE READINESS CLAIM TOO. `ready` asserts the responder is up; it is now down, so
           // leaving it set would tell every `ensureDelivery` waiter in the space to keep waiting on a
           // daemon that is deliberately not answering. Best-effort: the renew that just failed means
@@ -1189,7 +1248,7 @@ async function runStartedDelivery(
     if (closePromise !== undefined) {
       if (!closedClean) throw unsettled("the context is closing, or its close did not succeed");
       // close() swallows each part's teardown fault, so each part is asked what it still holds.
-      if (ep.nativeConnections().length > 0 || (membership?.nativeDataConnections().length ?? 0) > 0 || timerWriterConns.size > 0)
+      if (ep.nativeConnections().length > 0 || (membership?.nativeDataConnections().length ?? 0) > 0 || timerWriterConns.size > 0 || (served?.nativeConnections().length ?? 0) > 0)
         throw unsettled("the context closed but a connection has not closed");
       return [];
     }
@@ -1201,6 +1260,7 @@ async function runStartedDelivery(
       ...ep.nativeConnections().map((binding) => ({ label: "endpoint" as const, ...binding })),
       ...(membership?.nativeDataConnections() ?? []).map((binding) => ({ label: "membership-rw" as const, ...binding })),
       { label: "timer-writer" as const, ...timerWriter.native.binding() },
+      ...(served?.nativeConnections() ?? []).map(({ label, binding }) => ({ label, ...binding })),
     ];
   };
 
@@ -1210,5 +1270,6 @@ async function runStartedDelivery(
     close,
     ended,
     nativeConnections,
+    target: { space, server, tls, root, serve: serveNames, store: store ?? workspaceSecretStore(root) },
   };
 }

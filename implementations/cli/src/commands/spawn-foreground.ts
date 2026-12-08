@@ -18,6 +18,7 @@ import {
   describeCleanupFailures,
   rejectionText,
   type CleanupFailure,
+  isDelegableCapability,
 } from "@cotal-ai/core";
 import {
   CommandFailure,
@@ -51,7 +52,7 @@ import { meshRelease } from "./spawn-managed-launch.js";
  */
 export async function uniqueMeshName(
   requested: string,
-  target: { space: string; server: string; auth?: SpaceAuth },
+  target: { space: string; server: string; tls: boolean; auth?: SpaceAuth },
 ): Promise<string> {
   const taken = await liveMeshNames(target);
   return taken ? firstFreeName(requested, (n) => taken.has(n)) : requested;
@@ -301,7 +302,7 @@ export async function provisionUserForeground(
     const targetId = principalKey(owner, name).key;
     await attemptCleanup(failed, "deprovision", () =>
       mintCreds(infra, newIdentity(), "deprovisioner", { deprovisionTarget: { principal: targetId, lifecycleUid: opts.lifecycleUid } })
-        .then((creds) => deprovisionAgent({ servers: server, space, targetId, lifecycleUid: opts.lifecycleUid, creds })));
+        .then((creds) => deprovisionAgent({ servers: server, space, tls: target.tlsRequired, targetId, lifecycleUid: opts.lifecycleUid, creds })));
     return failed;
   };
   try {
@@ -315,7 +316,7 @@ export async function provisionUserForeground(
       broker: { server, ...(target.tlsRequired ? { tlsRequired: true } : {}) },
       owner,
       actor: name,
-      scope: (opts.capabilities ?? []).filter((s) => s === "spawn" || s === "run" || s === "admin" || /^role:[A-Za-z0-9_-]+$/.test(s)),
+      scope: (opts.capabilities ?? []).filter(isDelegableCapability),
       allowSubscribe: opts.allowSubscribe,
       allowPublish: publish,
       ...(opts.eventPayloads === false ? { eventPayloads: false as const } : {}),

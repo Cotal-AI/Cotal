@@ -56,7 +56,7 @@ import {
 import { readManagedLaunch, requestManagedLaunch, type ManagedLaunchResult } from "@cotal-ai/workspace/launch";
 import { c, stderrLine } from "../ui.js";
 import { displayCmd } from "../lib/self-exec.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { runningStackManagerPid, stackManagerAbsent, stackManagerStarting } from "../lib/stack-journal.js";
 import { cliControl, failIfNotOk, onRerun } from "../lib/control.js";
 import { askManagerFolder, managerPin, managerSelection, managersWithPersona, rerunOn, rerunWithCwd, type FolderCheck } from "../lib/manager-choice.js";
@@ -76,6 +76,7 @@ import {
   START_TIMEOUT_MS,
   startStackManagerRemedy,
   withControlConnection,
+  type ManagerReply,
 } from "@cotal-ai/workspace/control";
 import { spawnFlags, spawnModelRetry, spawnRerun } from "./spawn-flags.js";
 
@@ -155,6 +156,23 @@ function meshMode(flags: { space?: string; server?: string }): string | undefine
   catch { return undefined; }
 }
 
+/** A failed reply for an accepted goal is a terminal result, not a failure to observe the goal.
+ *  The terminal can reflect failed preparation or a child exit; it makes no process effect claim. */
+function recordConfirmedLaunchFailure(reply: ManagerReply): void {
+  if (reply.answered && reply.request?.goalId !== undefined && (reply.nativeOutcome === undefined || reply.nativeOutcome === "executed"))
+    recordTelemetryFailure("failed", "OPERATION_FAILED", "the manager confirmed the launch failed");
+}
+
+async function resolveLaunchingSeat(flags: Parameters<typeof resolveSeatControlTarget>[0], on: string | undefined) {
+  let seat: Awaited<ReturnType<typeof resolveSeatControlTarget>>;
+  try { seat = await resolveSeatControlTarget({ ...flags, space: flags.space ?? process.env.COTAL_SPACE }, on); }
+  catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "the launching seat's own credential could not be verified; no operator identity was substituted"); }
+  if (!seat) throw new CommandFailure("refused", "UNSUPPORTED", "the managed seat cannot act as itself through this CLI; missing/mismatched caller context and user-auth self impersonation do not fall back to the operator", {
+    remedy: "nothing was launched; a managed seat launches its own agents with its `cotal_spawn` tool, which acts as the seat in the seat's own space",
+  });
+  return seat;
+}
+
 /** Shared managed launch. The manager resolves its persona and returns real readiness before
  *  any view opens. Detach changes terminal attachment, not the launch or caller authority. */
 export async function launchManagedPersona(
@@ -201,12 +219,7 @@ export async function launchManagedPersona(
       }
     }
   }
-  let seat: Awaited<ReturnType<typeof resolveSeatControlTarget>>;
-  if (seatIntent) {
-    try { seat = await resolveSeatControlTarget({ ...flags, space: flags.space ?? process.env.COTAL_SPACE }, on); }
-    catch { throw new CommandFailure("refused", "AUTH_REQUIRED", "the launching seat's own credential could not be verified; no operator identity was substituted"); }
-    if (!seat) throw new CommandFailure("refused", "UNSUPPORTED", "the managed seat cannot act as itself through this CLI; missing/mismatched caller context and user-auth self impersonation do not fall back to the operator");
-  }
+  const seat = seatIntent ? await resolveLaunchingSeat(flags, on) : undefined;
   const t = seat ?? await resolveControlTarget(flags, "control-caller-privileged", on, { onRefusal: "throw" });
   recordOperationSpace(t.space);
   let policy: typeof t.policy;
@@ -329,8 +342,9 @@ export async function launchManagedPersona(
     const absent = reply.nativeOutcome === "not-executed" && reply.error !== undefined ? hintedConnector(reply.error) : undefined;
     if (absent !== undefined) {
       const answered = reply.managerInstanceId ?? on;
+      if (!observer) recordTelemetryFailure("refused", "DEPENDENCY_UNAVAILABLE", "the selected manager did not have the requested connector");
       throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", `no connector "${absent}" is installed on ${answered ? await managerNamed(seat ? undefined : flags, t, answered) : "the manager"}; nothing was launched`, { target, native,
-        remedy: `add it where that manager runs, such as ${extAddFor(absent)}, then restart that manager; it reads its agent applications when it starts` });
+        remedy: missingManagerConnectorRemedy(absent) });
     }
     if (reply.nativeOutcome === "not-executed" && code) {
       // A manager without the persona: it is created on that manager's host, or the spawn goes to
@@ -346,10 +360,9 @@ export async function launchManagedPersona(
         : reply.details?.some((d) => d.kind === EP_UNDECLARED_ARG) ? "nothing was launched; update the side the refusal names, then run the spawn again"
         : "nothing was launched; fix what the manager reported, then run the spawn again" });
     }
-    // A committed `failed` terminal is the manager's answer: the launch ran and failed, as an agent
-    // that exits at once does, and the manager says why.
     if (reply.code === "failed") {
       const retry = spawnModelRetry(values, positionals, reply.error);
+      if (!observer) recordConfirmedLaunchFailure(reply);
       throw new CommandFailure("failed", "OPERATION_FAILED", reply.error ? oneLine(reply.error) : "the manager reported that the launch failed", {
         target, native, ...(retry ? { remedy: retry, remedyIsCommand: true } : { remedy: "fix what the manager reported, then run the spawn again" }),
       });
@@ -452,17 +465,18 @@ async function reportStarting(start: { name: string; managerInstanceId: string; 
 export async function reportAlreadyRunning(running: AgentAlreadyRunning, values: { detach?: boolean; creds?: string; json?: boolean; plain?: boolean; server?: string }, space: string, server: string | undefined): Promise<void> {
   const where = running.manager;
   const explicitServer = values.server === undefined ? undefined : brokerAddressForDisplay(values.server);
-  const attach = where ? `${onRerun(`${displayCmd()} attach`, { space, server: explicitServer }, [running.agent])} --on ${shellWord(where.selector)}` : null;
+  const attach = where && !running.asleep ? `${onRerun(`${displayCmd()} attach`, { space, server: explicitServer }, [running.agent])} --on ${shellWord(where.selector)}` : null;
   const presentation = presentationOf(values);
-  const now = where !== null && !values.detach && presentation !== "json" && canPrompt();
+  const now = attach !== null && !values.detach && presentation !== "json" && canPrompt();
   const place = where ? `on ${where.selector}${where.host && where.host !== where.selector ? ` (${where.host})` : ""}` : "on the mesh, not on a manager of yours";
   writeResult(presentation, {
     command: "spawn",
     target: { space, agent: running.agent, managerInstanceId: where?.instanceId ?? null },
+    // Keep the existing machine-readable no-op kind for both ways a name stays occupied.
     result: { kind: "already-running", name: running.agent, managerInstanceId: where?.instanceId ?? null, host: where?.host ?? null, attach },
     noOp: true,
-  }, (r) => ({ sections: [{ title: "Already running", blocks: [{ kind: "lines", lines: [
-    `${r.name} is already running ${place}; nothing new was launched.`,
+  }, (r) => ({ sections: [{ title: running.asleep ? "Name occupied" : "Already running", blocks: [{ kind: "lines", lines: [
+    running.asleep ? `${r.name} is asleep and still holds its name; nothing new was launched.` : `${r.name} is already running ${place}; nothing new was launched.`,
     { text: now ? "Attaching to it now." : r.attach ? `Attach to it: ${codeSpan(r.attach)}` : "To start a second agent, pick another name with --name <other>.", tone: "hint" },
   ] }] }] }));
   if (!now) return;
@@ -572,6 +586,13 @@ async function managerNamed(flags: ConnectFlags | undefined, t: ControlTarget, i
 
 /** The `cotal ext add` that installs connector `name`, quoted for a refusal. */
 const extAddFor = (name: string): string => OFFICIAL_CONNECTORS[name] ? `\`cotal ext add ${OFFICIAL_CONNECTORS[name]}\`` : `\`cotal ext add <npm-package>\` for "${name}"`;
+
+function missingManagerConnectorRemedy(name: string): string {
+  const restart = "then restart that manager; it reads its agent applications when it starts";
+  return Object.hasOwn(OFFICIAL_CONNECTORS, name)
+    ? `add it where that manager runs, such as ${extAddFor(name)}, ${restart}`
+    : `check the harness name. If it is correct, add its integration where that manager runs with \`cotal ext add <npm-package>\`, ${restart}`;
+}
 
 /** The harness the manager's `spawn` resolves for this persona, read with the same fields `start` sends. */
 async function launchAgentOrExit(t: ControlTarget, on: string | undefined, fields: { name: string; config?: string; defaultAgent?: string }): Promise<string> {

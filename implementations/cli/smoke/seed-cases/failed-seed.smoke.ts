@@ -21,8 +21,8 @@ try {
     const first = boot(cfg, noNpm);
     check("failed seed: the boot fails", first.status !== 0, first.stderr);
     check("failed seed: the reason follows the colon on the failure line",
-      /failed to seed connector "claude" from \S+: @cotal-ai\/connector-claude-code npm install failed: npm is not on PATH/.test(first.stderr) && !first.stderr.includes("\\u000a"), first.stderr);
-    const next = boot(cfg, noNpm);
+      /failed to seed connector "claude" from \S+: @cotal-ai\/connector-claude-code npm install failed: npm is not on PATH/.test(first.stderr) && !first.stderr.includes("\\u000a") && !first.stderr.includes("spawn npm ENOENT"), first.stderr);
+    const next = cotal(cfg, ["space", "create", "after-failure", "--root", track(mkdtempSync(join(tmpdir(), "cotal-failed-seed-")))], noNpm);
     check("failed seed: the next boot reports the failure and its reason, not an interruption",
       next.status !== 0 && /a previous connector seed failed \(package "claude", phase add\): failed to seed connector "claude"/.test(next.stderr) && /cotal ext seed --repair/.test(next.stderr) && !/interrupted/.test(next.stderr), next.stderr);
     const cursor = join(seedDir(cfg), "reconcile.cursor.json");
@@ -68,7 +68,7 @@ try {
     mkdirSync(seedDir(cfg), { recursive: true });
     writeFileSync(cursor, JSON.stringify({ nonce: "legacy", package: "claude", phase: "add",
       failed: 'failed to seed connector "claude" from C:\\Users\\test\\Cotal\\seed\\store\\0.162.0\\claude: cannot run "npm": not found on PATH' }));
-    const next = boot(cfg);
+    const next = cotal(cfg, ["space", "create", "after-older-failure", "--root", track(mkdtempSync(join(tmpdir(), "cotal-older-seed-")))]);
     check("an ordinary command recovers an older failed first seed without a completed stamp",
       next.status === 0 && listNames(cfg).includes("claude") && !existsSync(cursor), next.stderr);
   }

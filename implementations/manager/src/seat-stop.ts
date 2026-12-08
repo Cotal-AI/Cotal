@@ -1,6 +1,6 @@
 import { assertValidName, clearGoalIndex, clearSpaceHistory, commitGoalResult, DEFAULT_SERVER, deprovisionTargetPrincipal, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, fenceLifecycleAcl, isChannelFamily, isConcreteChannel, managedRetirementOpId, mintCreds, newIdentity, parsePrincipalKey, principalKey, rejectionText, transitionGoal } from "@cotal-ai/core";
 import type { CleanupFailure, ControlReply, Presence } from "@cotal-ai/core";
-import { agentLifecycleSecretFilePaths } from "@cotal-ai/workspace";
+import { agentLifecycleSecretFilePaths, findMesh } from "@cotal-ai/workspace";
 import { controlShutdown } from "./control-shutdown.js";
 import { removeInlineSnapshot } from "./launch.js";
 import { noteModelSet } from "./seat-model.js";
@@ -73,6 +73,7 @@ function onceStopReason(cause: FreeSlotStopCause): string {
 export interface SeatStopDeps {
   agentGoals: () => Manager["agentGoals"];
   agents: () => Manager["agents"];
+  sleep: () => Manager["sleepComponent"];
   ep: () => Manager["ep"];
   lifecycleInFlight: () => Manager["lifecycleInFlight"];
   setLifecycleInFlight: (value: Manager["lifecycleInFlight"]) => void;
@@ -104,6 +105,7 @@ export function seatStopDeps(m: Manager): SeatStopDeps {
   return {
     agentGoals: () => m["agentGoals"],
     agents: () => m["agents"],
+    sleep: () => m["sleepComponent"],
     ep: () => m["ep"],
     lifecycleInFlight: () => m["lifecycleInFlight"],
     setLifecycleInFlight: (value) => { m["lifecycleInFlight"] = value; },
@@ -201,6 +203,10 @@ export class SeatStop {
 
   /** Windows PTY stops release their name only after the captured process cohort and PTY exited. */
   async stopWindowsSeat(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause): Promise<void> {
+    await this.stopWithExitProof(a, graceful, floor, cause, "Windows stop could not prove the captured process tree exited");
+  }
+
+  private async stopWithExitProof(a: ManagedAgent, graceful: boolean, floor: boolean, cause: FreeSlotStopCause, refusal: string): Promise<void> {
     if (a.once) a.once.stopReason ??= onceStopReason(cause);
     const failure = this.stopHandle(a, graceful, cause);
     this.lifecycleInFlight++;
@@ -210,7 +216,7 @@ export class SeatStop {
       this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
       this.freeSlot(a, floor, cause, true);
     } catch (error) {
-      const detail = `Windows stop could not prove the captured process tree exited: ${rejectionText(error)}`;
+      const detail = `${refusal}: ${rejectionText(error)}`;
       this.unverifiedStops = this.unverifiedStops.filter((stopped) => stopped.handle !== a.handle);
       this.unverifiedStops.push({ name: a.name, id: a.id, handle: a.handle, authoritative: true, error: detail });
       throw new EpEnvelopeError("unavailable", detail, undefined, "unknown");
@@ -323,6 +329,7 @@ export class SeatStop {
     for (const a of this.agents.values()) {
       const seen = roster.get(this.managedPrincipal(a));
       if (a.terminalizing || !this.isOwnPresence(a, seen)) continue;
+      if (seen.status === "asleep") continue;
       if (seen.status !== "offline") {
         a.joinIssue = undefined;
         this.noteShownName(a, seen.card.name);
@@ -434,12 +441,13 @@ export class SeatStop {
    *  way, without classifying a session-state file. Every other exit follows the existing terminal
    *  path. */
   onAgentExit(a: ManagedAgent): void {
+    if (this.deps.sleep().ownsSleepExit(a) || this.agents.get(a.name) !== a) return;
     // Preservation owns the child-stop snapshot. Exit watchers must neither delete that snapshot nor
     // trigger normal deprovision/reap while the cut is being formed.
     if (this.maintenanceState !== "active") return;
     // A Windows stop owns the exit proof and its truthful reap cause. The raw
     // terminal event must not release a slot while cohort verification is pending.
-    if (process.platform === "win32" && a.handle.kind === "pty" && a.terminalizing) return;
+    if (a.terminalizing && process.platform === "win32" && a.handle.kind === "pty") return;
     // A replacement is proving readiness under this row. Its own wait owns a failed
     // relaunch; treating that exit as a seat death would free the slot mid-recovery.
     if (a.restart?.recovering && !a.terminalizing) return;
@@ -463,11 +471,16 @@ export class SeatStop {
 
   async opStop(args: Record<string, unknown>, caller: string, admin: boolean): Promise<ControlReply> {
     const name = String(args.name ?? "").trim();
-    const a = this.agents.get(name);
+    const a = this.agents.get(name) ?? (() => {
+      const sleeping = this.deps.sleep().asleepEntry(name);
+      return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
+    })();
     if (!a) return { ok: false, error: `no agent "${name}"` };
     try {
       return await this.despawnCore(a, caller, admin, args.graceful !== false);
     } catch (error) {
+      if (error instanceof EpEnvelopeError && error.outcome === "unknown" && this.deps.sleep().needsStopProof(a))
+        return { ok: false, code: "OPERATION_UNKNOWN", outcome: "unknown", error: error.message };
       return { ok: false, error: rejectionText(error) };
     }
   }
@@ -488,13 +501,28 @@ export class SeatStop {
    *  wire principal the door already resolved — so an operator reading the log can tell one peer's
    * despawn from another's. */
   despawnAuthorized(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
-    if (process.platform === "win32" && a.handle.kind === "pty") {
-      return this.stopWindowsSeat(a, graceful, trackNonAdmin, { kind: "stopped-requested", requester: caller }).then(() => {
+    return this.deps.sleep().orderDespawn(a.name, () => this.despawnCurrent(a, graceful, trackNonAdmin, caller));
+  }
+
+  private despawnCurrent(a: ManagedAgent, graceful: boolean, trackNonAdmin: boolean, caller: string): ControlReply | Promise<ControlReply> {
+    const sleep = this.deps.sleep();
+    const sleeping = sleep.asleepEntry(a.name);
+    if (sleeping && sleeping.record.agent.identity.lifecycleUid === a.lifecycleUid) {
+      return sleep.despawnAsleepAuthorized(sleeping, graceful);
+    }
+    const live = this.agents.get(a.name);
+    if (!live || live.lifecycleUid !== a.lifecycleUid) return { ok: false, error: `no agent "${a.name}"` };
+    a = live;
+    const cause = { kind: "stopped-requested", requester: caller } as const;
+    const windows = process.platform === "win32" && a.handle.kind === "pty";
+    if (windows || sleep.needsStopProof(a)) {
+      const stop = windows ? this.stopWindowsSeat(a, graceful, trackNonAdmin, cause)
+        : this.stopWithExitProof(a, graceful, trackNonAdmin, cause, `${a.name}'s stop did not prove exit; custody was kept`);
+      return stop.then(() => {
         void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate");
         return { ok: true, data: { name: a.name, stopped: true, graceful } };
       });
     }
-    const cause = { kind: "stopped-requested", requester: caller } as const;
     this.stopHandle(a, graceful, cause);
     this.trackStoppedHandle(a, trackNonAdmin, cause);
     void this.cancelAgentGoal(a.name, graceful ? "graceful" : "terminate"); // Cancel a live spawn goal
@@ -562,7 +590,8 @@ export class SeatStop {
       const matches = a.userOwner ? a.id === principalKey(t.owner, t.actor).key : t.owner === DEV_OWNER && a.id === t.actor;
       if (matches && a.lifecycleUid === t.lifecycleUid) return a;
     }
-    return undefined;
+    const sleeping = this.deps.sleep().findAsleepByTarget(t);
+    return sleeping ? this.deps.sleep().asleepTargetAgent(sleeping) : undefined;
   }
 
   /** Settle race: a despawn MID-GOAL drives the goal's cancel terminal - transition to
@@ -614,9 +643,12 @@ export class SeatStop {
     const includeDms = args.includeDms === true;
     try {
       const creds = this.auth ? await mintCreds(this.auth, newIdentity(), "purger") : undefined;
+      const servers = this.config.servers ?? DEFAULT_SERVER;
+      const mesh = findMesh(this.config.space);
       const result = await clearSpaceHistory({
-        servers: this.config.servers ?? DEFAULT_SERVER,
+        servers,
         space: this.config.space,
+        tls: mesh?.server === servers && mesh.tlsRequired === true,
         creds,
         includeDms,
       });

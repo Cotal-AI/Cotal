@@ -20,8 +20,8 @@
  *
  * Run: pnpm smoke:runtime-run-command   (needs nats-server on PATH; part of smoke:ci)
  */
-import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect } from "@nats-io/transport-node";
@@ -33,7 +33,7 @@ import {
   revokeRunAdmission, recordAtomicKey, recordSpecKey, recordStatusKey, RECORD_KINDS, mintLifecycleUid, EpEnvelopeError,
   buildClusterArtifacts, buildClusterDocument, contractArtifactCanonicalBytes, contractStoreContext, deriveReplySubject,
   ensureContractStore, openServerConfig, parseEpSubject, publishContractArtifact, singleDocumentClosure,
-  activateRun, lastActivation, writeRunStatus, findCommand, parseCommandArgs, registry, type Command, type RunStatusView,
+  activateRun, lastActivation, writeRunStatus, findCommand, parseCommandArgs, readCheckpointStatus, registry, type Command, type RunStatusView,
 } from "@cotal-ai/core";
 import { authDir, clearCurrent, exitCode, isCommandFailure, recordMesh, recordPreparedSpace, saveSpaceAuth, setCurrent, shellPath } from "@cotal-ai/workspace";
 import { CATALOG, type JournalEntry } from "@cotal-ai/lang";
@@ -41,7 +41,7 @@ import { runWorkflow, journalOutcomeOf, journalStepRow } from "../src/index.js";
 import { printRunDetail } from "../src/workflow-views.js";
 import { cotalLangRunHost } from "../src/run-host.js";
 import { pickFreePort } from "./_free-port.js";
-import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 
 // The command resolves its mesh through the registry under COTAL_HOME. Pin that to scratch and drop
 // every ambient COTAL_* so the operator's own meshes never enter the suite.
@@ -375,6 +375,27 @@ const takeoverRun = startedId()!;
   const openView = (await envelopeOf(["journal", cid]))?.result as { view?: { journal?: JournalRowJson[] } } | undefined;
   c("show --json carries the checkpoint's recorded schema",
     JSON.stringify(openView?.view?.journal?.filter((r) => r.step === "/checkpoint:approve#0").at(-1)?.schema) === JSON.stringify(CHECKPOINT_SCHEMA));
+  const step = "/checkpoint:private-answer-step#0", intake = await openTelemetryIntake();
+  const cli = join(import.meta.dirname, "../../../bin/cotal.ts");
+  const wrongAnswer = await new Promise<{ status: number | string | null | undefined; output: string }>(resolve => {
+    execFile(process.execPath, ["--import", import.meta.resolve("tsx"), cli, "run", "answer", cid, step,
+      "--local", "--space", SPACE, "--by", "smoke", "--value", "null", "--json"], {
+      cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: undefined, CI: undefined,
+        COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }, (error, output) => resolve({ status: error?.code, output }));
+  }).finally(async () => {
+    await intake.waitForCommand();
+    intake.server.close();
+  });
+  const local = wrongAnswer.status === 2 && wrongAnswer.output.includes("TARGET_NOT_FOUND") && wrongAnswer.output.includes(step) &&
+    wrongAnswer.output.includes("no step is recorded under that key");
+  c("an unknown checkpoint answer preserves the missing step locally", local, { status: wrongAnswer.status });
+  const events = intake.received.filter(event => event.event === "command"), [event] = events;
+  const payload = JSON.stringify(event ?? {}), privateFree = !payload.includes("private-answer-step") && !payload.includes(cid);
+  c("an unknown checkpoint answer keeps its run and step out of telemetry", events.length === 1 && event?.command === "run" &&
+    event.subcommand === "answer" && event.exitCode === 2 && event.outcome === "refused" && event.errorCode === "TARGET_NOT_FOUND" &&
+    event.errorMessage === "the workflow answer target was not found" && event.errorStack === null && privateFree,
+  { count: events.length, code: event?.errorCode, privateFree });
   // A THROW here must fail the cell rather than kill the suite: the holder-bound presenter is the
   // load-bearing part of `answer`, and a suite that dies names no claim.
   // Its receipt is the hosted path's, read here as the envelope `--json` writes to stdout.
@@ -545,10 +566,17 @@ const takeoverRun = startedId()!;
   c("and the reason names the handle and the rule, so an operator knows what to write instead",
     refused !== undefined && refused.message.includes("is not in this run's roster") && refused.message.includes("dev#u"),
     refused?.message?.slice(0, 200));
+  const next = `cotal run show ${aid} --local --space ${SPACE} --server '${servers}'`;
   c("the start reports the recorded failure as failed OPERATION_FAILED, exit 5, naming the run and its local read",
     isCommandFailure(refused) && refused.outcome === "failed" && refused.code === "OPERATION_FAILED" && exitCode(refused.outcome, refused.code) === 5
-      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with cotal run show ${aid} --local`,
+      && refused.message.startsWith(`run ${aid} failed`) && refused.remedy === `read its recorded failure with \`${next}\``,
     refused);
+  const [, alias, ...args] = isCommandFailure(refused) && refused.remedy === `read its recorded failure with \`${next}\``
+    ? execFileSync("bash", ["-c", `printf '%s\\0' ${next}`], { encoding: "utf8" }).split("\0").slice(0, -1) : [];
+  const run = alias && findCommand(registry.all<Command>("command"), alias);
+  reset();
+  if (run) await runWorkflow(parseCommandArgs(run, args));
+  c("the printed journal read retrieves the recorded failure without injected target flags", !!run && captured().includes(aid) && captured().includes("is not in this run's roster"), captured());
 }
 
 // A failure with a language code is named by that code's catalog title, not by its recorded text.
@@ -1205,6 +1233,8 @@ const takeoverRun = startedId()!;
         && denied.message.includes("Upgrading only the manager"), String(denied));
   });
 
+  await checkAnswerRetryAfterCrash();
+
   // Remove only this fixture's admission store, after all tests that drive a run have ended.
   const teardown = await connect({ servers, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "teardown", { lifecycleUid: mintLifecycleUid() }), tls: false }), maxReconnectAttempts: 0 });
   try { await (await jetstreamManager(teardown)).streams.delete(`KV_${admissionBucket(SPACE)}`); }
@@ -1320,9 +1350,59 @@ const takeoverRun = startedId()!;
   rmSync(openRoot, { recursive: true, force: true });
 }
 
+async function checkAnswerRetryAfterCrash(): Promise<void> {
+  reset();
+  const { rid, open, driven } = await holdAtCheckpoint();
+  if (!open) throw new Error("checkpoint did not open for the answer retry");
+  const crash = join(sd, "crash-after-answer.mjs");
+  const commit = join(sd, "filed-answer.json");
+  // Stop the first CLI after the broker acknowledges the create and before control returns to
+  // the command to present the token. All record and settle operations reach the real broker.
+  writeFileSync(crash, `
+import { writeFileSync } from "node:fs";
+import { Kvm } from ${JSON.stringify(import.meta.resolve("@nats-io/kv"))};
+const open = Kvm.prototype.open;
+Kvm.prototype.open = async function (...args) {
+  const kv = await open.apply(this, args);
+  const put = kv.put.bind(kv);
+  kv.put = async (key, bytes, opts) => {
+    const revision = await put(key, bytes, opts);
+    if (key.startsWith("answer.") && opts?.previousSeq === 0) {
+      writeFileSync(${JSON.stringify(commit)}, JSON.stringify({ key, revision, ...JSON.parse(Buffer.from(bytes).toString()) }));
+      process.kill(process.pid, "SIGKILL");
+    }
+    return revision;
+  };
+  return kv;
+};
+`);
+  const runAnswer = (nodeArgs: string[] = []) => new Promise<{ code: string | number | undefined; signal: string | undefined; output: string }>((resolve) => {
+    execFile(process.execPath, [...nodeArgs, join(import.meta.dirname, "../../../bin/dist/cotal.js"),
+      "run", "answer", rid, "/checkpoint:approve#0", "--local", "--space", SPACE, "--by", "david", "--value", '{"ship":true}', "--json"], {
+      cwd: root, timeout: 60_000, env: { ...process.env, HOME: home, DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1" },
+    }, (error, stdout, stderr) => resolve({ code: error?.code ?? undefined, signal: error?.signal ?? undefined, output: stdout + stderr }));
+  });
+  const stopped = await runAnswer(["--import", crash]);
+  if (stopped.signal !== "SIGKILL") throw new Error(`answer was not interrupted after filing: ${JSON.stringify(stopped)}`);
+  const filed = JSON.parse(readFileSync(commit, "utf8")) as { token: string; key: string; revision: number; answerId: string; at: number };
+  const afterCrash = await asOperator(rid, async ({ nc }) => {
+    const kv = await openRecordsBucket(nc, SPACE);
+    return { entry: await kv.get(filed.key), status: await readCheckpointStatus(kv, { endpoint: EP, token: filed.token }) };
+  });
+  c("an interrupted answer leaves a durable record and a waiting checkpoint",
+    afterCrash.entry?.revision === filed.revision && afterCrash.status?.value.state === "waiting", afterCrash.status);
+  const retry = await runAnswer();
+  const completed = retry.code === undefined && retry.signal === undefined &&
+    await Promise.race([driven.then(() => captured().includes(`run ${rid}: completed`)), wait(15_000).then(() => false)]);
+  c("retrying the same CLI answer after interruption resumes the run", completed && retry.output.includes(filed.answerId), retry);
+  const stored = await asOperator(rid, async ({ nc }) => (await openRecordsBucket(nc, SPACE)).get(filed.key));
+  c("the CLI retry preserves the original record and time",
+    stored?.revision === filed.revision && JSON.parse(new TextDecoder().decode(stored.value)).at === filed.at);
+}
+
 // The sentinel: a skipped block above would exit green while running fewer cells than the suite
 // declares, and a count is the only reader that can see that.
-const DECLARED = 155;
+const DECLARED = 161;
 if (ok + fail !== DECLARED) {
   fail += 1;
   console.error(`  ✗ FAIL: the suite declares ${DECLARED} cells but ran ${ok + fail - 1}`);

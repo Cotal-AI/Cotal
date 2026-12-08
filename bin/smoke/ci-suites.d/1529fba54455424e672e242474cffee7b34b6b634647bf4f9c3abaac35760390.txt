@@ -1,0 +1,3 @@
+# OpenCode 1.x and 2.x tie an owner's turn to the run its event plane shows it in, through the real lane and
+# store, the shipped dispatchers and the shipped mappers: sent lists the run; a turn that is not the owner's ties nothing.
+smoke:opencode-sent-run

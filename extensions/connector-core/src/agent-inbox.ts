@@ -72,6 +72,7 @@ export class AgentInbox {
    *  got wrong (it acked at receive time, before handling). Two rotating windows bound memory. */
   private handledIds = new Set<string>();
   private handledIdsPrev = new Set<string>();
+  private failedAckIds = new Set<string>();
   /** Receive-time classes for the most recently evicted ambient channel IDs. */
   private evictedClassifications = new Map<string, boolean>();
   /** Surfaced to the host but not yet committed or abandoned, counted per holding frame because
@@ -444,7 +445,7 @@ export class AgentInbox {
         // a seat whose turn ran long lost its oldest DMs exactly that way (#2215).
         if (!sacrificingDirected) {
           this.omittedChannelCount++;
-          evicted.ack();
+          this.safeAck(evicted.ack);
         }
       }
     }
@@ -593,6 +594,7 @@ export class AgentInbox {
    *  subjects. Shared by live ingest and focus recall ({@link recallAmbient}). */
   private toInboxItem(m: CotalMessage, kind: InboxItem["kind"], historical: boolean): InboxItem {
     const text = partsToText(m.parts);
+    const replyExcerpt = this.deps.replyExcerpt(m, kind);
     return {
       id: m.id,
       // The wire id when there is one; a minted opaque key when the id is the empty string (#624:
@@ -610,7 +612,11 @@ export class AgentInbox {
       mentionsMe: m.mentions?.includes(this.ep.card.name.toLowerCase()) ?? false,
       historical,
       text,
+      ...(m.parts.some((p) => p.kind !== "text") ? {
+        previewText: m.parts.flatMap((p) => p.kind === "text" ? [p.text] : []).join(" "),
+      } : {}),
       replyTo: m.replyTo,
+      ...(replyExcerpt ? { replyExcerpt } : {}),
       contextId: m.contextId,
     };
   }
@@ -632,6 +638,14 @@ export class AgentInbox {
     this.dropLapsedTakes();
     const askable = scope === "pull-only" ? [] : this.gated.filter((p) => this.mayOffer(p));
     return [...this.inbox.filter((p) => this.inScope(p, scope)), ...askable].sort((a, b) => a.arrival - b.arrival).map((p) => p.item);
+  }
+
+  /** The `all` views of peek and preview without pruning or returning the gated bodies. */
+  overviewInbox(): { items: InboxItem[]; heldRoles: number } {
+    const now = Date.now();
+    const items = this.inbox.filter((p) => this.currentInboxCopy(p, now)).map((p) => p.item);
+    const heldRoles = this.gated.filter((p) => this.currentGatedCopy(p, now) && this.mayOffer(p)).length;
+    return { items, heldRoles };
   }
 
   /** Choose what to show from {@link inboxPreview}, ask the delivery daemon to record the take of
@@ -772,8 +786,16 @@ export class AgentInbox {
    *  to another holder, whose take of the later copy wins. One the host holds is renewed and kept. */
   private dropLapsedTakes(): void {
     const now = Date.now();
-    this.inbox = this.inbox.filter((p) => !p.take || this.inFlightIds.has(p.item.recvKey) || (p.ownedUntil !== undefined && now < p.ownedUntil));
-    this.gated = this.gated.filter((p) => p.taking !== undefined || p.ownedUntil === undefined || now < p.ownedUntil);
+    this.inbox = this.inbox.filter((p) => this.currentInboxCopy(p, now));
+    this.gated = this.gated.filter((p) => this.currentGatedCopy(p, now));
+  }
+
+  private currentInboxCopy(p: Pending, now: number): boolean {
+    return !p.take || this.inFlightIds.has(p.item.recvKey) || (p.ownedUntil !== undefined && now < p.ownedUntil);
+  }
+
+  private currentGatedCopy(p: Pending, now: number): boolean {
+    return p.taking !== undefined || p.ownedUntil === undefined || now < p.ownedUntil;
   }
 
   /** Mark a surfaced batch as mid-delivery, so the overflow valve will not evict it out from under
@@ -898,7 +920,8 @@ export class AgentInbox {
     const taken = new Set(selected);
     this.inbox = this.inbox.filter((p) => !taken.has(p));
     const automatic = selected.some((p) => !p.pullOnly);
-    const items = this.commitPending(selected);
+    this.commitPending(selected);
+    const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     // Automatic progress is recorded from the SELECTED entries' own classification, not from the
     // returned items: `commitPending` returns `InboxItem`s, which do not carry `pullOnly`, and
@@ -912,8 +935,8 @@ export class AgentInbox {
    *  for id-less ones, and selects by them, so a host that surfaced one empty-id item drains THAT
    *  delivery, never its neighbors: the sweep the raw id produced (every pending empty-id item
    *  acked and marked handled in one call) is closed by construction, not by filtering. Every
-   *  requested key whose item is present is acked and (for a real id) marked handled, including an
-   *  item overflow-evicted during the turn. */
+   *  present item is marked handled only after its ack succeeds. Missing keys can still record
+   *  a confirmed handoff of an item overflow-evicted during the turn. */
   drainInboxDeliveries(keys: readonly string[]): ExactDrainResult {
     const requested = [...new Set(keys)];
     const wanted = new Set(requested);
@@ -933,7 +956,8 @@ export class AgentInbox {
     }
     this.inbox = this.inbox.filter((p) => !present.has(p.item.recvKey));
     const automatic = selected.some((p) => !p.pullOnly);
-    const items = this.commitPending(selected);
+    const failedAckKeys = this.commitPending(selected);
+    const items = selected.map((p) => p.item);
     if (items.length) this._lastInboxDrainedAt = Date.now();
     if (items.length && automatic) this._lastAutomaticDrainedAt = Date.now();
     for (const id of requested) {
@@ -941,21 +965,50 @@ export class AgentInbox {
       // markHandled already refuses, so skipping it here is the same at-least-once stance rather
       // than a new one. Recording the minted key itself would pollute handledIds with a string a
       // future REAL id could legitimately equal, arming the exact suppression this change removes.
-      if (!present.has(id) && !unshown.has(id) && !id.startsWith(`${this.recvKeySecret}.`)) {
+      if (present.has(id) || unshown.has(id)) continue;
+      if (this.failedAckIds.has(id)) {
+        failedAckKeys.push(id);
+      } else if (!id.startsWith(`${this.recvKeySecret}.`)) {
         this.markHandled(id, pullOnly.get(id) ?? false);
         this.evictedClassifications.delete(id);
       }
     }
-    return { items, missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key)) };
+    return {
+      items,
+      missingKeys: requested.filter((key) => !present.has(key) && !unshown.has(key) && !this.failedAckIds.has(key)),
+      ...(failedAckKeys.length ? { failedAckKeys } : {}),
+    };
   }
 
-  private commitPending(taken: Pending[]): InboxItem[] {
+  private commitPending(taken: Pending[]): string[] {
+    const failedAckKeys: string[] = [];
     for (const p of taken) {
-      p.ack();
+      if (!this.safeAck(p.ack)) {
+        failedAckKeys.push(p.item.recvKey);
+        // Another frame may commit the same key after this drain removed it. Keep that missing
+        // completion from marking the message handled while JetStream still owns its next delivery.
+        if (p.item.id !== "") {
+          this.failedAckIds.add(p.item.id);
+          if (this.failedAckIds.size > PROTECTED_DISPOSITION_CAP)
+            this.failedAckIds.delete(this.failedAckIds.values().next().value!);
+        }
+        continue;
+      }
+      this.failedAckIds.delete(p.item.id);
       this.markHandled(p.item.id, p.pullOnly);
       this.evictedClassifications.delete(p.item.id);
     }
-    return taken.map((p) => p.item);
+    return failedAckKeys;
+  }
+
+  /** A handle whose connection has closed can throw before the ack reaches JetStream. */
+  private safeAck(ack: () => void): boolean {
+    try {
+      ack();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private inScope(p: Pending, scope: InboxScope): boolean {

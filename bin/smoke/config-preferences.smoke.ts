@@ -822,7 +822,10 @@ else if (args.join(" ") === "plugin marketplace list --json") {
 } else if (args.join(" ") === "plugin add cotal@cotal-mesh") {
   saved.version = JSON.parse(fs.readFileSync(join(saved.market, "plugins/cotal/.codex-plugin/plugin.json"), "utf8")).version;
   fs.writeFileSync(file, JSON.stringify(saved));
-} else if (args.join(" ") === "plugin list" && saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+} else if (args[0] === "plugin" && args[1] === "list") {
+  if (args.join(" ") !== "plugin list --marketplace cotal-mesh") process.exit(1);
+  if (saved.version) console.log("cotal@cotal-mesh  installed  " + saved.version);
+}
 `);
   writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec "${process.execPath}" "${codexFixture}" "$@"\n`, { mode: 0o755 });
   const linkedEnv = { HOME: linkedHome, USERPROFILE: linkedHome, XDG_CONFIG_HOME: join(linkedHome, ".config"), COTAL_HOME: join(linkedHome, ".cotal"), PATH: `${bin}:${process.env.PATH ?? ""}` };

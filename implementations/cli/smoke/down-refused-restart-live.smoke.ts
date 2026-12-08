@@ -13,6 +13,9 @@
  * old address, stop preview, refused restart, stop preview again), and the journal on disk is
  * read back to confirm the recorded operation is still the completed stop.
  *
+ * On Linux, the live inventory lists a dotted exec endpoint and retains readable registrations
+ * when the registry contains malformed endpoint and instance tokens.
+ *
  * Sandboxes COTAL_HOME and a project root under a scratch base with proven-clean `.cotal` ancestry;
  * kills only its own children. Needs `nats-server` on PATH.
  * Run: pnpm smoke:down-refused-restart:live  (BUILD FIRST - the subprocess runs built dist.)
@@ -22,8 +25,15 @@ import { once } from "node:events";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join, resolve as resolvePath } from "node:path";
+import { credsFromJwt, newIdentity, recordsBucket, standaloneConnectOpts } from "@cotal-ai/core";
+import { getSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
+import { jetstream } from "@nats-io/jetstream";
+import { encodeUser } from "@nats-io/jwt";
+import { fromPublic, fromSeed } from "@nats-io/nkeys";
+import { connect } from "@nats-io/transport-node";
 import { makeScratch, assertScratchHeld } from "../../../bin/smoke/_scratch.js";
 import { assertSmokeSandboxDown, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const scratch = makeScratch("cotal-down-refused-restart-");
 const home = mkdtempSync(join(scratch, "home-"));
@@ -52,12 +62,13 @@ const ok = (name: string, cond: boolean, extra?: unknown) => {
 const sandboxEnv = (() => {
   const copy = { ...process.env };
   for (const key of Object.keys(copy)) if (key.startsWith("COTAL_")) delete copy[key];
-  return { ...copy, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
+  // Keep the stack and exec service out of the user's systemd session during the smoke.
+  return { ...copy, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, XDG_RUNTIME_DIR: undefined, COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1" };
 })();
 
 const kids: ChildProcess[] = [];
-async function run(args: string[], cwd = root): Promise<{ status: number | null; out: string; stdout: string }> {
-  const options = { cwd, env: sandboxEnv, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
+async function run(args: string[], cwd = root, extra: NodeJS.ProcessEnv = {}): Promise<{ status: number | null; out: string; stdout: string }> {
+  const options = { cwd, env: { ...sandboxEnv, ...extra }, stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"] };
   assertSmokeSandboxDown(sandbox, args, options);
   const cp = spawn(process.execPath, ["--import", TSX_IMPORT, CLI, ...args], options);
   kids.push(cp);
@@ -157,8 +168,77 @@ async function checkContractShortcut(space: string, server: string): Promise<voi
   const contract = await run(shortcut!.replace("<endpoint>", "manager").split(" ").slice(1), caller);
   ok("following the shortcut reads the original space's verified contract",
     contract.status === 0 && contract.stdout.startsWith(`Mesh: ${space}\n`) && contract.stdout.includes("Verified endpoint contract"), contract.out);
+  const inventory = await run(["endpoint", "list", "--live", "--space", space, "--server", server, "--plain"], caller);
+  const add = /^  (cotal ep add .*?) {2,}Save a validated local reference/m.exec(inventory.stdout)?.[1];
+  const show = /^  (cotal ep show .*?) {2,}Read its pinned space/m.exec(inventory.stdout)?.[1];
+  ok("live inventory pins both local commands to the listed space without live options",
+    inventory.status === 0 && add === `cotal ep add <name> --file <reference.json> --space ${space} --plain` &&
+    show === `cotal ep show <name> --space ${space} --plain`);
+  const addedRef = await run(add!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word === "<reference.json>" ? join(root, "manager-reference.json") : word), caller);
+  const shownRef = await run(show!.split(" ").slice(1).map(word => word === "<name>" ? "retained" : word), caller);
+  ok("following the inventory's add and show commands saves and reads the reference in that space",
+    addedRef.status === 0 && shownRef.status === 0 && shownRef.stdout.startsWith(`Mesh: ${space}\n`) && shownRef.stdout.includes("manager"));
   const restored = await run(["use", space, "--plain"], caller);
   ok("the lifecycle checks keep the original space selected", restored.status === 0, restored.out);
+}
+
+async function writeMalformedRegistrations(space: string, server: string, badTokenInstance: string): Promise<void> {
+  const auth = await getSpaceAuth(workspaceSecretStore(root), space);
+  if (!auth) throw new Error("the static-auth smoke fixture has no account signer");
+  const prefix = `$KV.${recordsBucket(space)}.svc`;
+  const subjects = [`${prefix}.aaa.bad-instance.spec`, `${prefix}.a__b.${badTokenInstance}.spec`];
+  const identity = newIdentity(), signer = fromSeed(new TextEncoder().encode(auth.account.signingSeed));
+  const inboxPrefix = `_INBOX_${identity.id}`;
+  const jwt = await encodeUser("malformed-registration-fixture", fromPublic(identity.id), fromPublic(auth.account.pub), {
+    pub: { allow: subjects }, sub: { allow: [`${inboxPrefix}.>`] },
+  }, { signer, exp: Math.floor(Date.now() / 1000) + 60 }).finally(() => signer.clear());
+  const nc = await connect({ servers: server, ...standaloneConnectOpts({ creds: credsFromJwt(jwt, identity), tls: false }), inboxPrefix, reconnect: false });
+  try {
+    const js = jetstream(nc, { checkAPI: false });
+    for (const subject of subjects) await js.publish(subject, "{}");
+  }
+  finally { await nc.close(); }
+}
+
+async function checkLiveEndpointInventory(space: string, server: string): Promise<void> {
+  const endpoint = "com.example.orders", dir = join(realpathSync(root), "orders");
+  const scaffold = await run(["endpoint", "init", endpoint, "--dir", dir]);
+  ok("the dotted endpoint contract is scaffolded", scaffold.status === 0, scaffold.out);
+  const added = await run(["service", "add", "orders", "--preset", "exec-endpoint", "--space", space,
+    "--root", realpathSync(root), "--contract", join(dir, "contract.json"), "--handler", realpathSync(process.execPath),
+    "--handler-args", JSON.stringify([join(dir, "handler.mjs")])]);
+  ok("the dotted exec endpoint is saved", added.status === 0, added.out);
+  try {
+    const started = await run(["service", "start", "orders", "--space", space]);
+    ok("the dotted exec endpoint starts", started.status === 0, started.out);
+    const described = await run(["endpoint", "describe", endpoint, "--space", space, "--json"]);
+    const instanceId = JSON.parse(described.stdout).result?.responder?.instanceId;
+    ok("the dotted endpoint answers with its registered instance", described.status === 0 && typeof instanceId === "string", described.out);
+    const args = ["endpoint", "list", "--live", "--space", space];
+    type LiveRow = { endpoint: string; instanceId: string; projection: string; reportedState: string | null };
+    const present = (items: LiveRow[] | undefined) => items !== undefined && items.some(row => row.endpoint === "manager")
+      && items.some(row => row.endpoint === endpoint && row.instanceId === instanceId && row.projection === "current" && row.reportedState === "ready");
+    const healthy = await run([...args, "--json"]), healthyDoc = JSON.parse(healthy.stdout);
+    ok("live endpoint JSON lists the dotted name and its current status alongside manager",
+      healthy.status === 0 && healthyDoc.result?.liveCompleteness === "complete" && present(healthyDoc.result?.live?.items), healthy.out);
+    const plain = await run([...args, "--plain"]);
+    ok("live endpoint plain output shows the dotted name, not the registry token",
+      plain.status === 0 && plain.stdout.includes(endpoint) && !plain.stdout.includes("com_example_orders"), plain.out);
+
+    const badTokenInstance = "b".repeat(26);
+    await writeMalformedRegistrations(space, server, badTokenInstance);
+    const partial = await run([...args, "--json"]), partialDoc = JSON.parse(partial.stdout);
+    const rows: LiveRow[] | undefined = partialDoc.result?.live?.items;
+    const unreadable = partialDoc.warnings?.filter((warning: { code: string }) => warning.code === "REGISTRATION_SPEC_UNREADABLE");
+    ok("malformed endpoint and instance tokens make the inventory partial without discarding healthy rows",
+      partial.status === 4 && partialDoc.result?.liveCompleteness === "partial" && partialDoc.result.liveUnavailable === null
+      && present(rows) && rows?.every(row => row.instanceId !== badTokenInstance && row.instanceId !== "bad-instance")
+      && unreadable?.length === 2
+      && unreadable.every((warning: { target: { space?: string } }) => warning.target.space === space && Object.keys(warning.target).length === 1), partial.out);
+  } finally {
+    const stopped = await run(["service", "stop", "orders", "--space", space, "--yes"]);
+    ok("the dotted exec endpoint stops", stopped.status === 0, stopped.out);
+  }
 }
 
 let listener: net.Server | undefined;
@@ -173,11 +253,9 @@ try {
 
   const referenceFile = join(root, "manager-reference.json");
   writeFileSync(referenceFile, JSON.stringify({ schemaVersion: 1, space, endpoint: "manager" }));
-  for (const name of ["report-a", "retained"]) {
-    const added = await run(["endpoint", "add", name, "--space", space, "--file", referenceFile, "--json"]);
-    ok(`saved ${name} without a running broker`, added.status === 0, added.out);
-  }
-  const unconfirmed = await run(["endpoint", "remove", "report-a", "--space", space, "-j"]);
+  const added = await run(["endpoint", "add", "report-a", "--space", space, "--file", referenceFile, "--json"]);
+  ok("saved report-a without a running broker", added.status === 0, added.out);
+  const unconfirmed = await run(["endpoint", "remove", "report-a", "-j"]);
   const retry: string | undefined = /`([^`]+)`/.exec(JSON.parse(unconfirmed.stdout).error?.remedy ?? "")?.[1];
   ok("the removal confirmation keeps the space and JSON presentation",
     unconfirmed.status === 1 && retry === `cotal endpoint remove report-a --space ${space} --yes --json`, unconfirmed.out);
@@ -209,8 +287,13 @@ try {
     staleDoc.error?.remedy.includes(`\`cotal endpoint list --live --space ${space} --json\``) && staleDoc.error.remedy.includes("--timeout 10000") &&
     staleDoc.error.remedy.includes("if you expect that instance to answer") && !staleDoc.error.remedy.includes("start the service"), stale.out);
 
-  const stopped = await run(["down", "--yes"]);
-  ok("external down stops the stack", stopped.status === 0, stopped.out.slice(-800));
+  try {
+    if (process.platform === "linux") await checkLiveEndpointInventory(space, server);
+    else console.log("  - SKIP live endpoint inventory: the exec endpoint preset requires Linux");
+  } finally {
+    const stopped = await run(["down", "--yes"]);
+    ok("external down stops the stack", stopped.status === 0, stopped.out.slice(-800));
+  }
   await fg.exited;
   ok("foreground launcher exits after the stop", fg.cp.exitCode === 0, `exit ${fg.cp.exitCode}: ${fg.out().slice(-500)}`);
   ok("loopback listener closes after the stop", await waitServing(port, false));
@@ -218,8 +301,20 @@ try {
   await checkLegacyBrokerPidfile(port);
 
   const inventory = ["endpoint", "list", "--live", "--space", space];
-  const partial = await run([...inventory, "--json"], caller);
+  const inventoryIntake = await openTelemetryIntake();
+  const partial = await run([...inventory, "--json"], caller, { DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: inventoryIntake.url })
+    .finally(async () => {
+      await inventoryIntake.waitForCommand();
+      await new Promise<void>((resolve) => inventoryIntake.server.close(() => resolve()));
+    });
   const partialDoc = JSON.parse(partial.stdout);
+  const inventoryEvents = inventoryIntake.received.filter(row => row.event === "command");
+  const inventoryEvent = inventoryEvents[0];
+  const payload = JSON.stringify(inventoryIntake.received);
+  ok("partial live inventory telemetry names the failed read without its target or saved references",
+    inventoryEvents.length === 1 && inventoryEvent?.errorCode === "OPERATION_PARTIAL" && inventoryEvent?.errorMessage === "the live endpoint inventory could not be read" &&
+    inventoryEvent?.errorStack === null && ![space, "retained", realpathSync(root)].some(value => payload.includes(value)),
+    { exit: partial.status, code: inventoryEvent?.errorCode, diagnosticPresent: Boolean(inventoryEvent?.errorMessage) });
   const stoppedMessage = `"${space}" is stopped; its last operation, \`cotal down\`, completed`;
   const restart = `start it again with \`cotal up\` in ${realpathSync(root)}`;
   ok("stopped live inventory keeps saved references and the classified restart guidance in JSON",

@@ -24,11 +24,19 @@ function path(value: string): string {
   return value;
 }
 
-/** systemd unquotes a whole item, then expands specifiers and ExecStart variables. */
-function unitValue(value: string, exec = false): string {
-  if (exec && value === ";") return "\\;";
+function environmentPath(value: string): string {
+  const file = path(value);
+  // The generated path ends in /environment. Do not emit a value the unit parser could trim or continue.
+  if (/[\s\\]$/u.test(file)) throw new CommandFailure("refused", "USAGE_INVALID", "the systemd environment-file path cannot end in whitespace or a backslash; no unit bytes were prepared");
+  // systemd expands specifiers, then globs the path without brace expansion.
+  return file.replaceAll("%", "%%").replace(/[*?\[\]\\]/gu, "\\$&");
+}
+
+/** ExecStart splits and unquotes arguments before expanding specifiers and variables. */
+function execArgument(value: string): string {
+  if (value === ";") return "\\;";
   const escaped = bounded(value).replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
-  return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
+  return `"${escaped.replaceAll("$", () => "$$")}"`;
 }
 
 /** A name is a locator, not ownership evidence; the receipt binds the full source bytes. */
@@ -54,11 +62,13 @@ export function renderSystemdServiceEnvironment(input: { controlHome: string; co
 export function renderSystemdServiceUnit(input: UnitInput) {
   const definition = localRecordName(input.definition), instanceId = serviceOperationId(input.instanceId);
   const controlHome = path(input.controlHome), workingDirectory = path(input.workingDirectory);
-  const environmentFile = path(input.environmentFile);
+  const environmentFile = environmentPath(input.environmentFile);
   if (input.cli.length !== 2) throw new CommandFailure("refused", "UNSUPPORTED", "the owned unit needs the durable two-token Node and CLI entry; a transient loader or extra launch flag was not pinned");
   const cli = input.cli.map((part) => path(part));
   if (cli[0]!.includes("$")) throw new CommandFailure("refused", "UNSUPPORTED", "the native executable path contains a systemd variable marker; the installer did not guess its first-token expansion");
   const unit = systemdServiceUnitName(input.space, definition, instanceId);
+  // Keep the last path character out of systemd's line trimming and continuation syntax.
+  const workingPath = bounded(/[\s\\]$/u.test(workingDirectory) ? `${workingDirectory}/.` : workingDirectory);
   // The unit entry is a daemon launch, so Node runs it under the daemon node flags.
   const argv = [cli[0]!, ...DAEMON_NODE_FLAGS, cli[1]!, "__service-unit", "--control-home", controlHome, "--space", input.space, "--definition", definition, "--instance", instanceId];
   const bytes = [
@@ -67,9 +77,9 @@ export function renderSystemdServiceUnit(input: UnitInput) {
     "",
     "[Service]",
     "Type=simple",
-    `WorkingDirectory=${unitValue(workingDirectory)}`,
-    `EnvironmentFile=${unitValue(environmentFile)}`,
-    `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`,
+    `WorkingDirectory=${workingPath.replaceAll("%", "%%")}`,
+    `EnvironmentFile=${environmentFile}`,
+    `ExecStart=${argv.map(execArgument).join(" ")}`,
     "Restart=no",
     "",
     "[Install]",

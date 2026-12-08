@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createSuite } from "@cotal-ai/smoke-kit";
+import { createSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 
 const BIN = join(import.meta.dirname, "..", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -46,7 +46,7 @@ function loads(...words: string[]): { status: number | null; stderr: string; loa
   const log = join(run, "loaded.txt");
   const r = spawnSync(process.execPath, ["--import", pathToFileURL(join(dir, "register.mjs")).href, BIN, ...words, "--not-an-option"], {
     cwd: join(run, "root"), encoding: "utf8", timeout: 120_000,
-    env: { ...env, COTAL_HOME: join(run, "home"), XDG_CONFIG_HOME: join(run, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ENTRY_MODULE_LOG: log },
+    env: smokeTelemetryEnv({ ...env, COTAL_HOME: join(run, "home"), XDG_CONFIG_HOME: join(run, "config"), COTAL_SKIP_CONNECTOR_SEED: "1", NO_COLOR: "1", ENTRY_MODULE_LOG: log }),
   });
   return { status: r.status, stderr: r.stderr ?? "", loaded: existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean) : [] };
 }
@@ -96,5 +96,18 @@ const machine = loads("daemon");
 check("machine daemon loads no Manager, delivery or runtime surface",
   has(machine.loaded, "/bin/dist/daemon/command.js") && ![SURFACES.manager, SURFACES.delivery, SURFACES.runtime].some((tail) => has(machine.loaded, tail)),
   { loaded: machine.loaded.length });
+
+// A status read has to answer inside the caller's deadline. `run` loads the workflow surface and the
+// auth provider module, not the auth package barrel or the rest of the CLI. `r` is the same command.
+const runAbsent = [...CLI_SURFACE, SURFACES.manager, SURFACES.delivery, SURFACES.unit, SURFACES.auth];
+for (const word of ["run", "r"]) {
+  const run = loads(word);
+  check(`${word} resolves run and loads runtime plus the auth provider, not the auth barrel or any other surface`,
+    run.status !== 0 && run.stderr.includes("Unknown option '--not-an-option'") && run.stderr.includes("cotal run")
+      && has(run.loaded, SURFACES.runtime) && has(run.loaded, "/auth/dist/provider.js")
+      && !runAbsent.some((tail) => has(run.loaded, tail))
+      && run.loaded.length > 0 && run.loaded.length < whole.loaded.length,
+    { status: run.status, stderr: run.stderr.slice(0, 300), loaded: run.loaded.length, whole: whole.loaded.length, extra: runAbsent.filter((tail) => has(run.loaded, tail)) });
+}
 
 finish();

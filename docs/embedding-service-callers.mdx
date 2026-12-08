@@ -11,7 +11,9 @@ audience: integrators
 grantee is a current exact owner, actor and lifecycle UID. A managed grantee also needs its actual
 same-owner parent chain, with each current ancestor holding active covering grants for the same
 service approval. The operation records those immutable grant ids and lifecycle UIDs in `parentRefs`
-and rechecks them before append. An admin scope never substitutes for endpoint caller rights. Every
+and rechecks them before append. Managed siblings can receive different commands as their ancestors
+gain coverage. For each grant request, the selected grants on the immediate parent must share the
+same ancestor grant IDs. An admin scope never substitutes for endpoint caller rights. Every
 capability must name that instance with `instanceOnly: true`, carry no journal access and no `any` or
 `ledger` target, and sit within the approval's caller ceiling. The answer is `granted` with the grant
 as stored. Ordinary user-auth agent connects now derive their endpoint rows from this policy through
@@ -25,6 +27,11 @@ becomes usable without a manual reconnect. Recovery spends the original invocati
 waits for other invocations to finish setup and receive their command answers before replacing the
 connection. Accepted goals keep following outside this barrier. Calls arriving during a rebuild
 wait within their own deadline and can be cancelled before publication. A second refusal stands.
+An `invokeService` call that names no instance and ends `unavailable` marked `not-executed` drops its
+cached handle, resolves again and calls once more within the same deadline, so a client keeps working
+after its instance is replaced. A second `unavailable` stands. If the second call is refused by the broker
+with `permission-denied` marked `not-executed`, the rebuild above runs once on what is left of the deadline.
+Calls that name an instance do not retry on `unavailable`.
 Responder refusals and calls whose outcome is `executed` or `unknown` do not trigger recovery.
 Low-level `invokeCommand` callers own their connection and must reconnect themselves after a late grant.
 The callout rechecks grantee lifecycle, named ancestor grants, current name, assignment, root, activation,
@@ -47,7 +54,7 @@ Caller grants need `max_payload >= 2098176` (`SERVICE_CALLER_PAYLOAD_FLOOR`: 2 M
 `max_control_line >= 4096`, and an auth stream with `max_msg_size: -1`. Broker generation accepts an
 explicit `serverConfig(broker, accounts, { ...options, maxPayload: SERVICE_CALLER_PAYLOAD_FLOOR })`;
 omission leaves the native 1 MiB default unchanged. No startup path raises limits automatically. The
-stock root sets it with [`cotal up --max-payload <bytes>`](cli.mdx#up), which records the value in
+stock root sets it with [`cotal up --max-payload <bytes>`](cli-reference.mdx#up), which records the value in
 `.cotal/broker-policy.json`; a renderer outside `up` reads it back with
 `readBrokerPolicy(root)?.maxPayload` so every render of that broker carries the same limit.
 
@@ -101,7 +108,7 @@ invoke path works for ordinary and managed user-auth callers. Controlled policy 
 requires the application's approved service-host instance. Native control endpoints retain their
 existing ledger/scope and typed authority contracts, not fabricated application approvals. Scoped
 Describe is not available, and complete terminal retirement and restore remain unsupported. A host revoke refuses new activation, renewal, readiness
-and connections, but a connection already open keeps its original expiry of at most 60 s. Approval
+and connections and, when the space's delivery daemon answers, evicts the endpoint's open serving connection until it is verified gone before confirming nonterminal cancellation. Between deny-new landing and that close, or while eviction is unverified (for example when no delivery daemon is running), an open serving connection can still answer for at most its 60 s credential lifetime, and the revoke answers `held` at phase `V5-evict` with reason `eviction-unverified` (or `reconcile-pending` at the invocation deadline, or `readiness` or `post-write-readiness` if the plane claim fails around the step) and `denyNew` `landed`. Once `ceil(T) + 71` s from the revoked gate's stored broker timestamp `T` (covering the 60 s credential lifetime, two-sided 5 s clock tolerance and 1 s whole-second rounding) has passed since deny-new landed, a replay confirms `cancelled-nonterminal` without an eviction answer. Approval
 runs service bootstrap and revoke runs cancellation, while complete observer evidence and writer
 exclusion remain unavailable. Do not seed service reservations in an existing space, adopt old
 service-shaped rows, or use ordinary retirement to make them terminal. A signing-key or raw-store

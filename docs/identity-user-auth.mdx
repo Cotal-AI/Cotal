@@ -41,7 +41,7 @@ No ledger row, no access; there is no allow-by-default.
 
 `cotal login` also records a handle from what the IdP gives: its preferred user name, else the part
 of its email before the `@`, else its name, the first that is a valid chat name. A
-[chat session](cli-messaging.mdx#chat) appears under it unless you choose another name. The email
+[chat session](cli-messaging-reference.mdx#chat) appears under it unless you choose another name. The email
 itself is never the handle, so other participants do not see it. A login made by an older cotal, or
 one whose IdP gives no valid chat name, has none on record. `cotal login` prints the handle as its
 `Chat name`, or `none`. When you saved a name, it says chat sessions use that one. When you saved
@@ -64,6 +64,13 @@ written. Re-read `cotal actor list` before trying again. Old rows remain readabl
 custody, but a custody-pinned operation refuses them rather than adopting them. This field does
 not authorize recovery over another manager's or an unknown lifecycle.
 
+The actor ledger can read version 1 and version 2 managed grants side by side. A version 2
+managed row requires custody, a lifecycle UID, an `agentUid` (`ag_` followed by 26 lowercase
+base32 characters), and a `linkOperationId` (32 lowercase hexadecimal characters). Interactive
+grants remain version 1. A malformed or unsupported row fails the lookup and the full ledger
+listing rather than disappearing from the results. This release still writes only version 1
+grants and issues only version 1 bearers. It does not enable permanent agent linking.
+
 The auth ledger also reserves a closed `chat-sessions/` row space. An interactive or managed
 grant cannot reuse an alias present there, and a principal found in both spaces refuses.
 A pending chat row authorizes nothing.
@@ -81,16 +88,20 @@ the session. The service checks the session, the holder index and the pinned gra
 after it signs one. A session connects as a plain agent with its own lists and no role, capability
 or view. A change to the person's `cli` grant refuses each open session's next bearer and connect.
 Closing a session retires its lifecycle before its quota slot is freed. The service also sweeps
-expired and abandoned sessions and keeps a retired row for 24 hours after its expiry. A provider
-without the optional chat methods cannot open a user-mode session, and the client refuses with no
-other identity tried.
+expired and abandoned sessions and keeps a retired row for 24 hours after its expiry. The sweep
+logs and skips individual files it cannot read or validate. Those files cannot authorize a session.
+If the session directory is unreadable, the sweep reports the fault and still checks holder indexes
+and quotas. A retirement that still needs to update its session file keeps its quota slot until
+that update can finish.
+A provider without the optional chat methods cannot open a user-mode session, and the client
+refuses with no other identity tried.
 
 ### Static-auth sessions
 
 **Static-mode chat sessions.** On a static-auth mesh the local manager admits a chat session
 instead: it mints the session's own leaf under a fresh nkey and retires it through the static
 terminal, which cannot end the leaf at the broker before its expiry
-([control-surface.md](control-surface.mdx#static-chat-sessions)).
+([static chat sessions](control-surface.mdx#static-chat-sessions)).
 The participant presentation carries the resolved space in its session identity and shows that
 mesh in its human header and connection report. The session label does not choose the target.
 An output-stream error stops new stdio input and requests session closure through the input-close
@@ -132,6 +143,16 @@ in again. Transport errors and server failures report that account's refresh err
 the session. The registry is reconciled under the provider's catalog lock, and a snapshot whose
 reconciliation was interrupted is reconciled again by the next refresh before it counts as fresh or
 not modified.
+
+`cotal sync`, and a command that prepares the catalog before it runs, waits up to 30 seconds for
+another process's sync, then stops before it does anything. A command with a JSON output, such as
+`cotal sync`, refuses with `DEPENDENCY_UNAVAILABLE` (exit 2), and other commands exit 1. When the
+process in the way still has the start token its lock record holds, the message names it, and the
+next step stops it before the lock file is removed, because the lock does not fence the files it
+guards. Otherwise the pid may belong to another process, as it always may on Windows, and the next
+step names no process to stop. For a process that is clearing a stale lock, the file to remove is
+`<lock>.reclaim`. A `.reclaim` file that no running process holds, left by an interrupted reclaim,
+stops the command the same way, and the next step removes that file.
 
 ### Registration pins
 
@@ -274,8 +295,13 @@ less). It renews each one at a random point between half and four fifths of its 
 moves its connection onto the new bearer, so the broker never closes the connection for an
 expired one. Agents started together draw different points, and two connections in one process
 for the same space renew at least a second apart. An agent never presents an expired bearer: it
-renews first. While renewal fails it retries with growing, randomized waits of up to a minute,
-and reports the failure once until renewal works again. A locally provisioned foreground launch
+renews first. While renewal fails it retries with growing, randomized waits of up to a minute.
+If the exchange says a spawner's grant is gone, the seat reports the refusal in its presence and
+retries every two to four minutes while that refusal continues. After the seat loses its mesh
+connection, its presence shows only what it last reported, while `cotal ps` shows its latest
+renewal failure. A different failure clears the missing-grant diagnosis and resumes normal
+backoff. If the grant the seat needs returns, the next successful renewal reconnects the same
+seat and clears the diagnosis. A locally provisioned foreground launch
 refuses an existing actor rather than rotating another launch's secret. Its exit and failed-start cleanup
 revoke only the grant matching the launch's token and lifecycle. Broker-footprint deletion follows
 a successful owned revoke; credential files are removed only while they still hold this launch's
@@ -489,6 +515,12 @@ recomputes that id from the broker-pinned target before any durable access. A ca
 substitute another valid operation identity for the same target, and retries plus auth-service
 boot recovery finish the same terminal barrier. It never exposes the barrier executor or a general mint surface.
 
+The `keepPresence` operation issues a separate one-shot credential for a sleeping seat's presence
+key. The host checks the registration proof, current serve epoch, and active same-owner lifecycle
+head before recording the credential under the Manager's family. The platform control door
+supports the same operation for its assigned Manager. See [control lifecycle](control-lifecycle.mdx#grants)
+for the keeper's broker permissions and the limits of eviction.
+
 Registration maintenance stays on the host. One eviction request carries up to 256 holders, and the
 host accepts it only when its single sealed scan of the caller instance's
 `epcred.manager.<instanceId>.*` family finds every one of them. Reconciliation may
@@ -557,7 +589,7 @@ A mesh's agent-provisioning endpoint also releases one lifecycle, with the same 
 registration it does not have and a 503 is a release it could not confirm. The client releases only
 the unrevoked registration at the one lifecycle it was asked for, and refuses when the list holds
 more than one. A revoked registration may still be retiring, so the name it held can stay refused
-for a while after the release. [`cotal spawn`](cli.mdx#spawn) and `cotal auth retire` use this
+for a while after the release. [`cotal spawn`](cli-reference.mdx#spawn) and `cotal auth retire` use this
 release.
 
 ## Related contracts

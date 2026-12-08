@@ -110,6 +110,42 @@ async function until(done: () => boolean, ms = 60_000): Promise<boolean> {
 }
 const QUESTION = "Which one?";
 
+{
+  const legacy = "--help", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    for (const [command, args, cwd] of [["who", ["who", "--all", "--server", A, "--json"], work], ["space", ["space", "show", "--json"], sharedRoot]] as const) {
+      const refused = run([...args], cwd), error = envelope(refused)?.error;
+      const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+      check(`${command} offers two reads for the shared target`, refused.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 2, { status: refused.status, code: error?.code });
+      for (const space of [legacy, "alpha"]) {
+        const choice = choices.find(words => words.some(word => word === space || word === `--space=${space}`));
+        const result = choice ? run(choice.slice(choice.indexOf(command)), cwd) : undefined;
+        check(`the printed ${command} choice for ${space} reads it without changing selection`, result?.status === 0 && envelope(result)?.target?.space === space && getCurrent() === undefined, { status: result?.status, readTarget: result && envelope(result)?.target?.space });
+      }
+    }
+  } finally { removeMesh(legacy); }
+}
+
+{
+  const legacy = "--clear", sharedRoot = join(home, "alpha");
+  recordMesh({ space: legacy, server: A, root: sharedRoot, mode: "open", origin: "manual", ts: new Date(0).toISOString() });
+  try {
+    const problem = run(["whoami", "--json"], sharedRoot), error = envelope(problem)?.error;
+    const choices = Array.from(String(error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("generic ambiguity offers both a one-read option and a default for each registration", problem.status === 2 && error?.code === "TARGET_AMBIGUOUS" && choices.length === 4, { code: error?.code, count: choices.length });
+    for (const name of [legacy, "alpha"]) {
+      const option = choices.find(words => words[0]?.startsWith("--space") && words.some(word => word === name || word === `--space=${name}`));
+      const select = choices.find(words => words.includes("use") && words.at(-1) === name);
+      setCurrent("beta");
+      const read = option && run(["whoami", "--json", ...option], work);
+      check(`the suggested one-read option reads ${name} without changing the saved selection`, read?.status === 0 && envelope(read)?.target?.space === name && getCurrent() === "beta", { status: read?.status, current: getCurrent() });
+      const selected = select && run(select.slice(select.indexOf("use")), work);
+      check(`the suggested default command selects ${name} instead of clearing the selection`, selected?.status === 0 && getCurrent() === name, { status: selected?.status, current: getCurrent() });
+    }
+  } finally { clearCurrent(); removeMesh(legacy); }
+}
+
 // ── A script, --json and --no-input refuse an ambiguous target ─────────────────────────────────────────
 {
   const script = run(["who", "--json"]);
@@ -174,6 +210,14 @@ const QUESTION = "Which one?";
           inventory.stdout.includes("example.beta") && !inventory.stdout.includes("example.gamma") && inventory.stdout.includes("not-checked"), shown(inventory));
       }
     }
+    const ambiguous = run(["endpoint", "show", "--json", "--", "probe"], root);
+    const choices = Array.from(String(envelope(ambiguous)?.error?.remedy ?? "").matchAll(/`([^`]+)`/g), m => execWords(m[1]!));
+    check("a reference after -- still needs a space", ambiguous.status === 2 && choices.length === 2);
+    for (const space of ["beta", "gamma"]) {
+      const choice = choices.find(words => words.includes(space));
+      const read = choice && run(choice.slice(choice.indexOf("endpoint")), root);
+      check(`the printed retry keeps the reference after -- and reads it in ${space}`, read?.status === 0 && envelope(read)?.result?.reference?.endpoint === `example.${space}` && getCurrent() === undefined);
+    }
     const betaRef = join(home, "beta-ref.json");
     const alphaRef = join(home, "alpha-ref.json");
     writeFileSync(alphaRef, JSON.stringify({ schemaVersion: 1, space: "alpha", endpoint: "example.alpha" }));
@@ -231,7 +275,7 @@ const QUESTION = "Which one?";
     const typo = run(["endpoint", "describe", "manager", "--space", "space-typo", "--json"], root);
     const typoError = envelope(typo)?.error;
     check("endpoint describe names an unknown explicit space and keeps JSON on the space-list retry",
-      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.includes("`cotal space --json`"), shown(typo));
+      typo.status === 2 && typoError?.code === "TARGET_NOT_FOUND" && typoError.message.includes('"space-typo"') && typoError.remedy?.endsWith(" space --json`"), shown(typo));
     for (const space of ["beta", "gamma"]) {
       const picked = run(["who", "--plain", "--space", space], root);
       check(`the exact roster read for ${space} succeeds without choosing a default`, picked.status === 0 && picked.stdout.startsWith(`Mesh: ${space}\n`) && getCurrent() === undefined, shown(picked));

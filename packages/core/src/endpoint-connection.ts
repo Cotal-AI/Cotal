@@ -15,7 +15,8 @@ import { requireBrokerFloor } from "./broker-floor.js";
 import { openChannelRegistry } from "./channels.js";
 import { drainAndClose } from "./connection-cleanup.js";
 import { withDeadline } from "./deadline.js";
-import { bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
+import { watchCleanupScope } from "./endpoint-reply-waits.js";
+import { bearerExpiryMs, bearerRenewalDeadlineMs, RepeatedRefusal, dialerFor, authOpts, describeStatusError, expiryAwareErrorEvent, isAuthRejection, kvWatchConsumer } from "./endpoint-dial.js";
 import type { TransportState } from "./endpoint-options.js";
 import { credsRenewalDelayMs, credsClaims } from "./identity.js";
 import { type IssuedSubjectPermission, importNativeSubjectPermissions, issuedPermitsSubject, readAcceptedRow } from "./issued-authority.js";
@@ -88,6 +89,25 @@ export class EndpointConnection {
   constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: LifecycleState, private readonly cred: CredentialState, private readonly channelRegistry: ChannelRegistryState, private readonly delivery: Readonly<DeliveryState>, private readonly deps: EndpointConnectionDeps, private readonly parts: Pick<EndpointParts, "anycastRail" | "channelDiscovery" | "consumers" | "credentials" | "deliveryLease" | "deliveryPlane" | "liveness" | "presence" | "principalServe" | "provisioning" | "reconnection" | "subscriptions">) {}
 
   private get authed() { return this.deps.authed(); }
+
+  private get mayCreatePresenceBucket(): boolean { return !this.authed && !this.identity.readOnce; }
+
+  private createPresenceBucket(kvm: Kvm): Promise<KV> {
+    return kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE });
+  }
+
+  async restorePresenceBucket(kv: KV, epoch: number): Promise<boolean> {
+    const nc = this.conn.nc;
+    const current = () => !this.lifecycle.stopped && this.lifecycle.presenceEpoch === epoch && this.conn.kv === kv;
+    if (!nc || !this.mayCreatePresenceBucket || !current()) return false;
+    // A publish with no responders also looks this way when JetStream is unavailable. Only
+    // broker-confirmed stream absence authorizes a create; never alter an existing bucket.
+    if (!await bucketExists(kv)) {
+      if (!current()) return false;
+      await this.createPresenceBucket(new Kvm(nc));
+    }
+    return current();
+  }
   private requireLifecycleUid(what: string): string { return this.deps.requireLifecycleUid(what); }
   private emitRecoverable(err: Error): void { return this.deps.emitRecoverable(err); }
   private emit(event: string, ...args: unknown[]) { return this.deps.emit(event, ...args); }
@@ -221,8 +241,8 @@ export class EndpointConnection {
     const createBuckets = !this.authed && !this.identity.readOnce;
     if (this.identity.doWatch || this.identity.doRegister) {
       const kvm = new Kvm(this.conn.nc);
-      this.conn.kv = createBuckets
-        ? await kvm.create(presenceBucket(this.identity.space), { ttl: this.identity.ttlMs, storage: PRESENCE_STORAGE })
+      this.conn.kv = this.mayCreatePresenceBucket
+        ? await this.createPresenceBucket(kvm)
         : await kvm.open(presenceBucket(this.identity.space));
       if (!this.authed && this.identity.readOnce && !(await bucketExists(this.conn.kv))) this.conn.kv = undefined;
     }
@@ -381,11 +401,13 @@ export class EndpointConnection {
 
   /** Subscribe one {@link tap} on the current connection; with none, the next bind subscribes it. */
   private bindTap(tap: (typeof this.taps)[number]): void {
-    if (!this.conn.nc) return;
-    const sub = this.conn.nc.subscribe(tap.subject);
+    const nc = this.conn.nc;
+    if (!nc) return;
+    const sub = nc.subscribe(tap.subject);
     this.delivery.subs.push(sub);
     void (async () => {
       for await (const m of sub) {
+        if (this.conn.nc !== nc) break;
         if (hasStoredOrigin(m.headers)) continue;
         let decoded: CotalMessage | undefined;
         try {
@@ -495,13 +517,14 @@ export class EndpointConnection {
     void nc.closed().then((err) => {
       if (this.lifecycle.stopped) return;
       if (this.conn.nc !== nc) return; // epoch-stale — a rebuild already swapped this connection
+      const refusal = this.cred.currentBearer && this.cred.bearerRenewalRefusal && bearerExpiryMs(this.cred.currentBearer) <= Date.now() ? this.cred.bearerRenewalRefusal : undefined;
       // ORDER IS PART OF THE DIAGNOSTIC CONTRACT. MeshAgent retains endpoint errors only while it is
       // not bound, so readiness must turn false before the matching terminal-close error is emitted.
       // Reversing these two lines silently loses the only post-drop reason an agent can report.
       this.emit("connection", { connected: false });
       this.emit(
         expiryAwareErrorEvent(err, this.deps.listenerCount("error") > 0),
-        new Error(`mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
+        new Error(refusal ?? `mesh connection closed${err ? `: ${err.message || err.name}` : ""} - re-establishing`),
       );
       void this.reestablishLoop();
     });
@@ -569,6 +592,7 @@ export class EndpointConnection {
         }
         if (s.type === "reconnect") {
           this.parts.credentials.armAuthExpiryReconnectFence(nc);
+          if (this.mayCreatePresenceBucket) this.parts.presence.presenceTransportReconnected();
           // The library re-subscribed on a connection the broker authorized again: re-run the check.
           this.parts.principalServe.rebindPrincipalServes(true);
           this.emit("transport", { connected: true, server: s.server } satisfies TransportState);
@@ -657,7 +681,8 @@ export class EndpointConnection {
    *  exclude. Any other subject, and a delete whose claims are unknown, is sent. */
   private ungrantedOwnWatchDelete(subject: string): boolean {
     if (!this.isOwnWatchDelete(subject)) return false;
-    const permission = this.conn.watchDeletePermissions.get(this.conn.nc!)?.();
+    const nc = this.conn.nc ?? this.conn.retiringConnection?.nc;
+    const permission = nc && this.conn.watchDeletePermissions.get(nc)?.();
     return Boolean(permission && !issuedPermitsSubject(permission, subject));
   }
 
@@ -666,10 +691,10 @@ export class EndpointConnection {
    *  that closed on its own cannot carry the delete, so that consumer is left to the threshold. A
    *  failed delete is a warning: the broker still reaps the consumer, and a rejected {@link stop}
    *  would read as unproved consumer custody. */
-  retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>): void {
+  retireKvWatch(iter: Awaited<ReturnType<KV["watch"]>>, nc = this.conn.nc ?? this.conn.retiringConnection?.nc): void {
     try { iter.stop(); } catch { /* already closed with its connection */ }
-    if (!this.conn.nc || this.conn.nc.isClosed()) return;
-    const deleting = this.deps.deleteOwnConsumer(kvWatchConsumer(iter)).catch((e: Error) => this.emitRecoverable(
+    if (!nc || nc.isClosed()) return;
+    const deleting = watchCleanupScope.run(nc, () => this.deps.deleteOwnConsumer(kvWatchConsumer(iter))).catch((e: Error) => this.emitRecoverable(
       new Error(`a retired KV watch consumer was not deleted (${e.message}); the broker reaps it at its inactive threshold`),
     ));
     this.kvWatchDeletes.add(deleting);
@@ -693,13 +718,19 @@ export class EndpointConnection {
     if (this.lifecycle.stopped) return Promise.resolve(undefined);
     const epoch = this.lifecycle.presenceEpoch;
     const binding = (async () => {
-      const permission = this.conn.nc && this.conn.watchDeletePermissions.get(this.conn.nc);
+      const nc = this.conn.nc;
+      const permission = nc && this.conn.watchDeletePermissions.get(nc);
       const iter = await kv.watch();
-      const info = await kvWatchConsumer(iter).info(true);
+      const consumer = kvWatchConsumer(iter);
+      if (permission) this.conn.watchDeletePermissions.set(consumer, permission);
+      if (epoch !== this.lifecycle.presenceEpoch || this.lifecycle.stopped) {
+        this.retireKvWatch(iter, nc);
+        return undefined;
+      }
+      const info = await consumer.info(true);
       this.recordOwnWatchConsumer(info);
-      if (permission) this.conn.watchDeletePermissions.set(kvWatchConsumer(iter), permission);
       if (epoch === this.lifecycle.presenceEpoch && !this.lifecycle.stopped) return { iter, info };
-      this.retireKvWatch(iter);
+      this.retireKvWatch(iter, nc);
       return undefined;
     })();
     const settled = () => { this.kvWatchBinds.delete(binding); };
@@ -708,9 +739,8 @@ export class EndpointConnection {
     return binding;
   }
 
-  /** Tear down everything {@link connectAndBind} (re)creates, so a rebind can't leak a
-   *  second heartbeat, double-pump a consumer, or keep stale roster ghosts. Caller-owned
-   *  subs (tap/serve) are left alone — they aren't rebuilt here. */
+  /** Disarm connection timers, consumers and watches. A connection kept for replies also
+   *  disarms its serve and tap subscriptions before waiting. */
   clearConnectionScoped(): void {
     if (this.cred.authExpiryReconnectTimer) {
       clearTimeout(this.cred.authExpiryReconnectTimer);
@@ -743,6 +773,14 @@ export class EndpointConnection {
         sub.unsubscribe();
       } catch {
         /* already closed with the connection */
+      }
+    }
+    if (this.conn.retiringConnection) {
+      this.parts.anycastRail.dropAnycastRequests();
+      for (const sub of this.delivery.subs) sub.unsubscribe();
+      this.delivery.subs.length = 0;
+      for (const intent of this.delivery.principalServes.values()) {
+        void intent.binding?.handle.stop();
       }
     }
     this.delivery.chatSubs.clear();
@@ -875,6 +913,7 @@ export class EndpointConnection {
   async stopOnce(): Promise<void> {
     if (this.conn.nc) this.parts.credentials.disableLibraryReconnect(this.conn.nc);
     this.lifecycle.stopped = true;
+    this.conn.retiringConnection?.stop.abort();
     for (const follower of this.delivery.activeGoalFollowers) {
       follower.cancel();
     }
@@ -894,18 +933,21 @@ export class EndpointConnection {
     this.cred.cancelBearerRenewal?.();
     this.parts.credentials.cancelCredsRefresh();
     if (this.cred.authExpiryReconnectTimer) clearTimeout(this.cred.authExpiryReconnectTimer);
+    // A terminal endpoint has no future epoch to retry a watch delete. Keep each result for its
+    // stop handle, and defer the endpoint's rejection until shutdown is complete.
     for (const watch of this.conn.membershipFeedWatches) {
       watch.stopped = true;
       watch.arm = watch.arm.catch(() => {}).then(async () => {
         await this.parts.subscriptions.disarmMembershipWatch(watch);
         await this.parts.subscriptions.deleteRetainedMembershipConsumer(watch);
+      }).catch((err) => {
+        if (!this.conn.nc || this.conn.nc.isClosed()) return;
+        watch.rejectStop?.(err);
+        throw err;
       });
+      watch.stopPromise ??= watch.arm;
     }
-    // Permanent endpoint shutdown has no future epoch. Try strict cleanup on the current live epoch;
-    // if the broker is already gone, terminate local ownership rather than hanging shutdown forever.
-    await Promise.all([...this.conn.membershipFeedWatches].map((watch) => watch.arm.catch((err) => {
-      if (this.conn.nc && !this.conn.nc.isClosed()) throw err;
-    })));
+    const membershipStops = await Promise.allSettled([...this.conn.membershipFeedWatches].map((watch) => watch.arm));
     for (const watch of this.conn.membershipFeedWatches) {
       watch.resolveStop?.();
       watch.resolveStop = undefined;
@@ -951,10 +993,13 @@ export class EndpointConnection {
     // publish a late consuming connection. doRebuild closes its stopped epoch before resolving.
     await this.lifecycle.rebuildPromise;
     await this.lifecycle.startPromise;
+    await this.parts.credentials.waitForServingSwap();
     if ([...this.conn.ownedConnections].some((nc) => !nc.isClosed()))
       throw new Error("endpoint stop could not prove its connection closed; local consumer custody must be retained");
     if (dmOnlyUnsettled)
       throw new Error(`endpoint stop closed the connection but the DM-only handler did not settle within ${this.identity.dmOnly?.settleTimeoutMs ?? 30_000}ms; its copy stays unacked and handler custody must be retained`);
+    const membershipFailure = membershipStops.find((result) => result.status === "rejected");
+    if (membershipFailure) throw membershipFailure.reason;
   }
 
   /** The native binding of every connection this endpoint holds. A host compares the list with a

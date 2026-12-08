@@ -1,9 +1,11 @@
 /** Agent apps: the harnesses this computer's connectors run, where each stands, and the buttons that
  *  install one or sign it in. The service names an application; this file only shows it. */
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { DaemonRefusal, requireResult, type Frame } from "./model";
+import type { daemonRequests, DeferredRead, RequestOrigin } from "./daemon-requests";
+import { DaemonRefusal, reportReadFailure, requireResult, type Frame } from "./model";
 import { icon } from "./icons";
-import { appManagementMessages, appManagementRefusals, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
+import { progressCopy, showActionProgress } from "./action-progress";
+import { appManagementMessages, appManagementRefusals, codexUpdateStatus, installedMessage, orderedApps, otherCopyMessage, parseApps, refusalDetail, refusalMessage, rowView, serviceOwnerOf, signInUrl, unknownAppChange, type Activity, type AgentApp, type AppManagement, type RowView, type ServiceOwner, type ServiceRefresh } from "./agent-apps-model";
 import claudeLogo from "../../assets/agents/claude-code.svg";
 import codexLogo from "../../assets/agents/codex.svg";
 import opencodeLogo from "../../assets/agents/opencode.svg";
@@ -31,10 +33,10 @@ function logo(name: string): HTMLElement {
 export interface AppResult { app?: AgentApp; apps?: AgentApp[]; management?: AppManagement; serviceOwner?: ServiceOwner; serviceRefresh?: ServiceRefresh; pathAdded?: string }
 
 /** One bridge request; progress lines arrive through `onLine`. */
-export async function appRequest(request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install" | "agent-app-sign-in"; name: string }, onLine?: (line: string) => void): Promise<AppResult> {
+async function appRequest(send: AgentAppsHost["request"], request: { op: "agent-apps"; refresh?: boolean } | { op: "agent-app-install"; name: string; replace?: true } | { op: "agent-app-sign-in"; name: string }, onLine?: (line: string) => void, origin: RequestOrigin = false): Promise<AppResult> {
   const events = new Channel<Frame & { name?: string }>();
   events.onmessage = frame => { if ((frame.event as string) === "agent-app-progress" && typeof frame.line === "string") onLine?.(frame.line); };
-  const result = requireResult(await invoke<Frame>("daemon_request", { request, onEvent: events }));
+  const result = requireResult(await send(request, events, origin));
   if (request.op === "agent-apps" && result.management !== "local" && result.management !== "service" && (typeof result.management !== "string" || !Object.hasOwn(appManagementMessages, result.management))) {
     throw new Error("Cotal could not confirm how this copy can manage agent apps.");
   }
@@ -68,9 +70,13 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
   }
   let line = copy.querySelector<HTMLElement>(".app-line");
   if (view.line || view.tone === "busy") {
-    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); const bar = document.createElement("div"); bar.className = "app-bar"; bar.setAttribute("aria-hidden", "true"); copy.append(bar); }
+    if (!line) { line = document.createElement("p"); line.className = "app-line"; copy.append(line); }
     line.textContent = view.line ?? ""; line.title = view.line ?? "";
-  } else { line?.remove(); copy.querySelector(".app-bar")?.remove(); }
+  } else line?.remove();
+  const bar = copy.querySelector(".app-bar");
+  if (view.tone === "busy" && !bar) {
+    const progress = document.createElement("div"); progress.className = "app-bar"; progress.setAttribute("aria-hidden", "true"); copy.append(progress);
+  } else if (view.tone !== "busy") bar?.remove();
   let details = copy.querySelector<HTMLDetailsElement>("details");
   if (view.detail) {
     if (!details) { details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = "Details"; details.append(summary, document.createElement("pre")); copy.append(details); }
@@ -85,7 +91,7 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
     button.type = "button"; button.className = "button secondary";
     if (view.action.kind === "open-page") button.className = "text-button";
     button.textContent = view.action.label;
-    button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
+    if (view.action.kind !== "update") button.setAttribute("aria-label", `${view.action.label}: ${app.title}`);
     const kind = view.action.kind;
     button.addEventListener("click", () => act(kind));
     holder.replaceChildren(button);
@@ -99,6 +105,7 @@ export function renderRow(row: HTMLElement, app: AgentApp, view: RowView, act: (
 
 export interface AgentAppsHost {
   platform(): string;
+  request: ReturnType<typeof daemonRequests>["send"];
   announce(message: string): void;
   openUrl(url: string): void;
   /** Something the main window shows changed: readiness, a running action or the list. */
@@ -124,6 +131,8 @@ export class AgentApps {
   private unknownChange = false;
   private error: string | undefined;
   private loading: Promise<void> | undefined;
+  private backgroundRead: DeferredRead | undefined;
+  private checkingAgain = false;
   private readonly activity = new Map<string, Activity>();
   private message = "";
   /** An install the service could not pick up while agents ran. Checked again once they stop. */
@@ -133,7 +142,7 @@ export class AgentApps {
   private servicePending = false;
   constructor(private readonly host: AgentAppsHost) {}
 
-  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "signing-in"); }
+  get busy(): boolean { return [...this.activity.values()].some(item => item.kind === "installing" || item.kind === "updating" || item.kind === "signing-in" || item.kind === "opening-recovery"); }
 
   observeRunningAgents(count: number | undefined, now = Date.now()): void {
     if (typeof count !== "number") return;
@@ -145,13 +154,25 @@ export class AgentApps {
 
   /** Read the list again. `refresh` also lets the service pick up applications it cannot find yet. */
   load(refresh = false): Promise<void> {
-    if (this.loading) return this.loading;
+    if (this.checkingAgain || (this.loading && !refresh)) return this.loading!;
     if (this.busy) return Promise.resolve();
     if (this.unknownChange && !refresh) return Promise.resolve();
-    const observeOnly = this.unknownChange;
-    this.loading = (async () => {
+    const superseded = refresh && this.backgroundRead?.supersede?.();
+    const previous = superseded ? undefined : this.loading;
+    const backgroundRead: DeferredRead | undefined = refresh ? undefined : {};
+    this.backgroundRead = backgroundRead;
+    if (refresh) {
+      this.checkingAgain = true;
+      for (const [name, activity] of this.activity) {
+        if (activity.kind === "updated" || activity.kind === "update-failed" || activity.kind === "replace-required" || activity.kind === "failed") this.activity.delete(name);
+      }
+    }
+    const check = (async () => {
+      if (previous) await previous;
+      const observeOnly = this.unknownChange;
       try {
-        const result = await appRequest({ op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) });
+        const result = await appRequest(this.host.request, { op: "agent-apps", ...(!observeOnly && (refresh || this.waitingForAgents) ? { refresh: true } : {}) }, undefined, backgroundRead ?? false);
+        if (!refresh && this.checkingAgain) return;
         this.apps = orderedApps(result.apps ?? []); this.error = undefined;
         this.management = result.management;
         this.serviceOwner = result.serviceOwner;
@@ -169,9 +190,16 @@ export class AgentApps {
           if (!this.waitingForAgents) this.message = "Cotal couldn't confirm that the background service can use the new apps. Choose Check again.";
           else if (!this.message) this.message = "Your spaces can use the new apps once the running agents finish.";
         }
-      } catch (error) { this.error = refusalMessage(error); }
-      finally { this.loading = undefined; this.host.changed(); }
+      } catch (error) {
+        if (!backgroundRead?.superseded) reportReadFailure(error, reason => { if (refresh || !this.checkingAgain) this.error = refusalMessage(reason); });
+      }
     })();
+    this.loading = check.finally(() => {
+      if (backgroundRead?.superseded || !refresh && this.checkingAgain) return;
+      this.backgroundRead = undefined;
+      this.loading = undefined; this.checkingAgain = false; this.host.changed();
+    });
+    if (refresh) this.host.changed();
     return this.loading;
   }
 
@@ -179,11 +207,15 @@ export class AgentApps {
     this.apps = orderedApps([...(this.apps ?? []).filter(item => item.name !== app.name), app]);
   }
 
-  private progress(name: string, kind: "installing" | "signing-in"): (line: string) => void {
+  private progress(name: string, kind: "installing" | "updating" | "signing-in"): (line: string) => void {
     return line => {
       const current = this.activity.get(name);
+      if (kind === "updating" && codexUpdateStatus(current?.kind === "updating" ? current.line : undefined) !== codexUpdateStatus(line)) {
+        this.host.announce(codexUpdateStatus(line).replace(/…$/, "."));
+      }
       const url = kind === "signing-in" ? signInUrl(line) : undefined;
-      this.activity.set(name, { kind, line, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
+      const displayed = line.length > 200 && url ? `${line.slice(0, 199)}…` : line;
+      this.activity.set(name, { kind, line: displayed, ...(current && "url" in current && current.url ? { url: current.url } : {}), ...(url ? { url } : {}) });
       this.host.changed();
     };
   }
@@ -203,16 +235,24 @@ export class AgentApps {
     return true;
   }
 
-  async install(name: string): Promise<void> {
-    if (this.busy || this.readOnly) return;
-    const title = this.apps?.find(app => app.name === name)?.title ?? name;
-    this.activity.set(name, { kind: "installing" }); this.message = ""; this.host.changed();
+  async install(name: string, replace?: true): Promise<void> {
+    if (this.busy || this.checkingAgain || this.readOnly) return;
+    const active = this.activity.get(name);
+    const app = this.apps?.find(app => app.name === name);
+    const pending = typeof app?.pendingCodexUpdate === "string" && app.pendingCodexUpdate;
+    if (replace && (name !== "codex" || !(active?.kind === "replace-required" || active?.kind === "update-failed" && !active.recovery || !active && pending))) return;
+    const folder = active?.kind === "replace-required" || active?.kind === "update-failed" ? active.folder : pending || undefined;
+    const title = app?.title ?? name;
+    const kind = replace ? "updating" : "installing";
+    this.activity.set(name, { kind }); this.message = ""; this.host.changed();
     this.lastIdlePickup = -Infinity;
-    this.host.announce(`Installing ${title}.`);
+    this.host.announce(replace ? "Checking Codex." : `Installing ${title}.`);
     try {
-      const result = await appRequest({ op: "agent-app-install", name }, this.progress(name, "installing"));
+      const result = await appRequest(this.host.request, { op: "agent-app-install", name, ...(replace ? { replace } : {}) }, this.progress(name, kind));
+      if (replace && (!result.app || result.app.state === "missing")) throw new Error("Cotal could not verify the installed Codex.");
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
+      if (replace) this.activity.set(name, { kind: "updated" });
       if (result.serviceOwner) {
         this.management = "other-copy";
         this.serviceOwner = result.serviceOwner;
@@ -225,26 +265,45 @@ export class AgentApps {
       this.waitingForAgents = result.serviceRefresh?.state === "pending" && result.serviceRefresh.reason === "agents-running";
       this.message = installedMessage(title, result);
       this.host.announce(this.message);
-      if (result.app?.state === "signed-out") await this.signIn(name, result);
+      if (!replace && result.app?.state === "signed-out") await this.signIn(name, result);
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
-      this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
-      this.host.announce(`${title} could not be installed.`);
+      const detail = refusalDetail(error);
+      if (replace) {
+        const failure = error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" ? error : undefined;
+        const recovery = failure?.detail?.recovery;
+        const output = failure?.detail?.output;
+        const message = refusalMessage(error);
+        this.activity.set(name, { kind: "update-failed", message, folder: message.startsWith("Cotal couldn't finish installing Codex.") ? undefined : folder, detail: typeof output === "string" ? output : detail, ...(recovery === "folder" || recovery === "check-again" ? { recovery } : {}) });
+        this.host.announce(message);
+      } else if (name === "codex" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_FAILED" && error.detail?.recovery === "check-again") {
+        const message = refusalMessage(error);
+        const output = error.detail.output;
+        this.activity.set(name, { kind: "update-failed", message, recovery: "check-again", ...(typeof output === "string" ? { detail: output } : {}) });
+        this.host.announce(message);
+      } else if (name === "codex" && this.host.platform() === "win32" && error instanceof DaemonRefusal && error.native === "CODEX_REPLACE_REQUIRED") {
+        const folder = error.detail?.folder ?? /^Cannot replace older standalone install without confirmation: ([^\r\n]+)$/m.exec(detail ?? "")?.[1];
+        this.activity.set(name, { kind: "replace-required", ...(typeof folder === "string" ? { folder } : {}) });
+        this.host.announce("Choose Update Codex to replace your older standalone Codex installation.");
+      } else {
+        this.activity.set(name, { kind: "failed", action: "install", message: refusalMessage(error), detail });
+        this.host.announce(`${title} could not be installed.`);
+      }
     } finally { this.host.changed(); }
   }
 
   /** `installed` is the install this sign-in follows, whose service state the message keeps. */
   async signIn(name: string, installed: AppResult = {}): Promise<void> {
-    if (this.busy || this.readOnly) return;
+    if (this.busy || this.checkingAgain || this.readOnly) return;
     const title = this.apps?.find(app => app.name === name)?.title ?? name;
     this.activity.set(name, { kind: "signing-in" }); this.host.changed();
     this.host.announce(`Sign in to ${title} in your browser.`);
     try {
-      const result = await appRequest({ op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
+      const result = await appRequest(this.host.request, { op: "agent-app-sign-in", name }, this.progress(name, "signing-in"));
       this.activity.delete(name);
       if (result.app) this.replace(result.app);
       if (result.app?.state === "signed-out") this.activity.set(name, { kind: "failed", action: "sign-in", message: "the sign-in finished, but the app still reports it is signed out" });
-      else { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
+      else if (result.app?.state === "signed-in") { this.message = installedMessage(title, installed, true); this.host.announce(this.message); }
     } catch (error) {
       if (this.recheckAfterRefusal(name, error)) return;
       this.activity.set(name, { kind: "failed", action: "sign-in", message: refusalMessage(error), ...(refusalDetail(error) ? { detail: refusalDetail(error)! } : {}) });
@@ -252,9 +311,31 @@ export class AgentApps {
     } finally { this.host.changed(); }
   }
 
+  private async openRecovery(name: string): Promise<void> {
+    const activity = this.activity.get(name);
+    if (this.busy || this.checkingAgain || this.readOnly || activity?.kind !== "update-failed" || activity.recovery !== "folder") return;
+    this.activity.set(name, { kind: "opening-recovery", folder: activity.folder });
+    this.host.announce("Opening Windows…");
+    this.host.changed();
+    try {
+      await invoke("open_codex_recovery");
+      this.activity.set(name, { ...activity, recovery: undefined });
+      this.host.announce("The Codex folder opened. Move unrelated files out, then choose Try again.");
+    } catch (error) {
+      const message = refusalMessage(error);
+      this.activity.set(name, { ...activity, message, recovery: "check-again" });
+      this.host.announce(message);
+    } finally { this.host.changed(); }
+  }
+
   private act(app: AgentApp, kind: NonNullable<RowView["action"]>["kind"]): void {
     if (kind === "open-page") { const activity = this.activity.get(app.name); if (activity && "url" in activity && activity.url) this.host.openUrl(activity.url); return; }
-    void (kind === "install" ? this.install(app.name) : this.signIn(app.name));
+    if (kind === "check-again") { void showActionProgress(progressCopy.readApps, () => this.load(true)); return; }
+    if (kind === "open-codex-folder") {
+      void showActionProgress(progressCopy.openCodexFolder, () => this.openRecovery(app.name));
+    } else if (kind === "retry-update" || kind === "update") void showActionProgress(progressCopy.replaceCodex, () => this.install(app.name, true));
+    else if (kind === "install") void showActionProgress(progressCopy.installAgentApp(app.install?.source ?? "its maker"), () => this.install(app.name));
+    else void showActionProgress(progressCopy.signInAgentApp(app.title), () => this.signIn(app.name));
   }
 
   renderPanel(list: HTMLElement, message: HTMLElement, refresh: HTMLButtonElement): void {
@@ -262,7 +343,9 @@ export class AgentApps {
     if (message.textContent !== text) message.textContent = text;
     message.classList.toggle("error", !!this.error);
     message.classList.toggle("warning", !this.error && this.servicePending && !this.waitingForAgents && !!text);
-    refresh.disabled = this.busy || !!this.loading;
+    refresh.disabled = this.busy || this.checkingAgain;
+    refresh.textContent = "Check again";
+    list.setAttribute("aria-busy", String(this.checkingAgain));
     refresh.hidden = !this.showCheckAgain;
     if (!this.apps) { if (!list.children.length) list.replaceChildren(); return; }
     const keys = new Set(this.apps.map(app => app.name));
@@ -272,9 +355,9 @@ export class AgentApps {
       if (!row) { row = document.createElement("li"); row.dataset.app = app.name; }
       if (list.children[index] !== row) list.insertBefore(row, list.children[index] ?? null);
       const view = rowView(app, this.activity.get(app.name), this.host.platform());
-      if (this.readOnly && view.action?.kind !== "open-page") delete view.action;
+      if (this.readOnly && view.action?.kind !== "open-page" && view.action?.kind !== "check-again") delete view.action;
       renderRow(row, app, view, kind => this.act(app, kind));
-      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy; });
+      row.querySelectorAll<HTMLButtonElement>(".app-action button:not(.text-button)").forEach(button => { button.disabled = this.busy || this.checkingAgain; });
     });
   }
 

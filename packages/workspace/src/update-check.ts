@@ -1,5 +1,5 @@
 import { readWindowsUpdatePause, WINDOWS_INTERRUPTED_UPDATE } from "./update-windows-state.js";
-import { readUpdateRecovery } from "./updates.js";
+import { isWaitingRestore, readUpdateRecovery } from "./updates.js";
 import { recoveryDisposition } from "./update-recovery.js";
 import { spawn } from "node:child_process";
 import { acquireLock, acquireLockAsync } from "@cotal-ai/core";
@@ -9,6 +9,7 @@ import { join, parse } from "node:path";
 import { homeCotalDir } from "./cotal-home.js";
 import { readFileSync } from "node:fs";
 import { mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { isDiskFull } from "./local-write.js";
 
 export const UPDATE_DAY_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_HOUR_MS = 60 * 60 * 1000;
@@ -24,7 +25,8 @@ export interface UpdateCheck {
 export function readUpdateCheck(): UpdateCheck | undefined {
   try {
     const value = JSON.parse(readFileSync(join(homeCotalDir(), "update-check.json"), "utf8"));
-    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt) || value.latest !== undefined && !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest)) return undefined;
+    if (!value || value.v !== 1 || !Number.isFinite(value.attemptedAt)) return undefined;
+    if (value.latest !== undefined && (typeof value.latest !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(value.latest))) return undefined;
     return value;
   } catch { return undefined; }
 }
@@ -74,12 +76,15 @@ async function queryRegistry(npmCommand?: NpmCommandFor): Promise<{ version?: st
 }
 
 /** Use npm for registry, proxy and TLS configuration. Resolve the caller's command only when a check is due. */
-export async function checkForUpdate(npmCommand?: NpmCommandFor): Promise<UpdateCheck | undefined> {
+export async function checkForUpdate(npmCommand?: NpmCommandFor, onLockWriteFailure?: (error: unknown) => void): Promise<UpdateCheck | undefined> {
   if (process.env.COTAL_NO_UPDATE_CHECK === "1") return readUpdateCheck();
   mkSecretDir(homeCotalDir());
   let held;
   try { held = acquireLock(join(homeCotalDir(), "update-check.lock"), { label: "update check", waitMs: 0 }); }
-  catch { return readUpdateCheck(); }
+  catch (error) {
+    if (isDiskFull(error)) onLockWriteFailure?.(error);
+    return readUpdateCheck();
+  }
   try {
     const now = Date.now();
     const cached = readUpdateCheck();
@@ -106,7 +111,7 @@ export function cachedUpdateSummary(current: string): string {
     const recovery = readUpdateRecovery();
     if (recovery) {
       const decision = recoveryDisposition(recovery);
-      return decision.action === "active" ? decision.instruction : `update needs repair: installed ${recovery.installed}; ${decision.instruction}`;
+      return decision.action === "active" || decision.action === "restore" && isWaitingRestore(recovery) ? decision.instruction : `update needs repair: installed ${recovery.installed}; ${decision.instruction}`;
     }
   } catch { return "update state unreadable; automatic updates paused"; }
   const cached = readUpdateCheck();

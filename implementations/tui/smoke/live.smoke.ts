@@ -157,6 +157,14 @@ function peer(name: string, role: string, kind: "agent" | "endpoint", meta?: Rec
   return ep
 }
 
+async function checkSleepingAgent(writer: CotalEndpoint) {
+  const { kv } = (writer as unknown as { conn: { kv: { put(key: string, value: string): Promise<unknown> } } }).conn
+  const id = "local.sleeper"
+  await kv.put(id, JSON.stringify({ card: { id, name: "sleeper", kind: "agent" }, status: "asleep", ts: Date.now() }))
+  const frame = await waitFor(has("☾ sleeper"), "the sleeping agent in the tree", 3000)
+  check("the TUI draws a moon for the sleeper but excludes it from the live count", /AGENTS\s+3\/4/.test(frame), frame)
+}
+
 try {
   mkdirSync(home, { mode: 0o700 })
   mkdirSync(project)
@@ -269,6 +277,7 @@ try {
       check(`${size}: a working agent's overview names its progress as unknown`, shown, working)
     }
 
+    if (width === 209) await checkSleepingAgent(reviewer)
     await stopBroker()
     const down = await waitFor((f) => footer(f).startsWith("◐ reconnecting"), "the reconnecting footer")
     save(dir, "08-reconnecting")

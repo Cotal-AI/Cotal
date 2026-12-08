@@ -2,7 +2,6 @@
   "version": 1,
   "files": {
     "bin/daemon/account.ts": [166],
-    "bin/daemon/auto-update.ts": [157],
     "bin/daemon/desktop.ts": [287],
     "bin/daemon/install.ts": [192, 168],
     "bin/daemon/manager.ts": [901, 215],
@@ -16,7 +15,6 @@
     "extensions/connector-claude-code/src/hooks.ts": [504, 172],
     "extensions/connector-claude-code/src/mcp.ts": [157],
     "extensions/connector-codex/src/agui-map.ts": [174, 152],
-    "extensions/connector-codex/src/app-server.ts": [163],
     "extensions/connector-codex/src/host.ts": [880],
     "extensions/connector-codex/src/mcp.ts": [176],
     "extensions/connector-codex/src/personal-host.ts": [211],

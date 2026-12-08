@@ -223,6 +223,18 @@ if (mode !== undefined) {
     check("the binary makes its stdout write whole chunks to a file", /^\s*completeFileWrites\(\);$/m.test(run));
 
     const cli = join(import.meta.dirname, "../../../bin/dist/cotal.js");
+    if (process.platform === "linux") {
+      const home = mkdtempSync(join(tmpdir(), "cotal-full-stderr-"));
+      const full = openSync("/dev/full", "w");
+      try {
+        const env = { PATH: process.env.PATH, HOME: home, COTAL_HOME: join(home, "state"), XDG_CONFIG_HOME: join(home, "cfg"), DO_NOT_TRACK: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_NO_UPDATE_CHECK: "1" };
+        const args = [cli, "ps", "--space", "absent-fixture", "--plain"];
+        const control = spawnSync(process.execPath, args, { cwd: home, env, encoding: "utf8", timeout: 20_000 });
+        const lost = spawnSync(process.execPath, args, { cwd: home, env, stdio: ["ignore", "pipe", full], encoding: "utf8", timeout: 20_000 });
+        check("a classified text refusal keeps its exit status when stderr is full and writes nothing to stdout",
+          control.status === 2 && control.stderr.includes("TARGET_NOT_FOUND") && lost.status === 2 && lost.stdout === "");
+      } finally { closeSync(full); rmSync(home, { recursive: true, force: true }); }
+    }
     const refused = await runToFile([cli, "docs", "xyz-not-a-real-page", "--json"], 1);
     check("a short JSON refusal restores the file to 0 bytes, keeps exit 1 and writes the EFBIG diagnostic and text refusal to stderr",
       refused.code === 1 && refused.bytes === 0 && refused.stderr.startsWith("✗ could not write to stdout: EFBIG: file too large, write\n")

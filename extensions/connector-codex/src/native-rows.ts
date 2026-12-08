@@ -1,0 +1,312 @@
+/**
+ * The Codex native rows (SPEC 13.22, revision 11): pure projections of what `codex app-server`
+ * answers (codex-cli 0.172.0) onto the closed row model. Nothing here talks to Codex.
+ *
+ * A projection keeps only what the row model has a field for, and only what Codex reported: an
+ * unknown value is left out, never guessed, and a row whose required field Codex did not report is
+ * left out. No field copies a native path, URL, command line, native id, email address or workspace
+ * name. Free text (a session title from Codex's preview of its first message, a goal's objective, a
+ * skill's or plugin's description) is Codex's own or the user's words, cut to one line with control
+ * characters removed, and is shown as it is. Every row offers no action.
+ */
+import type {
+  NativeAccountRow, NativeExtensionRow, NativeHistoryRow, NativeHookRow, NativeLimitRow, NativeMcpConnection, NativeMcpRow,
+  NativeScope, NativeSessionRow, NativeSettingRow, NativeTaskRow,
+} from "@cotal-ai/core";
+
+type Json = Record<string, unknown>;
+const record = (v: unknown): Json | undefined => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Json) : undefined);
+const list = (v: unknown, what: string): unknown[] => {
+  if (!Array.isArray(v)) throw new Error(`${what} answered with no list`);
+  return v;
+};
+const str = (v: unknown): string | undefined => (typeof v === "string" && v.length > 0 ? v : undefined);
+
+/** One line of at most `max` code points: control and separator characters become spaces, and a
+ *  longer line is cut with an ellipsis. Undefined when nothing printable is left. */
+export function oneLine(v: unknown, max: number): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const line = v.replace(/[\p{C}\u2028\u2029\s]+/gu, " ").trim();
+  if (!line) return undefined;
+  const points = Array.from(line);
+  return points.length > max ? points.slice(0, max - 1).join("") + "\u2026" : line;
+}
+
+/** Codex's epoch seconds as an RFC 3339 UTC millisecond string, or undefined when it is not one. */
+export function isoSeconds(v: unknown): string | undefined {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v * 1000 <= 8.64e15 ? new Date(Math.floor(v * 1000)).toISOString() : undefined;
+}
+const isoMs = (v: unknown): string | undefined => (typeof v === "number" ? isoSeconds(v / 1000) : undefined);
+
+// ---- mcp ----------------------------------------------------------------------------------------
+
+const CONNECTION: Record<string, NativeMcpConnection> = {
+  connected: "connected", starting: "connecting", notStarted: "disconnected", cancelled: "disconnected",
+  authenticationRequired: "needs-auth", failed: "failed", disabled: "disabled",
+};
+/** The scope of each Codex config layer, by its source type (codex-cli 0.172.0 `ConfigLayerSource`).
+ *  A type not listed here has no scope this seat can name. */
+const LAYER_SCOPE: Record<string, NativeScope> = {
+  sessionFlags: "session", project: "project", user: "profile", system: "profile", packagedDefaults: "profile",
+  mdm: "managed", enterpriseManaged: "managed", legacyManagedConfigTomlFromFile: "managed", legacyManagedConfigTomlFromMdm: "managed",
+};
+
+/** The MCP servers the seat's thread runs: `mcpServerStatus/list` for that thread, with each
+ *  server's transport and scope from `config/read`. A plugin's server, which the config does not
+ *  name, is `profile`, as plugins install into the seat's own Codex home. A server the config names
+ *  without a layer this seat can place is left out. `tools` is counted only for a connected server. */
+export function mcpRows(status: unknown, config: unknown, idOf: (name: string) => string): NativeMcpRow[] {
+  const servers = list(record(status)?.data, "mcpServerStatus/list");
+  const configured = record(record(record(config)?.config)?.mcp_servers) ?? {};
+  const origins = record(record(config)?.origins) ?? {};
+  const rows: NativeMcpRow[] = [];
+  for (const s of servers.map(record)) {
+    const name = str(s?.name);
+    if (!s || !name) continue;
+    const def = record(configured[name]);
+    const transport = def?.url !== undefined || (def === undefined && str(s.httpOrigin)) ? "http" : def?.command !== undefined ? "stdio" : "other";
+    const origin = Object.entries(origins).find(([k]) => k.startsWith(`mcp_servers.${name}.`))?.[1];
+    const scope = origin ? LAYER_SCOPE[String(record(record(origin)?.name)?.type)] : def === undefined ? "profile" : undefined;
+    if (!scope) continue;
+    const runtime = typeof s.runtimeStatus === "string" ? CONNECTION[s.runtimeStatus] : undefined;
+    const connection = runtime ?? "unknown";
+    const tools = connection === "connected" && record(s.tools) ? Object.keys(record(s.tools)!).length : undefined;
+    // Codex's own `enabled` from the config wins; a server it reports disabled is not enabled.
+    const enabled = typeof def?.enabled === "boolean" ? def.enabled : runtime === "disabled" ? false : undefined;
+    rows.push({
+      id: idOf(name), title: oneLine(name, 120) ?? "MCP server", scope, actions: [], origin: "configured", transport, connection,
+      ...(enabled === undefined ? {} : { enabled }), ...(tools === undefined ? {} : { tools }),
+    });
+  }
+  return rows.sort(byTitle);
+}
+
+const SETTINGS = [
+  ["model_verbosity", "response-verbosity", "Response verbosity", new Set<unknown>(["low", "medium", "high"])],
+  ["check_for_update_on_startup", "check-updates-on-startup", "Check for updates on startup", new Set<unknown>([false, true])],
+  ["web_search", "web-search", "Web search mode", new Set<unknown>(["disabled", "cached", "indexed", "live"])],
+] as const;
+
+/** Selected `config/read` scalars with their declared layer scope. This is not thread settings or a config dump. */
+export function settingRows(answer: unknown, idOf: (setting: string) => string): NativeSettingRow[] {
+  const config = record(record(answer)?.config);
+  if (!config) throw new Error("config/read answered with no configuration");
+  const origins = record(record(answer)?.origins);
+  return SETTINGS.flatMap(([field, setting, title, allowed]) => {
+    const value = config[field];
+    const layer = record(record(origins?.[field])?.name)?.type;
+    if (typeof layer !== "string" || !Object.hasOwn(LAYER_SCOPE, layer) ||
+      (typeof value !== "boolean" && typeof value !== "string") || !allowed.has(value)) return [];
+    return [{ id: idOf(setting), title, scope: LAYER_SCOPE[layer]!, actions: [], setting, value, editable: false }];
+  });
+}
+
+// ---- extensions ---------------------------------------------------------------------------------
+
+const SKILL_SCOPE: Record<string, NativeScope> = { user: "profile", repo: "project", system: "profile", admin: "managed" };
+
+/** The installed plugins (`plugin/installed`) and the skills Codex finds for the seat's working
+ *  directory (`skills/list`). A catalog plugin that is not installed is not listed. */
+export function extensionRows(plugins: unknown, skills: unknown, idOf: (kind: string, native: string) => string): NativeExtensionRow[] {
+  const inventory = record(plugins);
+  if (list(inventory?.marketplaceLoadErrors, "plugin/installed load errors").length > 0) {
+    throw new Error("Codex did not load the complete plugin inventory");
+  }
+  const rows: NativeExtensionRow[] = [];
+  for (const m of list(inventory?.marketplaces, "plugin/installed").map(record)) {
+    for (const p of list(m?.plugins ?? [], "plugin/installed").map(record)) {
+      const id = str(p?.id);
+      if (!p || !id || p.installed !== true) continue;
+      const ui = record(p.interface);
+      const version = oneLine(p.localVersion ?? p.version, 80);
+      const description = oneLine(ui?.shortDescription, 240);
+      rows.push({
+        id: idOf("plugin", id), title: oneLine(ui?.displayName, 120) ?? oneLine(p.name, 120) ?? "Plugin", ...(description ? { description } : {}),
+        scope: "profile", actions: [], category: "plugin", origin: "installed",
+        ...(typeof p.enabled === "boolean" ? { enabled: p.enabled } : {}), ...(version ? { version } : {}),
+      });
+    }
+  }
+  for (const entry of list(record(skills)?.data, "skills/list").map(record)) {
+    if (list(entry?.errors, "skills/list errors").length > 0) {
+      throw new Error("Codex did not load the complete skill inventory");
+    }
+    for (const s of list(entry?.skills ?? [], "skills/list").map(record)) {
+      const name = str(s?.name);
+      if (!s || !name) continue;
+      const ui = record(s.interface);
+      const description = oneLine(ui?.shortDescription ?? s.shortDescription ?? s.description, 240);
+      rows.push({
+        id: idOf("skill", `${String(s.scope)}\u0000${String(s.path ?? name)}`), title: oneLine(ui?.displayName, 120) ?? oneLine(name, 120) ?? "Skill",
+        ...(description ? { description } : {}), scope: SKILL_SCOPE[String(s.scope)] ?? "profile", actions: [], category: "skill",
+        origin: s.scope === "system" ? "builtin" : "installed", ...(typeof s.enabled === "boolean" ? { enabled: s.enabled } : {}),
+      });
+    }
+  }
+  return rows.sort((a, b) => (a.category === b.category ? byTitle(a, b) : a.category === "plugin" ? -1 : 1));
+}
+
+// ---- sessions and history -----------------------------------------------------------------------
+
+export interface CodexThreadRow { readonly thread: unknown; readonly archived: boolean; readonly current?: boolean }
+
+/** One saved Codex thread as a session row. The seat's own thread is `current` and `active`; an
+ *  archived one is `archived`; a loaded one Codex reports active is `active`; any other is `saved`.
+ *  The title is Codex's thread name, else its preview of the first message. */
+export function sessionRow(r: CodexThreadRow, id: string, parentOf: (nativeId: string) => string | undefined): NativeSessionRow | undefined {
+  const t = record(r.thread);
+  if (!t) return undefined;
+  const status = record(t.status)?.type;
+  const state: NativeSessionRow["state"] = r.current ? "active" : r.archived ? "archived" : status === "active" ? "active" : "saved";
+  const parentNative = str(t.forkedFromId) ?? str(t.parentThreadId);
+  const parentId = parentNative ? parentOf(parentNative) : undefined;
+  const updatedAt = isoSeconds(t.updatedAt);
+  return {
+    id, title: oneLine(t.name, 120) ?? oneLine(t.preview, 120) ?? "Codex session", scope: "session", actions: [], state,
+    ...(updatedAt ? { updatedAt } : {}), ...(r.current ? { current: true as const } : {}), ...(parentId && parentId !== id ? { parentId } : {}),
+  };
+}
+
+/** The most code points a history row's text carries. */
+const HISTORY_MAX = 4096;
+export interface CodexHistoryItem { turnId?: unknown; item?: unknown; startedAtMs?: unknown; completedAtMs?: unknown }
+
+/** One `thread/items/list` entry as a history row: the user's words and Codex's replies only. A
+ *  tool call, a command, reasoning or a plan is not shown. An image the user sent shows as
+ *  `[image]`. Text keeps its lines and is cut at 4096 code points, marked `cut`. */
+export function historyRow(entry: CodexHistoryItem, idOf: (itemId: string) => string): NativeHistoryRow | undefined {
+  const item = record(entry.item);
+  const itemId = str(item?.id);
+  if (!item || !itemId) return undefined;
+  let role: NativeHistoryRow["role"];
+  let raw: string;
+  if (item.type === "userMessage") {
+    role = "user";
+    const parts = Array.isArray(item.content) ? item.content.map(record) : [];
+    raw = parts.map((p) => (p?.type === "text" && typeof p.text === "string" ? p.text : p?.type === "image" || p?.type === "localImage" ? "[image]" : "")).filter(Boolean).join("\n");
+  } else if (item.type === "agentMessage" && typeof item.text === "string") {
+    role = "assistant";
+    raw = item.text;
+  } else return undefined;
+  // Newlines stay; every other control or format character becomes a space.
+  const text = raw.replace(/\r\n?/g, "\n").replace(/[^\n\P{C}]|[\u2028\u2029]/gu, " ");
+  const points = Array.from(text);
+  const at = isoMs(entry.completedAtMs ?? entry.startedAtMs);
+  return {
+    id: idOf(itemId), title: role === "user" ? "You" : "Codex", scope: "session", actions: [], role,
+    text: points.length > HISTORY_MAX ? points.slice(0, HISTORY_MAX).join("") : text, ...(points.length > HISTORY_MAX ? { cut: true as const } : {}), ...(at ? { at } : {}),
+  };
+}
+
+// ---- tasks --------------------------------------------------------------------------------------
+
+const GOAL_STATE: Record<string, NativeTaskRow["state"]> = {
+  active: "running", complete: "completed", paused: "stopped", blocked: "stopped", usageLimited: "stopped", budgetLimited: "stopped",
+};
+const GOAL_NAMES: Record<string, string> = { paused: "Paused", blocked: "Blocked", usageLimited: "Stopped at the usage limit", budgetLimited: "Stopped at its token budget" };
+
+/** The seat's thread's background terminals and its goal. A terminal shows no command line. */
+export function taskRows(terminals: unknown, goal: unknown, idOf: (kind: string, native: string) => string): NativeTaskRow[] {
+  const rows: NativeTaskRow[] = [];
+  for (const t of list(record(terminals)?.data, "thread/backgroundTerminals/list").map(record)) {
+    const processId = str(t?.processId);
+    if (!processId) continue;
+    rows.push({ id: idOf("terminal", processId), title: "Background terminal", scope: "session", actions: [], taskType: "terminal", state: "running" });
+  }
+  const g = record(record(goal)?.goal);
+  if (g) {
+    const status = String(g.status);
+    const startedAt = isoSeconds(g.createdAt);
+    const description = oneLine(g.objective, 240);
+    rows.push({
+      id: idOf("goal", "goal"), title: "Goal", ...(description ? { description } : {}), scope: "session", actions: [], taskType: "goal",
+      state: GOAL_STATE[status] ?? "unknown", ...(startedAt ? { startedAt } : {}),
+    });
+    if (GOAL_NAMES[status] && !description) rows[rows.length - 1] = { ...rows[rows.length - 1]!, description: GOAL_NAMES[status]! };
+  }
+  return rows;
+}
+
+// ---- accounts and limits ------------------------------------------------------------------------
+
+const PROVIDERS: Record<string, string> = { apiKey: "OpenAI API key", chatgpt: "ChatGPT", amazonBedrock: "Amazon Bedrock", gcp: "Google Cloud" };
+
+/** The Codex login of the seat (`account/read`, never refreshed): which kind of account, and none
+ *  of its identity. A seat whose model provider needs no OpenAI login reads `unknown`. */
+export function accountRows(account: unknown, id: string): NativeAccountRow[] {
+  const a = record(account);
+  if (!a || !("account" in a)) throw new Error("account/read answered with no account field");
+  const signed = record(a.account);
+  const provider = signed ? PROVIDERS[String(signed.type)] : undefined;
+  if (signed) return [{ id, title: "Codex account", scope: "profile", actions: [], state: "signed-in", ...(provider ? { provider } : {}) }];
+  if (a.requiresOpenaiAuth === true) return [{ id, title: "Codex account", scope: "profile", actions: [], state: "signed-out", provider: "OpenAI" }];
+  return [{ id, title: "Codex account", description: "The model provider this seat runs does not use an OpenAI login.", scope: "profile", actions: [], state: "unknown" }];
+}
+
+/** The account's rate limit windows (`account/rateLimits/read`), each as a percent used of 100. */
+export function limitRows(limits: unknown, idOf: (native: string) => string): NativeLimitRow[] {
+  const r = record(limits);
+  if (!r) throw new Error("account/rateLimits/read answered with no object");
+  const byId = record(r.rateLimitsByLimitId);
+  const snapshots: [string, Json][] = byId
+    ? Object.entries(byId).flatMap(([k, v]) => (record(v) ? [[k, record(v)!] as [string, Json]] : []))
+    : record(r.rateLimits) ? [["codex", record(r.rateLimits)!]] : [];
+  const rows: NativeLimitRow[] = [];
+  for (const [limitId, snap] of snapshots) {
+    const name = oneLine(snap.limitName, 60) ?? oneLine(limitId, 60) ?? "Codex";
+    for (const which of ["primary", "secondary"] as const) {
+      const w = record(snap[which]);
+      if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
+      const mins = typeof w.windowDurationMins === "number" && w.windowDurationMins > 0 ? w.windowDurationMins : undefined;
+      const label = mins === undefined ? which : mins % 1440 === 0 ? `${mins / 1440} d` : mins % 60 === 0 ? `${mins / 60} h` : `${mins} min`;
+      const resetAt = isoSeconds(w.resetsAt);
+      rows.push({
+        id: idOf(`${limitId}\u0000${which}`), title: oneLine(`${name}, ${label} window`, 120)!, scope: "profile", actions: [], unit: "percent",
+        used: Math.min(100, Math.max(0, w.usedPercent)), limit: 100, ...(resetAt ? { resetAt } : {}),
+      });
+    }
+  }
+  return rows.sort(byTitle);
+}
+
+// ---- hooks --------------------------------------------------------------------------------------
+
+const HOOK_SCOPE: Record<string, NativeScope> = {
+  sessionFlags: "session", project: "project", user: "profile", system: "profile", plugin: "profile",
+  mdm: "managed", cloudRequirements: "managed", cloudManagedConfig: "managed", legacyManagedConfigFile: "managed", legacyManagedConfigMdm: "managed",
+};
+const HANDLERS: Record<string, string> = { command: "Runs a command", mcpTool: "Calls an MCP tool", prompt: "Adds a prompt", agent: "Runs an agent" };
+const TRUST: Record<string, string> = { managed: "managed", untrusted: "not trusted", trusted: "trusted", modified: "changed since it was trusted" };
+// Codex 0.172.0 and 0.173.0 put omitted JSON hook sources in thread-level warnings, not errors.
+const HOOK_JSON_PARSE_FAILURE = /^failed to parse (?:plugin )?hooks config /;
+
+/** The hooks Codex runs on the seat's thread (`hooks/list`). A row names the event, what kind of
+ *  handler it runs and whether it is trusted, never the command, its path or its arguments. A hook
+ *  from a source this seat cannot place is left out. An omitted JSON source makes the read unavailable. */
+export function hookRows(hooks: unknown, idOf: (native: string) => string): NativeHookRow[] {
+  const rows: NativeHookRow[] = [];
+  for (const entry of list(record(hooks)?.data, "hooks/list").map(record)) {
+    const warnings = entry?.warnings;
+    if (Array.isArray(warnings) && warnings.some(warning => typeof warning === "string" && HOOK_JSON_PARSE_FAILURE.test(warning))) {
+      throw new Error("Codex did not load a complete hooks inventory");
+    }
+    for (const h of list(entry?.hooks ?? [], "hooks/list").map(record)) {
+      const key = str(h?.key);
+      const event = typeof h?.eventName === "string" && /^[^\s\p{C}]{1,80}$/u.test(h.eventName) ? h.eventName : undefined;
+      if (!h || !key || !event) continue;
+      const scope = h.isManaged === true ? "managed" : HOOK_SCOPE[String(h.source)];
+      if (!scope) continue;
+      const description = oneLine([HANDLERS[String(h.handlerType)], TRUST[String(h.trustStatus)]].filter(Boolean).join(", "), 240);
+      rows.push({
+        id: idOf(key), title: oneLine(`${event} hook`, 120)!, ...(description ? { description } : {}),
+        scope, actions: [], event,
+        ...(typeof h.enabled === "boolean" ? { enabled: h.enabled } : {}), editable: false,
+      });
+    }
+  }
+  return rows;
+}
+
+function byTitle(a: { title: string; id: string }, b: { title: string; id: string }): number {
+  return a.title < b.title ? -1 : a.title > b.title ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}

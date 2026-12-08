@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <node_api.h>
 #include <math.h>
 #include <stdint.h>
@@ -624,12 +625,98 @@ static napi_value drain(napi_env env, napi_callback_info info) {
   return napi_create_string_utf8(env, state, NAPI_AUTO_LENGTH, &result) == napi_ok ? result : NULL;
 }
 
+static napi_value sid_string(napi_env env, PSID sid) {
+  wchar_t *text = NULL;
+  if (!ConvertSidToStringSidW(sid, &text)) return fail(env, "ConvertSidToStringSidW");
+  napi_value value;
+  napi_status status = napi_create_string_utf16(env, (const char16_t *)text, NAPI_AUTO_LENGTH, &value);
+  LocalFree(text);
+  return status == napi_ok ? value : NULL;
+}
+
+static int set_number(napi_env env, napi_value object, const char *name, double number) {
+  napi_value value;
+  return napi_create_double(env, number, &value) == napi_ok && napi_set_named_property(env, object, name, value) == napi_ok;
+}
+
+static int set_bool(napi_env env, napi_value object, const char *name, int flag) {
+  napi_value value;
+  return napi_get_boolean(env, flag != 0, &value) == napi_ok && napi_set_named_property(env, object, name, value) == napi_ok;
+}
+
+// One path's owner and access list, read from a handle opened on the entry itself, never through a
+// link or junction it may be. Returns { owner, dacl: [{ sid, type, mask, flags }] | null, directory,
+// reparse }. A missing entry or one this account cannot read throws; the caller refuses on any doubt.
+static napi_value security_info(napi_env env, napi_callback_info info) {
+  size_t argc = 1;
+  napi_value argv[1], holder;
+  if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc != 1) return refuse(env, "securityInfo needs one path");
+  if (napi_create_object(env, &holder) != napi_ok || napi_set_named_property(env, holder, "path", argv[0]) != napi_ok) return NULL;
+  wchar_t *path = string_property(env, holder, "path", 0);
+  if (path == NULL) return refuse(env, "securityInfo needs a path");
+  HANDLE handle = CreateFileW(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  HeapFree(GetProcessHeap(), 0, path);
+  if (handle == INVALID_HANDLE_VALUE) return fail(env, "CreateFileW");
+  FILE_BASIC_INFO basic;
+  if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) { DWORD code = GetLastError(); CloseHandle(handle); SetLastError(code); return fail(env, "GetFileInformationByHandleEx"); }
+  PSID owner = NULL;
+  PACL dacl = NULL;
+  PSECURITY_DESCRIPTOR descriptor = NULL;
+  DWORD status = GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL, &dacl, NULL, &descriptor);
+  CloseHandle(handle);
+  if (status != ERROR_SUCCESS) { SetLastError(status); return fail(env, "GetSecurityInfo"); }
+  napi_value result = NULL, list = NULL, value = NULL;
+  // Every failure below throws: either a Windows error, or a Node-API error if one is pending, never
+  // a silent undefined that a caller could mistake for an answer.
+  const char *failed = NULL;
+  int ok = napi_create_object(env, &result) == napi_ok;
+  napi_value owner_text = ok ? sid_string(env, owner) : NULL;
+  ok = ok && owner_text != NULL && napi_set_named_property(env, result, "owner", owner_text) == napi_ok;
+  ok = ok && set_bool(env, result, "directory", basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+  ok = ok && set_bool(env, result, "reparse", basic.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+  if (ok && dacl == NULL) ok = napi_get_null(env, &value) == napi_ok && napi_set_named_property(env, result, "dacl", value) == napi_ok;
+  else if (ok) {
+    ok = napi_create_array_with_length(env, dacl->AceCount, &list) == napi_ok;
+    for (DWORD i = 0; ok && i < dacl->AceCount; i++) {
+      ACE_HEADER *header = NULL;
+      if (!GetAce(dacl, i, (LPVOID *)&header)) { ok = 0; failed = "GetAce"; break; }
+      napi_value ace = NULL;
+      ok = napi_create_object(env, &ace) == napi_ok && set_number(env, ace, "type", header->AceType) && set_number(env, ace, "flags", header->AceFlags);
+      // Allowed and denied ACEs share one layout; any other type reports no SID and the rule refuses it.
+      if (ok && (header->AceType == ACCESS_ALLOWED_ACE_TYPE || header->AceType == ACCESS_DENIED_ACE_TYPE)) {
+        ACCESS_ALLOWED_ACE *simple = (ACCESS_ALLOWED_ACE *)header;
+        PSID ace_sid = (PSID)&simple->SidStart;
+        // The SID must fit inside the ACE it claims to be part of.
+        DWORD fixed = (DWORD)(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD));
+        if (header->AceSize < fixed + 8 || !IsValidSid(ace_sid) || fixed + GetLengthSid(ace_sid) > header->AceSize) { ok = 0; failed = "a malformed access entry"; SetLastError(ERROR_INVALID_ACL); break; }
+        napi_value sid = sid_string(env, ace_sid);
+        ok = sid != NULL && napi_set_named_property(env, ace, "sid", sid) == napi_ok && set_number(env, ace, "mask", (double)simple->Mask);
+      } else if (ok) {
+        napi_value empty = NULL;
+        ok = napi_create_string_utf8(env, "", 0, &empty) == napi_ok && napi_set_named_property(env, ace, "sid", empty) == napi_ok && set_number(env, ace, "mask", 0);
+      }
+      ok = ok && napi_set_element(env, list, i, ace) == napi_ok;
+    }
+    ok = ok && napi_set_named_property(env, result, "dacl", list) == napi_ok;
+  }
+  DWORD code = GetLastError();
+  LocalFree(descriptor);
+  if (ok) return result;
+  SetLastError(code);
+  if (failed != NULL) return fail(env, failed);
+  bool pending = false;
+  if (napi_is_exception_pending(env, &pending) == napi_ok && pending) return NULL;
+  return refuse(env, "securityInfo could not build its answer");
+}
+
 NAPI_MODULE_INIT() {
   napi_property_descriptor properties[] = {
     { "creationToken", NULL, creation_token, NULL, NULL, NULL, napi_enumerable, NULL },
     { "pinProcess", NULL, pin_process, NULL, NULL, NULL, napi_enumerable, NULL },
     { "processTree", NULL, process_tree, NULL, NULL, NULL, napi_enumerable, NULL },
     { "userSid", NULL, user_sid, NULL, NULL, NULL, napi_enumerable, NULL },
+    { "securityInfo", NULL, security_info, NULL, NULL, NULL, napi_enumerable, NULL },
     { "systemId", NULL, system_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "bootId", NULL, boot_id, NULL, NULL, NULL, napi_enumerable, NULL },
     { "accounting", NULL, accounting, NULL, NULL, NULL, napi_enumerable, NULL },

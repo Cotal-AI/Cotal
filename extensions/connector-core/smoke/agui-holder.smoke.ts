@@ -95,8 +95,9 @@
  * Set COTAL_SMOKE_VERBOSE=1 to print passing cell names. The other suites here print only on
  * failure, which means a green total names nothing and cannot show that a NEW cell ran at all.
  */
-import { AguiEmitterHolder } from "../src/agui-holder.js";
+import { AguiEmitterHolder, eventPlaneStopped } from "../src/agui-holder.js";
 import { AguiEmitterHalted, type AguiEmitter, type HeldTerminal, type ReportedTerminal } from "../src/agui-emitter.js";
+import { mock } from "node:test";
 
 let ok = 0,
   fail = 0;
@@ -552,6 +553,86 @@ const B = "/tmp/session-b.jsonl";
   await r.holder.settled();
   c("halt:the-wait-stops-at-the-five-minute-ceiling", r.delays[0] === 300_000, r.delays);
   await r.holder.close();
+}
+
+{
+  const halt = new AguiEmitterHalted("cas-loss", "standing refusal");
+  const r = rig({ fail: halt, retryMs: 200_000 });
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    r.holder.adopt(A);
+    await r.holder.settled();
+    mock.timers.tick(200_000);
+    await r.holder.settled();
+    mock.timers.tick(300_000);
+    await r.holder.settled();
+    c("halt:doubling reaches and stays at the five-minute ceiling",
+      r.delays.join(",") === "200000,300000,300000", r.delays);
+  } finally {
+    await r.holder.close();
+    mock.timers.reset();
+  }
+}
+
+{
+  const first = new AguiEmitterHalted("cas-loss", "refused on the first subject");
+  const second = new AguiEmitterHalted("cas-loss", "refused on another subject");
+  const log: string[] = [];
+  const delays: (number | null)[] = [];
+  const report = eventPlaneStopped({ log: (line) => log.push(line) });
+  let starts = 0;
+  const holder = new AguiEmitterHolder<unknown>(async () => { throw ++starts <= 2 ? first : second; }, {
+    sourceEnd: () => Promise.resolve("0"),
+    retryMs: 10,
+    onError: (error, delay) => { delays.push(delay); report(error, delay); },
+  });
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    holder.adopt(A);
+    await holder.settled();
+    mock.timers.tick(10);
+    await holder.settled();
+    mock.timers.tick(20);
+    await holder.settled();
+    c("halt:a different cause with the same reason logs in full and resets the delay",
+      delays.join(",") === "10,20,10" && log.length === 2 &&
+      log[0]?.includes(first.message) && log[1]?.includes(second.message), { delays, log });
+  } finally {
+    await holder.close();
+    mock.timers.reset();
+  }
+}
+
+{
+  const halt = new AguiEmitterHalted("cas-loss", "standing refusal");
+  const log: string[] = [];
+  const delays: (number | null)[] = [];
+  const report = eventPlaneStopped({ log: (line) => log.push(line) });
+  let starts = 0;
+  const holder = new AguiEmitterHolder<unknown>(async () => {
+    if (++starts <= 2) throw halt;
+    const emitter = new FakeEmitter();
+    const pump = emitter.pump.bind(emitter);
+    emitter.pump = () => emitter.pumps === 1 ? Promise.reject(halt) : pump();
+    return emitter as unknown as AguiEmitter<unknown>;
+  }, {
+    sourceEnd: () => Promise.resolve("0"),
+    retryMs: 10,
+    onError: (e, delay) => { delays.push(delay); report(e, delay); },
+  });
+  try {
+    holder.adopt(A);
+    const deadline = Date.now() + 2000;
+    while (starts < 3 && Date.now() < deadline) await sleep(10);
+    await holder.settled();
+    c("halt:the first outage recovered after two refusals", holder.running && delays.join(",") === "10,20", delays);
+    holder.flush(A);
+    await holder.settled();
+    c("halt:the same halt after recovery logs in full and starts at the initial delay",
+      delays[2] === 10 && log.filter((line) => line.includes("standing refusal")).length === 2, { delays, log });
+  } finally {
+    await holder.close();
+  }
 }
 
 {

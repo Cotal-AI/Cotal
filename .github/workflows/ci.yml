@@ -96,6 +96,8 @@ jobs:
         run: pnpm typecheck
       - name: Windows child process visibility
         run: pnpm check:windows-child-process
+      - name: Audited daemon smoke telemetry
+        run: pnpm check:daemon-smoke-telemetry
       - name: Channel subject builders
         run: pnpm check:channel-subjects
       - name: Docs bundle in sync

@@ -9,8 +9,7 @@
  *      format-then-verdict rail peer messages ride. An undelivered reply re-surfaces the turn on
  *      the next frame instead of arming a `done` for work the model never saw.
  *   2. Once delivered, the coming `Stop` auto-yields `done` through the presence funnel.
- *   3. Non-injectable frames (`PreToolUse`, `Notification`, `Stop`) never surface a turn: they
- *      have no vehicle to the model, and consuming one there would be a silent drop.
+ *   3. `PreToolUse`, `Notification` and `Stop` never surface an ordinary run turn.
  *
  * No broker and no relay process: the shipped handle + onReply are driven directly with
  * synthesized frames over a scripted endpoint. Run: pnpm smoke:claude-turn-frames
@@ -82,7 +81,7 @@ console.log("2 — the delivered turn's Stop auto-yields done through the presen
   check("Stop yields done for the surfaced turn", yields.some((y) => y.goalId === "g1" && y.status === "done"), JSON.stringify(yields));
 }
 
-console.log("3 — non-injectable frames never consume a turn");
+console.log("3 — tool and notification frames leave ordinary run turns pending");
 {
   pending = [{ goalId: "g2", payload: JSON.stringify({ run: "r1", step: "/turn#1", context: "next task", noticeIds: [] }), acceptedAt: Date.now(), deadlineAt: Date.now() + 300_000 }];
   await (agent as unknown as { pollTurns(): Promise<void> }).pollTurns();

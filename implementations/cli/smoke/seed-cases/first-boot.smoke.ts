@@ -5,6 +5,9 @@ try {
   {
     const cfg = track(freshCfg());
     const first = boot(cfg); // the auto-seed boot; surface its output if it fails
+    const telemetry = cotal(cfg, ["telemetry", "--json"], { LOCALAPPDATA: cfg, USERPROFILE: cfg });
+    const state = JSON.parse(telemetry.stdout).result;
+    check("seed fixture commands opt out without an installation identity", telemetry.status === 0 && state.level === "off" && state.source === "DO_NOT_TRACK" && state.installId === null);
     const listed = cotal(cfg, ["ext", "list"]).stdout;
     const names = ["claude", "opencode", "codex", "hermes", "jcode", "pi"].filter((n) => listed.includes(`connector:${n}`));
     if (names.length !== 6) console.log(`[diag] auto-seed status=${first.status}\n--stdout--\n${listed}\n--stderr--\n${first.stderr}`);

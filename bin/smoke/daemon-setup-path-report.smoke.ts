@@ -8,7 +8,7 @@ import { createServer as createSocketServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { skipSuite } from "@cotal-ai/smoke-kit";
+import { skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
 import { DAEMON_PROTOCOL_VERSION, daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
@@ -30,11 +30,13 @@ interface CellOptions {
   readonly name: string;
   readonly refreshWanted: boolean;
   readonly startFails: boolean;
+  readonly workflowProtocolSkew?: boolean;
 }
+const workflowWait = "The new Cotal version is waiting for workflow run run-11111111111111111111111111111111 in space alpha to finish, which can take days if the run is paused.";
 
 async function setupCli(dir: string, env: NodeJS.ProcessEnv, ...args: string[]) {
   const child = spawn(process.execPath, [cliEntry, "daemon", "setup", ...args], {
-    cwd: dir, env, stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL",
+    cwd: dir, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"], timeout: 30_000, killSignal: "SIGKILL",
   });
   let stdout = "", stderr = "";
   child.stdout.on("data", chunk => { stdout += String(chunk); });
@@ -131,6 +133,7 @@ async function runCell(opts: CellOptions): Promise<void> {
   const nativeCalls: string[] = [];
   const ops: string[] = [];
   let restarted = false;
+  let catalogRefresh: "ok" | "failed" = "ok";
 
   const lifetime = holdLifetime(paths.lock);
   const daemon = createSocketServer(peer => {
@@ -142,12 +145,17 @@ async function runCell(opts: CellOptions): Promise<void> {
         const req = JSON.parse(buffer.slice(0, nl)) as { id: string; v: number; op: string };
         buffer = buffer.slice(nl + 1);
         ops.push(req.op);
+        if (opts.workflowProtocolSkew && req.op === "managers-prepare-restart") {
+          peer.write(`${JSON.stringify({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false,
+            error: { code: "GENERATION_PENDING", message: workflowWait, remedy: workflowWait } })}\n`);
+          continue;
+        }
         if (req.op === "spaces") {
           peer.write(`${JSON.stringify({
             v: DAEMON_PROTOCOL_VERSION,
             id: req.id,
             ok: true,
-            result: { spaces: [{ space: "alpha", label: "Alpha", mode: "user", idp }], signedInProviders: [idp], failedProviders: [], refresh: "ok" },
+            result: { spaces: [{ space: "alpha", label: "Alpha", mode: "user", idp }], signedInProviders: [idp], failedProviders: catalogRefresh === "ok" ? [] : [idp], refresh: catalogRefresh },
           })}\n`);
           continue;
         }
@@ -177,7 +185,7 @@ async function runCell(opts: CellOptions): Promise<void> {
           result: spaceResult ?? {
             state: "ready",
             version,
-            protocol: DAEMON_PROTOCOL_VERSION,
+            protocol: DAEMON_PROTOCOL_VERSION + (opts.workflowProtocolSkew ? 1 : 0),
             pid: process.pid,
             managers,
             account: { ...account, accounts: [account] },
@@ -241,6 +249,19 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
     assert.ok(!stderr.includes("it was left as it is"), `${opts.name}: setup must never print the untrue 'it was left as it is' claim: ${stderr}`);
     assert.ok(!stderr.includes("refreshed the pinned PATH from this invocation"), `${opts.name}: old refresh wording removed: ${stderr}`);
 
+    if (opts.workflowProtocolSkew) {
+      assert.equal(code, 0, stdout + stderr);
+      const report = JSON.parse(stdout);
+      assert.equal(report.outcome, "ok");
+      assert.ok(report.result.steps.some((step: { step: string; outcome: string; detail: string }) => step.step === "install" && step.outcome === "pending" && step.detail === workflowWait));
+      assert.ok(stderr.split(/\r?\n/).includes(workflowWait), stderr);
+      assert.ok(ops.includes("managers-prepare-restart"));
+      assert.deepEqual(nativeCalls, []);
+      assert.equal(diskUnit, initialUnit);
+      console.log("  ✓ workflow-protocol-skew: setup reports pending and leaves the daemon running");
+      return;
+    }
+
     if (!opts.refreshWanted) {
       assert.equal(code, 0, `${opts.name}: expected exit 0: ${stdout}\n${stderr}`);
       assert.deepEqual(serviceLines, [
@@ -255,6 +276,22 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
         [{ step: "install", outcome: "already-installed", detail: `${unit} is already installed` }],
       );
       await checkDisabledSetup(dir, env, unit);
+      const discoveryAt = ops.length;
+      const missingSetup = await setupCli(dir, env, "--space", "absent", "--json");
+      const missing = JSON.parse(missingSetup.stdout).error;
+      assert.equal(missingSetup.code, 2);
+      assert.equal(missing.code, "TARGET_NOT_FOUND");
+      catalogRefresh = "failed";
+      const failedSetup = await setupCli(dir, env, "--space", "absent", "--json");
+      const failed = JSON.parse(failedSetup.stdout).error;
+      assert.equal(failedSetup.code, 2);
+      assert.equal(failed.code, "DEPENDENCY_UNAVAILABLE");
+      assert.ok(ops.slice(discoveryAt).every(op => ["status", "spaces", "connect-check"].includes(op)), "catalog refusals request no registration, sign-in, or Manager start");
+      console.log("  ✓ catalog refusals preserve both exit codes and make no setup request after discovery");
+      assert.match(missing.remedy, /`cotal daemon spaces`/, "an absent space points to listing the current catalog");
+      assert.match(failed.remedy, /`cotal daemon spaces --refresh`/, "an incomplete catalog gives a refresh check");
+      assert.doesNotMatch(missing.remedy + failed.remedy, /`cotal daemon setup\b/, "neither refusal asks to rerun the same setup immediately");
+      console.log("  ✓ missing space and incomplete catalog suggest different read checks");
       assert.deepEqual(nativeCalls, [], `${opts.name}: observing disabled autostart does not change the service`);
       console.log(`  ✓ ${opts.name}: prints '${unit} is already installed' and leaves unit untouched`);
       return;
@@ -299,7 +336,7 @@ fetch(${JSON.stringify(`http://127.0.0.1:${controlPort}/enable-linger`)}).then(r
     const doc = JSON.parse(stdout) as { outcome: string; error?: { code: string; message: string } };
     assert.equal(doc.outcome, "unknown");
     assert.equal(doc.error?.code, "OPERATION_UNKNOWN");
-    assert.match(doc.error?.message ?? "", /the native daemon start did not confirm completion \(unit start denied by fixture\); it was not retried/);
+    assert.equal(doc.error?.message, "the native daemon start did not confirm completion (unit start denied by fixture. Last evidence: no startup checkpoint received); it was not retried");
     console.log(`  ✓ ${opts.name}: prints updating before rewrite, omits restarted on failure, and preserves refusal`);
   } finally {
     await new Promise<void>(resolve => daemon.close(() => resolve()));
@@ -313,6 +350,7 @@ try {
   await runCell({ name: "no-refresh", refreshWanted: false, startFails: false });
   await runCell({ name: "refresh-and-restart-succeed", refreshWanted: true, startFails: false });
   await runCell({ name: "refresh-succeeds-restart-fails", refreshWanted: true, startFails: true });
+  await runCell({ name: "workflow-protocol-skew", refreshWanted: false, startFails: false, workflowProtocolSkew: true });
 } finally {
   await new Promise<void>(resolve => idpServer.close(() => resolve()));
   rmSync(root, { recursive: true, force: true });

@@ -10,6 +10,12 @@ export interface UpdateStatus {
   notify?: boolean;
 }
 
+export interface ReleaseCheck {
+  version?: string;
+  failure?: string;
+  checkedAt: number;
+}
+
 export function lastChecked(value: string | undefined, now = new Date()): string {
   if (!value || !Number.isFinite(Date.parse(value))) return "Not checked yet";
   const date = new Date(value);
@@ -38,23 +44,26 @@ export function releaseUrl(version: string): string {
   return `${repository}/releases/tag/v${version}`;
 }
 
-/** Asset names match the desktop release workflow. Availability still requires release evidence. */
-export function installerName(version: string, platform: string, arch: string): string | undefined {
+/** Asset names match the desktop release workflow. Availability still requires release evidence.
+ *  On Linux the package format comes from the marker its own package carries, read once at startup; when there
+ *  is no marker, no file is guessed and the release page is offered instead. */
+export function installerName(version: string, platform: string, arch: string, linuxPackage?: "deb" | "rpm"): string | undefined {
   releaseUrl(version);
   if (platform === "darwin" && (arch === "arm64" || arch === "x64")) return `Cotal_${version}_${arch === "arm64" ? "aarch64" : "x64"}.dmg`;
   if (platform === "win32" && arch === "x64") return `Cotal_${version}_x64-setup.exe`;
-  if (platform === "linux" && arch === "x64") return `Cotal_${version}_amd64.deb`;
+  if (platform === "linux" && arch === "x64" && linuxPackage === "deb") return `Cotal_${version}_amd64.deb`;
+  if (platform === "linux" && arch === "x64" && linuxPackage === "rpm") return `Cotal-${version}-1.x86_64.rpm`;
   return undefined;
 }
 
-export function installerLink(version: string, platform: string, arch: string, assets: readonly { name: string; url: string }[]): { url: string; label: string; available: boolean } {
+export function installerLink(version: string, platform: string, arch: string, assets: readonly { name: string; url: string }[], linuxPackage?: "deb" | "rpm"): { url: string; label: string; available: boolean } {
   const page = releaseUrl(version);
-  const name = installerName(version, platform, arch);
+  const name = installerName(version, platform, arch, linuxPackage);
   const asset = assets.find(item => item.name === name && item.url === `${repository}/releases/download/v${version}/${name}`);
   return asset ? { url: asset.url, label: "Download update", available: true } : { url: page, label: "Open release page", available: false };
 }
 
-export function updateNotice(status: UpdateStatus | undefined, appVersion: string, dismissed?: string): string | undefined {
+export function updateNotice(status: Pick<UpdateStatus, "channel" | "notify" | "latest"> | undefined, appVersion: string, dismissed?: string): string | undefined {
   return status?.channel === "desktop" && status.notify !== false && newerVersion(status.latest, appVersion) && status.latest !== dismissed ? status.latest : undefined;
 }
 
@@ -63,6 +72,14 @@ export function updatePolicy(channel: UpdateStatus["channel"], platform: string,
   if (channel === "desktop") return { label: "Notify me about updates", description: "Cotal tells you here when a new version is out. Installing it updates the app and its background service." };
   if (channel === "npm" && platform === "linux") return { label: "Install updates automatically", description: "The background service updates itself for Linux npm installs. This does not replace a desktop app bundle." };
   return { label: "Notify me about updates", description: "Automatic installation is unavailable for this installation. Install a new version yourself." };
+}
+
+/** A check failure is shown beside Check now, even when a known installer is still available. */
+export function releaseUpdateRow(release: ReleaseCheck, current: string, offered: string | undefined): { summary: string; lastCheck: string } {
+  return {
+    summary: newerVersion(offered, current) ? `Version ${offered} is available.` : release.failure ? "The update check failed." : "You are up to date.",
+    lastCheck: release.failure ?? lastChecked(new Date(release.checkedAt).toISOString()),
+  };
 }
 
 export function updateSummary(status: UpdateStatus | undefined, current: string): string {

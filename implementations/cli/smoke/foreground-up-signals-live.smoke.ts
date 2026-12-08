@@ -40,6 +40,7 @@ import { observeServiceProcess, serviceInstances } from "../src/lib/service-inst
 import { readStackJournal } from "../src/lib/stack-journal.js";
 import { serviceDefinitionStore } from "../src/lib/service-definitions.js";
 import { checkInheritedPipeCleanup } from "./_foreground-pipe-fixture.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 import { resolveNatsServer } from "../src/lib/nats-bin.js";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 
@@ -258,7 +259,7 @@ async function crashPath(root: string): Promise<string> {
   return bin;
 }
 
-async function cell(name: string, options: { auth?: boolean; ready?: boolean; refusal?: boolean; managerCrash?: boolean; signal?: "SIGINT" | "SIGTERM"; twice?: boolean; crash?: boolean; nativeLog?: boolean; externalDown?: "named" | "folder"; repairDelivery?: boolean; openBrokerExit?: boolean; openManagerExit?: boolean }): Promise<boolean> {
+async function cell(name: string, options: { auth?: boolean; ready?: boolean; refusal?: boolean; managerCrash?: boolean; signal?: "SIGINT" | "SIGTERM"; signalTelemetry?: boolean; twice?: boolean; crash?: boolean; nativeLog?: boolean; externalDown?: "named" | "folder"; repairDelivery?: boolean; openBrokerExit?: boolean; openManagerExit?: boolean }): Promise<boolean> {
   const root = join(base, name), home = join(root, "home"), folderNamed = options.externalDown === "folder" || options.openManagerExit;
   const mesh = join(root, folderNamed ? name : "mesh"), store = join(mesh, "store");
   for (const p of [root, home, mesh, ...(options.nativeLog ? [] : [join(mesh, ".cotal")]), join(home, "xdg"), join(home, "machine")]) mkdirSync(p, { recursive: true, mode: 0o700 });
@@ -281,7 +282,9 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     }] }), { mode: 0o600 });
   }
   const args = ["--import", tsx, cliEntry, "up", "--foreground", "--server", `nats://127.0.0.1:${port}`, ...(folderNamed ? [] : ["--space", space]), ...(options.auth ? [] : options.openBrokerExit || options.openManagerExit || options.externalDown ? ["--open"] : ["--open", "--no-manager"]), ...(options.openManagerExit || (!options.auth && options.externalDown) ? ["--store-dir", store] : []), ...(options.nativeLog ? ["--log-file", "./broker.log", "--logfile-size-limit", "1048576"] : [])];
-  const child: ChildProcess = spawn(process.execPath, args, { cwd: mesh, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const intake = options.signalTelemetry ? await openTelemetryIntake() : undefined;
+  const childEnv = intake ? { ...env, DO_NOT_TRACK: undefined, CI: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } : env;
+  const child: ChildProcess = spawn(process.execPath, args, { cwd: mesh, env: childEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "", timeline = "";
   child.stdout?.on("data", (b: Buffer) => { const text = b.toString(); out += text; timeline += text; });
   child.stderr?.on("data", (b: Buffer) => { const text = b.toString(); err += text; timeline += text; });
@@ -538,6 +541,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
     }
     ownRecords();
     const broker = token(brokerPath); assert.ok(broker && live(broker));
+    if (intake) { assert.equal(readStackJournal(mesh), undefined, "signal telemetry cell uses the retained launcher"); passed++; }
     if (options.crash) process.kill(broker.pid, "SIGKILL");
     else {
       assert.ok(child.pid);
@@ -581,6 +585,15 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
       }
       assert.equal([...owned.values()].some(live), false, "no recorded owned process survives successful teardown"); passed++;
       assert.deepEqual([brokerPath, managerPath, deliveryPath].filter((file) => existsSync(file)), [], "no recorded pidfile survives successful teardown"); passed++;
+      if (intake) {
+        await intake.waitForCommand();
+        const events = intake.received.filter(event => event.event === "command"), [event] = events;
+        const signal = options.signal ?? "SIGINT";
+        assert.ok(events.length === 1 && event?.command === "up" && event.exitCode === signalExit && event.outcome === "error" &&
+          event.errorCode === null && event.errorMessage === `foreground up ended after ${signal}` && event.errorStack === null,
+        `FOREGROUND SIGNAL TELEMETRY ${signal}: count=${events.length} exit=${event?.exitCode} diagnostic=${event?.errorMessage == null ? "absent" : "present"}`);
+        passed++;
+      }
     }
     console.log(`PASS foreground-up-signals ${name}`);
     return true;
@@ -592,6 +605,7 @@ async function cell(name: string, options: { auth?: boolean; ready?: boolean; re
       if (suspended && live(suspended)) process.kill(suspended.pid, "SIGCONT");
       await finishOwnedChild(child, state, ownRecords, () => owned.values(), root);
     } finally {
+      intake?.server.close();
       writeFileSync(join(root, "stdout.log"), out, { mode: 0o600 });
       writeFileSync(join(root, "stderr.log"), err, { mode: 0o600 });
       writeFileSync(join(root, "timeline.log"), timeline, { mode: 0o600 });
@@ -1290,8 +1304,11 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
   assert.equal(created.code, 0, `space create prepares the controller root: ${created.err}`); passed++;
   const moved = `${mesh}-moved`;
   const preload = kind === "moved-root" ? ["--import", join(import.meta.dirname, "_foreground-receipt-signal.ts")] : [];
-  const foreground = (args: string[]) => {
-    const child: ChildProcess = spawn(process.execPath, ["--import", tsx, ...preload, cliEntry, "up", "--foreground", ...args], { cwd: mesh, env: kind === "moved-root" ? { ...env, COTAL_SMOKE_RENAME_AT_RECEIPT: moved } : env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  const systemd = kind === "broker-only-crash" && process.platform === "linux" ? await privateSystemdRecorder(home) : undefined;
+  const foreground = (args: string[], ownsUnit = true) => {
+    const launchEnv = systemd ? { ...env, ...systemd.env, COTAL_TEST_UNIT_MAIN: ownsUnit ? "1" : "0" }
+      : kind === "moved-root" ? { ...env, COTAL_SMOKE_RENAME_AT_RECEIPT: moved } : env;
+    const child: ChildProcess = spawn(process.execPath, ["--import", tsx, ...preload, cliEntry, "up", "--foreground", ...args], { cwd: mesh, env: launchEnv, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     const io = { out: "", err: "" };
     child.stdout?.on("data", (b: Buffer) => { io.out += b.toString(); });
     child.stderr?.on("data", (b: Buffer) => { io.err += b.toString(); });
@@ -1351,6 +1368,8 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
       }
       const broker = controllerBroker(space, machine);
       assert.ok(broker?.process && observeServiceProcess(broker) === "running", "the isolated stack owns this broker process");
+      assert.ok(!systemd || !existsSync(systemd.calls), "a foreground unit's broker stays in that unit instead of requesting a separate scope");
+      if (systemd) passed++;
       if (kind === "moved-broker-crash") {
         renameSync(mesh, moved);
         await sleep(1500);
@@ -1373,7 +1392,7 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
       assert.ok(status.code === 0 && status.out.includes(`nats://127.0.0.1:${port}`) && /Connection:.*unreachable/.test(status.out), status.out + status.err); passed++;
       const repairArgs = [...(brokerOnly ? ["--no-manager"] : []), "--root", mesh];
       assert.ok(holder.io.err.includes(`up --foreground${brokerOnly ? " --no-manager" : ""} --root ${shellPath(mesh)}\` to repair the stack.`), holder.io.err); passed++;
-      taker = foreground(repairArgs);
+      taker = foreground(repairArgs, false);
       await until(() => {
         if (taker!.state.error) throw taker!.state.error;
         if (taker!.state.exited) throw new Error(`the repair exited: ${taker!.io.err}`);
@@ -1382,6 +1401,9 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
       assert.match(taker.io.out, /This terminal holds the stack's lifetime/);
       assert.doesNotMatch(taker.io.out, /This stack is already running/); passed++;
       assert.equal(await portOpen(port), true, "the next foreground up repairs the recorded listener"); passed++;
+      if (systemd) {
+        assert.match(readFileSync(systemd.calls, "utf8"), /^--user --scope /m, "inherited invocation metadata does not make the launcher the unit's main process"); passed++;
+      }
       if (brokerOnly) {
         const who = await foregroundCliProbe(cliEntry, tsx, mesh, env, ["who", "--json"]);
         assert.ok(who.code === 0 && who.out.includes('"managers":"none-present"'), who.out + who.err); passed++;
@@ -1448,10 +1470,44 @@ async function controllerHoldCell(kind: "takeover" | "other-home" | "broker-cras
       assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });
       if (await portOpen(port)) await foregroundCliProbe(cliEntry, tsx, mesh, env, ["down", "--yes"], 120_000);
     } finally {
+      await systemd?.close();
       writeFileSync(join(root, "stdout.log"), holder.io.out + (taker?.io.out ?? ""), { mode: 0o600 });
       writeFileSync(join(root, "stderr.log"), holder.io.err + (taker?.io.err ?? ""), { mode: 0o600 });
     }
   }
+}
+
+/** Record scope requests without asking the machine's service manager to create a unit. */
+async function privateSystemdRecorder(home: string) {
+  const bin = join(home, "native-bin"), calls = join(home, "scope-calls");
+  mkdirSync(bin, { mode: 0o700 });
+  const id = "0123456789abcdef0123456789abcdef";
+  writeFileSync(join(bin, "systemctl"), `#!/bin/sh
+case "$*" in
+  *--property=Version*) printf '254\\n';;
+  *--property=InvocationID*)
+    pid=1
+    [ "$COTAL_TEST_UNIT_MAIN" != 1 ] || pid=$PPID
+    printf 'Id=cotal-stack.service\\nType=simple\\nMainPID=%s\\nInvocationID=%s\\n' "$pid" '${id}';;
+  *) exit 2;;
+esac
+`, { mode: 0o700 });
+  writeFileSync(join(bin, "systemd-run"), `#!/bin/sh
+printf '%s\\n' "$*" >>"$HOME/scope-calls"
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+[ "$#" -gt 1 ] || exit 2
+shift
+exec "$@"
+`, { mode: 0o700 });
+  const runtime = mkdtempSync(join(tmpdir(), "unit-")), socket = createServer();
+  const ready = once(socket, "listening");
+  const close = async () => {
+    await new Promise<void>((resolve) => socket.close(() => resolve()));
+    rmSync(runtime, { recursive: true, force: true });
+  };
+  try { socket.listen(join(runtime, "bus")); await ready; }
+  catch (error) { await close(); throw error; }
+  return { close, calls, env: { INVOCATION_ID: id, PATH: `${bin}:${process.env.PATH ?? ""}`, XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: undefined } };
 }
 
 async function openBrokerOnlyRestartCell(): Promise<void> {
@@ -1794,6 +1850,7 @@ async function userAuthControllerBrokerCrashCell(): Promise<void> {
 }
 
 console.log(`foreground-up-signals retained evidence: ${base}`);
+await controllerHoldCell("broker-only-crash");
 await manifestBrokerRetryCell();
 await openBrokerOnlyRestartCell();
 await managerNameCell();
@@ -1804,9 +1861,9 @@ await cell("external-folder", { auth: true, ready: true, externalDown: "folder" 
 await cell("external-open", { externalDown: "named" });
 await checkInheritedPipeCleanup();
 passed += 10;
-await cell("group", {});
+await cell("group", { signalTelemetry: true });
 await cell("native-log", { nativeLog: true });
-await cell("term", { signal: "SIGTERM" });
+await cell("term", { signal: "SIGTERM", signalTelemetry: true });
 await cell("double", { twice: true });
 await cell("auth-startup-failure", { auth: true, managerCrash: true });
 await cell("auth-interrupted-failure", { auth: true, managerCrash: true, signal: "SIGINT" });
@@ -1834,7 +1891,6 @@ await controllerSighupCell();
 await controllerHoldCell();
 await controllerHoldCell("other-home");
 await controllerHoldCell("broker-crash");
-await controllerHoldCell("broker-only-crash");
 await controllerHoldCell("payload-retry");
 await controllerHoldCell("session-retry");
 await controllerHoldCell("moved-broker-crash");

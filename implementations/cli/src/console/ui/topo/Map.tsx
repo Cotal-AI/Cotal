@@ -114,7 +114,7 @@ export function RingMap({
     const from = pos.get(link.agent);
     if (!from) continue;
     const agentNode = graph.byKey.get(link.agent);
-    const offline = link.state === "durable" || (agentNode?.status ?? "offline") === "offline";
+    const offline = link.state === "durable" || (agentNode?.status ?? "offline") === "offline" || agentNode?.status === "asleep";
     const row = hubRow(link.channel);
     if (row < hubY + 1) continue; // hub not materialized (shouldn't happen — merge adds it)
     let to: { x: number; y: number };

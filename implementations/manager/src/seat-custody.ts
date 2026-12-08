@@ -1,13 +1,13 @@
 import { resolve } from "node:path";
 import {
-  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, principalKey, rejectionText,
+  copyPersonaEndpoints, DEV_OWNER, identityFromCreds, inspectCredHealth, ownedLaunchArtifactDirs, principalKey, rejectionText, SpawnRefused,
   type CotalEndpoint, type LaunchSpec, type LifecycleStateTransport, type StaticManagedSlotRow,
 } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, retainConnectorSeat } from "@cotal-ai/workspace";
-import { isCustodialRuntime, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type Runtime } from "./runtime/index.js";
+import { isCustodialRuntime, removeOwned, requireRuntimeReap, RuntimeReapUnproven, watchProvedExit, type AgentHandle, type ExecutionRuntime } from "./runtime/index.js";
 import type { RuntimeReference } from "@cotal-ai/core";
 import type { ManagedAgent, ManagerResumeAgent, SupervisedRestart } from "./manager.js";
-import { readSeatRecord, removeReleasedSeatReference, removeSeatRecord, writeSeatRecord, type SeatRecord } from "./resume.js";
+import { checkV2SeatRecordLaunch, HeldSeatRecordError, readSeatRecord, removeReleasedSeatReference, removeSeatRecord, reportHeldSeatRecord, seatRecordPath, writeSeatRecord, type SeatRecord } from "./resume.js";
 import { optInLaunchFields } from "./harness-resolution.js";
 import { casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
 import { RESTART_WORK_EXIT_MS, withTimeout } from "./manager-timeout.js";
@@ -16,7 +16,7 @@ import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerStartState } from "./manager-start-state.js";
 
 /** Keep launch provenance independent of status and runtime wire contracts. */
-export function watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>): void {
+export function watchConnectorHolder(handle: AgentHandle, holder: Awaited<ReturnType<typeof retainConnectorSeat>>): void {
   if (!holder.active) return;
   holder.launched(handle.pid);
   // A released handle may outlive its Manager. Only an authoritative exit removes
@@ -28,10 +28,10 @@ export function watchConnectorHolder(handle: AgentHandle, holder: ReturnType<typ
 export interface SeatCustodyDeps {
   staticAuth: () => boolean;
   endpoint: () => CotalEndpoint;
-  runtimeFor: (kind: string) => Runtime;
-  requiredRuntime: () => Runtime;
+  runtimeFor: (kind: string) => ExecutionRuntime;
+  requiredRuntime: () => ExecutionRuntime;
   withLifecycleExecutor: <T>(pin: { owner: string; actor: string; lifecycleUid: string; alias: string }, fn: (t: LifecycleStateTransport) => Promise<T>) => Promise<T>;
-  watchConnectorHolder: (handle: AgentHandle, holder: ReturnType<typeof retainConnectorSeat>) => void;
+  watchConnectorHolder: typeof watchConnectorHolder;
   resumeEntryOf: (agent: ManagedAgent) => ManagerResumeAgent;
   inventoryReferenceError: (entry: ManagerResumeAgent) => string | undefined;
   registerAgent: (name: string, agent: ManagedAgent) => void;
@@ -97,23 +97,62 @@ export class SeatCustody {
     }
   }
 
+  /** Clear just the reservation from a wake proved not to have started a process. */
+  async clearRefusedWakeCustody(a: { name: string; id: string; lifecycleUid: string }, reserved: RuntimeReference): Promise<void> {
+    if (!this.deps.staticAuth()) return;
+    const pin = { owner: DEV_OWNER, actor: a.id, lifecycleUid: a.lifecycleUid, alias: a.name };
+    const clear = async (t: LifecycleStateTransport) => {
+      const slot = await readStaticSlot(t, DEV_OWNER, a.name);
+      const ref = slot?.row.runtime;
+      if (!slot || slot.row.lifecycleUid !== a.lifecycleUid || ref?.kind !== reserved.kind || ref.id !== reserved.id) return;
+      if (slot.row.phase !== "active") throw new Error(`the static slot for ${a.name} is ${slot.row.phase}`);
+      await casStaticSlot(t, { ...slot.row, runtime: undefined }, slot.revision);
+    };
+    try {
+      await this.deps.withLifecycleExecutor(pin, clear);
+    } catch {
+      // Re-read with a fresh connection: the CAS could have lost its revision or committed without an acknowledgement.
+      await this.deps.withLifecycleExecutor(pin, clear);
+    }
+  }
+
   /** Mint the custody reference for a seat this manager is about to spawn, BEFORE the processes
    *  exist. Absent for a runtime with no durable custody (there is nothing a successor could reap
    *  by reference), which is the only case that still spawns unreserved. */
-  reserveCustody(runtime: Runtime): RuntimeReference | undefined {
+  reserveCustody(runtime: ExecutionRuntime): RuntimeReference | Promise<RuntimeReference> | undefined {
     return isCustodialRuntime(runtime) ? runtime.reserve() : undefined;
   }
 
   /** Spawn under a reserved reference and prove the runtime honoured it. A runtime that minted its
    *  own id instead would leave every durable record addressing a seat that does not exist, so the
    *  mismatch tears the new seat down and throws rather than returning an unaddressable handle. */
-  async spawnCustodied(runtime: Runtime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
-    const holder = retainConnectorSeat(this.managerInstanceId, name, localLaunch);
-    const handle = runtime.spawn(name, spec, cwd, reserved);
-    this.deps.watchConnectorHolder(handle, holder);
-    if (reserved === undefined) return handle;
-    const got = handle.reference;
-    if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+  async spawnCustodied(runtime: ExecutionRuntime, name: string, spec: LaunchSpec, cwd: string, reserved: RuntimeReference | undefined, localLaunch = false): Promise<AgentHandle> {
+    let holder: Awaited<ReturnType<typeof retainConnectorSeat>>;
+    try {
+      holder = await retainConnectorSeat(this.managerInstanceId, name, localLaunch);
+    } catch (error) {
+      removeOwned(name, ownedLaunchArtifactDirs(spec.artifacts));
+      throw new SpawnRefused(rejectionText(error));
+    }
+    let handle: AgentHandle;
+    try {
+      handle = await runtime.spawn(name, spec, cwd, reserved);
+    } catch (error) {
+      if (error instanceof SpawnRefused) holder.ended();
+      throw error;
+    }
+    let got: RuntimeReference | undefined;
+    try {
+      this.deps.watchConnectorHolder(handle, holder);
+      if (reserved === undefined) return handle;
+      const reference = handle.reference;
+      got = reference === undefined ? undefined : { kind: reference.kind, id: reference.id };
+      if (got?.kind === reserved.kind && got.id === reserved.id) return handle;
+    } catch (error) {
+      // The runtime has already returned a handle; none of its hooks can prove a refusal now.
+      if (error instanceof SpawnRefused) throw new Error(rejectionText(error), { cause: error });
+      throw error;
+    }
     // A live seat now exists under a reference no durable row names, and the rollback will reap the
     // RESERVED one, which addresses nothing. `handle.stop` cannot close this: it is fire-and-forget
     // over the seat socket and swallows its own errors, so it proves nothing about the process. Reap
@@ -172,6 +211,10 @@ export class SeatCustody {
     try {
       this.recordSeat(a);
     } catch (error) {
+      if (error instanceof HeldSeatRecordError) {
+        reportHeldSeatRecord(this.state, error);
+        return;
+      }
       console.error(`! ${a.name}: its seat record could not be updated (${rejectionText(error)}); a manager restart now retires it`);
       this.dropSeatRecord(a);
     }
@@ -182,24 +225,43 @@ export class SeatCustody {
       removeSeatRecord(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
       removeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
     } catch (error) {
-      console.error(`! ${a.name}: its seat record could not be removed: ${rejectionText(error)}`);
+      if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+      else console.error(`! ${a.name}: its seat record could not be removed: ${rejectionText(error)}`);
     }
   }
 
-  /** The seat record behind one active slot this instance owns, when it describes that exact
-   *  incarnation on this runtime. Anything else is left to the ordinary terminal. */
-  seatRecordFor(row: StaticManagedSlotRow): SeatRecord | undefined {
+  /** An exact asleep record keeps its active slot; contradictory/unsupported records suspend reconciliation. Only an unlinked live record can authorize recovery. */
+  seatRecordFor(row: StaticManagedSlotRow, recoverLive: boolean): SeatRecord | "asleep" | "held" | undefined {
     let record: SeatRecord | undefined;
     try {
       record = readSeatRecord(this.config.workspaceRoot, this.config.space, row.alias);
     } catch (error) {
-      console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
+      if (error instanceof HeldSeatRecordError) {
+        reportHeldSeatRecord(this.state, error);
+        return "held";
+      }
+      if (recoverLive) console.error(`! ${row.alias}: ${rejectionText(error)}; the lifecycle is retired, not restarted`);
       return undefined;
     }
     if (record === undefined) return undefined;
     const identity = record.agent.identity;
     if (identity.mode !== "static" || identity.id !== row.actor || identity.lifecycleUid !== row.lifecycleUid) return undefined;
     if (record.instanceId !== this.managerInstanceId || record.agent.space !== this.config.space) return undefined;
+    if (record.state === "waking") return "held";
+    if (record.state === "asleep" && row.phase === "active") {
+      return "asleep";
+    }
+    if (record.state !== "asleep" || row.phase === "active") {
+      try {
+        if (record.state !== "ended" || record.agentUid !== undefined)
+          checkV2SeatRecordLaunch(seatRecordPath(this.config.workspaceRoot, this.config.space, row.alias), record, row.lifecycleUid);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        return "held";
+      }
+    }
+    if (!recoverLive || record.state !== "live") return undefined;
     let runtimeMatches = record.agent.launch.runtime === row.runtime?.kind;
     if (row.runtime === undefined) {
       // Non-custodial backends such as pty record no slot reference. A custodial backend still
@@ -240,7 +302,7 @@ export class SeatCustody {
     }
     let adopted: AgentHandle;
     try {
-      adopted = runtime.adopt(row.runtime);
+      adopted = await runtime.adopt(row.runtime);
     } catch (error) {
       return `the seat ${row.runtime.kind}:${row.runtime.id} could not be adopted: ${rejectionText(error)}`;
     }
@@ -283,6 +345,15 @@ export class SeatCustody {
     };
     this.deps.registerAgent(entry.name, managed);
     this.deps.watchExit(managed);
+    if (record.version === "cotal-seat-record/v2") {
+      const { instanceId, supervise, crashes, agent } = record;
+      try {
+        writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId, supervise, crashes, agent });
+      } catch (error) {
+        if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+        else console.error(`! ${entry.name}: its adopted seat record could not be refreshed: ${rejectionText(error)}`);
+      }
+    }
     console.error(`! ${entry.name}: adopted the seat its previous manager left (${row.runtime.kind}:${row.runtime.id})`);
     await this.deps.bindOnceSeat(managed);
     // A credential that came close to its expiry while no manager ran is renewed now, not at the

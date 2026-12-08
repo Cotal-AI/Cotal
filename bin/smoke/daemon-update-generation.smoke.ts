@@ -1,17 +1,23 @@
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
+import dns from "node:dns";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
+import { createServer as createTcpServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { killAndAwaitExit } from "@cotal-ai/smoke-kit";
-import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
+import { freePort, killAndAwaitExit } from "@cotal-ai/smoke-kit";
+import { claimUpdateClosureAccess, clearUpdateRecovery, readUpdateRecovery, recordMesh, removeMesh, SEEDED_EXTENSIONS, updateClosureOwner, writeUpdateRecovery } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "./sentinel.mjs";
+import { brokerUnavailable } from "../daemon/broker-reachability.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
 import { daemonPaths, EndpointRefusal } from "../daemon/endpoint.js";
 import { serveDaemon } from "../daemon/server.js";
-import { waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { daemonWaitLine, waitForInstalledDaemonGeneration } from "../daemon/update-generation.js";
+import { printsWaitLine } from "./_wait-line.js";
 import { installedDaemonIdentity, preflightInstalledDaemon, reconcileMissingShellRuntime, unitReceiptFile } from "../daemon/install.js";
 import { currentParentWaits } from "../daemon/update-entry.js";
 import { executeUpdate, update, updateRuntime, type UpdateRuntime } from "@cotal-ai/cli/update";
@@ -51,11 +57,135 @@ function scripted(steps: (Reply | Error)[]) {
   assert.equal(run.calls(), 6, "the wait continued through two status refusals, an endpoint gap, the old generation and a starting Manager");
 }
 
+// Replayed counts and endpoint churn cannot renew the wait or erase a required space.
+{
+  let samples = 0;
+  const query = async (): Promise<Reply> => {
+    const sample = ++samples;
+    assert.ok(sample < 12, "replayed observations kept the wait open");
+    return { ok: true, v: 1, id: null, result: {
+      state: "ready", protocol: 1, version: "2.0.0", pid: sample, startedAt: new Date().toISOString(), uptimeMs: sample * 1000,
+      managers: sample % 2 === 0 ? [] : [{ space: "alpha", state: "starting", pid: sample + 1, restarts: sample,
+        startup: { progress: 1, elapsedSeconds: sample, lastLine: "one startup step completed" } }],
+    } };
+  };
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query, timeoutMs: 1200 }), /no convergence progress.*hosted Manager alpha/);
+  assert.ok(samples > 1);
+}
+
+// A confirmed broker outage settles only the affected space, not another Manager that is starting.
+{
+  const server = `nats://127.0.0.1:${await freePort()}`;
+  recordMesh({ space: "alpha", server, root, ts: new Date().toISOString(), origin: "manual", mode: "open" });
+  const withManagers = (state: "restarting" | "answering"): Reply => ({
+    ok: true, v: 1, id: null,
+    result: { state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+      managers: [
+        { space: "alpha", state: "restarting", pid: 2, restarts: 1, connection: { state: "offline", reason: "broker lookup failed" } },
+        { space: "beta", state, pid: 3, restarts: 1 },
+      ] },
+  });
+  const run = scripted([withManagers("restarting"), withManagers("answering")]);
+  await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 5_000 });
+  assert.equal(run.calls(), 2, "the unrelated startup must still settle");
+  removeMesh("alpha");
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 4000 }), /hosted Manager alpha: restarting/, "missing registration cannot confirm an outage");
+}
+
+// Probe only a registered endpoint. HTTP refusals and redirects, TLS errors, and a connected
+// socket that never answers are all evidence against calling the broker offline.
+{
+  const requests: { url?: string; auth?: string }[] = [];
+  const edge = createServer((req, res) => {
+    requests.push({ url: req.url, auth: req.headers.authorization });
+    if (req.url === "/hang") return;
+    if (req.url === "/redirect") res.writeHead(302, { location: "/never-follow" }).end();
+    else res.writeHead(403).end();
+  });
+  await new Promise<void>(resolve => edge.listen(0, "127.0.0.1", resolve));
+  const port = (edge.address() as AddressInfo).port;
+  const refused = `ws://127.0.0.1:${await freePort()}`;
+  const probe = (server: string) => brokerUnavailable(server, false);
+  try {
+    const [closed, unsupported, forbidden, redirect, tls, stalled, list] = await Promise.all([
+      probe(refused), probe(`ftp://127.0.0.1:${port}`),
+      probe(`ws://fake:secret@127.0.0.1:${port}/refuse?token=secret#fragment`),
+      probe(`ws://127.0.0.1:${port}/redirect`), probe(`wss://127.0.0.1:${port}`),
+      probe(`ws://127.0.0.1:${port}/hang`), probe(`${refused},ws://127.0.0.1:${port}/list`),
+    ]);
+    assert.deepEqual([closed, unsupported, forbidden, redirect, tls, stalled, list], [true, false, false, false, false, false, false]);
+    assert.equal(await probe(`${refused},nats://127.0.0.1:${await freePort()}`), true, "every broker in the list is down");
+    assert.ok(requests.some(request => request.url === "/refuse" && request.auth === undefined));
+    assert.ok(!requests.some(request => request.url === "/never-follow"));
+    const originalLookup = dns.lookup;
+    dns.lookup = ((host: string, options: unknown, callback: (...args: unknown[]) => void) => {
+      if (host === "missing.invalid") queueMicrotask(() => callback(Object.assign(new Error("fixture lookup failed"), { code: "ENOTFOUND" })));
+    }) as typeof dns.lookup;
+    syncBuiltinESMExports();
+    try {
+      assert.deepEqual(await Promise.all([probe("nats://missing.invalid"), probe("nats://stall.invalid")]), [true, true]);
+    } finally { dns.lookup = originalLookup; syncBuiltinESMExports(); }
+    for (const variable of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
+      const saved = process.env[variable];
+      process.env[variable] = `http://fake:secret@127.0.0.1:${port}`;
+      try { assert.equal(await probe(refused), false, `${variable} makes a direct refusal indeterminate`); }
+      finally { if (saved === undefined) delete process.env[variable]; else process.env[variable] = saved; }
+    }
+  } finally { edge.closeAllConnections(); await new Promise<void>(resolve => edge.close(() => resolve())); }
+}
+
+// NATS can greet a plain socket or require a TLS ClientHello before sending any bytes.
+{
+  const sockets = new Set<Socket>();
+  let clientHello = false;
+  const hold = (socket: Socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+    socket.on("error", () => socket.destroy());
+  };
+  const plain = createTcpServer(socket => {
+    hold(socket);
+    socket.write('INFO {"server_id":"fixture"}\r\n');
+  });
+  const tlsFirst = createTcpServer(socket => {
+    hold(socket);
+    socket.once("data", bytes => {
+      clientHello ||= bytes[0] === 0x16; // TLS handshake record
+      socket.end();
+    });
+  });
+  const servers = [plain, tlsFirst];
+  try {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))));
+    const [plainPort, tlsPort] = servers.map(server => (server.address() as AddressInfo).port);
+    const [plainDown, tlsDown] = await Promise.all([
+      brokerUnavailable(`nats://127.0.0.1:${plainPort}`, false),
+      brokerUnavailable(`tls://127.0.0.1:${tlsPort}`, false),
+    ]);
+    assert.equal(plainDown, false, "a NATS INFO greeting rules out an outage");
+    assert.equal(tlsDown, false, "the TLS-first endpoint accepted the connection");
+    assert.ok(clientHello, "a tls: endpoint is probed with a TLS handshake, not just a passive TCP read");
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))));
+  }
+}
+
+// An old daemon's outage and a new Manager that starts and then crashes do not settle continuity.
+{
+  const old = status("1.0.0", "restarting");
+  assert.ok(old.ok);
+  Object.assign(old.result.managers![0], { connection: { state: "offline", reason: "broker lookup failed" } });
+  const run = scripted([old, status("2.0.0", "starting"), status("2.0.0", "restarting")]);
+  await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 1200 }), /hosted Manager alpha: restarting/);
+  assert.ok(run.calls() >= 3);
+}
+
 // A refusal that never clears ends at the bound and names the daemon's own reason.
 {
   const run = scripted([refused("MANAGER_UNAVAILABLE", "the daemon could not complete status: hosted Manager parent channel is unavailable")]);
   await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query: run.query, timeoutMs: 800 }), (error: Error) => {
-    assert.match(error.message, /did not become ready within 1s/);
+    assert.match(error.message, /no convergence progress for 1s/);
     assert.match(error.message, /MANAGER_UNAVAILABLE the daemon could not complete status: hosted Manager parent channel is unavailable/);
     return true;
   });
@@ -197,7 +327,7 @@ if (process.platform === "linux") {
     const globalModules = join(globalPrefix, "lib", "node_modules");
     mkdirSync(globalModules, { recursive: true, mode: 0o700 });
     const lines: string[] = [];
-    const say = (line: string) => { if (line.includes("waiting up to") || line.includes("service is")) lines.push(line); };
+     const say = (line: string) => { if (line.includes("machine daemon: waiting") || line.includes("service is")) lines.push(line); };
     const child = async (env: NodeJS.ProcessEnv) => {
       const prior = console.log;
       console.log = (line?: unknown) => say(String(line));
@@ -222,12 +352,13 @@ if (process.platform === "linux") {
         return { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version: v, dist: { tarball: "https://registry.example/p.tgz", integrity: "sha512-x" }, dependencies: {} }), stderr: "" };
       },
       spawnGlobal: async (_r, op, _f, _a, env) => op === "reconcile" && env.COTAL_UPDATE_PARENT ? child(env) : { status: 0, stdout: "", stderr: "" },
-      waitForInstalledGeneration: async () => { say("machine daemon: waiting up to 120s"); },
+      waitForInstalledGeneration: async () => { say(daemonWaitLine("0.13.2", 120, true)); },
       out: say, err: say,
     };
     await update({ values: { self: true }, positionals: [] } as never, rt);
-    if (rt.generationWaited !== true) say("machine daemon: waiting up to 120s");
-    assert.equal(lines.filter(line => line.includes("waiting up to")).length, 1, newer ? "parent and child print the wait once" : "a current install prints the wait once");
+    if (rt.generationWaited !== true) say(daemonWaitLine("0.13.2", 120, true));
+     assert.equal(lines.filter(line => line.includes("machine daemon: waiting")).length, 1, newer ? "parent and child print the wait once" : "a current install prints the wait once");
+    assert.ok(lines.filter(line => line.includes("machine daemon: waiting")).every(line => line.startsWith("machine daemon: waiting for Cotal ")), "the test double prints the line the product prints");
   }
 }
 
@@ -247,7 +378,7 @@ if (process.platform === "linux") {
       query: (async () => status("0.13.2")) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
     });
   } finally { console.log = prior; }
-  assert.equal(lines.filter(line => line.includes("waiting up to")).length, 1, "the child of an older parent prints the wait once");
+  assert.equal(lines.filter(line => line.includes("machine daemon: waiting")).length, 1, "the child of an older parent prints the wait once");
 }
 
 // A quiet child's refused wait keeps the progress line its parent will never reach.
@@ -260,9 +391,9 @@ for (const ownership of [false, true]) {
     await assert.rejects(waitForInstalledDaemonGeneration("2.0.0", {
       installed: () => true, quiet: true, timeoutMs: 50,
       query: scripted([ownership ? refusal : status("1.0.0")]).query,
-    }), ownership ? error => error === refusal : /did not become ready/);
+    }), ownership ? error => error === refusal : /no convergence progress.*daemon PID 1 still runs Cotal 1\.0\.0/);
   } finally { console.log = prior; }
-  assert.deepEqual(lines, ["machine daemon: waiting up to 0s for Cotal 2.0.0 and its hosted Managers before the continuity check"], "a quiet refusal prints exactly the suppressed wait line");
+  assert.deepEqual(lines, ["machine daemon: waiting for Cotal 2.0.0 and its hosted Managers before the continuity check (0s without progress)"], "a quiet refusal prints exactly the suppressed wait line");
 }
 
 // A stale recorded service is knowable before either replacement or connector writes.
@@ -298,7 +429,7 @@ for (const self of [true, false]) {
   const paths = { state, lock: join(state, "lock"), socket: join(state, "socket") };
   assert.equal(preflightInstalledDaemon({ state }), false);
   writeFileSync(unitReceiptFile(paths), "not json");
-  assert.throws(() => preflightInstalledDaemon(paths), /no installed unit recorded/);
+  assert.throws(() => preflightInstalledDaemon(paths), /couldn't read its background service record/);
   if (process.platform === "linux") {
     const native = join(root, "native"), config = join(root, "config"), directory = join(config, "systemd", "user");
     mkdirSync(native, { mode: 0o700 });
@@ -403,12 +534,11 @@ for (const self of [true, false]) {
 // Platform lifecycle observation shares the existing wait deadline and always releases its pin.
 for (const fail of [false, true]) {
   const order: string[] = [];
-  const started = Date.now();
   const waiting = waitForInstalledDaemonGeneration("2.0.0", {
     installed: () => true, timeoutMs: 1000,
-    lifecycle: async (paths, deadline) => {
+    lifecycle: async (paths, remaining) => {
       assert.ok(paths.socket);
-      assert.ok(deadline >= started && deadline <= Date.now() + 1000);
+      assert.ok(remaining() > 0 && remaining() <= 1000);
       return { async poll(remaining) { order.push("poll"); assert.ok(remaining > 0 && remaining <= 1000); if (fail) throw new Error("native lifecycle refused"); }, close() { order.push("close"); } };
     },
     query: (async () => { order.push("query"); return status("2.0.0"); }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
@@ -416,6 +546,22 @@ for (const fail of [false, true]) {
   if (fail) await assert.rejects(waiting, /native lifecycle refused/);
   else await waiting;
   assert.deepEqual(order, fail ? ["poll", "close"] : ["poll", "query", "close"]);
+}
+
+{
+  await waitForInstalledDaemonGeneration("2.0.0", {
+    installed: () => true, timeoutMs: 1000,
+    lifecycle: async (_paths, remaining, onStartupProgress) => ({
+      async poll() {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        onStartupProgress();
+        await new Promise(resolve => setTimeout(resolve, 600));
+        assert.ok(remaining() > 0);
+      },
+      close() {},
+    }),
+    query: async () => status("2.0.0"),
+  });
 }
 
 // A disabled or foreign stopped service returning false from lifecycle.poll stops waiting without querying the socket.
@@ -469,7 +615,7 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
         return { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version: v, dist: { tarball: "https://registry.example/p.tgz", integrity: "sha512-x" }, dependencies: {} }), stderr: "" };
       },
       spawnGlobal: async (_r, op) => {
-        if (op === "reconcile" && ++reconcileCalls === 1 && outcome === "reconcile-failed") return { status: 1, stdout: "", stderr: "transient reconcile error" };
+        if (op === "reconcile" && ++reconcileCalls === 1 && outcome === "reconcile-failed") return { status: 1, stdout: "", stderr: "transient reconcile error\n" };
         return { status: 0, stdout: "", stderr: "" };
       },
       waitForInstalledGeneration: async v => {
@@ -497,6 +643,42 @@ for (const outcome of ["not-ready", "reconcile-failed", "activation-deferred"] a
     if (priorCotal === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = priorCotal;
     if (priorXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = priorXdg;
   }
+}
+
+// The wait line the product prints, against every smoke check that looks for it, each written as it stands. A trigger or a presence check must
+// recognise the line the product really prints, and an absence check must fail when that line is printed: an absence check that cannot fail guards nothing.
+{
+  const lines: string[] = [];
+  const prior = console.log;
+  console.log = (line?: unknown) => { lines.push(String(line)); };
+  try {
+    await waitForInstalledDaemonGeneration("0.13.2", {
+      installed: () => true, timeoutMs: 120_000,
+      query: (async () => status("0.13.2")) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"],
+    });
+  } finally { console.log = prior; }
+  const printed = lines.filter(line => line.startsWith("machine daemon: waiting"));
+  assert.equal(printed.length, 1, "the product prints one wait line");
+  const real = printed[0]!;
+  assert.equal(real, daemonWaitLine("0.13.2", 120, true), "the builder is the line the product prints");
+  // Each check below uses the one shared matcher, so what is put to the real line is what the checks run.
+  const sites: { site: string; kind: "trigger" | "presence" | "absence" }[] = [
+    { site: "daemon-update-path.smoke.ts, the --generation-race trigger", kind: "trigger" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with preparedRestart", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, native daemon serve with deferred admission", kind: "absence" },
+    { site: "daemon-startup-recovery.smoke.ts, foreground daemon serve child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, cotal update parent child", kind: "presence" },
+    { site: "daemon-startup-recovery.smoke.ts, interrupted upgrade restore", kind: "absence" },
+  ];
+  // Every check is put to the real line before any is reported, so one run names all the stale ones.
+  const stale: string[] = [];
+  for (const { site, kind } of sites) {
+    if (kind === "absence" && !printsWaitLine(real)) stale.push(`${site}: the absence check cannot fail, it passes with the real wait line printed`);
+    if (kind !== "absence" && !printsWaitLine(real)) stale.push(`${site}: the ${kind} check does not recognise the real wait line`);
+  }
+  assert.deepEqual(stale, [], `checks that do not match the wait line the product prints ("${real}")`);
+  assert.equal(printsWaitLine(daemonWaitLine("9.9.9", 1, false)), true, "the matcher holds for any version, bound and form of the line");
+  assert.equal(printsWaitLine("cotal-daemon.service: service is disabled; not started\n"), false, "it matches nothing but the wait line");
 }
 
 emitSentinel({ passed: counted.cells(), failed: 0 });

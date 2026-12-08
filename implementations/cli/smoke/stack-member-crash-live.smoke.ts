@@ -16,8 +16,8 @@
  *     A broker-only repair serves the port the running manager advertises.
  *  4. A SIGINT with no stop request leaves that manager running. A plain SIGTERM, as `kill`, a
  *     systemd stop or a system shutdown sends, stops it and it exits. `chat` then refuses at once
- *     that no manager is running, rather than wait out a request no manager can answer; `up` starts
- *     the manager again.
+ *     that no live manager is registered. It reports the same while a Manager is alive but still
+ *     starting. The starting Manager registers once released; `up` starts the stack manager again.
  *  5. `status` reports the running manager as answering, and `status manager` names it as the
  *     manager with that Next instead of refusing it as an agent with none. Stopped with SIGSTOP, as a hang, it reads
  *     not answering by pid, `down --yes` and `ps` refuse it by pid, and `run ps` refuses
@@ -55,7 +55,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { pathToFileURL } from "node:url";
+import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, openTelemetryIntake, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { canonicalLocalProcessPath, deliveryCredsKey, DELIVERY_PIDFILE, identityRecord, readProcessCommand } from "@cotal-ai/workspace";
 
 const PORT = await freePort();
@@ -68,7 +69,7 @@ const root = join(base, "we ird $x 'q'");
 mkdirSync(root, { mode: 0o700 });
 const configDir = join(home, "xdg");
 const anchor = recordSmokeSandbox({ root, cotalHome: home, xdgConfigHome: configDir });
-const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" };
+const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, USERPROFILE: home, LOCALAPPDATA: home, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 const { check, finish } = createSuite();
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m/g, "");
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -82,6 +83,80 @@ const cliIn = (cwd: string, ...args: string[]) => {
 /** The words a shell reads from `text` pasted after a command: one per line. */
 const shellWords = (text: string | undefined) => text === undefined ? undefined : spawnSync("sh", ["-c", `printf '%s\\n' ${text}`], { encoding: "utf8" }).stdout;
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function checkSilentRoster(pid: number): Promise<void> {
+  const intake = await openTelemetryIntake();
+  try {
+    const child = spawn(process.execPath, [join(WT, "bin", "dist", "cotal.js"), "ps", "--space", "crash", "--json"], {
+      cwd: root, env: { ...env, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url, DO_NOT_TRACK: undefined }, stdio: ["ignore", "pipe", "ignore"], timeout: 65_000,
+    });
+    let out = "";
+    child.stdout.on("data", chunk => { out += chunk; });
+    const exit = await new Promise<number | null>(resolve => child.once("close", resolve));
+    const report = out ? JSON.parse(out) as { error?: { code: string; message: string; remedy: string }; result?: unknown } : {};
+    const error = report.error;
+    check("ps identifies the suspended manager and suggests resuming it", exit === 2 && error?.code === "TARGET_UNAVAILABLE" &&
+      error.message.includes(`(pid ${pid}) is suspended`) && error.remedy.includes(`kill -CONT ${pid}`) && !error.remedy.includes("kill -KILL") && report.result === null,
+      { exit, code: error?.code });
+    await intake.waitForCommand();
+    const events = intake.received.filter(row => row.event === "command" && row.command === "ps"), [event] = events;
+    check("the roster event records fixed text without the local Manager PID", events.length === 1 && event?.exitCode === 2 &&
+      event.outcome === "refused" && event.errorCode === "TARGET_UNAVAILABLE" && event.errorStack === null &&
+      event.errorMessage === "the stack Manager did not answer the roster read" && !JSON.stringify(events).includes(`pid ${pid}`),
+      { events: events.length, outcome: event?.outcome, code: event?.errorCode });
+  } finally { intake.server.close(); }
+}
+
+async function checkChatWhileManagerStarts(): Promise<void> {
+  const marker = join(base, "manager-starting"), release = join(base, "manager-start-release");
+  const preload = join(base, "pause-manager-start.mjs");
+  const manager = pathToFileURL(join(WT, "implementations/manager/dist/manager.js")).href;
+  writeFileSync(preload, `import { existsSync, writeFileSync } from "node:fs";
+import { setTimeout as wait } from "node:timers/promises";
+import { Manager } from ${JSON.stringify(manager)};
+const start = Manager.prototype.start;
+Manager.prototype.start = async function (...args) {
+  writeFileSync(${JSON.stringify(marker)}, String(process.pid), { mode: 0o600 });
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(${JSON.stringify(release)})) {
+    if (Date.now() >= deadline) throw new Error("fixture start was not released");
+    await wait(25);
+  }
+  return start.apply(this, args);
+};
+`, { mode: 0o600 });
+  // Supervise runs the real Manager in this child. The service command forks another process.
+  const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, join(WT, "bin/dist/cotal.js"), "supervise", "--space", "crash"], { cwd: root, env, stdio: "ignore" });
+  try {
+    for (let i = 0; i < 300 && child.exitCode === null && !existsSync(marker); i++) await sleep(100);
+    if (!existsSync(marker) || !child.pid || Number(readFileSync(marker, "utf8")) !== child.pid || !alive(child.pid))
+      throw new Error(`the private Manager did not reach startup (exit ${child.exitCode})`);
+    check("a real Manager process is alive before its registration", true);
+    const chat = cli("chat", "general", "--stdio", "--space", "crash");
+    check("chat reports an empty registry without claiming the starting Manager is stopped",
+      chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") &&
+      chat.out.includes("A manager may still be starting or unable to register") && alive(child.pid),
+    { exit: chat.status, claimsStopped: chat.out.includes("no manager is running for this space") });
+    const seat = "fixture-target-before-registration";
+    const stop = cli("stop", seat, "--space", "crash", "--json");
+    const report = JSON.parse(stop.stdout) as { target?: { agent?: string }; error?: { code: string; message: string; cause?: { code?: string } }; result?: unknown };
+    check("a targeted stop describes missing registration without claiming the Manager stopped",
+      stop.status === 2 && report.error?.code === "TARGET_UNAVAILABLE" && report.result === null && report.target?.agent === seat &&
+      report.error.cause?.code === "failed-precondition" && report.error.message.includes("no live manager is registered") &&
+      report.error.message.includes("no agent request was sent") && alive(child.pid),
+      { exit: stop.status, code: report.error?.code, native: report.error?.cause?.code, claimsStopped: report.error?.message.includes("no manager is running for this space") });
+    writeFileSync(release, "", { mode: 0o600 });
+    let answered = false;
+    for (let i = 0; i < 10 && child.exitCode === null && !answered; i++) {
+      answered = cli("ps", "--space", "crash", "--json").status === 0;
+      if (!answered) await sleep(200);
+    }
+    check("the same Manager registers after startup resumes", answered && alive(child.pid));
+  } finally {
+    await killAndAwaitExit(child, "SIGTERM");
+  }
+}
+
 /** The running member's owned instance, as `service --json` reports it. */
 const runningMember = (definition: string): { pid: number; instanceId: string } | undefined => {
   const r = cli("service", "--json");
@@ -161,6 +236,7 @@ try {
   const missingPlain = cli("endpoint", "--space", "missing-space", "--plain");
   check("the plain saved inventory refusal names the space and keeps plain output in its retry", missingPlain.status === 2
     && missingPlain.stdout === "" && missingPlain.out.includes("missing-space") && missingPlain.out.includes("`cotal endpoint --space <name> --plain`"), missingPlain.out);
+  check("ordinary crash fixture commands create no telemetry identity", !existsSync(join(home, process.platform === "win32" ? "Cotal" : ".cotal", "telemetry.json")));
   const offline = cli("endpoint", "--space", "crash", "--json");
   const savedInventory = JSON.parse(offline.stdout);
   check("the prepared space's saved inventory is readable without live registration reads", offline.status === 0
@@ -248,9 +324,9 @@ try {
   check("...and its Next names bare cotal up", ps.out.includes("start the stack's manager with bare `cotal up`"), ps.out);
   // The crashed manager is still registered, so chat waits out its describe and then refuses, since
   // no session was asked for.
-  const crashedChat = cli("chat", "general", "--plain");
+  const crashedChat = cli("chat", "general", "--space", "crash", "--plain");
   check("chat refuses TARGET_UNAVAILABLE, exit 2, saying chat-session-open was not sent", crashedChat.status === 2 && crashedChat.out.includes("TARGET_UNAVAILABLE") && crashedChat.out.includes("chat-session-open was not sent"), crashedChat.out);
-  check("...and its Next points to status", crashedChat.out.includes("cotal status shows whether this space's manager answers"), crashedChat.out);
+  check("...and its Next checks the space passed to chat", crashedChat.out.includes("`cotal status --space crash`"), crashedChat.out);
 
   const again = cli("up");
   check("up starts the manager again", again.status === 0, again.out);
@@ -291,8 +367,9 @@ try {
   const chatFrom = Date.now();
   const chat = cli("chat", "general", "--plain");
   const chatMs = Date.now() - chatFrom;
-  check("chat refuses at once: no manager is running to admit a chat session", chat.status === 2 && chat.out.includes("no manager is running for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, out: chat.out });
+  check("chat refuses at once when no live manager is registered", chat.status === 2 && chat.out.includes("no live manager is registered for this space to admit a chat session") && chatMs < 8_000, { ms: chatMs, exit: chat.status });
   check("...and its Next names bare cotal up", chat.out.includes("start the stack's manager with bare `cotal up`"), chat.out);
+  await checkChatWhileManagerStarts();
   const afterTerm = cli("up");
   check("up starts the manager after its SIGTERM stop", afterTerm.status === 0, afterTerm.out);
   check("...and ps is answered", cli("ps").status === 0);
@@ -310,14 +387,16 @@ try {
   if (hung !== undefined) process.kill(hung, "SIGSTOP");
   const hungStatus = cli("status");
   check("status reports a stopped stack manager as not answering, by pid", hung !== undefined && hungStatus.out.includes(`not answering · stack-manager pid ${hung}`), hungStatus.out);
-  check("...and leads its Next with ending that process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -KILL ${hung}`), hungStatus.out);
+  check("...and suggests resuming the suspended process", (hungStatus.out.split("\nNext\n")[1]?.split("\n")[0] ?? "").includes(`kill -CONT ${hung}`) && !hungStatus.out.includes(`kill -KILL ${hung}`), hungStatus.out);
   const refused = cli("down", "--yes");
   check("down refuses a manager that does not answer, naming its pid", refused.status === 2 && refused.out.includes("LIFECYCLE_BLOCKED") && refused.out.includes(`the manager process ${hung} is running but did not answer its endpoint`) && refused.out.includes("no stop was submitted"), refused.out);
   check("...and its Next ends that process", refused.out.includes(`end that process with kill -KILL ${hung}; the same command then finds it gone and goes on`), refused.out);
-  const silentPs = cli("ps");
-  check("ps names the running manager that did not answer, by pid, with the way out", silentPs.status === 2 && silentPs.out.includes("TARGET_UNAVAILABLE") && silentPs.out.includes(`this space's stack manager (pid ${hung}) is running but did not answer`) && silentPs.out.includes(`end that process with kill -KILL ${hung}; then bare \`cotal up\` starts the manager again`), silentPs.out);
+  if (hung === undefined) throw new Error("the fixture Manager did not have an owned process record");
+  await checkSilentRoster(hung);
   const silentRun = cli("run", "ps");
   check("run ps refuses TARGET_UNAVAILABLE, exit 2, and points to status for the same space", silentRun.status === 2 && silentRun.out.includes("TARGET_UNAVAILABLE") && silentRun.out.includes("`cotal status --space crash`"), silentRun.out);
+  if (hung !== undefined) process.kill(hung, "SIGCONT");
+  check("the same manager answers ps after resume", hung !== undefined && cli("ps").status === 0 && managerPid() === hung);
   if (hung !== undefined) process.kill(hung, "SIGKILL");
   for (let i = 0; i < 50 && hung !== undefined && alive(hung); i++) await sleep(100);
 

@@ -192,6 +192,14 @@ const R = await replay(true);
     result.messageId !== start.parentMessageId, { result: result.messageId, parent: start.parentMessageId });
   c("tool:the source timestamp comes from state.time, where a tool part actually keeps it",
     start.timestamp === 5, start.timestamp);
+  const viewOf = (tool: string, input: Record<string, unknown>) =>
+    (both({ id: `prt_v_${tool}`, messageID: "msg_1", type: "tool", callID: `toolu_v_${tool}`, tool, state: { status: "completed", input, output: "", time: { start: 5, end: 6 } } })
+      .find((e) => e.type === AGUI_EVENT_TYPE.TOOL_CALL_ARGS)?.cotal as { view?: unknown } | undefined)?.view;
+  c("view:an edit's ARGS carries its diff, from 1.x's filePath", JSON.stringify(viewOf("edit", { filePath: "/w/a.ts", oldString: "x", newString: "y" })) === JSON.stringify({
+    kind: "edit", title: "Edit /w/a.ts", locations: [{ path: "/w/a.ts" }], diffs: [{ path: "/w/a.ts", oldText: "x", newText: "y" }] }));
+  c("view:a bash call reads as its command, and todowrite and an MCP tool carry none",
+    JSON.stringify(viewOf("bash", { command: "ls -la" })) === JSON.stringify({ kind: "execute", title: "ls -la" }) && viewOf("todowrite", { todos: [] }) === undefined && viewOf("cotal_send", { text: "x" }) === undefined);
+  c("view:a bash call with no command reads as the tool's name", JSON.stringify((args.cotal as { view?: unknown } | undefined)?.view) === JSON.stringify({ kind: "execute", title: "bash" }), args.cotal);
   const failed = both({ id: "prt_2", messageID: "msg_1", type: "tool", callID: "toolu_bad", tool: "bash",
     state: { status: "error", error: "boom", time: { start: 7 } } });
   const call = unitOf(mapper.map({
@@ -282,7 +290,7 @@ const R = await replay(true);
     control?.runId === "run-new" && (control.events[0] as { type: string }).type === AGUI_EVENT_TYPE.RUN_STARTED, control);
 }
 
-const EXPECTED = 45;
+const EXPECTED = 48;
 c(`meta:every cell ran - ${EXPECTED} expected`, pass + fail === EXPECTED, `${pass + fail} cells reported`);
 
 console.log(

@@ -5,34 +5,15 @@
  * (`install-win32.ts`). Each runs the daemon as the user who installed it, which is the desktop
  * profile. A system-scoped headless profile (a system unit, a LaunchDaemon or a Windows service under
  * a service account) is not offered here, and nothing here runs as root or LocalSystem.
- *
  * Every mechanism keeps the same ownership rule. `install` publishes its source at an absent name
  * and records its exact digest in a receipt before any registration, and `uninstall` acts only on
  * the receipt's unchanged source and the job registered from it. A name alone is never a claim.
- *
- * On Linux it starts at login, restarts on its own when it dies, and keeps running after the
- * operator logs out, which on a headless box is what linger provides. The unit is written to the
- * user manager's own configuration directory and registered through the same bounded
- * `systemctl --user` steps the rest of this CLI uses for its owned units; nothing here is a second
- * supervision mechanism.
- *
- * Why not `cotal service install`. That route supervises a saved service *definition* in one
- * *space*, through an instance record, a revision-pinned supervisor receipt and a per-instance
- * private extension store. The machine daemon is none of those: it is one per-user singleton that
- * runs before any space is chosen, and its sign-in and registration are its own state, not a
- * space's. So this reuses that route's unit rendering, publication and registration primitives and
- * leaves its definition/instance apparatus alone.
- *
- * Linger is required, not worked around. Without it the user manager stops at logout and takes the
- * daemon with it, which is the opposite of a persistent service, so `install` enables it and
- * reports it as a change. A refusal to enable it fails the install; there is no degraded install
- * that quietly dies at logout. `uninstall` does not disable it again, because other user services
- * may rely on it.
+ * On Linux, require linger so the service survives logout and leave it enabled at removal.
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, posix } from "node:path";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, join, posix } from "node:path";
 import { homedir } from "node:os";
 import { recordedSourceIdentity, recordedSourceMarked } from "./install-identity.js";
 import { nativeRun } from "./install-native-run.js";
@@ -40,23 +21,32 @@ import { checkWindowsRecordedUnit } from "./ownership-win32.js";
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
-import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFile, writeSecretFileAtomic } from "@cotal-ai/core";
-import { codeSpan, CommandFailure, executionIdentity, readLocalRecordSource } from "@cotal-ai/workspace";
-import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { acquireLock, acquireLockAsync, inspectLock, mkSecretDir, processStartToken, writeSecretFileAtomic } from "@cotal-ai/core";
+import { codeSpan, CommandFailure, executionIdentity, homeCotalDir, readLocalRecordSource, readUpdateRecovery, recordEnvironmentOptOut } from "@cotal-ai/workspace";
+import { assertSystemdSource, assertSystemdSourceDirectory, createSystemdSource, daemonArgv, submitSystemdUnitControl, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "./install-cli-helpers.js";
 import { checkDir, daemonUserServiceEnv, EndpointRefusal, DAEMON_PROTOCOL_VERSION, type DaemonPaths } from "./endpoint.js";
-import { ClosedPeerRefusal, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
+import { ClosedPeerRefusal, isDaemonConnectBusy, isStoppingLifetime, openVerified, queryDaemon, readLine } from "./client.js";
 import { excludeLifetime, processBirth, readLifetimeRecord, type DaemonPeerLifetime } from "./lifetime.js";
 import { darwinLaunchdJob, lockExclusiveNb, windowsUserSid } from "@cotal-ai/seat";
 import { encode, type DaemonResponse } from "./protocol.js";
 import { launchAgentService, missingLaunchAgentProgram, renderLaunchAgent, xmlText } from "./install-darwin.js";
-import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy } from "./install-linux-repair.js";
-import { scheduledTaskName, scheduledTaskService } from "./install-win32.js";
+import { refuseTemporaryEntry } from "./temporary-copy.js";
+import { finishRecordedOomPolicyIntent, missingSystemdProgram, observeSystemdRepairUnit, reconcileInstalledSystemdOomPolicy as reconcileSystemdOomPolicy, reloadRecoveredSystemdSource, restoreLinuxLifetime, unitValue } from "./install-linux-repair.js";
+import { disableFailedPersonStart, scheduledTaskName, scheduledTaskService, windowsPersonStartFailure } from "./install-win32.js";
 import { daemonCommandCopy, windowsDaemonFirstStart } from "./guidance.js";
+import { linuxServiceNodePath, matchingLinuxServiceNode, retainLinuxServiceNode } from "./service-node.js";
+import { recoverLinuxServiceNode, renderRecoveredLinuxUnit, repairServiceProgram } from "./install-service-node.js";
 import { recoverPausedTask } from "./restart-recovery.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { serviceApplicationPath } from "./desktop-path.js";
+import { pinnedPath, serviceApplicationPath } from "./desktop-path.js";
+export { pinnedPath } from "./desktop-path.js";
+export { disableFailedPersonStart, windowsPersonStartFailure } from "./install-win32.js";
 import { removeAllServiceRecords } from "./service-records.js";
 import { assertServiceRepairPair, readServiceRepair, repairReplies, repairReplyResult, servicePolicyRepairFile, serviceRepairFile, sourceDigest } from "./service-repair.js";
+import { claimSuspendableServiceRepairLock, DAEMON_SYSTEMD_START_TIMEOUT_SEC, restoreParkedStartupReceipt, startSystemdDaemonUnit, startupRecoveryParkedReceiptFile } from "./startup-recovery.js";
+import { finishSourceEdit, publishSourceEdit, readSourceEdit, resumeSourceEditLocked } from "./install-source-edit.js";
+import { finishServiceRemoval, planInterruptedRemoval as planRemoval, recordServiceRemoval, resumeInterruptedRemoval } from "./install-removal.js";
+import { finishNativeInstall, installNativeSource, pendingNativeInstall, resumeNativeInstall } from "./install-native-intent.js";
 
 /** The native supervisor that runs the daemon: one per desktop OS. */
 export type ServiceMechanism = "systemd-user" | "launchd-agent" | "scheduled-task";
@@ -76,7 +66,7 @@ export interface UnitReceipt {
   readonly omittedRelativePathEntries?: readonly string[];
 }
 
-import { readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { damagedReceiptRecovery, InvalidServiceReceipt, readReceipt, restoreDamagedReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 export { unitReceiptFile } from "./install-receipt.js";
 import { clearPersonStop, personStopped } from "./service-stop.js";
 export { clearPersonStop, personStopped, startInstalled, stopInstalled } from "./service-stop.js";
@@ -86,25 +76,6 @@ export { clearPersonStop, personStopped, startInstalled, stopInstalled } from ".
 function daemonUnitName(daemonHome: string | undefined): string {
   if (daemonHome === undefined) return "cotal-daemon.service";
   return `cotal-daemon-${createHash("sha256").update(daemonHome).digest("hex").slice(0, 16)}.service`;
-}
-
-function writeReceipt(paths: DaemonPaths, receipt: UnitReceipt): void {
-  writeSecretFile(unitReceiptFile(paths), `${JSON.stringify(receipt)}\n`);
-}
-
-/** systemd unquotes a whole item, then expands specifiers and `ExecStart` variables. */
-function unitValue(value: string, exec = false): string {
-  if (!value || value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) throw new CommandFailure("refused", "USAGE_INVALID", "the daemon unit needs bounded arguments without terminal controls; no unit bytes were prepared");
-  const escaped = value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
-  return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
-}
-
-/** The invocation's own `PATH`, pinned absolute. A relative or empty entry would resolve against
- *  whichever directory the unit happens to start in, so it refuses instead. */
-export function pinnedPath(value = process.env.PATH ?? "", grammar: Pick<typeof posix, "delimiter" | "isAbsolute"> = { delimiter, isAbsolute }): string {
-  const entries = value.split(grammar.delimiter).filter((entry) => entry !== "");
-  if (!entries.length || entries.some((entry) => !grammar.isAbsolute(entry))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs an absolute, pinned PATH; a relative or empty entry was not inherited");
-  return entries.join(grammar.delimiter);
 }
 
 interface RenderedUnit {
@@ -121,8 +92,8 @@ interface RenderedUnit {
  * attempts. `WantedBy=default.target` is what starts it at login, and linger is what keeps that
  * target up after the operator logs out.
  */
-export function renderDaemonUnit(unitDirectory: string, daemonHome: string | undefined): RenderedUnit {
-  const argv = daemonServeArgv(daemonHome);
+export function renderDaemonUnit(unitDirectory: string, daemonHome: string | undefined, applicationPath?: string, serviceNode?: string): RenderedUnit {
+  const argv = daemonServeArgv(daemonHome, serviceNode);
   if (argv[0]!.includes("$")) throw new CommandFailure("refused", "UNSUPPORTED", "the native executable path contains a systemd variable marker; the installer did not guess its expansion");
   const unit = daemonUnitName(daemonHome);
   const bytes = [
@@ -132,8 +103,8 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
     "[Service]",
     "Type=notify",
     "NotifyAccess=all",
-    "TimeoutStartSec=60",
-    `Environment=PATH=${unitValue(serviceApplicationPath())}`,
+    `TimeoutStartSec=${DAEMON_SYSTEMD_START_TIMEOUT_SEC}`,
+    `Environment=PATH=${unitValue(serviceApplicationPath(applicationPath))}`,
     "Environment=COTAL_DAEMON_NATIVE_SERVICE=1",
     `ExecStart=${argv.map((part) => unitValue(part, true)).join(" ")}`,
     "Restart=always",
@@ -152,12 +123,17 @@ export function renderDaemonUnit(unitDirectory: string, daemonHome: string | und
 
 /** The command every mechanism runs: `daemonArgv()` (the durable Node binary, the daemon heap flags
  *  and this CLI's own entry), then `daemon serve` and the explicit daemon home. */
-export function daemonServeArgv(daemonHome: string | undefined): string[] {
+export function daemonServeArgv(daemonHome: string | undefined, serviceNode?: string): string[] {
   const cli = daemonArgv();
+  if (serviceNode) cli[0] = serviceNode;
   const entry = cli.at(-1);
   if (cli.length < 2 || entry === undefined) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs this CLI's durable Node and entry paths; a transient loader was not pinned");
   if (!isAbsolute(cli[0]!) || !isAbsolute(entry)) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit needs absolute Node and entry paths");
-  if (!cli.slice(1, -1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit pins only Node flags between its executable and its entry");
+  if (!cli.slice(1, -1).every((flag) => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(flag))) {
+    throw new CommandFailure("refused", "UNSUPPORTED", "the daemon unit requires long Node options in --name or --name=value form, with no whitespace or double quotes in values", {
+      remedy: "rerun the original command and Cotal options using the installed `cotal` executable directly. If the service needs a Node option with a value, use its `--name=value` form if Node supports it",
+    });
+  }
   if (process.platform === "win32" && existsSync(join(dirname(dirname(entry)), "desktop-runtime.json"))) {
     const launcher = join(dirname(cli[0]!), "cotal-desktop.exe");
     if (!existsSync(launcher)) throw new CommandFailure("refused", "UNSUPPORTED", "the packaged desktop daemon launcher is missing; no console-program task was substituted");
@@ -213,7 +189,8 @@ export interface NativeService {
   readonly mechanism: Exclude<ServiceMechanism, "systemd-user">;
   plan(paths: DaemonPaths, daemonHome: string | undefined, argv: readonly string[], searchPath: () => string): NativePlan;
   publish(plan: NativePlan): void;
-  register(plan: NativePlan): void;
+  register(plan: Pick<NativePlan, "unit" | "unitPath">): void;
+  finishInstall(receipt: UnitReceipt): void;
   check(receipt: UnitReceipt): void;
   stopped(receipt: UnitReceipt): boolean;
   isEnabled?(receipt: UnitReceipt): boolean;
@@ -340,7 +317,7 @@ function refuseInstalled(paths: DaemonPaths, daemonHome: string | undefined): vo
   });
 }
 
-function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime): boolean {
+function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: DaemonPeerLifetime, startupRecovery: boolean | "observe" = false): boolean {
   if (process.platform !== "darwin" && process.platform !== "linux") return false;
   const held = inspectLock(join(paths.state, "service-repair.lock"));
   const otherOwner = held.state === "active" && held.owner.pid !== process.pid;
@@ -348,7 +325,9 @@ function assertNoServiceRepair(paths: Pick<DaemonPaths, "state">, stopPeer?: Dae
   const peerOwnsLock = otherOwner && stopPeer?.pid === held.owner.pid && Boolean(held.owner.start)
     && (process.platform === "linux" ? held.owner.start === stopPeer.birth
       : held.owner.start === processStartToken(stopPeer.pid) && processBirth(stopPeer.pid) === stopPeer.birth);
-  if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
+  if ((otherOwner && !peerOwnsLock) || readServiceRepair(paths.state) || readSourceEdit(paths.state) || (process.platform === "linux" && readServiceRepair(paths.state, servicePolicyRepairFile(paths.state)))) throw new CommandFailure("refused", "CONFLICT", "the daemon service has an unfinished repair; run `cotal daemon status` to finish it");
+  if (startupRecovery === "observe" && process.platform === "linux" && lstatSync(startupRecoveryParkedReceiptFile(paths), { throwIfNoEntry: false })) throw new CommandFailure("refused", "CONFLICT", "the daemon service is recovering an interrupted update; retry once startup recovery finishes");
+  if (startupRecovery !== "observe" && !otherOwner && process.platform === "linux") restoreParkedStartupReceipt(paths, startupRecovery);
   return peerOwnsLock;
 }
 
@@ -365,7 +344,7 @@ export function planInstall(paths: DaemonPaths, daemonHome: string | undefined):
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}) };
   }
   const user = invokingUser();
-  const rendered = renderDaemonUnit(systemdUserUnitDirectory(), daemonHome);
+  const rendered = renderDaemonUnit(systemdUserUnitDirectory(), daemonHome, undefined, process.platform === "linux" ? linuxServiceNodePath(paths.state) : undefined);
   const existing = readReceipt(paths);
   if (existing) {
     const recorded = recordedUnit(paths, daemonHome);
@@ -403,25 +382,34 @@ interface InstallResult extends InstallPlan {
  * is the first change the operator would have to undo. So a failure anywhere after that still
  * leaves a unit `uninstall` can find and remove, never an enabled unit nothing records.
  */
-export function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
+export async function applyInstall(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
+  refuseTemporaryEntry();
+  if (process.platform === "linux") await resumeInterruptedServiceChange(paths, daemonHome);
+  // Before the service first starts: it never sees this process's DO_NOT_TRACK or COTAL_TELEMETRY.
+  recordEnvironmentOptOut(process.env);
   if (process.platform !== "darwin" && process.platform !== "linux" && process.platform !== "win32") return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries);
   // First-time Linux setup must confirm the service manager before creating daemon state.
   if (process.platform === "linux" && !existsSync(paths.state)) planInstall(paths, daemonHome);
   mkSecretDir(paths.state);
   const lock = acquireLock(join(paths.state, "service-repair.lock"));
-  try { return applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries); }
+  try { return await applyInstallUnlocked(paths, daemonHome, omittedRelativePathEntries); }
   finally { lock.release(); }
 }
 
-function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): InstallResult {
+async function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined, omittedRelativePathEntries?: readonly string[]): Promise<InstallResult> {
   const omitted = omittedRelativePathEntries?.length ? { omittedRelativePathEntries } : {};
   const service = nativeService();
   if (service) {
+    if (pendingNativeInstall(paths)) {
+      const recovered = resumeNativeInstallUnderLock(paths, daemonHome, service);
+      if (recovered) {
+        const { receipt: { unit, unitPath, unitSha256: sha256 }, user, restart, wantedBy } = recovered;
+        return { mechanism: service.mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
+      }
+    }
     const plan = nativeInstallPlan(service, paths, daemonHome);
     mkSecretDir(paths.state);
-    service.publish(plan);
-    writeReceipt(paths, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
-    service.register(plan);
+    installNativeSource(paths, service, plan, { v: 1, mechanism: plan.mechanism, unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
     clearPersonStop(paths);
     const { mechanism, unit, unitPath, sha256, user, restart, wantedBy } = plan;
     return { mechanism, unit, unitPath, sha256, user, restart, wantedBy, ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted, state: "installed" };
@@ -429,16 +417,17 @@ function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined
   const plan = planInstall(paths, daemonHome);
   if (plan.alreadyInstalled) return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   if (plan.recovered) {
-    submitSystemdUnitControl("stop", plan.unit);
-    const stopped = recoveredLinuxUnit(daemonHome);
-    if (!stopped || stopped.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed during its native stop; no receipt was restored and it was not started");
-    mkSecretDir(paths.state);
-    writeReceipt(paths, { v: 1, mechanism: "systemd-user", unit: plan.unit, unitPath: plan.unitPath, unitSha256: plan.sha256, installedAt: new Date().toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}), ...omitted });
-    submitSystemdUnitControl("start", plan.unit);
-    clearPersonStop(paths);
+    const receipt = recoveredLinuxUnit(daemonHome);
+    if (!receipt || receipt.unitSha256 !== plan.sha256) throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed; no service record was restored");
+    recoverLinuxServiceNode(paths.state, receipt.unitPath);
+    await restoreLinuxLifetime(paths, receipt);
+    writeReceipt(paths, { ...receipt, ...omitted });
     return { ...plan, lingerEnabled: plan.lingerAlready, ...omitted, state: "installed" };
   }
-  const rendered = renderDaemonUnit(dirname(plan.unitPath), daemonHome);
+  const node = process.platform === "linux" ? linuxServiceNodePath(paths.state) : undefined;
+  // This copy is published before the unit. A failed install may leave an unreferenced copy.
+  if (node) retainLinuxServiceNode(paths.state, node);
+  const rendered = renderDaemonUnit(dirname(plan.unitPath), daemonHome, undefined, node);
   // This daemon's own state directory, which holds the receipt below. It is ours, so it is created
   // 0700 and checked; the user manager's unit directory is the operator's and is only created when
   // it is absent, never hardened or repaired when it is already there.
@@ -462,6 +451,26 @@ function applyInstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined
   return { ...plan, lingerEnabled: true, ...omitted, state: "installed" };
 }
 
+/** Plan from verified removal evidence without making a native change. */
+export function planInterruptedRemoval(paths: DaemonPaths, home?: string) {
+  return planRemoval(paths, home, daemonUnitName(home));
+}
+
+export async function resumeInterruptedServiceChange(paths: DaemonPaths, home?: string, expectedRemoval?: string, expectedInstall?: string): Promise<void> {
+  await resumeSourceEdit(paths, home);
+  await resumeInterruptedRemoval(paths, home, daemonUnitName(home), () => recordedUnit(paths, home, nativeRun, false, true).receipt, () => clearPersonStop(paths), expectedRemoval);
+  await resumeNativeInstall(paths, () => resumeNativeInstallUnderLock(paths, home, nativeService()!, expectedInstall), expectedInstall);
+}
+
+function resumeNativeInstallUnderLock(paths: DaemonPaths, home: string | undefined, service: NativeService, expectedInstall?: string) {
+  return finishNativeInstall(paths, home, service, receipt => {
+    if (service.mechanism === "scheduled-task") checkWindowsRecordedUnit(paths, receipt, service);
+    else service.check(receipt);
+    if (!recordedSourceIdentity(receipt, service.mechanism, () => daemonServeArgv(home)).same)
+      throw new CommandFailure("refused", "CONFLICT", "The unfinished background service setup belongs to another installation. Nothing was changed.");
+  }, expectedInstall);
+}
+
 export interface UninstallPlan {
   readonly mechanism: ServiceMechanism;
   readonly unit: string;
@@ -469,14 +478,33 @@ export interface UninstallPlan {
   readonly installedAt: string;
 }
 
-function recoveredLinuxUnit(daemonHome: string | undefined): UnitReceipt | undefined {
+export interface DaemonStartPlan extends UninstallPlan {
+  /** Non-enumerable version pin when startup update-recovery restored the previous CLI. */
+  readonly recoveredVersion?: string;
+}
+
+export function withRecoveredVersion(plan: UninstallPlan, recoveredVersion: string | undefined): DaemonStartPlan {
+  if (!recoveredVersion) return plan;
+  return Object.defineProperty({ ...plan }, "recoveredVersion", {
+    value: recoveredVersion,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
+function recoveredLinuxUnit(daemonHome: string | undefined, applicationPath?: string): UnitReceipt | undefined {
   if (process.platform !== "linux") return undefined;
   const unitDirectory = systemdUserUnitDirectory();
-  try { lstatSync(join(unitDirectory, daemonUnitName(daemonHome))); }
+  const unitPath = join(unitDirectory, daemonUnitName(daemonHome));
+  try { lstatSync(unitPath); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
   // A name is not authority. Require this installation's exact protected source and loaded fragment.
-  const rendered = renderDaemonUnit(unitDirectory, daemonHome);
-  try { assertSystemdSource(rendered.unitPath, rendered.sha256); }
+  const state = daemonHome ?? join(homeCotalDir(), "daemon");
+  let rendered: RenderedUnit;
+  try {
+    rendered = renderRecoveredLinuxUnit(state, unitPath, node => renderDaemonUnit(unitDirectory, daemonHome, applicationPath, node));
+    assertSystemdSource(rendered.unitPath, rendered.sha256);
+  }
   catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source does not match this installation's protected unit; nothing was changed"); }
   const names = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload"];
   const read = nativeRun("systemctl", ["--user", "show", rendered.unit, "--all", "--no-pager", ...names.map(name => `--property=${name}`)]);
@@ -488,12 +516,33 @@ function recoveredLinuxUnit(daemonHome: string | undefined): UnitReceipt | undef
   }
   if (read.status !== 0 || values.size !== names.length || values.get("Id") !== rendered.unit || values.get("LoadState") !== "loaded" || values.get("FragmentPath") !== rendered.unitPath || values.get("DropInPaths") !== "" || values.get("NeedDaemonReload") !== "no")
     throw new CommandFailure("refused", "CONFLICT", "the surviving daemon unit is modified, overridden or not loaded from this installation's exact source; nothing was changed");
+  try { assertSystemdSource(rendered.unitPath, rendered.sha256); }
+  catch { throw new CommandFailure("refused", "CONFLICT", "the surviving daemon source changed during inspection; no service record was restored"); }
   return { v: 1, mechanism: "systemd-user", unit: rendered.unit, unitPath: rendered.unitPath, unitSha256: rendered.sha256, installedAt: lstatSync(rendered.unitPath).birthtime.toISOString(), ...(daemonHome !== undefined ? { daemonHome } : {}) };
 }
 
+export function lifetimeRepairReceipt(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
+  if (process.platform !== "linux") return undefined;
+  if (!existsSync(unitReceiptFile(paths))) return recoveredLinuxUnit(home, applicationPath);
+  const recorded = recordedUnit(paths, home);
+  return recordedDaemonIdentity(recorded).same ? recorded.receipt : undefined;
+}
+
+export function planServiceReceiptRecovery(paths: DaemonPaths, home: string | undefined, applicationPath?: string): UnitReceipt | undefined {
+  if (process.platform !== "linux" && process.platform !== "win32") return undefined;
+  return damagedReceiptRecovery(paths, () => checkDir(paths.state), () => {
+    assertNoServiceRepair(paths);
+    return process.platform === "win32" ? scheduledTaskService(nativeRun).recoverReceipt(paths, home, daemonServeArgv(home)) : recoveredLinuxUnit(home, applicationPath);
+  });
+}
+
+export function restoreServiceReceipt(paths: DaemonPaths, home: string | undefined, digest: string, applicationPath?: string): void {
+  return restoreDamagedReceipt(paths, digest, () => planServiceReceiptRecovery(paths, home, applicationPath), acquireLock);
+}
+
 /** The recorded unit, refused unless this OS runs its mechanism and its source and job are unchanged. */
-export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
-  if (!repairing) assertNoServiceRepair(paths);
+export function recordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: string | undefined, run: NativeRun = nativeRun, recover = false, repairing: boolean | "observe" = false, missingReceipt?: () => CommandFailure): { receipt: UnitReceipt; plan: UninstallPlan; service: NativeService | undefined; recovered?: boolean } {
+  if (repairing !== true) assertNoServiceRepair(paths, undefined, repairing);
   const service = nativeService(run);
   const saved = readReceipt(paths);
   const receipt = saved ?? (recover ? recoveredLinuxUnit(daemonHome) : undefined);
@@ -527,7 +576,6 @@ function assertLinuxRecordedUnit(paths: Pick<DaemonPaths, "state">, daemonHome: 
   try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); }
   catch { throw new CommandFailure("refused", "CONFLICT", `${receipt.unitPath} is not the unit this daemon installed; nothing was removed`); }
 }
-
 /** The exact recorded unit `uninstall` would remove, refusing a receipt that no longer matches. */
 export function planUninstall(paths: DaemonPaths, daemonHome: string | undefined, missingReceipt?: () => CommandFailure): UninstallPlan {
   return recordedUnit(paths, daemonHome, nativeRun, true, false, missingReceipt).plan;
@@ -564,25 +612,38 @@ export function planInstalledPathRefresh(paths: DaemonPaths, daemonHome?: string
     ...pinnedPath(pinnedPathMatch(plan.mechanism, source).old, posix).split(posix.delimiter),
   ])].join(posix.delimiter);
   const next = refreshedDaemonPath(plan.mechanism, source, serviceApplicationPath(merged, os))!;
-  const sha256 = createHash("sha256").update(next).digest("hex");
   return (assertOwner) => {
     const lock = process.platform === "darwin" || process.platform === "linux" ? acquireLock(join(paths.state, "service-repair.lock")) : undefined;
     try {
     assertOwner?.();
     const current = recordedUnit(paths, daemonHome).receipt;
     if (current.unitSha256 !== receipt.unitSha256) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service changed during setup; run setup again");
-    writeSecretFileAtomic(receipt.unitPath, next);
-    try { writeSecretFileAtomic(unitReceiptFile(paths), `${JSON.stringify({ ...receipt, unitSha256: sha256 })}\n`); }
-    catch (error) { writeSecretFileAtomic(receipt.unitPath, source); throw error; }
-    assertSystemdSource(receipt.unitPath, sha256);
-    if (plan.mechanism === "systemd-user") submitSystemdUnitRegistration("reload", receipt.unit);
+    publishSourceEdit(paths, receipt, source, next);
     } finally { lock?.release(); }
   };
 }
 
+export function prepareLinuxAccountResume(recorded: ReturnType<typeof recordedUnit>): string | undefined {
+  if (!recordedDaemonIdentity(recorded).same) return;
+  const { unit } = recorded.plan;
+  const env = daemonUserServiceEnv();
+  const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", unit, "--property=UnitFileState", "--value"], env, 5000);
+  const state = read.status === 0 ? read.stdout.trim() : "";
+  if (!state) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded service's enablement state could not be verified; it was not started", { remedy: linuxAutostartUnverified(unit) });
+  if (state !== "disabled") return state;
+  const user = invokingUser();
+  const linger = readLinger(user);
+  if (linger === undefined) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded service's linger setting could not be verified; it was not started", { remedy: linuxAutostartUnverified(unit, user) });
+  if (!linger) throw new CommandFailure("refused", "PERMISSION_DENIED", "linger is off, so the recorded service was not enabled or started", {
+    remedy: `Ask an administrator to run ${codeSpan(enableLingerCommand(user))}, then run setup again.`,
+  });
+  submitSystemdUnitRegistration("reload", unit, env);
+  return state;
+}
+
 /** Start only an enabled, same-installation POSIX unit or LaunchAgent during update, never overriding an operator disable. */
-export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: string | undefined): Promise<{ started: boolean; unit: string; state: string }> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: string | undefined, onStartupProgress?: () => void): Promise<{ started: boolean; unit: string; state: string }> {
+  const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
   const recorded = recordedUnit(paths, daemonHome);
@@ -599,15 +660,25 @@ export async function startEnabledInstalled(paths: DaemonPaths, daemonHome: stri
   const state = read.stdout.trim();
   if (!state) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `systemctl --user show ${plan.unit} reported an empty UnitFileState; nothing was started`);
   if (state !== "enabled") return { started: false, unit: plan.unit, state };
-  submitSystemdUnitControl("start", plan.unit, daemonUserServiceEnv());
+  await startSystemdDaemonUnit(paths, daemonHome, plan.unit, {
+    refusalStyle: "unit-control",
+    suspendServiceLock: lock.suspend,
+    onStartupProgress,
+  });
   return { started: true, unit: plan.unit, state: "enabled" };
-  } finally { lock?.release(); }
+  } finally { lock.release(); }
 }
 
 /** Validate a present service receipt from persistent state without runtime discovery. Return false only when absent. */
 export function preflightInstalledDaemon(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): boolean {
   try { lstatSync(unitReceiptFile(paths)); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (process.platform !== "linux" || !existsSync(startupRecoveryParkedReceiptFile(paths))) return false;
+    const startupReconcileChild = process.env.COTAL_UPDATE_PARENT === String(process.ppid) && readUpdateRecovery()?.phase === "restoring";
+    assertNoServiceRepair(paths, undefined, startupReconcileChild);
+    if (!lstatSync(unitReceiptFile(paths), { throwIfNoEntry: false })) return false;
+  }
   if (expectedArgv) {
     const { receipt, plan } = recordedUnit(paths, daemonHome);
     recordedSourceIdentity(receipt, plan.mechanism, () => [...expectedArgv]);
@@ -652,7 +723,7 @@ export function reconcileMissingShellRuntime(paths: Pick<DaemonPaths, "state">):
   const root = process.env.npm_config_prefix;
   if (!root || !isAbsolute(root)) return;
   const lock = acquireLock(join(paths.state, "service-repair.lock"));
-  try { reconcileShellRuntime(paths, root); }
+  try { resumeSourceEditUnderLock(paths, undefined); reconcileShellRuntime(paths, root); }
   finally { lock.release(); }
 }
 
@@ -668,14 +739,20 @@ function reconcileShellRuntime(paths: Pick<DaemonPaths, "state">, root: string):
   const old = executable.replace(/\\([\\"])/g, "$1").replaceAll("%%", "%").replaceAll("$$", "$");
   if (!recordedSourceMarked(receipt, plan.mechanism) || !old.startsWith(join(root, "runtime") + "/") || old.split("/").includes("..") || existsSync(old)) return;
   const next = source.replace(/^ExecStart="(?:\\.|[^"\\])*"/m, `ExecStart=${unitValue(argv[0]!, true)}`);
-  const sha256 = createHash("sha256").update(next).digest("hex");
   // Revalidate the receipt and source immediately before publishing the owned rewrite.
   if (recordedUnit(paths, undefined).receipt.unitSha256 !== receipt.unitSha256) throw new CommandFailure("refused", "CONFLICT", "the recorded daemon service changed during installation");
-  writeSecretFileAtomic(receipt.unitPath, next);
-  try { writeSecretFileAtomic(unitReceiptFile(paths), `${JSON.stringify({ ...receipt, unitSha256: sha256 })}\n`); }
-  catch (error) { writeSecretFileAtomic(receipt.unitPath, source); throw error; }
-  assertSystemdSource(receipt.unitPath, sha256);
-  submitSystemdUnitRegistration("reload", plan.unit, daemonUserServiceEnv());
+  publishSourceEdit(paths, receipt, source, next, daemonUserServiceEnv());
+}
+
+function resumeSourceEditUnderLock(paths: Pick<DaemonPaths, "state">, home: string | undefined, expected?: string): void {
+  const service = process.platform === "darwin" ? launchAgentService(nativeRun) : undefined;
+  finishSourceEdit(paths, home, expected, receipt => service ? service.check(receipt) : assertLinuxRecordedUnit(paths, home, receipt), receipt => {
+    if (!service) reloadRecoveredSystemdSource(receipt);
+  });
+}
+
+export function resumeSourceEdit(paths: Pick<DaemonPaths, "state">, home: string | undefined, expected?: string): Promise<void> {
+  return resumeSourceEditLocked(paths, () => resumeSourceEditUnderLock(paths, home, expected), expected);
 }
 
 /** Upgrade an unmodified same-installation Linux unit's OOMPolicy in place without restarting running seats. */
@@ -684,9 +761,9 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
 }
 
 /** The executable and entry pinned by the verified native source, compared with this CLI. */
-export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[]): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
-  const recorded = recordedUnit(paths, daemonHome);
-  const identity = expectedArgv ? recordedSourceIdentity(recorded.receipt, recorded.plan.mechanism, () => [...expectedArgv]) : recordedDaemonIdentity(recorded);
+export function installedDaemonIdentity(paths: Pick<DaemonPaths, "state">, daemonHome?: string, expectedArgv?: readonly string[], mode?: "observe"): { same: boolean; installed: string; installedEntry: string; current: string; receiptKey: string } {
+  const recorded = recordedUnit(paths, daemonHome, nativeRun, false, mode);
+  const identity = recordedDaemonIdentity(recorded, expectedArgv);
   return { ...identity, receiptKey: `${recorded.receipt.installedAt}:${recorded.receipt.unitSha256}` };
 }
 
@@ -712,7 +789,10 @@ export function linuxMissingProgram(paths: Pick<DaemonPaths, "state">): boolean 
 export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHome?: string, report?: (line: string) => void): Promise<boolean> {
   const linux = process.platform === "linux";
   if (!linux && process.platform !== "darwin") return false;
-  if (linux) await finishRecordedOomPolicyIntent(paths, daemonHome, daemonUnitName(daemonHome), report);
+  await resumeInterruptedServiceChange(paths, daemonHome);
+  if (linux) {
+    await finishRecordedOomPolicyIntent(paths, daemonHome, daemonUnitName(daemonHome), report);
+  }
   const remedy = `inspect the recorded service. To replace a verified installation, run ${codeSpan(daemonCommandCopy("uninstall", daemonHome, ["--yes"]) + " && " + daemonCommandCopy("install", daemonHome))}`;
   const missing = (receipt: UnitReceipt) => linux ? missingSystemdProgram(readFileSync(receipt.unitPath, "utf8")) : missingLaunchAgentProgram(receipt);
   const failure = (detail: string, code: "CONFLICT" | "TARGET_UNAVAILABLE" | "LIFECYCLE_BLOCKED" = "CONFLICT") =>
@@ -724,9 +804,11 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
       if (!readLocalRecordSource(unitReceiptFile(paths), 64 * 1024, true)) throw failure("the install receipt was not verified");
     } else if (!readReceipt(paths)) return false;
   } catch (error) {
+    if (error instanceof InvalidServiceReceipt) throw error;
     if (linux) throw new CommandFailure("refused", error instanceof CommandFailure && error.code === "CONFLICT" ? "CONFLICT" : "TARGET_UNAVAILABLE", `could not verify the recorded daemon program: ${(error as Error).message}`, { remedy });
     throw error;
   }
+  recordEnvironmentOptOut(process.env);
   const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"), linux ? { onTimeout: () => failure("another command is still repairing the recorded service. Run `cotal daemon status` to check it") } : undefined);
   const systemd = (receipt: UnitReceipt, previous?: string) => {
     const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
@@ -775,24 +857,15 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
     if (!intent && !missing(receipt)) return false;
     if (receipt.daemonHome !== daemonHome || !recordedSourceMarked(receipt, plan.mechanism)) throw failure("the service does not prove this daemon's native source; nothing was changed");
     const previousSource = intent?.previousSource ?? readFileSync(receipt.unitPath, "utf8");
-    const argv = daemonServeArgv(daemonHome);
+    const { argv, node } = repairServiceProgram(paths, node => daemonServeArgv(daemonHome, node), intent?.argv);
     const entry = argv[argv.indexOf("daemon") - 1]!;
     const manifest = JSON.parse(readFileSync(join(dirname(dirname(entry)), "package.json"), "utf8"));
     if (manifest.name !== "cotal-ai" || typeof manifest.version !== "string" || !manifest.version) throw failure("this Cotal installation's package could not be verified");
     const installedVersion = manifest.version as string;
     const version = intent?.version ?? installedVersion;
     if (installedVersion !== version) throw new Error("the recorded repair destination version changed; no service was stopped");
-    if (intent && JSON.stringify(intent.argv) !== JSON.stringify(argv)) throw new Error("the repair must finish from its recorded Cotal installation");
     let hostedSpaces = intent?.hostedSpaces ?? [];
-    // A running process loaded from the deleted bundle is not a replacement installation.
-    for (const file of [argv[0]!, entry, ...(linux ? [] : [join(dirname(entry), "daemon-cwd.js")])]) {
-      if (!statSync(file).isFile()) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", "this Cotal installation cannot repair the missing daemon program; reinstall Cotal first");
-    }
-    if (linux) {
-      accessSync(argv[0]!, constants.X_OK);
-      accessSync(entry, constants.R_OK);
-    }
-    const renderedUnit = linux && !intent ? renderDaemonUnit(dirname(receipt.unitPath), daemonHome) : undefined;
+    const renderedUnit = linux && !intent ? renderDaemonUnit(dirname(receipt.unitPath), daemonHome, undefined, node) : undefined;
     const next = intent ? { text: intent.nextSource, sha256: sourceDigest(intent.nextSource) }
       : renderedUnit ? { text: renderedUnit.bytes, sha256: renderedUnit.sha256 }
       : renderLaunchAgent({ label: receipt.unit, argv, searchPath: serviceApplicationPath(), workingDirectory: homedir(), logPath: join(paths.state, "daemon.log") });
@@ -904,8 +977,9 @@ export async function repairMissingInstalledProgram(paths: DaemonPaths, daemonHo
   }
 }
 
-function recordedDaemonIdentity({ receipt, plan }: ReturnType<typeof recordedUnit>): { same: boolean; installed: string; installedEntry: string; current: string } {
-  return recordedSourceIdentity(receipt, plan.mechanism, () => daemonServeArgv(receipt.daemonHome));
+function recordedDaemonIdentity({ receipt, plan }: ReturnType<typeof recordedUnit>, expectedArgv?: readonly string[]): { same: boolean; installed: string; installedEntry: string; current: string } {
+  const home = receipt.daemonHome;
+  return recordedSourceIdentity(receipt, plan.mechanism, expectedArgv ?? (() => daemonServeArgv(home)), executable => matchingLinuxServiceNode(home ?? join(homeCotalDir(), "daemon"), executable));
 }
 
 export interface DaemonOwnershipObservation {
@@ -1000,73 +1074,42 @@ export async function requestInstalledDaemon(socket: Awaited<ReturnType<typeof o
   return reply.result;
 }
 
-/** An automatic helper's captured authority, retained until its single activation deadline. */
-interface WindowsAutomaticRestart {
-  readonly deadline: number;
-  readonly receipt: string;
-  readonly pid: number;
-  readonly start: string;
-  readonly exited: () => boolean;
-}
-
-/** Restart the recorded Windows task only after the pinned daemon lifetime exits. A person's start
- *  that was not proven ends disabled, and the marker stays because nothing started. */
-export function disableFailedPersonStart(paths: Pick<DaemonPaths, "state">, task: { prepareStop(receipt: UnitReceipt): unknown }, receipt: UnitReceipt, startOnly: boolean): boolean {
-  if (!startOnly || !personStopped(paths)) return false;
-  try { task.prepareStop(receipt); return true; }
-  catch { return false; }
-}
-
-export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, automatic?: WindowsAutomaticRestart, resume = false): Promise<UninstallPlan> {
-  const remaining = (limit: number): number => {
-    if (!automatic) return limit;
-    const left = automatic.deadline - Date.now();
-    if (left <= 0) throw new Error("Windows automatic activation deadline expired; release remains installed; use Start service");
-    return Math.min(limit, left);
-  };
-  const run: NativeRun = automatic ? (file, args, env) => nativeRun(file, args, env, remaining(30_000)) : nativeRun;
-  const recorded = () => recordedUnit(paths, daemonHome, run, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
+/** Run only while the caller holds the service lock. */
+export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: string, expectedVersion?: string, report?: (detail: string) => void, startOnly = false, resume = false, restoreRegistration = false): Promise<UninstallPlan> {
+  restoreRegistration = startOnly && resume && restoreRegistration;
+  const recorded = () => recordedUnit(paths, daemonHome, nativeRun, false, false, startOnly ? () => new CommandFailure("refused", "TARGET_NOT_FOUND", "no scheduled task installation is recorded for this daemon", { remedy: windowsDaemonFirstStart(daemonHome) }) : undefined);
   const { receipt, plan } = recorded();
   if (process.platform !== "win32" || plan.mechanism !== "scheduled-task") throw new CommandFailure("refused", "UNSUPPORTED", "Windows daemon restart requires the recorded scheduled task");
-  if (automatic && JSON.stringify(receipt) !== automatic.receipt) throw new Error("the captured Windows installation changed before activation");
-  const task = scheduledTaskService(run);
-  if (automatic) {
-    const observed = task.inspect(receipt);
-    if (!observed.present || observed.enabled !== true) throw new Error("the captured Windows task is absent or disabled; activation refused");
-  }
+  if (!resume && personStopped(paths)) throw new CommandFailure("refused", "CONFLICT", "You stopped the background service. It stays installed.", { native: { code: "RESTART_STOPPED" } });
+  const task = scheduledTaskService(nativeRun);
   const before = readLifetimeRecord(paths.lock);
   let socket: Awaited<ReturnType<typeof openVerified>> | undefined;
-  try { socket = await openVerified({ paths, timeoutMs: remaining(5000) }); }
+  try { socket = await openVerified({ paths, timeoutMs: 5000 }); }
   catch (error) {
-    if (!(error instanceof EndpointRefusal && (error.code === "NOT_RUNNING" || ((startOnly || automatic) && error.code === "PEER_NOT_LOCK_OWNER")))) throw error;
+    if (!(error instanceof EndpointRefusal && (error.code === "NOT_RUNNING" || (startOnly && error.code === "PEER_NOT_LOCK_OWNER")))) throw error;
   }
   socket?.on("error", () => {});
   const owner = readLifetimeRecord(paths.lock);
-  const priorOwner = automatic ? { pid: automatic.pid, start: automatic.start } : startOnly ? undefined : owner;
+  const priorOwner = startOnly ? undefined : owner;
   let phase = "prepare";
   let pauseAttempted = false;
   let stopCommitted = false;
+  let startAttempted = false;
   const progress = (detail: string) => { phase = detail; report?.(detail); };
   const startedAt = Date.now();
   const heartbeat = setInterval(() => report?.(`${phase} (${Math.floor((Date.now() - startedAt) / 1000)}s elapsed)`), 5000);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   let startGate: number | undefined;
-  const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit, remaining(commit ? 5000 : 70_000));
+  const request = (op: "daemon-stop" | "status", commit = false) => requestInstalledDaemon(socket, op, commit);
   try {
     let version = expectedVersion;
     if (socket && (!startOnly || (owner?.start && before?.pid === owner.pid && before.start === owner.start && processBirth(owner.pid) === owner.start))) {
     if (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start || processBirth(owner.pid) !== owner.start) throw new Error("the daemon lifetime changed while opening its endpoint");
     const initial = await request("status");
-    if (automatic && (owner!.pid !== automatic.pid || owner!.start !== automatic.start)) {
-      if (!automatic.exited() || initial.version !== expectedVersion) throw new Error("another daemon lifetime replaced the captured generation");
-      if (JSON.stringify(recorded().receipt) !== automatic.receipt) throw new Error("the installation changed while observing the replacement");
-      const currentTask = task.inspect(receipt);
-      if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
-      return plan;
-    }
     if (startOnly) {
       if (expectedVersion !== undefined && initial.version !== expectedVersion) throw new Error("replacement version or protocol did not match");
       const currentTask = task.inspect(receipt);
+      if (restoreRegistration && !currentTask.present) return plan;
       if (!currentTask.present || currentTask.enabled !== true || currentTask.instances !== 1) throw new Error("the replacement does not have one enabled native task instance");
       return plan;
     }
@@ -1086,66 +1129,58 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
     progress("waiting for the old daemon lifetime to exit (up to 130s)");
-    const deadline = Date.now() + remaining(130_000);
+    const deadline = Date.now() + 130_000;
     for (;;) {
       let absent = false;
-      try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); }
+      try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); }
       catch (error) {
         if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") absent = true;
-        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET" && !(stopCommitted && isStoppingLifetime(error, owner)) && !(automatic && automatic.exited() && error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER")) throw error;
+        else if ((error as NodeJS.ErrnoException).code !== "ECONNRESET" && !(stopCommitted && isStoppingLifetime(error, owner))) throw error;
       }
-      if (processBirth(owner!.pid) !== owner!.start) {
-        if (absent) break;
-        if (automatic && automatic.exited()) {
-          const currentLock = readLifetimeRecord(paths.lock);
-          if (currentLock?.start && (currentLock.pid !== owner!.pid || currentLock.start !== owner!.start)) break;
-        }
-      }
+      if (absent && processBirth(owner!.pid) !== owner!.start) break;
       if (Date.now() >= deadline) throw new Error("old daemon death and endpoint absence were not confirmed within 130s");
       await delay(100);
     }
-    } else if (!startOnly && !(automatic && automatic.exited()) && owner?.start && processBirth(owner.pid) === owner.start) {
+    } else if (!startOnly && owner?.start && processBirth(owner.pid) === owner.start) {
       throw new Error("the recorded live daemon has no verified listener");
     }
-    if (automatic && !automatic.exited()) throw new Error("the captured Windows daemon kernel lifetime has not ended");
     startGate = openSync(unitReceiptFile(paths), constants.O_RDWR);
     const startOwner = lockExclusiveNb(startGate);
     if (!startOwner) {
       closeSync(startGate); startGate = undefined;
-      if (!startOnly && !automatic) throw new Error("another Windows daemon start is already in progress");
+      if (!startOnly) throw new Error("another Windows daemon start is already in progress");
     } else {
       progress("verifying the recorded installation and owned task before startup");
       const current = recorded().receipt;
       if (JSON.stringify(current) !== JSON.stringify(receipt)) throw new Error("the installation changed during shutdown");
       const native = task.inspect(receipt);
-      if (!native.present) throw new Error("the owned task is absent or still has native instances");
-      if (native.instances === 0) {
+      if (!native.present && !restoreRegistration) throw new Error("the owned task is absent or still has native instances");
+      if (!native.present || native.instances === 0) {
         exclusion = excludeLifetime(paths.lock);
-        try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
+        try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon endpoint still answers under lifetime exclusion"); }
         catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
         // The replacement must acquire the lock itself. Never Run while holding exclusion.
         exclusion.release(); exclusion = undefined;
         progress(startOnly ? "starting the verified owned scheduled task" : "enabling and starting the verified owned scheduled task");
-        if (automatic && !pauseAttempted) task.startEnabled(receipt);
         // A pause this restart made itself is not the person's stop. resume refuses anything but the disabled idle task that pause left.
-        else if (pauseAttempted) task.resume(receipt);
-        else task.start(receipt, resume);
-      } else if (!(startOnly || automatic) || native.instances !== 1 || native.enabled !== true) {
+        if (pauseAttempted) task.resume(receipt);
+        else task.start(receipt, resume, () => { startAttempted = true; }, restoreRegistration && !native.present);
+      } else if (!startOnly || native.instances !== 1 || native.enabled !== true) {
         throw new Error("the owned task is absent or still has native instances");
       }
     }
     progress("waiting for a fresh daemon to answer (up to 60s)");
-    const readyUntil = Date.now() + remaining(60_000);
+    const readyUntil = Date.now() + 60_000;
     for (;;) {
       try {
         const prior = readLifetimeRecord(paths.lock);
-        const fresh = await openVerified({ paths, timeoutMs: remaining(1000) });
+        const fresh = await openVerified({ paths, timeoutMs: 1000 });
         try {
           const lifetime = readLifetimeRecord(paths.lock);
           if (!lifetime?.start || prior?.pid !== lifetime.pid || prior.start !== lifetime.start || (lifetime.pid === priorOwner?.pid && lifetime.start === priorOwner.start) || processBirth(lifetime.pid) !== lifetime.start) throw new Error("no fresh stable kernel lifetime");
           const id = randomUUID().replaceAll("-", "");
           fresh.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "status" }));
-          const reply = JSON.parse(await readLine(fresh, remaining(20_000))) as DaemonResponse;
+          const reply = JSON.parse(await readLine(fresh, 20_000)) as DaemonResponse;
           if (reply.v !== DAEMON_PROTOCOL_VERSION || reply.id !== id || !reply.ok || "event" in reply || !("version" in reply.result) || (version !== undefined && reply.result.version !== version) || !("protocol" in reply.result) || reply.result.protocol !== DAEMON_PROTOCOL_VERSION) throw new Error("replacement version or protocol did not match");
           if (processBirth(lifetime.pid) !== lifetime.start) throw new Error("replacement exited during proof");
           if (JSON.stringify(recorded().receipt) !== JSON.stringify(receipt)) throw new Error("the installation changed during replacement startup");
@@ -1159,10 +1194,10 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       }
     }
   } catch (error) {
-    const stoppedAgain = disableFailedPersonStart(paths, task, receipt, startOnly);
-    let recovery = startOnly ? "the start was not proven" : "ownership is ambiguous; the task was not enabled";
+    if (startOnly) throw windowsPersonStartFailure(error, startAttempted, () => disableFailedPersonStart(task, receipt), phase);
+    let recovery = "ownership is ambiguous; the task was not enabled";
     try {
-      if (!pauseAttempted) throw new Error(startOnly ? "a start does not pause the task" : "no task pause was attempted");
+      if (!pauseAttempted) throw new Error("no task pause was attempted");
       task.inspect(receipt);
       recovery = await recoverPausedTask({
         pendingEnd: task.pendingEnd,
@@ -1177,7 +1212,7 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
         },
         async absent() {
           exclusion ??= excludeLifetime(paths.lock);
-          try { const probe = await openVerified({ paths, timeoutMs: remaining(1000) }); probe.destroy(); throw new Error("a daemon still answers"); }
+          try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw new Error("a daemon still answers"); }
           catch (probeError) { if (!(probeError instanceof EndpointRefusal && probeError.code === "NOT_RUNNING")) throw probeError; }
           const native = task.inspect(receipt);
           if (!native.present || native.instances !== 0) throw new Error("native instances are not absent");
@@ -1186,24 +1221,27 @@ export async function restartWindowsInstalled(paths: DaemonPaths, daemonHome?: s
       });
     } catch (recoveryError) { recovery += ` (${recoveryError instanceof Error ? recoveryError.message : String(recoveryError)})`; }
     const restartRemedy = "inspect `cotal daemon status` and the recorded task in Task Scheduler, then run setup again. Do not clear a restart fence through a replacement connection";
-    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; ${recovery}; the generation fence, source and receipt were retained`, { ...(error instanceof CommandFailure && error.native ? { native: error.native } : {}), remedy: startOnly ? undefined : restartRemedy, cause: startOnly ? (stoppedAgain ? "disabled" : "enabled") : undefined });
+    throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `Windows daemon restart failed during ${phase}: ${error instanceof Error ? error.message : String(error)}; ${recovery}; the generation fence, source and receipt were retained`, { ...(error instanceof CommandFailure && error.native ? { native: error.native } : {}), remedy: restartRemedy });
   } finally { clearInterval(heartbeat); socket?.destroy(); exclusion?.release(); if (startGate !== undefined) closeSync(startGate); }
 }
 
 /** Restart only the source and native job recorded for this daemon. */
-export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void, automatic?: WindowsAutomaticRestart): Promise<UninstallPlan> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+export async function restartInstalled(paths: DaemonPaths, daemonHome?: string, reload = false, expectedVersion?: string, report?: (detail: string) => void): Promise<DaemonStartPlan> {
+  const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
-  if (process.platform === "win32") return restartWindowsInstalled(paths, daemonHome, expectedVersion, report, false, automatic);
+  if (process.platform === "win32") return await restartWindowsInstalled(paths, daemonHome, expectedVersion, report);
   const { receipt, plan, service } = recordedUnit(paths, daemonHome);
-  if (service) service.restart(receipt, reload);
-  else {
-    submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
-    const result = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "start", plan.unit], daemonUserServiceEnv());
-    if (result.status !== 0) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the native daemon start did not confirm completion (${result.detail}); it was not retried`, { target: { unit: plan.unit }, remedy: "correct the native service error, then run \`cotal daemon start\`" });
+  if (service) {
+    service.restart(receipt, reload);
+    return plan;
   }
-  return plan;
-  } finally { lock?.release(); }
+  submitSystemdUnitControl("stop", plan.unit, daemonUserServiceEnv());
+  const { recoveredVersion } = await startSystemdDaemonUnit(paths, daemonHome, plan.unit, {
+    refusalStyle: "daemon-restart",
+    suspendServiceLock: lock.suspend,
+  });
+  return withRecoveredVersion(plan, recoveredVersion);
+  } finally { lock.release(); }
 }
 
 interface UninstallResult extends UninstallPlan {
@@ -1222,23 +1260,41 @@ export interface MoveResult {
 
 /** Stop it, disable autostart, erase its service records under lifetime exclusion, remove the unit
  *  and receipt, and reload the user manager (on macOS and Windows, the adapter's deregistration). */
-export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+export async function applyUninstall(paths: DaemonPaths, daemonHome: string | undefined, lockHeld = false): Promise<UninstallResult> {
+  if (lockHeld) return applyUninstallUnlocked(paths, daemonHome);
+  const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try { return await applyUninstallUnlocked(paths, daemonHome); }
   finally { lock?.release(); }
 }
 
+function uninstallUnconfirmedRemedy(daemonHome: string | undefined): string {
+  const status = codeSpan(daemonCommandCopy("status", daemonHome));
+  return `inspect ${status} and the native service for that daemon, then retry the original uninstall command only if removal is still needed`;
+}
+
 async function applyUninstallUnlocked(paths: DaemonPaths, daemonHome: string | undefined): Promise<UninstallResult> {
-  return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service) => {
+  return stopAndDeregister(paths, daemonHome, true, "uninstall", (plan, service, receipt) => {
     let removedServiceRecords: string[];
     try { removedServiceRecords = removeAllServiceRecords(daemonHome ?? dirname(paths.state)); }
-    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: "inspect \`cotal daemon status\` and the native service, then retry \`cotal daemon uninstall\`" }); }
+    catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "removing local service credentials and identity records failed; some records may remain. Repair their permissions and retry uninstall; the remote records may remain until you remove the computer in the dashboard; the daemon source and receipt were retained", { remedy: uninstallUnconfirmedRemedy(daemonHome) }); }
+    if (!service) recordServiceRemoval(paths, receipt);
     rmSync(plan.unitPath, { force: true });
-    if (!service) submitSystemdUnitRegistration("reload", plan.unit);
-    rmSync(unitReceiptFile(paths), { force: true });
+    if (!service) finishServiceRemoval(paths, receipt, () => submitSystemdUnitRegistration("reload", plan.unit));
+    else rmSync(unitReceiptFile(paths), { force: true });
     clearPersonStop(paths);
+    // Leave published Node copies: a detached updater may still re-exec one after unregistering.
     return { ...plan, state: "removed" as const, removedServiceRecords };
   });
+}
+
+/** Retry one Linux busy connect before sending anything. Each attempt verifies a fresh socket. */
+async function openDaemonForRemoval(paths: DaemonPaths, retryBusy: boolean) {
+  try { return await openVerified({ paths }); }
+  catch (error) {
+    if (!retryBusy || !isDaemonConnectBusy(error, paths.socket)) throw error;
+    await delay(100);
+    return openVerified({ paths });
+  }
 }
 
 /**
@@ -1259,12 +1315,12 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
   const before = readLifetimeRecord(paths.lock);
   let socket;
   let stopCommitted = false;
-  try { socket = await openVerified({ paths }); }
+  try { socket = await openDaemonForRemoval(paths, verb === "uninstall" && process.platform === "linux" && !recovered); }
   catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
   const owner = readLifetimeRecord(paths.lock);
   let exclusion: ReturnType<typeof excludeLifetime> | undefined;
   const uncertain = (detail: string) => new CommandFailure("unknown", "OPERATION_UNKNOWN", `${detail}; the daemon source and receipt were retained`, verb === "uninstall"
-    ? { remedy: "inspect \`cotal daemon status\` and the native service, then retry \`cotal daemon uninstall\`" }
+    ? { remedy: uninstallUnconfirmedRemedy(daemonHome) }
     : { native: { code: "MOVE_UNCONFIRMED" } });
   try {
     if (socket && (!owner?.start || before?.pid !== owner.pid || before.start !== owner.start))
@@ -1329,6 +1385,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
     // A delayed native child must acquire this same lock and recheck its receipt before
     // publishing. Keep exclusion through final absence and both deletions.
     exclusion ??= excludeLifetime(paths.lock);
+    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") await (await import("./manager-unit-offline.js")).stopIndependentManagers(paths, daemonHome);
     try { const probe = await openVerified({ paths, timeoutMs: 1000 }); probe.destroy(); throw uncertain("a daemon endpoint still answers"); }
     catch (error) { if (!(error instanceof EndpointRefusal && error.code === "NOT_RUNNING")) throw error; }
     // The wait above must not turn a changed source/receipt into deletion authority.
@@ -1352,7 +1409,7 @@ async function stopAndDeregister<T>(paths: DaemonPaths, daemonHome: string | und
  * set up and offers to set it up.
  */
 export async function applyMove(paths: DaemonPaths, daemonHome: string | undefined, expected: { from: string; version: string }, report?: (detail: string) => void): Promise<MoveResult> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+  const lock = ["darwin", "linux", "win32"].includes(process.platform) ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
   try {
     const before = recordedUnit(paths, daemonHome, nativeRun, false);
     const changed = (detail: string) => new CommandFailure("refused", "CONFLICT", `${detail}; nothing was changed`, { native: { code: "PLAN_CHANGED" } });
@@ -1373,7 +1430,7 @@ export async function applyMove(paths: DaemonPaths, daemonHome: string | undefin
     let unit: string;
     try {
       report?.("installing this installation's background service");
-      unit = applyInstallUnlocked(paths, daemonHome).unit;
+      unit = (await applyInstallUnlocked(paths, daemonHome)).unit;
       await answeringAt(paths, expected.version, 60_000);
     } catch (error) {
       report?.("this installation's service did not start; restoring the previous one");
@@ -1420,8 +1477,7 @@ async function restoreMovedUnit(paths: DaemonPaths, daemonHome: string | undefin
     writeSecretFileAtomic(unitReceiptFile(paths), previous.receipt);
   } finally { exclusion.release(); }
   if (previous.service) {
-    const { mechanism, unit, unitPath } = previous.plan;
-    previous.service.register({ mechanism: mechanism as NativePlan["mechanism"], unit, unitPath, bytes: previous.source, sha256: previous.parsed.unitSha256, user: "", restart: "", wantedBy: "" });
+    previous.service.register(previous.plan);
   } else {
     submitSystemdUnitRegistration("reload", previous.plan.unit);
     submitSystemdUnitRegistration("enable", previous.plan.unit);

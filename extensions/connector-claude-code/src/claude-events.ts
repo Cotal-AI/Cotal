@@ -7,7 +7,7 @@ import {
 } from "@cotal-ai/connector-core";
 import { createClaudeMapper, type ClaudeEntry, type ClaudeMapper } from "./agui-map.js";
 import { createBoundClaudeTranscriptSource } from "./agui-source.js";
-import { OrderedTranscript, StreamJournal, primeStreamOrder, type ClaudeTextDelta } from "./claude-stream.js";
+import { ClaudeStreamPrimer, OrderedTranscript, StreamJournal, type ClaudeTextDelta } from "./claude-stream.js";
 
 /** The session's AG-UI emitter holder, over the transcript merged with the delta journal. Before it
  *  closes a turn's run, it ends the streams of the turn no saved entry closed, so their end is read
@@ -24,6 +24,9 @@ export class ClaudeEventHolder extends AguiEmitterHolder<Merged<ClaudeEntry>, un
 
 export interface ClaudeEventPlane {
   events: ClaudeEventHolder;
+  /** The run this plane has open, on the session it reads, with the id of the prompt that opened it
+   *  (`ClaudeMapper.openTurn`): the run a `steer` may name. */
+  openTurn(): { threadId: string; runId: string; promptId: string } | undefined;
   /** Journal reply text the mod relayed. Dropped until the plane has adopted its transcript. */
   deltas(list: readonly ClaudeTextDelta[]): void;
   stop(): void;
@@ -51,6 +54,8 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   const workspaceRoot = resolveEventsStateRoot(env);
   let source = initialSource;
   let mapper: ClaudeMapper | undefined;
+  let thread: string | undefined;
+  let streamPrimer: ClaudeStreamPrimer | undefined;
   const journal = new StreamJournal({
     path: async (threadId) => (await ensureEventWalDir({ workspaceRoot, space: config.space, principal, threadId })).deltaJournalPath,
     wake: (path) => events.flush(path),
@@ -67,10 +72,19 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
     const brackets = wal.pending === null ? wal.brackets : wal.pending.brackets;
     const cursor = wal.frontier.sourceCursor;
     const stream = {
-      order: await primeStreamOrder(transcriptPath, cursor === undefined ? undefined : merged.harnessOf(cursor)),
+      order: await (streamPrimer ??= new ClaudeStreamPrimer(transcriptPath)).at(cursor === undefined ? undefined : merged.harnessOf(cursor)),
       parts: new StreamedParts(await streamSeed(s.journalPath, cursor, brackets ?? null)),
     };
-    mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream });
+    // Said once per value: every prompt of that provenance would repeat it.
+    const unmeasured = new Set<string>();
+    thread = threadId;
+    mapper = createClaudeMapper({ threadId, mintRunId: () => randomUUID(), resumeRunId: brackets?.run, reasoning: config.reasoningEvents, stream,
+      onUnmeasured: (what) => {
+        if (unmeasured.has(what)) return;
+        unmeasured.add(what);
+        process.stderr.write(`[cotal-connector] AG-UI source: a prompt carries an unmeasured ${what}; its turn is published as "unknown" with its text withheld\n`);
+      },
+    });
     return AguiEmitter.start<Merged<ClaudeEntry>>({ endpoint: agent.ep, withholdPayloads: config.eventPayloadsWithheld, wal, subjectFrontier, source: merged, map: mapper.mapMerged,
       onUnreadable: (gap) => process.stderr.write(
         `[cotal-connector] AG-UI source: skipped an unreadable transcript record at offset ${gap.offset} ` +
@@ -89,6 +103,10 @@ export function createClaudeEventPlane(agent: MeshAgent, config: AgentConfig, en
   events.endStreams = () => journal.endStreams();
   return {
     events,
+    openTurn: () => {
+      const turn = mapper?.openTurn();
+      return turn && thread !== undefined ? { threadId: thread, ...turn } : undefined;
+    },
     deltas: (list) => journal.deltas(list),
     stop: () => stop.abort(),
   };

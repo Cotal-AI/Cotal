@@ -29,7 +29,7 @@ import {
 } from "./host-support.js";
 import { createBridgeRecovery } from "./host-recovery.js";
 import { watchTurnEvents } from "./turn-events.js";
-import { readTokenUsage, type JcodeTokenUsage } from "./usage.js";
+import { followContextWindow, readTokenUsage, type JcodeContextWindow, type JcodeTokenUsage } from "./usage.js";
 
 /** Turn state of one jcode host session, shared by the closures that drive its turns. */
 export interface HostTurnState {
@@ -37,6 +37,8 @@ export interface HostTurnState {
   eventJournal: string | undefined;
   instance: LaunchedInstance | undefined;
   client: JcodeClient | undefined;
+  jcodeRelease?: string;
+  historyPoints?: boolean;
   tui: ChildProcess | undefined;
   stopping: boolean;
   reconnecting: boolean;
@@ -73,6 +75,13 @@ export interface HostTurnState {
   /** The session's last provider call, as Jcode's `token_usage` reported it, and its provider. */
   tokenUsage?: JcodeTokenUsage;
   provider?: string;
+  /** The model the session runs, from runtime_info and model_info, and the context window Jcode's
+   *  `info` reported for a model. A window is read for the model it names only. */
+  model?: string;
+  contextWindow?: JcodeContextWindow;
+  /** Set by the native controls: told of each client the host starts watching, so they follow its
+   *  events from the first one. */
+  nativeWatch?: () => void;
 }
 
 /** One prompt a host-owned turn hands to Jcode. */
@@ -171,7 +180,8 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
     if (events) {
       await ensureEventsBound();
       await events.settled();
-      if (hostState.stopping) return;
+      // Another drive, or a model switch, may have claimed the session during those awaits.
+      if (hostState.stopping || hostState.driving || hostState.turnActive) return;
     }
     hostState.driving = true;
     if (hostState.pendingKickoff !== undefined && hostState.steering)
@@ -365,12 +375,12 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       hostState.surfacedIds = [];
       if (committed.length) agent.drainInboxDeliveries(committed);
       agent.releaseInFlight(committed);
-      publishInboundHealth();
       // A turn that SUCCEEDS clears the backoff: the next failure starts from the short delay again
       // rather than inheriting a penalty the seat has already recovered from.
       hostState.errorRetryMs = ERROR_RETRY_INITIAL_MS;
       hostState.consecutiveFailures = 0;
       hostState.lastTurnError = undefined;
+      publishInboundHealth();
       if (mentionWake && hostState.pendingMentionWake === mentionWake) hostState.pendingMentionWake = undefined;
     } catch (error) {
       prompt.accepted?.(error);
@@ -896,6 +906,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
 
   const watchClient = (connected: JcodeClient): void => {
     connected.on("close", () => void recoverBridge(connected));
+    hostState.nativeWatch?.();
     deltaStream.watch(connected, () => hostState.sessionId);
     const flushNativeEvent = (event: ApiEvent): void => {
       if (!("session_id" in event) || event.session_id !== hostState.sessionId) return;
@@ -927,6 +938,7 @@ export function createHostTurns(hostState: HostTurnState, deps: HostTurnDeps) {
       connected.on(kind, (event: ApiEvent) => {
         if ("session_id" in event && event.session_id === hostState.sessionId && "provider" in event && typeof event.provider === "string") hostState.provider = event.provider;
       });
+    followContextWindow(connected, hostState, (e) => writeJcodeDiagnostic(`[cotal-jcode] the context window could not be read: ${e.message}\n`));
     watchTurnEvents(connected, hostState, deps);
   };
 

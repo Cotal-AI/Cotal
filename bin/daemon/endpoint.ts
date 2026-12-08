@@ -45,6 +45,7 @@ export type EndpointProblemCode =
   | "DIR_WRONG_OWNER"
   | "DIR_WRONG_MODE"
   | "SOCKET_NOT_SOCKET"
+  | "SOCKET_LOCK_UNSAFE"
   | "SOCKET_WRONG_OWNER"
   | "SOCKET_WRONG_MODE"
   | "ALREADY_RUNNING"
@@ -58,13 +59,18 @@ export type EndpointProblemCode =
 export class EndpointRefusal extends Error {
   readonly code: EndpointProblemCode;
   readonly remedy?: string;
-  constructor(code: EndpointProblemCode, message: string, remedy?: string) {
+  constructor(code: EndpointProblemCode, message: string, remedy?: string, readonly startupReason?: "SOCKET_IN_USE", readonly runtimeCause?: RuntimeCause) {
     super(message);
     this.name = "EndpointRefusal";
     this.code = code;
     if (remedy !== undefined) this.remedy = remedy;
   }
 }
+
+/** Why no runtime directory could be used, so a caller can tell the person the one cause that is true.
+ *  `no-per-user-directory`: nothing at /run/user/<uid>. `unsafe-directory`: it exists but is not a private directory of this user.
+ *  `variable-unusable`: XDG_RUNTIME_DIR names no directory. `path-too-long`: the socket path would not fit. */
+export type RuntimeCause = "no-per-user-directory" | "unsafe-directory" | "variable-unusable" | "path-too-long";
 
 export interface DaemonPaths {
   /** The 0700 directory holding the socket. Absent on Windows, where `socket` is a pipe name. */
@@ -91,7 +97,7 @@ export function assertSocketPathFits(path: string, platform: NodeJS.Platform = p
     const remedy = platform === "linux"
       ? "Set XDG_RUNTIME_DIR to a shorter private directory owned by your user with mode 0700. Use the same XDG_RUNTIME_DIR for the daemon and its clients."
       : "use a daemon home or Cotal home with a shorter path";
-    throw new EndpointRefusal("NO_RUNTIME_DIR", `${path} is ${Buffer.byteLength(path)} bytes, longer than the ${max} a unix socket path may have here`, remedy);
+    throw new EndpointRefusal("NO_RUNTIME_DIR", `${path} is ${Buffer.byteLength(path)} bytes, longer than the ${max} a unix socket path may have here`, remedy, undefined, "path-too-long");
   }
 }
 
@@ -104,33 +110,67 @@ function host<T>(what: string, call: () => T): T {
   }
 }
 
-function linuxDaemonRuntime(env: NodeJS.ProcessEnv): string {
-  const configured = env.XDG_RUNTIME_DIR;
-  const runtime = configured || `/run/user/${euid()}`;
+/** How the runtime directory was chosen, for the one line the service logs at startup. */
+export interface RuntimeChoice { readonly dir: string; readonly why: "configured" | "per-user" | "per-user-instead-of-configured" }
+
+/** A configured runtime directory that is not a directory or does not exist. */
+function configuredProblem(configured: string): EndpointRefusal | undefined {
   try {
-    if (configured) {
-      if (!statSync(runtime).isDirectory()) {
-        throw new EndpointRefusal("NO_RUNTIME_DIR", `XDG_RUNTIME_DIR points to ${runtime}, which is not a directory`);
-      }
-    } else checkDir(runtime);
+    if (!statSync(configured).isDirectory()) return new EndpointRefusal("NO_RUNTIME_DIR", `XDG_RUNTIME_DIR points to ${configured}, which is not a directory`, undefined, undefined, "variable-unusable");
   } catch (error) {
-    if (error instanceof EndpointRefusal) throw error;
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      // Leave other configured-path errors to the socket operations.
-      if (configured) return runtime;
-      throw error;
-    }
-    const message = configured
-      ? `XDG_RUNTIME_DIR points to ${runtime}, which does not exist`
-      : `${runtime} is absent and XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to hold the daemon socket`;
-    throw new EndpointRefusal("NO_RUNTIME_DIR", message);
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new EndpointRefusal("NO_RUNTIME_DIR", `XDG_RUNTIME_DIR points to ${configured}, which does not exist`, undefined, undefined, "variable-unusable");
+    // Leave other configured-path errors to the socket operations.
   }
-  return runtime;
+  return undefined;
+}
+
+function socketTooLong(runtime: string): EndpointRefusal | undefined {
+  try { assertSocketPathFits(join(runtime, "cotal", "daemon.sock")); return undefined; } catch (error) { return error as EndpointRefusal; }
+}
+
+/** The system's per-user directory: its path when it passes the private-directory check, else why not. Nothing is created. */
+function perUserRuntime(): { dir: string } | { absent: true } | { unsafe: EndpointRefusal } {
+  const runtime = `/run/user/${euid()}`;
+  try { checkDir(runtime); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { absent: true };
+    if (error instanceof EndpointRefusal) return { unsafe: error };
+    throw error;
+  }
+  return { dir: runtime };
+}
+
+const withCause = (e: EndpointRefusal, cause: RuntimeCause) => new EndpointRefusal(e.code, e.message, e.remedy, e.startupReason, cause);
+
+/** The one rule every client and the service share. An unset variable means the per-user directory. A variable that
+ *  names no usable directory gives way to the per-user directory when that passes `checkDir`, and refuses otherwise. */
+export function linuxDaemonRuntimeChoice(env: NodeJS.ProcessEnv): RuntimeChoice {
+  const configured = env.XDG_RUNTIME_DIR;
+  const perUser = perUserRuntime();
+  if (!configured) {
+    if ("dir" in perUser) return { dir: perUser.dir, why: "per-user" };
+    if ("unsafe" in perUser) throw withCause(perUser.unsafe, "unsafe-directory");
+    throw new EndpointRefusal("NO_RUNTIME_DIR", `/run/user/${euid()} is absent and XDG_RUNTIME_DIR is not set, so there is no per-user runtime directory to hold the daemon socket`, undefined, undefined, "no-per-user-directory");
+  }
+  const problem = configuredProblem(configured) ?? socketTooLong(configured);
+  if (problem === undefined) return { dir: configured, why: "configured" };
+  if ("dir" in perUser) return { dir: perUser.dir, why: "per-user-instead-of-configured" };
+  throw "unsafe" in perUser ? withCause(problem, "unsafe-directory") : problem;
+}
+
+function linuxDaemonRuntime(env: NodeJS.ProcessEnv): string {
+  return linuxDaemonRuntimeChoice(env).dir;
 }
 
 /** Resolve the current Linux runtime for one native command, leaving the caller's env unchanged. */
 export function daemonUserServiceEnv(): NodeJS.ProcessEnv {
-  if (process.platform !== "linux" || process.env.XDG_RUNTIME_DIR) return process.env;
+  if (process.platform !== "linux") return process.env;
+  if (process.env.XDG_RUNTIME_DIR) {
+    // A variable the shared rule replaces must not point the native tools at a different bus than the socket's directory.
+    try {
+      const choice = linuxDaemonRuntimeChoice(process.env);
+      return choice.why === "per-user-instead-of-configured" ? { ...process.env, XDG_RUNTIME_DIR: choice.dir } : process.env;
+    } catch { return process.env; }
+  }
   try { return { ...process.env, XDG_RUNTIME_DIR: linuxDaemonRuntime(process.env) }; }
   catch (error) {
     if (!(error instanceof EndpointRefusal)) throw error;

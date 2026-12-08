@@ -27,18 +27,19 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { MeshAgent, type AgentConfig, type CommandDispatch, type CommandDispatcher, type HookEvent } from "@cotal-ai/connector-core";
+import { MeshAgent, SteerRefused, type AgentConfig, type CommandDispatch, type CommandDispatcher, type HookEvent } from "@cotal-ai/connector-core";
 import { CONNECTOR_VERSION } from "@cotal-ai/connector-core/version";
 import { EpEnvelopeError, type CommandState, type PresenceStatus } from "@cotal-ai/core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 // The built lane, so its `CommandRefused` is the class the dispatcher throws.
 import { createCommandLane, servedCommands } from "../../connector-core/dist/agent-commands.js";
+import { createSentStore } from "../../connector-core/dist/sent-store.js";
 import { createModelLane } from "../../connector-core/dist/agent-model.js";
 import { commandSocketPath, openCommandFeed, type CommandFeed } from "../src/command-feed.js";
 import { claudeCommands, commandTurns } from "../src/commands.js";
 import { createClaudeHandle } from "../src/hooks.js";
 
-const EXPECTED_CELLS = 61;
+const EXPECTED_CELLS = 72;
 const READER = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "command-reader.cjs");
 const scratch = mkdtempSync(join(tmpdir(), "cmd-disp-"));
 process.env.TMPDIR = scratch;
@@ -258,6 +259,44 @@ async function turning(): Promise<void> {
   check("with no image folder, a turn with images is unimplemented", /^unimplemented\/not-executed: .*takes no images/.test(refusal(noImages)), refusal(noImages));
 }
 
+/** Steer (`steer.ts`): the run the event plane has open names the prompt the mod checks, and the
+ *  mod's answer decides whether the words count as handed over. */
+async function steering(): Promise<void> {
+  let open: { threadId: string; runId: string; promptId: string } | undefined;
+  let armed = false;
+  const steer = claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {}, steer: { armed: () => armed, openTurn: () => open } }).steer!;
+  check("a seat that publishes no activity serves no steer, and says why", /publishes no activity/.test(steer.unsupported?.() ?? ""), steer.unsupported?.());
+  check("a dispatcher given no event plane has no steer", claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {} }).steer === undefined);
+  armed = true;
+  check("with a mod and an event plane, steer is served", steer.unsupported?.() === undefined, steer.unsupported?.());
+  const target = (run: { threadId: string; runId: string }): unknown => {
+    try {
+      return steer.steerTarget(run);
+    } catch (e) {
+      return e instanceof SteerRefused ? `refused: ${e.message}` : e;
+    }
+  };
+  check("with no run a prompt began open, a steer is refused before the mod is asked", target({ threadId: "s1", runId: "r1" }) === "refused: no run a prompt began is open", target({ threadId: "s1", runId: "r1" }));
+  open = { threadId: "s1", runId: "r1", promptId: "p1" };
+  check("a steer naming another run or another session is refused",
+    target({ threadId: "s1", runId: "r0" }) === "refused: the run open now is another one" && target({ threadId: "s0", runId: "r1" }) === "refused: the run open now is another one");
+  const outcome = async (mod: Record<string, unknown>): Promise<{ seen?: Request; result: unknown }> => {
+    const handing = steer.steer(steer.steerTarget({ threadId: "s1", runId: "r1" }), { id: "st1", text: "use tabs" }).then(() => "queued", (e: unknown) => e);
+    const seen = await reader?.next();
+    if (seen) await answer(seen, mod);
+    return { seen, result: await handing };
+  };
+  const queued = await outcome({ op: "steer", outcome: "queued" });
+  check("the mod is asked to steer with the words and the prompt the open run began with", queued.seen?.op === "steer" && queued.seen.text === "use tabs" && queued.seen.prompt === "p1", queued.seen);
+  check("a queued answer hands the words over", queued.result === "queued", queued.result);
+  const refusedByMod = await outcome({ op: "steer", outcome: "refused", reason: "the turn running now began with another prompt" });
+  check("the mod's refusal is a refusal: nothing was queued",
+    refusedByMod.result instanceof SteerRefused && refusedByMod.result.message === "the turn running now began with another prompt", refusedByMod.result);
+  const failedMod = await outcome({ op: "error", reason: "$.session.info threw" });
+  check("a mod that failed leaves the outcome unknown, never a refusal",
+    failedMod.result instanceof Error && !(failedMod.result instanceof SteerRefused) && /\$\.session\.info threw/.test(failedMod.result.message), failedMod.result);
+}
+
 async function usageReading(): Promise<void> {
   const { call } = laneOver(dispatcher);
   const ask = async (frame: Record<string, unknown>): Promise<Reply> => {
@@ -276,6 +315,27 @@ async function usageReading(): Promise<void> {
   check("with no command mod, usage answers supported: false", off.ok && JSON.stringify(off.value) === '{"supported":false}', off);
   const offTurn = await none.call("turn", { text: "hi" });
   check("with no command mod, turn is unimplemented naming the cause", /^unimplemented\/not-executed: .*named no Claude Code process/.test(refusal(offTurn)), refusal(offTurn));
+}
+
+/** An owner's turn the seat's event plane also publishes is marked `published` in the read-back
+ *  store, read at admission (SPEC 13.22). Claude Code records the prompt as a human turn and the
+ *  plane publishes it as a user message, so the mark follows whether the plane is armed. */
+async function published(): Promise<void> {
+  let armed = true;
+  const d = claudeCommands({ feed: () => feed, interrupting: () => undefined, warn: () => {}, publishes: () => armed });
+  const store = createSentStore({ authed: true });
+  const lane = createCommandLane(d, () => {}, undefined, store);
+  const ctx = (args: Record<string, unknown>) => ({ request: { args }, principal: { owner: "u_a", actor: "coder", uid: "u".repeat(26), runtimeId: "r" }, caller: { owner: "u_a", actor: "web", uid: "w".repeat(26) } }) as never;
+  const call = (command: string, args: Record<string, unknown>) => lane.handlers.find((h) => h.command === command)!.handler(ctx(args)) as Promise<unknown>;
+  const turnOf = async (text: string): Promise<{ published?: true } | undefined> => {
+    const { id } = (await call("turn", { text })) as { id: string };
+    const list = (await store.handlers.find((h) => h.command === "sent")!.handler(ctx({}))) as { items: { id: string; published?: true }[] };
+    return list.items.find((x) => x.id === id);
+  };
+  check("with the event plane armed, an owner's turn is kept published", (await turnOf("with the plane"))?.published === true);
+  armed = false;
+  check("with no plane, it is kept without the mark", (await turnOf("without"))?.published === undefined);
+  lane.close();
 }
 
 const CATALOG = { models: [{ id: "opus", name: "Opus", variants: [{ name: "low" }, { name: "high" }] }, { id: "haiku", name: "Haiku" }] };
@@ -447,6 +507,8 @@ try {
   await listing();
   await running();
   await turning();
+  await steering();
+  await published();
   await usageReading();
   await switching();
   await interrupting();

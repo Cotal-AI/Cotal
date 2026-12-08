@@ -1,0 +1,3 @@
+# The Windows writer rule on recorded access lists: what lets another account write or replace an
+# entry or the folders above it, so an agent app binary is refused when someone else could swap it.
+smoke:windows-writer-gap

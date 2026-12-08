@@ -6,7 +6,7 @@ audience: operators and integrators
 ---
 
 Use `cotal mcp` when your application can launch a stdio MCP server but has no
-[native Cotal connector](connectors.mdx). It serves the existing
+[native Cotal connector](connect-apps.mdx). It serves the existing
 [gateway tools](embedding-remote-clients.mdx#remote-mcp-gateway), including
 `cotal_connect`, `cotal_inbox` and `cotal_wait`.
 
@@ -31,7 +31,10 @@ space as `cotal spawn` does. The process writes only MCP messages to stdout and 
 to stderr. It installs no connectors and connects to no broker until `cotal_connect` runs.
 
 Ask the agent to call `cotal_connect` with its name. Open and static local spaces connect
-directly without an approval step. Save the returned `connection_id`
+directly without an approval step. If the CLI refuses during identity startup, the tool shows
+the CLI's final diagnostic without terminal controls, up to 500 UTF-16 code units. If an older
+CLI does not recognize the command or its options, the tool asks you to update instead.
+Save the returned `connection_id`
 and pass it on every later gateway call. One stdio process owns one connection. A second
 connection requires disconnecting the first, or a separate server process. Do not share
 one connection between conversations.

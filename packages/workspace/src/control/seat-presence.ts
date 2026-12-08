@@ -1,12 +1,12 @@
-import { AmbiguousPeerError, DEV_OWNER, assertLifecycleToken, resolvePeer, type Presence } from "@cotal-ai/core";
+import { AmbiguousPeerError, DEV_OWNER, assertLifecycleToken, freshRelaySleepRefusal, resolvePeer, type Presence } from "@cotal-ai/core";
 import { CommandFailure } from "../output.js";
 import type { ManagerPin } from "./manager.js";
 
 /** Resolve a live presence address before submitting any manager request. The hint grants no
  * authority. Keep its canonical name and incarnation with the instance selected for the mint. */
-export function presenceSeat(roster: readonly Presence[], name: string): { instanceId: string; expectedSeat: NonNullable<ManagerPin["expectedSeat"]> } {
+export function presenceSeat(roster: readonly Presence[], name: string, opts: { freshRelay?: boolean; space?: string } = {}): { instanceId: string; expectedSeat: NonNullable<ManagerPin["expectedSeat"]> } {
   const target = { agent: name };
-  const live = roster.filter(p => p.status !== "offline");
+  const live = roster.filter(p => p.status !== "offline" && (opts.freshRelay || p.status !== "asleep"));
   // Static/open manager rows expose the bare actor, while presence keys include its owner.
   const address = live.some(p => p.card.id === `${DEV_OWNER}.${name}`) ? `${DEV_OWNER}.${name}` : name;
   let peer: Presence | undefined;
@@ -14,6 +14,12 @@ export function presenceSeat(roster: readonly Presence[], name: string): { insta
   catch (error) {
     if (error instanceof AmbiguousPeerError) throw new CommandFailure("refused", "TARGET_AMBIGUOUS", error.message, { target });
     throw new CommandFailure("refused", "USAGE_INVALID", error instanceof Error ? error.message : String(error), { target });
+  }
+  if (opts.freshRelay) {
+    const refusal = freshRelaySleepRefusal(peer, peer?.card.name || name);
+    if (refusal) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", refusal.message, {
+      target: { ...target, space: opts.space }, native: { code: refusal.code, outcome: "not-executed" },
+    });
   }
   if (!peer) throw new CommandFailure("refused", "TARGET_NOT_FOUND", `no managed agent "${name}" in live presence for this space`, { target });
   const instance = peer.card.meta?.["ai.cotal.manager.instance"];

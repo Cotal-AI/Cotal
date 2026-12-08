@@ -21,6 +21,7 @@ import { seedBeforeLaunch } from "../seed/launch.js";
 import { lastLoggedLine, privateLog, SERVICE_LOG_QUOTE } from "./private-log.js";
 import { inOwnScope } from "./service-scope.js";
 import { targetWords } from "./confirmation-required.js";
+import { retirePreviousBootManagerStop } from "./service-manager-reboot.js";
 
 export const PROCESS_SERVICE_CAPABILITIES = Object.freeze({ multiInstance: true, foreground: true, logs: true, install: false });
 const delay = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
@@ -411,13 +412,13 @@ function ownedMetadata<T>(value: T): T {
   return copy;
 }
 
-function adapterContext(definition: ServiceDefinitionSnapshot, instance: ServiceInstance, cliInvocation?: readonly string[], attempt?: ServiceAdapterAttempt, stack?: ControllerStackView, managerSeatCap?: SeatCap): ServiceAdapterContext {
+function adapterContext(definition: ServiceDefinitionSnapshot, instance: ServiceInstance, cliInvocation?: readonly string[], attempt?: ServiceAdapterAttempt, stack?: ControllerStackView, managerSeatCap?: SeatCap, managerMaxAgents?: number): ServiceAdapterContext {
   const value = definition.record.value;
   if (value.launch.type !== "adapter") throw new CommandFailure("refused", "UNSUPPORTED", "a process definition has no adapter context");
   const options = ownedMetadata(value.launch.options);
   const stateDirectory = serviceInstanceStore(value.space).directory();
   if (!stateDirectory) throw new CommandFailure("refused", "CONFLICT", "the reserved service state directory disappeared");
-  return Object.freeze({ space: value.space, definition: definition.name, definitionRevision: definition.record.revision, instanceId: instance.instanceId, launchRequestId: instance.launchRequestId, stateDirectory, ...(cliInvocation ? { cliInvocation: Object.freeze([...cliInvocation]) } : {}), options, ...(value.credentialRef ? { credentialRef: Object.freeze({ ...value.credentialRef }) } : {}), ...(value.envRefs ? { envRefs: ownedMetadata(value.envRefs) } : {}), ...(attempt ? { attempt: ownedMetadata(attempt) } : {}), ...(stack ? { stack: ownedMetadata(stack) } : {}), ...(managerSeatCap !== undefined ? { managerSeatCap } : {}), ...(instance.managerIdleExit !== undefined ? { managerIdleExit: instance.managerIdleExit } : {}) });
+  return Object.freeze({ space: value.space, definition: definition.name, definitionRevision: definition.record.revision, instanceId: instance.instanceId, launchRequestId: instance.launchRequestId, stateDirectory, ...(cliInvocation ? { cliInvocation: Object.freeze([...cliInvocation]) } : {}), options, ...(value.credentialRef ? { credentialRef: Object.freeze({ ...value.credentialRef }) } : {}), ...(value.envRefs ? { envRefs: ownedMetadata(value.envRefs) } : {}), ...(attempt ? { attempt: ownedMetadata(attempt) } : {}), ...(stack ? { stack: ownedMetadata(stack) } : {}), ...(managerSeatCap !== undefined ? { managerSeatCap } : {}), ...(managerMaxAgents !== undefined ? { managerMaxAgents } : {}), ...(instance.managerIdleExit !== undefined ? { managerIdleExit: instance.managerIdleExit } : {}) });
 }
 
 /** A deadline bounds our observation, not the provider's work. No timed-out hook is retried. */
@@ -596,7 +597,7 @@ function staleRevisionInstance(definition: ServiceDefinitionSnapshot, selected: 
 }
 
 type DefinitionHold = ReturnType<ReturnType<typeof serviceDefinitionStore>["pin"]>;
-export async function startProcessService(definition: ServiceDefinitionSnapshot, options: { instance?: string; newInstance?: boolean; foreground?: boolean; attempt?: ServiceAdapterAttempt; brokerInstance?: { instanceId: string; launchRequestId: string }; replacement?: { instanceId: string; launchRequestId: string }; managerSeatCap?: SeatCap; managerIdleExit?: number }, held?: DefinitionHold) {
+export async function startProcessService(definition: ServiceDefinitionSnapshot, options: { instance?: string; newInstance?: boolean; foreground?: boolean; keepScope?: boolean; attempt?: ServiceAdapterAttempt; brokerInstance?: { instanceId: string; launchRequestId: string }; replacement?: { instanceId: string; launchRequestId: string }; managerSeatCap?: SeatCap; managerMaxAgents?: number; managerIdleExit?: number }, held?: DefinitionHold) {
   const value = definition.record.value;
   if (options.attempt && (value.launch.type !== "adapter" || options.foreground)) throw new CommandFailure("refused", "UNSUPPORTED", "a maintenance attempt reaches only an adapter launch in the background; no launch was allocated");
   // Only the broker and manager adapters read an attempt; every other adapter refuses it.
@@ -623,12 +624,13 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
     }
     if (options.replacement && rows.length) throw new CommandFailure("refused", "CONFLICT", "the definition already has an instance record; the journaled replacement was not launched beside it", { target: { space: value.space, definition: definition.name, candidates: rows.map((row) => row.name) } });
     const chosen = options.newInstance || options.brokerInstance || options.replacement ? undefined : selectServiceInstance(rows, { space: value.space, name: definition.name }, options.instance, true);
-    // A retained native stop is decided only by its own receipt, so no start probes, reuses or
-    // replaces it, and its record is not written.
     const retained = chosen && retainedStopRequest(chosen.record.value);
-    if (chosen && retained) throw retainedNativeStop(definition, chosen, retained);
+    const rebootedManager = chosen && !options.attempt && declaredAdapter?.pin.name === STACK_ADAPTER.manager && definition.name !== STACK_DEFINITION.manager
+      && chosen.record.value.nativeStopRequired && chosen.record.value.process && observeServiceProcess(chosen.record.value) === "previous-boot"
+      && (retained?.publication === "published" || (!retained && (chosen.record.value.state === "stopping" || chosen.record.value.state === "stopped" && !chosen.record.value.nativeStop)));
+    if (chosen && retained && !rebootedManager) throw retainedNativeStop(definition, chosen, retained);
     // A crash or failed start is settled from its own evidence before the relaunch checks below.
-    const selected = chosen && settleExitedInstance(chosen);
+    const selected = chosen && (rebootedManager ? chosen : settleExitedInstance(chosen));
     if (selected && selected.record.value.definitionRevision !== definition.record.revision) throw staleRevisionInstance(definition, selected);
     if (selected && !controlsRecordedAdapter(selected.record.value, declaredAdapter)) throw new CommandFailure("refused", "CONFLICT", "the recorded instance pins a different adapter declaration or package version; stop and explicitly remove its retained records before choosing a different provider", { target: instanceProjection(selected) });
     if (selected) {
@@ -644,7 +646,9 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       // A settled exit (`failed` with its gone process) is relaunched; a retained `stopping`
       // request is still decided by its own stop evidence.
       const settledExit = exitedWithoutStop(selected.record.value);
-      if (declaredAdapter?.declaration.stop === "native" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.nativeStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original native service disappeared during its retained stop request, without its recorded terminal stop; no replacement was launched", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
+      const retired = rebootedManager && value.launch.type === "adapter" && retirePreviousBootManagerStop(value.launch.options, selected.record.value, serviceInstanceStore(value.space).directory()!, retained?.requestId);
+      if (retained && !retired) throw retainedNativeStop(definition, selected, retained);
+      if (declaredAdapter?.declaration.stop === "native" && selected.record.value.process && !settledExit && !retired && !(selected.record.value.state === "stopped" && selected.record.value.nativeStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original native service process is gone and its terminal stop was not confirmed; no replacement was launched", { target: instanceProjection(selected), remedy: `inspect the original instance with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
       if (declaredAdapter?.declaration.stop === "kernel-exit" && selected.record.value.process && !settledExit && !(selected.record.value.state === "stopped" && selected.record.value.kernelStop)) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the original broker process disappeared during its retained stop request, without this controller's recorded exact-exit stop; no replacement listener was launched over its store", { target: instanceProjection(selected), remedy: `inspect the original request with \`cotal service status ${definition.name} --instance ${selected.name} --space ${value.space}\`` });
     }
     // HTTP readiness proves only that something answers, so an address that answers before the
@@ -690,7 +694,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
       else {
         // The manager adapter reads no stack journal, so its launch carries the facts it admits a settled restore against.
         const stack = value.launch.adapter === "manager-service" && typeof value.launch.options.root === "string" ? maintenanceStackView(value.launch.options.root, value.space) : undefined;
-        const context = adapterContext(definition, instance, cliInvocation, options.attempt, stack, options.managerSeatCap);
+        const context = adapterContext(definition, instance, cliInvocation, options.attempt, stack, options.managerSeatCap, options.managerMaxAgents);
         const provider = await loadServiceAdapter(declaredAdapter!, value.launch.options);
         hold.check();
         const plan = await adapterCall(() => provider.build(context), Math.min(10000, value.readiness.timeoutMs));
@@ -778,7 +782,7 @@ export async function startProcessService(definition: ServiceDefinitionSnapshot,
           logFrom = info.size;
         }
         const launchChild = value.launch.type === "adapter" && value.launch.adapter === "nats-broker" ? spawnBroker : spawn;
-        const started = options.foreground ? launch : inOwnScope(launch, env, { space: value.space, instanceId: id, launchRequestId });
+        const started = options.foreground || options.keepScope ? launch : inOwnScope(launch, env, { space: value.space, instanceId: id, launchRequestId });
         child = launchChild(started.program, [...started.args], { cwd: started.cwd, env, shell: false, detached: !options.foreground, stdio: options.foreground ? "inherit" : ["ignore", log!, log!], windowsHide: !options.foreground });
         if (!options.foreground) child.unref();
         child.once("exit", (code, signal) => { exited = true; exitCode = code; exitSignal = signal; done(); });

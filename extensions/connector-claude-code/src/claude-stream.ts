@@ -32,6 +32,10 @@ export class ClaudeStreamOrder {
     private n = 0,
   ) {}
 
+  copy(): ClaudeStreamOrder {
+    return new ClaudeStreamOrder(this.prompt, this.n);
+  }
+
   /** A main-thread user entry names the prompt its turn belongs to; a tool result names it again. */
   observe(entry: ClaudeEntry): void {
     if (entry.type !== "user" || entry.isSidechain || typeof entry.promptId !== "string" || entry.promptId === this.prompt) return;
@@ -47,26 +51,44 @@ export class ClaudeStreamOrder {
   }
 }
 
-/** Number every main-thread text block the transcript holds before `cursor`, so a mapper built for
- *  a re-established plane goes on numbering where the last one stopped. The file is read a line at a
- *  time, so a long transcript is never held whole. */
-export async function primeStreamOrder(path: string, cursor: string | undefined): Promise<ClaudeStreamOrder> {
-  const order = new ClaudeStreamOrder();
-  const offset = cursor === undefined ? 0 : JsonlFileSource.offsetOf(cursor);
-  if (offset === 0) return order;
-  const lines = createInterface({ input: createReadStream(path, { start: 0, end: offset - 1 }), crlfDelay: Infinity });
-  for await (const line of lines) {
-    let entry: ClaudeEntry;
-    try {
-      entry = JSON.parse(line) as ClaudeEntry;
-    } catch {
-      continue;
-    }
-    order.observe(entry);
-    const content = entry.type === "assistant" ? entry.message?.content : undefined;
-    if (Array.isArray(content)) for (const b of content) if (b.type === "text" && typeof b.text === "string") order.next(entry, b.text);
+/** Rebuild stream numbering at the WAL's transcript cursor. Keep a checkpoint separate from the
+ *  live mapper, which can number records the WAL has not committed if a pump fails. */
+export class ClaudeStreamPrimer {
+  private readonly file: JsonlFileSource<ClaudeEntry>;
+  private checkpoint?: { cursor: string; order: ClaudeStreamOrder };
+
+  constructor(private readonly path: string) {
+    this.file = new JsonlFileSource(path);
   }
-  return order;
+
+  async at(cursor: string | undefined): Promise<ClaudeStreamOrder> {
+    if (cursor === undefined) return new ClaudeStreamOrder();
+    const end = JsonlFileSource.offsetOf(cursor);
+    if (end === 0) return new ClaudeStreamOrder();
+    const previous = this.checkpoint;
+    const start = previous === undefined ? 0 : JsonlFileSource.offsetOf(previous.cursor);
+    // Reuse only a checkpoint on the same, still-valid prefix as the requested position.
+    const reuse = previous !== undefined && start <= end &&
+      this.file.holdsSync(previous.cursor) && (previous.cursor === cursor || this.file.holdsSync(cursor));
+    const order = reuse ? previous.order.copy() : new ClaudeStreamOrder();
+    const from = reuse ? start : 0;
+    if (from < end) {
+      const lines = createInterface({ input: createReadStream(this.path, { start: from, end: end - 1 }), crlfDelay: Infinity });
+      for await (const line of lines) {
+        let entry: ClaudeEntry;
+        try {
+          entry = JSON.parse(line) as ClaudeEntry;
+        } catch {
+          continue;
+        }
+        order.observe(entry);
+        const content = entry.type === "assistant" ? entry.message?.content : undefined;
+        if (Array.isArray(content)) for (const b of content) if (b.type === "text" && typeof b.text === "string") order.next(entry, b.text);
+      }
+    }
+    if (from === end || this.file.holdsSync(cursor)) this.checkpoint = { cursor, order: order.copy() };
+    return order;
+  }
 }
 
 /** The transcript source in the order a delta journal is anchored to: its cursors compared by

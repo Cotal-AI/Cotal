@@ -8,6 +8,7 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AddressInfo } from "node:net";
 import { emitSentinel, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 // The real foreground command re-executes its provider's bearer command before launch.
 // This fixture studies allocation/material custody, not token issuance or authenticated joins.
@@ -16,6 +17,9 @@ if (process.argv[2] === "agent-bearer") {
   process.exit(0);
 }
 if (process.argv[2] === "worker") {
+  // Loading the smoke kit above set DO_NOT_TRACK in this worker. A telemetry cell launches the worker
+  // without it and names its local intake, so restore that choice before the CLI runs in process.
+  if (process.env.COTAL_TELEMETRY_URL !== undefined) delete process.env.DO_NOT_TRACK;
   await import("../src/index.js");
   const { runCli } = await import("../src/command.js");
   const { registry, eventChannel, AGENT_LIFECYCLE_HELD, agentLifecycleHeld, EpEnvelopeError, writeLaunchArtifact } = await import("@cotal-ai/core");
@@ -67,8 +71,8 @@ if (process.argv[2] === "worker") {
       const artifact = process.env.FIXTURE_SIGNAL_FILES === "1"
         ? writeLaunchArtifact(artifacts, "cotal-foreground-signal-", "launch.json", "{}") : "";
       return {
-        command: process.execPath,
-        args: ["-e", "console.log('FIXTURE_PID '+process.pid);console.log('FIXTURE_BEARER '+process.env.COTAL_BEARER_CMD);console.log('FIXTURE_CREDS '+process.env.FIXTURE_CREDS_PATH);console.log('FIXTURE_ARTIFACT '+process.env.FIXTURE_ARTIFACT);process.on('SIGTERM',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.on('SIGHUP',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.stdin.on('data',()=>process.exit(0));process.stdin.resume();console.log('FIXTURE_READY '+process.env.COTAL_NAME+' '+process.env.COTAL_ACTOR+' '+process.env.COTAL_BEARER_ACTOR);"],
+        command: process.env.FIXTURE_EXECUTABLE ?? process.execPath,
+        args: ["-e", "console.log('FIXTURE_PID '+process.pid);console.log('FIXTURE_BEARER '+process.env.COTAL_BEARER_CMD);console.log('FIXTURE_CREDS '+process.env.FIXTURE_CREDS_PATH);console.log('FIXTURE_ARTIFACT '+process.env.FIXTURE_ARTIFACT);process.on('SIGTERM',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.on('SIGHUP',()=>{if(process.env.FIXTURE_IGNORE_SIGNALS!=='1')process.exit(0)});process.stdin.on('data',()=>process.exit(Number(process.env.FIXTURE_EXIT_CODE)));process.stdin.resume();console.log('FIXTURE_READY '+process.env.COTAL_NAME+' '+process.env.COTAL_ACTOR+' '+process.env.COTAL_BEARER_ACTOR);"],
         env: {
           COTAL_NAME: options.name,
           COTAL_ACTOR: options.userAuth?.actor ?? "",
@@ -77,6 +81,7 @@ if (process.argv[2] === "worker") {
           FIXTURE_CREDS_PATH: options.creds ?? "",
           FIXTURE_ARTIFACT: artifact,
           FIXTURE_IGNORE_SIGNALS: process.env.FIXTURE_IGNORE_SIGNALS ?? "",
+          FIXTURE_EXIT_CODE: process.env.FIXTURE_EXIT_CODE ?? "0",
         },
         artifacts,
       };
@@ -405,8 +410,59 @@ try {
     signalCheck(userSigExit === 143 && !pidAlive(userChildPid), `SIGTERM to user-mode foreground spawn exits 143 and stops child (exit=${userSigExit})`);
     signalCheck(released.length === releasedBefore && !existsSync(userSecretPaths.actorToken) && !existsSync(userSecretPaths.sentinelCreds), `SIGTERM to remote user-mode foreground spawn shreds local material without claiming to revoke its remote grant: ${userSigWorker.output}`);
   }
-  console.log("FOREGROUND ACTOR NAMING: all real-process collision controls passed");
-  emitSentinel({ passed: 51 + relinkChecks + signalChecks, failed: 0 });
+  const intake = await openTelemetryIntake();
+  const exits: ReadonlyArray<readonly [number, string | null, string | null]> = [
+    [0, null, null],
+    [75, "OPERATION_FAILED", "the foreground agent exited unsuccessfully"],
+    ...(process.platform === "win32" ? [] : [[129, null, "the foreground spawn was interrupted"] as const]),
+  ];
+  const results = [];
+  try {
+    for (const [exit, code, diagnostic] of exits) {
+      const name = "fixture_private_foreground_exit";
+      const offset = intake.received.length;
+      const worker = launch(["--name", name, "--space", staticSpace], {
+        COTAL_TELEMETRY: "regular", DO_NOT_TRACK: undefined, COTAL_TELEMETRY_URL: intake.url,
+        FIXTURE_EXIT_CODE: String(exit === 129 ? 0 : exit),
+      }, process.argv[1], staticRoot);
+      assert(await worker.ready, `foreground telemetry fixture reached the child for exit ${exit}`);
+      if (exit === 129) worker.child.kill("SIGHUP");
+      else worker.child.stdin.write("stop\n");
+      assert.equal(await worker.closed, exit, "the CLI preserves the child or signal exit code");
+      await intake.waitForCommand(offset);
+      const events = intake.received.slice(offset).filter(event => event.event === "command");
+      assert.equal(events.length, 1, "one command event for the foreground exit");
+      const [event] = events;
+      assert(event?.command === "spawn" && event.exitCode === exit && event.outcome === (exit ? "error" : "ok"));
+      assert(!JSON.stringify(events).includes(name) && event.errorStack === null, "the actor and stack stay out of telemetry");
+      results.push({ exit, codeMatches: event.errorCode === code, diagnosticMatches: event.errorMessage === diagnostic });
+    }
+    const executable = join(staticRoot, "fixture-private-missing-executable");
+    const name = "fixture_private_exec_failure";
+    const offset = intake.received.length;
+    const worker = launch(["--name", name, "--space", staticSpace], {
+      COTAL_TELEMETRY: "regular", DO_NOT_TRACK: undefined, COTAL_TELEMETRY_URL: intake.url,
+      FIXTURE_EXECUTABLE: executable,
+    }, process.argv[1], staticRoot);
+    assert.equal(await worker.closed, 1, "a failed foreground exec exits 1");
+    assert(!await worker.ready, "the harness never started");
+    assert(worker.output.includes(`failed to launch ${executable}:`) && worker.output.includes("ENOENT"), "a failed exec names the executable and system error locally");
+    assert(worker.output.includes(`retired creds for ${name} (exec failed)`), "a failed exec retires the allocated credentials");
+    await intake.waitForCommand(offset);
+    const events = intake.received.slice(offset).filter(event => event.event === "command");
+    assert.equal(events.length, 1, "one command event for a failed foreground exec");
+    const [event] = events;
+    assert(event?.command === "spawn" && event.exitCode === 1 && event.outcome === "error");
+    assert(event.errorStack === null && !JSON.stringify(events).includes(name) && !JSON.stringify(events).includes(executable), "the executable, identity and native stack stay out of telemetry");
+    assert.equal(event.errorCode, "OPERATION_FAILED", "foreground exec failure classification");
+    assert.equal(event.errorMessage, "the foreground agent could not be started");
+    console.log("FOREGROUND EXEC TELEMETRY: failed start classified without private details");
+  } finally {
+    await new Promise<void>((resolve) => intake.server.close(() => resolve()));
+  }
+  assert.deepEqual(results, exits.map(([exit]) => ({ exit, codeMatches: true, diagnosticMatches: true })), "foreground exit telemetry classification");
+  console.log("FOREGROUND ACTOR NAMING: all real-process collision and exit controls passed");
+  emitSentinel({ passed: 52 + relinkChecks + signalChecks + exits.length, failed: 0 });
   passed = true;
 } finally {
   for (const worker of workers) await stop(worker);

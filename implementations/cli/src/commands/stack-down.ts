@@ -7,6 +7,7 @@
  *  no-op. Shared registry and credential cleanup follow only a complete confirmed stop. Nothing
  *  outside the recorded members is touched. The whole apply holds the root's maintenance lock. */
 import { displayCmd } from "../lib/self-exec.js";
+import { reportKeptStopSeatRecords } from "../lib/held-seat-records.js";
 import { accessSync, constants, lstatSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -24,7 +25,7 @@ import { noticeOnInterrupt } from "../lib/interrupt-notice.js";
 import { cotalRoot } from "../lib/paths.js";
 import { releaseDeadForegroundHold } from "../lib/foreground-hold.js";
 import { shellWord } from "../lib/endpoint-errors.js";
-import { localDiagnostic } from "../telemetry.js";
+import { localDiagnostic, recordTelemetryFailure } from "../telemetry.js";
 import { stackStoreWarnings } from "../lib/store-identity.js";
 import { canPrompt } from "./meshes-wizard.js";
 import { nativeImpactView } from "./service-actions.js";
@@ -460,6 +461,9 @@ export async function stopForegroundStack(root: string, signal: "SIGINT" | "SIGT
   } catch (error) {
     const retry = gone ? `run \`cotal down --space ${shellWord(space)} --yes\` from another folder to finish the stop` : undefined;
     const failure = isCommandFailure(error) ? error : new CommandFailure("unknown", "OPERATION_UNKNOWN", "the foreground stack stop did not confirm its outcome", { target: { space, root }, cause: error, remedy: retry });
+    // A cleanup refusal during startup must not hide the startup error.
+    if (!duringStartup && failure.outcome === "refused")
+      recordTelemetryFailure("partial", failure.code, "the guarded foreground stack stop was refused");
     const report = commandFailureReport(failure);
     const sections = retry && !failure.remedy ? [...report.sections, { title: "Next", blocks: [{ kind: "lines" as const, lines: [retry] }] }] : report.sections;
     process.stderr.write(`${renderReport({ ...report, sections }, "rich", process.stderr)}\n`);
@@ -500,7 +504,9 @@ function stopTarget(root: string, values: ParsedArgs["values"]) {
     if (elsewhere !== undefined) refuseInaccessibleDownRoot(elsewhere, space);
     throw localDiagnostic(new CommandFailure("refused", "CONFLICT", `--space ${space} ${elsewhere ? `names a stack rooted at ${elsewhere}` : "is not this folder's stack"}, and \`cotal down\` stops only the stack of the folder it runs in; this folder's stack is ${journal0.space}, so no member was stopped`, {
       target: { root, space, recordedSpace: journal0.space, ...(elsewhere ? { stackRoot: elsewhere } : {}) },
-      remedy: elsewhere ? downInOwningRoot(elsewhere, values) : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
+      remedy: elsewhere ? downInOwningRoot(elsewhere, values)
+        : values["dry-run"] === true ? `locate the project folder for space ${JSON.stringify(space)}, then repeat the original preview there with the same options`
+        : `run \`${sameDown(values)}\` from the folder whose stack is ${space}, or drop --space to stop ${journal0.space} here`,
     }));
   }
   recordOperationSpace(journal0.space);
@@ -710,6 +716,7 @@ async function applyStackStop(root: string, values: ParsedArgs["values"], presen
       const stopped = await stopProcessService(member.definition, current, holds, { plan: role === "manager" ? member.native : undefined, withAgents: role === "manager" && withAgents }, { plan: kernel });
       mark(role, { state: stopped.noOp ? "already-stopped" : "stopped" });
       if (!stopped.noOp) changed.push(instanceProjection(stopped.instance));
+      if (role === "manager" && withAgents && !stopped.noOp && "nativeStop" in stopped && stopped.nativeStop?.nativeStop === "returned") reportKeptStopSeatRecords(target, member.native?.subjects ?? []);
       const stop = stopped.instance.record.value.processStop;
       if (!stopped.noOp && stop?.signal === "SIGKILL") killed.push({ role, instanceId: stopped.instance.record.value.instanceId, pid: stop.process.pid });
       if (role === "delivery" && !stopped.noOp) deliveryLease = await deliveryLeaseAfterStop(journal.root, journal.space, journal.server);

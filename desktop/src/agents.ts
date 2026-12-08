@@ -1,3 +1,4 @@
+import type { ComputerAccount } from "./model";
 import { updateScrollThumb } from "./scrollbars";
 
 /** Pure view model for the daemon's local, public agent observations. */
@@ -9,7 +10,7 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
   for (const raw of status.agents) {
     if (!raw || typeof raw !== "object" || typeof raw.space !== "string") throw new Error("Unsupported agent inventory.");
     if (raw.state === "unreadable") { unreadable.push(raw.space); continue; }
-    if (raw.state !== "read" || !Array.isArray(raw.agents) || raw.agents.length > 50) throw new Error("Unsupported agent inventory.");
+    if (raw.state !== "read" || !Array.isArray(raw.agents)) throw new Error("Unsupported agent inventory.");
     for (const a of raw.agents) {
       if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state)) throw new Error("Unsupported agent inventory.");
       agents.push({ name: a.name, ...(typeof a.lifecycleUid === "string" ? { lifecycleUid: a.lifecycleUid } : {}), application: applicationName(a.application), ...(typeof a.model === "string" ? { model: a.model } : {}), space: raw.space, cwd: a.cwd, startedAt: a.startedAt, state: a.state });
@@ -20,7 +21,9 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
 }
 export type AgentAction = "agent-stop" | "agent-terminal";
 export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: { pending: ReadonlyMap<string, AgentAction>; act: (agent: LocalAgent, op: AgentAction) => void }): void {
-  const inventory = agentInventory(status);
+  const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
+  const removing = new Set((account?.accounts ?? (account ? [account] : [])).filter(item => item.mode === "account").flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
+  const inventory = agentInventory({ ...status, agents: Array.isArray(status.agents) ? status.agents.filter(row => !removing.has(row?.space)) : status.agents });
   root.dataset.available = String(inventory.available);
   root.closest(".connection-card")?.classList.toggle("has-running-agents", inventory.agents.length > 0);
   const heading = root.querySelector("#agents-heading")!;
@@ -45,6 +48,11 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
       row = document.createElement("li"); row.className = "agent-row"; row.dataset.key = key;
       for (const name of ["agent-name", "agent-meta application-chip", "agent-folder", "agent-time"]) {
         const span = document.createElement("span"); span.className = name; row.append(span);
+        if (name === "agent-folder") {
+          const path = document.createElement("span"); path.className = "agent-path";
+          for (const part of ["agent-path-head", "agent-path-tail"]) { const piece = document.createElement("span"); piece.className = part; path.append(piece); }
+          const space = document.createElement("span"); space.className = "agent-space"; span.append(path, space);
+        }
       }
       if (agent.lifecycleUid && controls) {
         const actions = document.createElement("div"); actions.className = "agent-actions";
@@ -57,14 +65,24 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
       list.append(row);
     }
     const shown = shownAgentName(agent.name);
-    const values = [shortFolder(shown, 28), agent.model ? `${agent.application} · ${agent.model}` : agent.application, `${shortFolder(agent.cwd, 32)} · ${agent.space}`, agent.state === "running" ? `Running · ${runningFor(agent.startedAt)}` : "Exited"];
-    values.forEach((value, i) => { if (row.children[i]!.textContent !== value) row.children[i]!.textContent = value; });
+    const folder = row.children[2] as HTMLElement;
+    const [head, tail] = splitPath(agent.cwd);
+    const [headEl, tailEl] = Array.from(folder.children[0]!.children) as HTMLElement[];
+    const values = new Map<Element, string>([
+      [row.children[0]!, shortFolder(shown, 28)],
+      [row.children[1]!, agent.model ? `${agent.application} · ${agent.model}` : agent.application],
+      [headEl!, head],
+      [tailEl!, tail],
+      [folder.children[1]!, `· ${agent.space}`],
+      [row.children[3]!, agent.state === "running" ? `Running · ${runningFor(agent.startedAt)}` : "Exited"],
+    ]);
+    for (const [el, value] of values) if (el.textContent !== value) el.textContent = value;
     const pending = controls?.pending.get(key);
     for (const button of row.querySelectorAll<HTMLButtonElement>(".agent-actions button")) {
       const terminal = button.dataset.op === "agent-terminal";
       button.hidden = pending !== button.dataset.op && (agent.state !== "running" || terminal && status.agentTerminal !== true);
       button.disabled = pending !== undefined;
-      button.textContent = terminal ? pending === "agent-terminal" ? "Opening terminal…" : "Open in Terminal" : pending === "agent-stop" ? "Stopping…" : "Stop";
+      button.textContent = terminal ? "Open in Terminal" : "Stop";
       button.setAttribute("aria-label", `${button.textContent} ${shown}`);
     }
     if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));
@@ -72,8 +90,9 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
     row.children[0]!.setAttribute("aria-label", shown);
     row.title = `${shown} · ${agent.application}${agent.model ? ` · Model: ${agent.model}` : ""}`;
     row.setAttribute("aria-label", `${row.title} · ${agent.cwd} · ${agent.space}`);
-    (row.children[1] as HTMLElement).title = values[1]!;
-    const folder = row.children[2] as HTMLElement; folder.title = agent.cwd; folder.setAttribute("aria-label", agent.cwd);
+    (row.children[1] as HTMLElement).title = values.get(row.children[1]!)!;
+    headEl!.title = head; tailEl!.title = tail;
+    folder.title = agent.cwd; folder.setAttribute("aria-label", agent.cwd);
     (row.children[3] as HTMLElement).title = `Started ${agent.startedAt}`;
   }
   for (const row of Array.from(list.children)) if (!keys.has((row as HTMLElement).dataset.key!)) {
@@ -92,8 +111,21 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
 export function shownAgentName(name: string): string {
   return name.trim() ? name : "(unnamed)";
 }
+export function runningAgentNamesInSpaces(status: Record<string, unknown>, spaces?: readonly string[]): string[] | undefined {
+  try {
+    const inventory = agentInventory(status);
+    if (!inventory.available || (!spaces && inventory.unreadable.length)) return spaces ? [] : undefined;
+    const scope = spaces ? new Set(spaces) : undefined;
+    return inventory.agents.filter(a => a.state === "running" && (!scope?.size || scope.has(a.space))).map(a => `${shownAgentName(a.name)} (${a.application})`);
+  } catch { return spaces ? [] : undefined; }
+}
 export function applicationName(value: string): string {
   return ({ "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", jcode: "Jcode", opencode: "OpenCode", pi: "pi", hermes: "Hermes" } as Record<string, string>)[value] ?? value;
+}
+/** Splits a folder so the last segment, which tells two agents apart, stays whole while the rest is cut first. */
+function splitPath(path: string): [string, string] {
+  const match = /^(.*)([\\/][^\\/]+[\\/]*)$/s.exec(path);
+  return match ? [match[1]!, match[2]!] : ["", path];
 }
 export function shortFolder(path: string, limit = 42): string {
   if (path.length <= limit) return path;

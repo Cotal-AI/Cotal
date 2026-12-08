@@ -21,7 +21,7 @@
  * holding the selected model's variants.
  */
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
-import type { AgentCatalog, ChannelRow, ManagerChoice, PersonaRow } from "./mesh.js";
+import { defaultManager, type AgentCatalog, type ChannelRow, type ManagerChoice, type PersonaRow } from "@cotal-ai/workspace/owner-session";
 
 /** The value of a model choice that leaves the model to the application. */
 export const DEFAULT_MODEL = "default";
@@ -108,12 +108,9 @@ export function refusal(catalogs: readonly AgentCatalog[], agent: string): strin
   return seatRefusal(catalogs, agent) ?? (unread === undefined ? undefined : `the manager could not read ${agent}'s models: ${unread}`);
 }
 
-/** The manager a new session starts on: this machine's live one. Another computer's is never the
- *  default, since it cannot use this machine's folder; with none here, a thread starts only on a
- *  manager its Machine option names. */
-export function defaultManager(managers: readonly ManagerChoice[]): ManagerChoice | undefined {
-  return managers.find((m) => m.local && m.live);
-}
+/** The manager a new session starts on: this machine's live one. It lives with the transport, which
+ *  needs it to decide whether a listed manager runs here; the bridge's options use it too. */
+export { defaultManager };
 
 /** Why a thread with no manager chosen starts no agent. It never leaves the spawn unpinned, which
  *  would let the space's exchange pick any manager. `unreadable` is why this machine's identity could

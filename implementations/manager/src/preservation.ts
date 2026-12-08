@@ -1,5 +1,6 @@
 import { EpEnvelopeError, principalKey, rejectionText, STANDING_RENEWABLE_TTL_SEC } from "@cotal-ai/core";
 import type { CotalEndpoint } from "@cotal-ai/core";
+import { LEGACY_MANAGER_RESUME_MAX_AGENTS } from "@cotal-ai/workspace";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { credRenewIntervalMs } from "./credential-renewal.js";
@@ -7,13 +8,18 @@ import { optInLaunchFields } from "./harness-resolution.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { withTimeout } from "./manager-timeout.js";
 import type { Manager, ManagerPreservationPlan, ManagerPreserveFailure, ManagerPreserveOptions, ManagerPreserveResult, ManagerResumeAgent, ManagerResumeInventory } from "./manager.js";
-import { parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
+import { checkSeatRecordLaunch, checkV2SeatRecordLaunch, HeldSeatRecordError, parseResumeControlArgs, readReleasedSeatReference, readSeatRecord, reportHeldSeatRecord, seatRecordPath, writeReleasedSeatReference, writeSeatRecord } from "./resume.js";
 import { requireRuntimeReap } from "./runtime/index.js";
 import type { AgentHandle } from "./runtime/index.js";
 import type { ManagedAgent } from "./seat-types.js";
 import type { ManagerConfig } from "./manager-config.js";
 import type { ManagerParts } from "./manager-parts.js";
 import type { ManagerStartState } from "./manager-start-state.js";
+
+function wideCutRefusal(count: number, acceptsWideResume: boolean): string | undefined {
+  if (!acceptsWideResume && count > LEGACY_MANAGER_RESUME_MAX_AGENTS)
+    return `this preserving command did not declare support for inventories over ${LEGACY_MANAGER_RESUME_MAX_AGENTS} seats. No seats were stopped. Run \`cotal down --preserve-state\` with a release that supports wide inventories.`;
+}
 
 /** What {@link Preservation} reads from the Manager. Every entry is read at use, so a field the Manager
  *  assigns after construction is always current, and a Manager method a test replaces is the one that runs. */
@@ -172,11 +178,13 @@ export class Preservation {
 
   /** Fence and build the inventory without stopping a child. The coordinator must durably persist
    * this exact plan before calling commitPreservation with the same attempt id. */
-  preparePreservation(attemptId: string): Promise<ManagerPreservationPlan> {
+  preparePreservation(attemptId: string, acceptsWideResume = false): Promise<ManagerPreservationPlan> {
     if (this.config.execution === "none") return Promise.reject(new EpEnvelopeError("unimplemented", this.executionRefusal()));
     if (!attemptId.trim()) return Promise.reject(new Error("preservation attemptId is required"));
     if (this.preservationAttemptId && this.preservationAttemptId !== attemptId)
       return Promise.reject(new Error(`manager is fenced for preservation attempt ${this.preservationAttemptId}; refusing different attempt ${attemptId}`));
+    const refusal = wideCutRefusal(this.preservationInventory?.agents.length ?? this.agents.size, acceptsWideResume);
+    if (refusal) return Promise.reject(new EpEnvelopeError("failed-precondition", refusal));
     if (this.maintenanceState === "preserved" && this.preservationInventory)
       return Promise.resolve({ ok: true, attemptId, state: "preserved", inventory: this.preservationInventory, failures: [] });
     if (this.preparationTask) return this.preparationTask;
@@ -191,7 +199,7 @@ export class Preservation {
       }
     }
     const generation = this.preservationGeneration;
-    const task = this.runPreparation(attemptId, generation);
+    const task = this.runPreparation(attemptId, generation, acceptsWideResume);
     let wrapped!: Promise<ManagerPreservationPlan>;
     wrapped = task.finally(() => {
       if (this.preservationGeneration === generation && this.preparationTask === wrapped)
@@ -206,7 +214,7 @@ export class Preservation {
       throw new Error(`preservation attempt ${attemptId} was abandoned before preparation completed`);
   }
 
-  async runPreparation(attemptId: string, generation: number): Promise<ManagerPreservationPlan> {
+  async runPreparation(attemptId: string, generation: number, acceptsWideResume: boolean): Promise<ManagerPreservationPlan> {
     await this.awaitLifecycleDrain();
     this.assertPreservationGeneration(attemptId, generation);
     // Read the chat frontier BEFORE any child stops (issue #545): a message posted between this
@@ -216,12 +224,14 @@ export class Preservation {
     // actually saw.
     const backfillFloor = await this.chatFrontierForPreservation();
     const inventory = this.preservationInventory ?? {
-      version: "cotal-manager-resume/v2",
+      version: this.agents.size > LEGACY_MANAGER_RESUME_MAX_AGENTS ? "cotal-manager-resume/v3" : "cotal-manager-resume/v2",
       space: this.config.space,
       createdAt: new Date().toISOString(),
       agents: [...this.agents.values()].map((a) => this.resumeEntry(a, backfillFloor)),
     } satisfies ManagerResumeInventory;
     const failures: ManagerPreserveFailure[] = [];
+    const refusal = wideCutRefusal(inventory.agents.length, acceptsWideResume);
+    if (refusal) failures.push({ name: "<inventory>", id: attemptId, error: refusal });
     for (const entry of inventory.agents) {
       const error = this.inventoryReferenceError(entry);
       if (error) failures.push({
@@ -328,7 +338,7 @@ export class Preservation {
   /** In-process convenience that preserves the crash barrier by awaiting durable persistence between
    * prepare and commit. Wire callers use the explicit two-phase admin operations. */
   async preserveState(opts: ManagerPreserveOptions): Promise<ManagerPreserveResult> {
-    const plan = await this.preparePreservation(opts.attemptId);
+    const plan = await this.preparePreservation(opts.attemptId, true);
     if (!plan.ok)
       return { ok: false, attemptId: opts.attemptId, state: "preserving", inventory: plan.inventory, failures: plan.failures };
     await opts.persistInventory(plan.inventory);
@@ -499,6 +509,17 @@ export class Preservation {
     return agent.handle.kind === "pty" && typeof agent.handle.release !== "function";
   }
 
+  private hasHeldSeatRecord(a: ManagedAgent): boolean {
+    try {
+      checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, a.name, a.lifecycleUid);
+      return false;
+    } catch (error) {
+      if (!(error instanceof HeldSeatRecordError)) throw error;
+      reportHeldSeatRecord(this.state, error);
+      return true;
+    }
+  }
+
   /** Drop local custody of every seat that can outlive this process, and leave it running. A seat
    *  with a runtime reference is recorded first, so the next manager on this workspace adopts it, or
    *  retires it once its runtime proves it gone. The stopping manager keeps no watch on a released
@@ -511,6 +532,7 @@ export class Preservation {
     const failures: string[] = [];
     const stop: ManagedAgent[] = [];
     for (const a of [...this.agents.values()]) {
+      if (this.hasHeldSeatRecord(a)) continue;
       if (this.isProcessBoundSeat(a)) {
         stop.push(a);
         continue;
@@ -534,6 +556,10 @@ export class Preservation {
             writeSeatRecord(this.config.workspaceRoot, { version: "cotal-seat-record/v1", instanceId: this.managerInstanceId, crashes: a.restart?.crashes ?? [], agent: this.resumeEntryOf(a) });
           writeReleasedSeatReference(this.config.workspaceRoot, this.config.space, a.name, { version: "cotal-released-seat/v1", lifecycleUid: a.lifecycleUid, kind: reference.kind, id: reference.id });
         } catch (e) {
+          if (e instanceof HeldSeatRecordError) {
+            reportHeldSeatRecord(this.state, e);
+            continue;
+          }
           console.error(`! ${a.name}: the released seat could not be recorded (${rejectionText(e)}); this stop retires it instead`);
           stop.push(a);
           continue;
@@ -562,7 +588,8 @@ export class Preservation {
       try {
         await this.adoptReleasedSeat(name);
       } catch (e) {
-        console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
+        if (e instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, e);
+        else console.error(`! ${name}: the released seat was not adopted: ${rejectionText(e)}`);
       }
     }
   }
@@ -572,6 +599,9 @@ export class Preservation {
     const record = reference ? readSeatRecord(this.config.workspaceRoot, this.config.space, name) : undefined;
     const identity = record?.agent.identity;
     if (!reference || !record || identity?.mode !== "user" || identity.lifecycleUid !== reference.lifecycleUid) return;
+    if (record.version === "cotal-seat-record/v2" && record.instanceId !== this.managerInstanceId) return;
+    if (record.version === "cotal-seat-record/v2")
+      checkV2SeatRecordLaunch(seatRecordPath(this.config.workspaceRoot, this.config.space, name), record, reference.lifecycleUid);
     try {
       await this.validateRetainedAuthority(record.agent);
     } catch (e) {
@@ -585,7 +615,7 @@ export class Preservation {
     if (typeof runtime.adopt !== "function" || reference.kind !== runtime.kind) return;
     let handle: AgentHandle;
     try {
-      handle = runtime.adopt(reference);
+      handle = await runtime.adopt(reference);
     } catch (e) {
       try {
         await requireRuntimeReap(runtime, reference);

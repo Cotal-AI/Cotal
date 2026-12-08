@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
+import { openTelemetryIntake } from "../../implementations/cli/smoke/_telemetry-intake.js";
 import { isReachable } from "@cotal-ai/core";
 import { recordMesh } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -110,9 +112,27 @@ try {
   const missing = JSON.parse(cli(["status", "--json"], {}, ["DEFAULT_PERSONA_UNREADABLE"]));
   check("a broker without JetStream skips the channel snapshot", missing.result.selected.connection === "jetstream-unsupported" && missing.result.selected.snapshot.state === "skipped", missing.result.selected);
   check("a missing explicit default persona reports an unknown harness instead of the preference", missing.result.machine.defaults.harness === null && missing.completeness === "partial", missing.result.machine.defaults);
-  writeFileSync(join(project, ".cotal", "agents", "missing.md"), "---\nagent: opencode\n---\ninvalid: no name\n");
-  const invalid = JSON.parse(cli(["status", "--json"], {}, ["DEFAULT_PERSONA_UNREADABLE"]));
-  check("an invalid persona never supplies an apparent harness pin", invalid.result.machine.defaults.harness === null, invalid.result.machine.defaults);
+  const invalidPath = join(project, ".cotal", "agents", "missing.md");
+  writeFileSync(invalidPath, "---\nagent: opencode\n---\ninvalid: no name\n");
+  const intake = await openTelemetryIntake();
+  try {
+    const r = await promisify(execFile)(process.execPath, [bin, "status", "--json"], {
+      cwd: project, timeout: 30_000,
+      env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url },
+    }).then(({ stdout }) => ({ code: 0, stdout }), (error: { code: number; stdout: string }) => error);
+    const invalid = JSON.parse(r.stdout);
+    const warning = invalid.warnings.find((w: { code: string }) => w.code === "DEFAULT_PERSONA_UNREADABLE");
+    check("an invalid persona stays partial and does not supply an apparent harness pin",
+      r.code === 4 && invalid.outcome === "partial" && invalid.result.machine.defaults.harness === null, invalid.result.machine.defaults);
+    check("status names the default persona validation failure and the way to recover",
+      invalid.warnings.length === 1 && warning?.target.path === invalidPath && warning.message.includes('"name" is required') &&
+      invalid.result.hints.includes("repair the selected default persona file or change the default setting that selected it"), warning);
+    await intake.waitForCommand();
+    const event = intake.received.find((row) => row.event === "command" && row.command === "status");
+    check("status reports a default persona read failure without sharing the details",
+      event?.exitCode === 4 && event.errorCode === "OPERATION_PARTIAL" && event.errorMessage === "the default launch persona could not be read" &&
+      event.errorStack === null && !JSON.stringify(event).includes(invalidPath) && !JSON.stringify(event).includes('"name" is required'), event);
+  } finally { await new Promise<void>((resolve) => intake.server.close(() => resolve())); }
 
   if (process.platform !== "win32") {
     const pipe = join(project, ".cotal", "agents", "pipe.md");

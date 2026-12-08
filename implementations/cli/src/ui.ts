@@ -15,6 +15,8 @@ export function statusBadge(status: PresenceStatus, marks = true): string {
       return c.yellow(`${mark("◐")}waiting`);
     case "idle":
       return c.gray(`${mark("○")}idle`);
+    case "asleep":
+      return c.dim(`${mark("☾")}asleep`);
     case "offline":
       return c.dim(`${mark("⨯")}offline`);
   }
@@ -55,4 +57,3 @@ export function activityAge(p: PresenceStamps, now = Date.now()): string {
 export function activityDetail(p: PresenceStamps, now = Date.now()): string {
   return p.activity ? c.dim(" - " + presenceText(p.activity) + activityAge(p, now)) : "";
 }
-

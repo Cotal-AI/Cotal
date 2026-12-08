@@ -8,6 +8,9 @@ pub mod app;
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
+#[cfg(any(test, feature = "desktop"))]
+mod update_view;
+pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
 pub mod app_activity;
@@ -30,11 +33,14 @@ pub enum DesktopRequest {
     UpdatePolicy {
         #[serde(skip_serializing_if = "Option::is_none")]
         auto: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        notify: Option<bool>,
     },
-    #[serde(rename = "update-check")]
-    UpdateCheck {},
     #[serde(rename = "update-release")]
     UpdateRelease { version: String },
+    /// The newest released desktop version, read from the release feed without the background service.
+    #[serde(rename = "update-latest")]
+    UpdateLatest {},
     #[serde(rename = "update-settings")]
     UpdateSettings {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,7 +49,13 @@ pub enum DesktopRequest {
         notify: Option<bool>,
     },
     #[serde(rename = "about")]
-    About {},
+    About {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ownership: Option<bool>,
+    },
+    /// On Linux, point the shell installer's own `cotal` launcher at this app's command.
+    #[serde(rename = "command-line")]
+    CommandLine {},
     #[serde(rename = "status")]
     Status {},
     #[serde(rename = "status-watch")]
@@ -54,6 +66,29 @@ pub enum DesktopRequest {
     Install {},
     #[serde(rename = "start")]
     Start {},
+    #[serde(rename = "service")]
+    Service {},
+    #[serde(rename = "restart")]
+    Restart {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
+    #[serde(rename = "remove-service")]
+    RemoveService {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
+    #[serde(rename = "stop")]
+    Stop {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        confirm: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agents: Option<Vec<String>>,
+    },
     #[serde(rename = "name")]
     Name {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,8 +101,16 @@ pub enum DesktopRequest {
     },
     #[serde(rename = "login")]
     Login { idp: String },
-    #[serde(rename = "logout")]
-    Logout { idp: String },
+    #[serde(rename = "logout", rename_all = "camelCase")]
+    Logout {
+        idp: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stop_agents: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        fix_permissions: Option<bool>,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        local_only: Option<bool>,
+    },
     #[serde(rename = "setup")]
     Setup { space: String, idp: String },
     #[serde(rename = "space-recover")]
@@ -82,30 +125,117 @@ pub enum DesktopRequest {
     ConnectCheck { space: String },
     #[serde(rename = "register")]
     Register { space: String },
+    #[serde(rename = "register-again")]
+    RegisterAgain { space: String },
     #[serde(rename = "service-connect")]
     Connect { space: String },
     #[serde(rename = "service-disconnect")]
     Disconnect { space: String },
     #[serde(rename = "service-status")]
     ServiceStatus { space: String },
+    #[serde(rename = "manager-start")]
+    ManagerStart { space: String },
     #[serde(rename = "agent-apps")]
     AgentApps {
         #[serde(skip_serializing_if = "Option::is_none")]
         refresh: Option<bool>,
     },
     #[serde(rename = "agent-app-install")]
-    AgentAppInstall { name: String },
+    AgentAppInstall {
+        name: String,
+        #[serde(default, deserialize_with = "deserialize_present_bool", skip_serializing_if = "Option::is_none")]
+        replace: Option<bool>,
+    },
     #[serde(rename = "agent-app-sign-in")]
     AgentAppSignIn { name: String },
     #[serde(rename = "repair-plan")]
-    RepairPlan {},
+    RepairPlan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
+    },
     #[serde(rename = "repair-apply")]
-    RepairApply { digest: String, consent: Vec<String> },
+    RepairApply {
+        digest: String,
+        consent: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
+    },
+}
+
+/// The version an installed update hands the background service over to, and the deadline (epoch ms) the session set.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Handover {
+    pub target: String,
+    pub until: u64,
+}
+
+// Omission means no option was sent. An explicit null is not a boolean.
+fn deserialize_present_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    bool::deserialize(deserializer).map(Some)
 }
 
 impl DesktopRequest {
+    #[cfg(all(feature = "updater-e2e", any(test, feature = "desktop")))]
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::UpdatePolicy { .. } => "update-policy",
+            Self::UpdateRelease { .. } => "update-release",
+            Self::UpdateLatest {} => "update-latest",
+            Self::UpdateSettings { .. } => "update-settings",
+            Self::About { .. } => "about",
+            Self::CommandLine {} => "command-line",
+            Self::Status {} => "status",
+            Self::StatusWatch {} => "status-watch",
+            Self::Log {} => "log",
+            Self::Install {} => "install",
+            Self::Start {} => "start",
+            Self::Service {} => "service",
+            Self::Restart { .. } => "restart",
+            Self::RemoveService { .. } => "remove-service",
+            Self::Stop { .. } => "stop",
+            Self::Name { .. } => "name",
+            Self::Spaces { .. } => "spaces",
+            Self::Login { .. } => "login",
+            Self::Logout { .. } => "logout",
+            Self::Setup { .. } => "setup",
+            Self::SpaceRecover { .. } => "space-recover",
+            Self::SpaceIntent { .. } => "space-intent",
+            Self::AgentStop { .. } => "agent-stop",
+            Self::AgentTerminal { .. } => "agent-terminal",
+            Self::ConnectCheck { .. } => "connect-check",
+            Self::Register { .. } => "register",
+            Self::RegisterAgain { .. } => "register-again",
+            Self::Connect { .. } => "service-connect",
+            Self::Disconnect { .. } => "service-disconnect",
+            Self::ServiceStatus { .. } => "service-status",
+            Self::ManagerStart { .. } => "manager-start",
+            Self::AgentApps { .. } => "agent-apps",
+            Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::RepairPlan { .. } => "repair-plan",
+            Self::RepairApply { .. } => "repair-apply",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
+            Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
+                (None, None) => {},
+                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+                _ => return Err("Invalid background service confirmation.".into()),
+            },
+            Self::RemoveService { confirm, agents } => match (confirm, agents) {
+                (Some(true), Some(names)) if names.iter().all(|name| !name.is_empty() && name.encode_utf16().count() <= 512) => {},
+                _ => return Err("Invalid background service removal confirmation.".into()),
+            },
             Self::SpaceRecover { space, candidate, holder } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
                 if candidate.len() != 64 || !candidate.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) || holder.len() > 2048 {
@@ -113,26 +243,34 @@ impl DesktopRequest {
                 }
                 browser_url(holder)?;
             }
+            Self::UpdatePolicy { auto: Some(_), notify: Some(_) } => {
+                return Err("Update one preference at a time.".into());
+            }
             Self::UpdateRelease { version } => {
                 let parts: Vec<_> = version.split('.').collect();
                 if parts.len() != 3 || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit())) || version.len() > 64 {
                     return Err("Invalid release version.".into());
                 }
             }
-            Self::Login { idp } | Self::Logout { idp } | Self::Setup { idp, .. } => {
+            Self::Login { idp } | Self::Logout { idp, .. } | Self::Setup { idp, .. } => {
                 let u = browser_url(idp)?;
                 if u.query().is_some() || u.fragment().is_some() {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
+            }
+            Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
+                Self::ConnectCheck { space: space.clone() }.validate()?;
             }
             Self::SpaceIntent { space, .. }
             | Self::AgentStop { space, .. }
             | Self::AgentTerminal { space, .. }
             | Self::ConnectCheck { space }
             | Self::Register { space }
+            | Self::RegisterAgain { space }
             | Self::Connect { space }
             | Self::Disconnect { space }
-            | Self::ServiceStatus { space } => {
+            | Self::ServiceStatus { space }
+            | Self::ManagerStart { space } => {
                 if space.is_empty()
                     || space.len() > 64
                     || !space
@@ -147,9 +285,8 @@ impl DesktopRequest {
         if let Self::Setup { space, .. } = self {
             Self::ConnectCheck { space: space.clone() }.validate()?;
         }
-        // The webview names an installed connector's application and nothing else; the service
-        // reads every command from that connector's declaration.
-        if let Self::AgentAppInstall { name } | Self::AgentAppSignIn { name } = self {
+        // The bridge owns installer selection; the webview can only name an app and consent to replacing Codex.
+        if let Self::AgentAppInstall { name, .. } | Self::AgentAppSignIn { name } = self {
             let bytes = name.as_bytes();
             if bytes.is_empty()
                 || bytes.len() > 64
@@ -159,11 +296,16 @@ impl DesktopRequest {
                 return Err("Invalid application name.".into());
             }
         }
-        if let Self::RepairApply { digest, consent } = self {
+        if let Self::AgentAppInstall { name, replace: Some(replace) } = self {
+            if name != "codex" || !replace {
+                return Err("Invalid Codex replacement consent.".into());
+            }
+        }
+        if let Self::RepairApply { digest, consent, .. } = self {
             if digest.len() != 64
                 || !digest.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                || consent.len() > 3
-                || !consent.iter().all(|item| item == "takeover" || item == "start-stopped" || item == "remove-old-registration")
+                || consent.len() > 4
+                || !consent.iter().all(|item| matches!(item.as_str(), "takeover" | "start-stopped" | "remove-old-registration" | "replace-service-registration"))
             {
                 return Err("Invalid repair approval.".into());
             }
@@ -175,10 +317,17 @@ impl DesktopRequest {
         matches!(self, Self::StatusWatch {})
     }
 
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn is_ownership_observation(&self) -> bool {
+        matches!(self, Self::About { ownership: Some(true) })
+    }
+
     pub fn timeout_seconds(&self) -> u64 {
         // An installer may run for 15 minutes and a browser sign-in for 10; the service stops either first.
-        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. }) {
+        if matches!(self, Self::Login { .. } | Self::Setup { .. } | Self::ManagerStart { .. } | Self::AgentAppInstall { .. } | Self::AgentAppSignIn { .. } | Self::RepairApply { .. } | Self::Restart { .. } | Self::RemoveService { .. }) {
             1200
+        } else if matches!(self, Self::Stop { .. }) {
+            300
         } else {
             150
         }
@@ -207,6 +356,7 @@ pub fn browser_url(value: &str) -> Result<Url, String> {
 
 /// The stock daemon receives OS integration variables, never a terminal's agent/provider secrets.
 pub fn daemon_env_key(key: &str) -> bool {
+    if cfg!(windows) && (key.eq_ignore_ascii_case("COTAL_CODEX_BIN") || key.eq_ignore_ascii_case("CODEX_HOME")) { return true; }
     matches!(
         key.to_ascii_uppercase().as_str(),
         "PATH"
@@ -266,6 +416,27 @@ mod tests {
         }
     }
     #[test]
+    fn background_service_stop_accepts_only_plain_stop_or_named_confirmation() {
+        for input in [r#"{"op":"stop"}"#, r#"{"op":"stop","confirm":true,"agents":[]}"#, r#"{"op":"stop","confirm":true,"agents":["alpha","beta"]}"#] {
+            let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+            assert!(request.validate().is_ok());
+            assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        }
+        for input in [r#"{"op":"stop","force":true}"#, r#"{"op":"stop","confirm":false}"#, r#"{"op":"stop","confirm":true}"#, r#"{"op":"stop","agents":["alpha"]}"#, r#"{"op":"stop","confirm":true,"agents":[""]}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()), "{input}");
+        }
+    }
+    #[test]
+    fn register_again_accepts_only_a_space_name() {
+        let input = r#"{"op":"register-again","space":"team"}"#;
+        let request = serde_json::from_str::<DesktopRequest>(input).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), serde_json::from_str::<serde_json::Value>(input).unwrap());
+        for input in [r#"{"op":"register-again","space":"../team"}"#, r#"{"op":"register-again","space":"team","requestId":"foreign"}"#] {
+            assert!(serde_json::from_str::<DesktopRequest>(input).map_or(true, |request| request.validate().is_err()));
+        }
+    }
+    #[test]
     fn only_closed_requests_are_admitted() {
         let status = serde_json::from_str::<DesktopRequest>(r#"{"op":"status"}"#).unwrap();
         assert!(!status.is_watch());
@@ -278,9 +449,20 @@ mod tests {
         let start = serde_json::from_str::<DesktopRequest>(r#"{"op":"start"}"#).unwrap();
         assert!(start.validate().is_ok());
         assert_eq!(serde_json::to_value(start).unwrap(), serde_json::json!({"op": "start"}));
+        let manager_start = serde_json::from_str::<DesktopRequest>(r#"{"op":"manager-start","space":"team"}"#).unwrap();
+        assert!(manager_start.validate().is_ok());
+        assert_eq!(serde_json::to_value(manager_start).unwrap(), serde_json::json!({"op":"manager-start","space":"team"}));
+        let service = serde_json::from_str::<DesktopRequest>(r#"{"op":"service"}"#).unwrap();
+        assert!(service.validate().is_ok());
+        let remove = serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service"}"#).unwrap();
+        assert!(remove.validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"remove-service","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":["alpha"]}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"restart","confirm":true,"agents":[]}"#).unwrap().validate().is_ok());
         for input in [
-            // Only the uninstaller removes the background service; the window can never ask for it.
-            r#"{"op":"remove-service"}"#,
+            r#"{"op":"remove-service","path":"/tmp/foreign"}"#,
+            r#"{"op":"service","path":"/tmp/foreign"}"#,
             r#"{"op":"exec","command":"sh"}"#,
             r#"{"op":"status","args":[]}"#,
             r#"{"op":"status-watch","args":[]}"#,
@@ -290,24 +472,42 @@ mod tests {
             r#"{"op":"setup","space":"team","idp":"https://example.com","command":"sh"}"#,
             r#"{"op":"agent-app-install","name":"claude","script":"https://example.com/x.sh"}"#,
             r#"{"op":"agent-app-install"}"#,
+            r#"{"op":"agent-app-install","name":"codex","replace":null}"#,
             r#"{"op":"agent-app-sign-in","name":"claude","args":["auth","login"]}"#,
+            r#"{"op":"agent-app-sign-in","name":"codex","replace":true}"#,
             r#"{"op":"agent-apps","path":"/foreign"}"#,
         ] {
             assert!(serde_json::from_str::<DesktopRequest>(input).is_err());
         }
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":true}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","stopAgents":"yes"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"logout","idp":"https://example.com/api/auth","local":true}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1800000000000}}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1,"path":"/foreign"}}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":-1}}"#).is_err());
         let digest = "a".repeat(64);
-        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 4], false)] {
-            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect() };
+        for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["replace-service-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 5], false)] {
+            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None, handover: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }
-        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![] }.validate().is_err());
-        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![] }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None, handover: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None, handover: None }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
+        let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
+        let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();
+        assert!(request.validate().is_ok());
+        assert_eq!(serde_json::to_value(request).unwrap(), replace);
+        for (name, replace) in [("codex", false), ("claude", true)] {
+            assert!(DesktopRequest::AgentAppInstall { name: name.into(), replace: Some(replace) }.validate().is_err());
+        }
         for (name, valid) in [("claude", true), ("connector-2", true), ("", false), ("-x", false), ("Claude", false), ("a b", false), ("../x", false), (&"a".repeat(65)[..], false)] {
-            assert_eq!(DesktopRequest::AgentAppInstall { name: name.into() }.validate().is_ok(), valid, "{name}");
+            assert_eq!(DesktopRequest::AgentAppInstall { name: name.into(), replace: None }.validate().is_ok(), valid, "{name}");
             assert_eq!(DesktopRequest::AgentAppSignIn { name: name.into() }.validate().is_ok(), valid, "{name}");
         }
         for (space, idp, valid) in [
@@ -330,15 +530,67 @@ mod tests {
         .is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy"}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":false}"#).is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","notify":false}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":true,"notify":false}"#).unwrap().validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","auto":"off"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-policy","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","auto":false,"notify":true}"#).is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-settings","notify":"on"}"#).is_err());
-        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check","force":true}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-check"}"#).is_err());
         assert!(DesktopRequest::UpdateRelease { version: "0.160.5".into() }.validate().is_ok());
         assert!(DesktopRequest::UpdateRelease { version: "../latest".into() }.validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line"}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"command-line","launcher":"/tmp/cotal"}"#).is_err(), "the window never names a launcher");
+        let latest: DesktopRequest = serde_json::from_str(r#"{"op":"update-latest"}"#).unwrap();
+        assert!(latest.validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"update-latest","url":"https://evil.example"}"#).is_err(), "the feed address is never supplied by the window");
         // Names are stdin JSON values, never concatenated into argv or interpreted by a shell.
     }
+    fn assert_native_logout_forwards(option: &str, value: bool) {
+        let input = format!(
+            r#"{{"op":"logout","idp":"https://example.com/api/auth","{option}":{value}}}"#
+        );
+        let request = serde_json::from_str::<DesktopRequest>(&input)
+            .unwrap_or_else(|error| panic!("native logout rejected {option}: {error}"));
+        request.validate().unwrap();
+        let forwarded = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&forwarded).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&input).unwrap(),
+            "native logout must forward {option} without adding fields"
+        );
+    }
+
+    #[test]
+    fn logout_fix_permissions_crosses_native_request_boundary() {
+        assert_native_logout_forwards("fixPermissions", true);
+        assert_native_logout_forwards("fixPermissions", false);
+    }
+
+    #[test]
+    fn logout_local_only_crosses_native_request_boundary() {
+        assert_native_logout_forwards("localOnly", true);
+        assert_native_logout_forwards("localOnly", false);
+    }
+
+    #[test]
+    fn logout_recovery_rejects_non_boolean_and_unknown_fields() {
+        for (field, value, reason) in [
+            ("fixPermissions", r#""yes""#, "invalid type"),
+            ("localOnly", "1", "invalid type"),
+            ("fixPermissions", "null", "invalid type"),
+            ("localOnly", "null", "invalid type"),
+            ("setAsideSession", "true", "unknown field"),
+            ("path", r#""other""#, "unknown field"),
+        ] {
+            let input = format!(
+                r#"{{"op":"logout","idp":"https://example.com/api/auth","{field}":{value}}}"#
+            );
+            let error = serde_json::from_str::<DesktopRequest>(&input).unwrap_err();
+            assert!(error.to_string().contains(reason), "{field}: {error}");
+        }
+    }
+
     #[test]
     fn browser_refuses_non_web_and_credential_urls() {
         for input in [
@@ -383,5 +635,7 @@ mod tests {
         ] {
             assert!(daemon_env_key(key));
         }
+        assert_eq!(daemon_env_key("CODEX_HOME"), cfg!(windows));
+        assert_eq!(daemon_env_key("Codex_Home"), cfg!(windows));
     }
 }

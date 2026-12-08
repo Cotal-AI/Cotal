@@ -72,7 +72,7 @@ const nameOf = (a: MeshAgent) => (a as unknown as { config: { name: string } }).
     }
     return { ok: false, error: `unscripted manager command ${command}`, code: "refused" };
   };
-const pull = (name: string) => (agents.get(name) as unknown as { requestTurnPull(): void }).requestTurnPull();
+const pull = (name: string) => (agents.get(name) as unknown as { turns: { requestTurnPull(): void } }).turns.requestTurnPull();
 const offer = (name: string, row: Row) => { pending.set(name, [...(pending.get(name) ?? []), row]); pull(name); };
 /** The manager settles a task without the seat, as its deadline does: the row leaves the pull. */
 const settle = (name: string, goalId: string) => { pending.set(name, (pending.get(name) ?? []).filter((r) => r.goalId !== goalId)); pull(name); };

@@ -2,11 +2,15 @@
  * How a harness's tool call reads in an ACP client: its kind, title, file locations and edits, from
  * the call's name and arguments, and its plan when the tool is the harness's todo list.
  *
- * Tool names and argument shapes belong to each harness, so the tables here name them. A tool no
- * table names reads as `other`, with its arguments and result shown as given.
+ * A seat that publishes a view with a call's arguments (SPEC 13.19) is drawn from that view. The
+ * tables here name each harness's tools and draw a call whose frame has none, from a seat on an
+ * older version or retained from before views, and the to-do and task tools, whose reading depends
+ * on their result. A tool no table names reads as `other`, with its arguments and result shown as
+ * given.
  */
 import { isAbsolute, resolve } from "node:path";
 import type { PlanEntry, ToolCallContent, ToolCallLocation, ToolKind } from "@agentclientprotocol/sdk";
+import { isToolView } from "@cotal-ai/core";
 
 export interface ToolView {
   readonly kind: ToolKind;
@@ -236,7 +240,25 @@ function argsOf(raw: unknown): Args {
 export function describeTool(harness: string, name: string, input: unknown, cwd?: string): ToolView {
   const describe: Describe | undefined = Object.hasOwn(TABLES, harness) && Object.hasOwn(TABLES[harness]!, name) ? TABLES[harness]![name] : undefined;
   if (!describe || input === undefined) return { kind: describe ? kindOnly(harness, name) : "other", title: name };
-  const view = describe(argsOf(input));
+  return inFolder(describe(argsOf(input)), cwd);
+}
+
+/**
+ * The view a seat published with a call's arguments (SPEC 13.19), as ACP draws it, or undefined
+ * when the value is not one. A relative file path is the seat's folder `cwd`'s.
+ */
+export function seatToolView(view: unknown, cwd?: string): ToolView | undefined {
+  if (!isToolView(view)) return undefined;
+  return inFolder({
+    kind: view.kind,
+    title: view.title,
+    ...(view.locations ? { locations: view.locations.map((l) => ({ path: l.path, ...(l.line !== undefined ? { line: l.line } : {}) })) } : {}),
+    ...(view.diffs ? { diffs: view.diffs.map((d) => diff(d.path, d.oldText, d.newText)) } : {}),
+  }, cwd);
+}
+
+/** A view with each relative file path resolved in the seat's folder `cwd`. */
+function inFolder(view: ToolView, cwd?: string): ToolView {
   if (!cwd) return view;
   const full = (path: string): string => (isAbsolute(path) ? path : resolve(cwd, path));
   const named = view.locations?.find((l) => !isAbsolute(l.path) && view.title.endsWith(` ${l.path}`));

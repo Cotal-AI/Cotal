@@ -5,7 +5,7 @@
  * Claim shape (normative): `sub` = the opaque derived owner · `act` = server-authored
  * { owner, actor, scope?, parent? } with AT MOST one parent/spawner audit link (nested delegation
  * chains are cross-account scope, not this plan) · `aud` = the space · `scope` = capability list ·
- * `ver` = token-shape version (a stale `ver` is rejected — downgrade defense).
+ * `ver` = token-shape version. Unsupported versions are rejected.
  *
  * Validation is fail-closed and pinned end-to-end:
  *  - `alg` pinned to EdDSA (Ed25519) — nothing else verifies;
@@ -20,10 +20,11 @@
 import { decodeProtectedHeader, errors, jwtVerify } from "jose";
 import type { CryptoKey, JWTVerifyGetKey } from "jose";
 import { assertDerivedOwnerToken, assertLifecycleToken, assertValidOwnerToken, credentialLifetime, SERVICE_ACCESS_TTL_SECONDS, parseServiceRegistrationWitness, type ServiceRegistrationWitness } from "@cotal-ai/core";
+import { isAgentUid } from "./agent-uid-check.js";
 
-/** Current normative token-shape version. Bump only with a SPEC change; validators reject
- *  anything else (older = downgrade, newer = from-the-future misconfig). */
+/** Token-shape version used for minting. */
 export const USER_TOKEN_VER = 1;
+const LINKED_USER_TOKEN_VER = 2;
 
 /** A renewal proof is a distinct JWT class, never a user/connect bearer. */
 export const SERVICE_RENEWAL_TYP = "cotal-service-renewal+jwt";
@@ -120,6 +121,8 @@ export interface UserTokenActor {
    *  connect authorization requires exact equality with the CURRENT row; a bearer minted for a
    *  retired incarnation is refused, never resolved to the successor. */
   lifecycleUid?: string;
+  /** Permanent agent UID carried by a version 2 linked bearer. */
+  agentUid?: string;
   /** The credential-ledger row id this bearer was issued under (SPEC 13.1: `cred.<uid>.<credid>`).
    *  The connect boundary leader-reads that row and refuses a bearer whose credential row is
    *  revoked or absent (the deny-new lever) — and for a root credential, whose credid is not the
@@ -151,7 +154,7 @@ export interface ValidatedUserToken {
   /** The credential-ledger row id this bearer was minted under (== `act.credentialId`, hoisted for
    *  the connect boundary's leader-served revocation read). Absent on a pre-cut bearer. */
   credentialId?: string;
-  /** Token-shape version (== {@link USER_TOKEN_VER}). */
+  /** Token-shape version read from the signed bearer. */
   ver: number;
   /** Bearer expiry (unix seconds) — the callout binds the minted NATS user JWT's lifetime to it,
    *  so broker access dies with the bearer (the v1 revocation lever, enforced server-side). */
@@ -231,7 +234,8 @@ export async function validateUserToken(token: string, opts: ValidateUserTokenOp
   // sails through exp/nbf checks, giving it an effective validity far beyond the cap and quietly
   // defeating the short-lived-token revocation lever. So: iat may not be in the future, and exp
   // may not sit further than the cap from now.
-  const maxTtl = viewTtlCapSec((payload.act as UserTokenActor | undefined)?.view);
+  const act = payload.act as UserTokenActor | undefined;
+  const maxTtl = viewTtlCapSec(act?.view);
   const now = Math.floor(Date.now() / 1000);
   if (payload.iat > now + CLOCK_TOLERANCE_SEC) throw new Error("user token: iat is in the future");
   if (payload.exp > now + maxTtl + CLOCK_TOLERANCE_SEC)
@@ -239,13 +243,16 @@ export async function validateUserToken(token: string, opts: ValidateUserTokenOp
   if (payload.exp - payload.iat > maxTtl)
     throw new Error(`user token: lifetime ${payload.exp - payload.iat}s exceeds the ${maxTtl}s cap - short-lived tokens are the revocation lever`);
 
-  if (payload.ver !== USER_TOKEN_VER)
+  const ver = payload.ver;
+  if (ver !== USER_TOKEN_VER && ver !== LINKED_USER_TOKEN_VER)
     throw new Error(`user token: ver ${String(payload.ver)} != ${USER_TOKEN_VER} - stale or unknown token shape (downgrade defense)`);
+  if (ver === LINKED_USER_TOKEN_VER && (!act || !isAgentUid(act.agentUid)
+    || typeof act.lifecycleUid !== "string" || act.view !== undefined))
+    throw new Error("user token: version 2 requires act.agentUid and act.lifecycleUid without a view");
 
   if (typeof payload.sub !== "string") throw new Error("user token: sub must be a string token - no coercion at a trust boundary");
   const owner = assertDerivedOwnerToken(payload.sub);
 
-  const act = payload.act as UserTokenActor | undefined;
   if (!act || typeof act !== "object") throw new Error("user token: act claim is required (server-authored owner/actor)");
   if (act.owner !== owner) throw new Error(`user token: act.owner "${String(act.owner)}" != sub "${owner}" - inconsistent principal`);
   if (typeof act.actor !== "string") throw new Error("user token: act.actor must be a string token - no coercion at a trust boundary");
@@ -333,9 +340,9 @@ export async function validateUserToken(token: string, opts: ValidateUserTokenOp
     owner,
     space: opts.audience,
     scope,
-    act: { owner: act.owner, actor: act.actor, scope: act.scope, parent: act.parent, lifecycleUid: act.lifecycleUid, credentialId: act.credentialId, view: act.view, managerInstanceId: act.managerInstanceId, ...(act.session ? { session: act.session } : {}), ...(act.transferWriter ? { transferWriter: act.transferWriter } : {}), ...(service ? { service } : {}) },
+    act: { owner: act.owner, actor: act.actor, scope: act.scope, parent: act.parent, lifecycleUid: act.lifecycleUid, credentialId: act.credentialId, view: act.view, managerInstanceId: act.managerInstanceId, ...(ver === LINKED_USER_TOKEN_VER ? { agentUid: act.agentUid } : {}), ...(act.session ? { session: act.session } : {}), ...(act.transferWriter ? { transferWriter: act.transferWriter } : {}), ...(service ? { service } : {}) },
     credentialId: act.credentialId,
-    ver: USER_TOKEN_VER,
+    ver,
     exp: payload.exp,
   };
 }

@@ -6,8 +6,8 @@ import { createToolResultConsentSigner, type ToolResultConsentSignerOptions } fr
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { resolve } from "node:path";
-import { credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
-import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
+import type { NatsConnection } from "@nats-io/transport-node";
+import { dialerFor, endpointToken, assertDerivedOwnerToken, EpEnvelopeError, isReachable, parseSecretStoreIdentity, sameSecretStoreIdentity, invokeCommand, resolveService, mintLifecycleUid, nativeCredsAuthenticator, type EpAttributedReply, type EpCaller, type EpGateState, type ParsedArgs, type PlatformControlAssignment, type PlatformControlAuthorityRequest, type PlatformControlAuthorityResult, type PlatformControlInnerRequest, type RemoteRetainedAgentValidationRequest, type SecretStore } from "@cotal-ai/core";
 import { findCotalRoot, loadManagerInstanceIdentity, runSpaceHost, userAuthStateDir, workspaceSecretStore, type SpaceLane, type HostedContextInputs, type HostedContextKey, type HostedServiceHandle, type HostedServiceState, type ManagerInstanceIdentity } from "@cotal-ai/workspace";
 import { platformControlOwner } from "./derive.js";
 import { makePlatformControlAuthority, makePlatformControlReadiness, type ManagerAuthorityHolder } from "./platform-control.js";
@@ -518,6 +518,37 @@ interface AuthContextOptions extends AuthServiceRuntimeOptions {
   log?: (line: string) => void;
 }
 
+// Withdraw from the queue group and answer the connects already admitted, keeping the reply
+// transport and the authority plane live for them. A fence or the broker's auth budget ends the
+// wait. Never rejects: closing continues either way.
+async function flushDrainingCallout(
+  calloutService: Pick<ReturnType<typeof serveCallout>, "drain">, callNc: NatsConnection,
+  fenced: Promise<unknown>, o: AuthContextOptions, log: (line: string) => void, space: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const flushed = await Promise.race([
+      calloutService.drain().then(() => callNc.flush()).then(() => true),
+      fenced.then(() => false),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), o.calloutLimits?.authTimeoutMs ?? 2000); }),
+    ]);
+    if (!flushed) log(`auth callout for ${space} stopped before its replies finished draining`);
+  } catch {
+    log(`auth callout for ${space} could not drain before close`);
+  } finally { clearTimeout(timer); }
+}
+
+function drainingCallout(
+  unavailable: () => boolean, flushing: () => Promise<void>,
+): () => Promise<void> {
+  let calloutDrained = false;
+  return async () => {
+    if (calloutDrained || unavailable()) return;
+    calloutDrained = true;
+    return flushing();
+  };
+}
+
 async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<AuthServiceHandle, "readiness">; status(): AuthContextStatus; ended: Promise<AuthContextEnd>; abandon(): Promise<void> }> {
   const { space, server, dir, secrets, port } = o;
   const log = o.log ?? ((l: string) => console.error(l));
@@ -587,7 +618,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // ---- Plane 2: the callout, on its own callout-account connection ----
     nc = await dialerFor(server)({
       servers: server,
-      authenticator: credsAuthenticator(new TextEncoder().encode(callout.calloutCreds)),
+      authenticator: nativeCredsAuthenticator(callout.calloutCreds),
       name: `cotal:auth-service:${space}`,
     });
     onConnection(nc, `cotal:auth-service:${space}`);
@@ -595,7 +626,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     // One limiter for the callout and the exchange: an actor whose connects are refused is refused a
     // fresh bearer too.
     const connectLimiter = new ConnectLimiter(o.connectLimits);
-    serveCallout(nc as never, {
+    const calloutService = serveCallout(nc as never, {
       eventPayloadsWithheld: o.eventPayloadsWithheld,
       space,
       dir,
@@ -649,6 +680,7 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
       deregisterEndpoint: plane.deregisterEndpoint,
       maintainRemoteManager: plane.maintainRemoteManager,
       validateRetainedAgent: plane.validateRetainedAgent,
+      readRetainedRootExpiresAt: plane.readRetainedRootExpiresAt,
       verifyManagedAgentEnrollment: plane.verifyManagedAgentEnrollment,
       verifyManagedAgentPrepareRetirement: plane.verifyManagedAgentPrepareRetirement,
       verifyManagedAgentRuntime: plane.verifyManagedAgentRuntime,
@@ -732,6 +764,8 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
     let closePromise: Promise<void> | undefined;
     let closeAdmission: Promise<void> | undefined;
     let closeStarted = false;
+    const drainCallout = drainingCallout(() => state === "unavailable" || callNc.isClosed(),
+      () => flushDrainingCallout(calloutService, callNc, plane.fenced, o, log, space));
     // The readiness reader: one standing connection pinned to the assigned instance, replaced when
     // the assignment names another instance.
     let reader: { instanceId: string; caller: EpCaller; client: Promise<AuthorityClient> } | undefined;
@@ -744,9 +778,12 @@ async function startAuthContext(o: AuthContextOptions): Promise<{ handle: Omit<A
           await Promise.all([closeServer(http), closeServer(publicHttp)]);
           await reader?.client.then((c) => c.close(), () => {});
         })();
+        const [admission] = await Promise.allSettled([admissionFlight, drainCallout()]);
         let admissionFailure: unknown;
-        try { await admissionFlight; }
-        catch (e) { admissionFailure = e; if (closeAdmission === admissionFlight) closeAdmission = undefined; }
+        if (admission.status === "rejected") {
+          admissionFailure = admission.reason;
+          if (closeAdmission === admissionFlight) closeAdmission = undefined;
+        }
         let planeFailure: unknown;
         try { await plane.close(); } catch (e) { planeFailure = e; }
         let calloutFailure: unknown;

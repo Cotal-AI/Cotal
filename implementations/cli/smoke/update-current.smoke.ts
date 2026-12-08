@@ -1,27 +1,63 @@
 import "./update-isolation.js";
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
-import { claimGlobalNpmUpdateLock, processGroupMembers, processStartToken, readProcessCommand, recoveryProcessStartToken, withWindowsUpdateIdentity } from "@cotal-ai/workspace";
+import { claimGlobalNpmUpdateLock, CommandFailure, processGroupMembers, processStartToken, readProcessCommand, recoveryProcessStartToken, withWindowsUpdateIdentity, workflowUpdateWait } from "@cotal-ai/workspace";
 import { countedAssert, emitSentinel } from "../../../bin/smoke/sentinel.mjs";
 import { executeUpdate, updateRuntime, type UpdateRuntime } from "../src/commands/update.js";
 import { collectUpdateCaches } from "../src/commands/update-caches.js";
 import { installedUpdatePrefix, npmChildGate, posixGateScriptPath, releaseChildGate, runGlobalProcess, runNpm, runNpmAsync, runProcess } from "../src/commands/update-process.js";
+import { DependencyCheckNoSpace, ReleaseNotAvailable, waitForReleasePreflight } from "../src/commands/update-release.js";
 import { npmInvocation, npmProjectDirectory, npmUpdateChildEnvironment } from "../src/lib/npm-invocation.js";
+import { claimExtensionMutation, claimExtensionUpdatePass } from "../src/lib/ext-mutation.js";
 import { SEED_BUILTINS } from "../src/seed/paths.js";
+import { checkMissingInventory } from "./update-missing-inventory.smoke.js";
 import { repairRuntimeEntry } from "./update-runtime-entry.smoke.js";
 const counted = countedAssert(strictAssert);
 const assert: typeof strictAssert = counted.assert as typeof strictAssert;
+
+function windowsInterruptSkipsExitCallbacks(): void {
+  const root = mkdtempSync(join(tmpdir(), "cotal-npm-interrupt-"));
+  try {
+    const source = join(root, "original.npmrc"), keep = join(root, "keep"), unexpected = join(root, "exit-wrote");
+    const original = "registry=http://127.0.0.1:1/\n";
+    writeFileSync(source, original);
+    writeFileSync(keep, "unchanged");
+    const helper = new URL("../dist/lib/npm-reachability.js", import.meta.url).href;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import assert from 'node:assert/strict';
+      import { existsSync, rmSync, writeFileSync } from 'node:fs';
+      import { privateNpmrc } from ${JSON.stringify(helper)};
+      const [source, scratch, keep, unexpected] = process.argv.slice(1);
+      process.once('exit', () => writeFileSync(unexpected, 'exit callback ran'));
+      process.on('exit', () => rmSync(keep));
+      const config = privateNpmrc(source, scratch, {});
+      assert(config && existsSync(config.file));
+      assert(process.emit('SIGINT'));
+      assert.fail('the interrupt did not terminate the process');
+    `, source, root, keep, unexpected], { cwd: root, encoding: "utf8", timeout: 10_000 });
+    assert.equal(result.error, undefined);
+    assert.notEqual(result.status, null, result.stderr);
+    assert.equal(result.status! >>> 0, 0xC000013A, result.stderr);
+    assert.equal(result.signal, null);
+    assert.deepEqual(readdirSync(root).sort(), ["keep", "original.npmrc"]);
+    assert.equal(readFileSync(keep, "utf8"), "unchanged");
+    assert.equal(readFileSync(source, "utf8"), original);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
 let skippedCells = 0;
 function skipCell(name: string, why: string): void {
   skippedCells += 1;
   console.log(`  - skipped: ${name} (${why})`);
 }
 if (process.platform === "win32") {
+  // This checks the JS callback effects. Console status parity is measured separately.
+  windowsInterruptSkipsExitCallbacks();
   const prefix = mkdtempSync(join(tmpdir(), "cotal update prefix "));
   const previous = process.env.npm_config_prefix;
   try {
@@ -64,6 +100,19 @@ const rt: UpdateRuntime = {
 assert.equal(await executeUpdate(true, rt), 0, "current package closure with no newer release succeeds");
 assert.deepEqual(effects, []);
 assert.ok(output.some(line => line.includes("installed package closure is current")) && !output.some(line => line.includes("Run `cotal update` to repair connector integrations")), "a current no-op reports its observed current package closure without inventing connector repair work");
+{
+  const lines: string[] = [], actions: string[] = [];
+  const reason = workflowUpdateWait("fixture", "run-00000000000000000000000000000001");
+  const inPlace: UpdateRuntime = { ...rt,
+    npm: args => { actions.push(args[0]!); return { status: 0, stdout: '"0.13.2"', stderr: "" }; },
+    preflightReplacement: async () => { actions.push("preflight"); },
+    reportRunningManager: async () => { actions.push("custody"); throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", reason, { native: { code: "GENERATION_PENDING" }, remedy: reason }); },
+    out: line => lines.push(line), err: line => lines.push(line),
+  };
+  assert.equal(await executeUpdate(true, inPlace), 0, "an in-place update reports a pending workflow without failing");
+  assert.deepEqual(actions, ["view", "preflight", "custody"], "in-place deferral does not install or activate a release");
+  assert.ok(lines.includes(reason));
+}
 for (const [label, env, target, recovering] of [
   ["fresh", {}, {}, false], ["recovery", {}, {}, true], ["automatic", { COTAL_AUTO_UPDATE: "1" }, {}, false],
   ["space", {}, { space: "fixture" }, false], ["on", {}, { on: "fixture" }, false],
@@ -77,6 +126,27 @@ for (const [label, env, target, recovering] of [
   assert.equal(await executeUpdate(true, fresh, target, undefined, false, false, false, recovering), 0, label);
   assert.deepEqual(actions, label === "fresh" ? [] : ["custody", "reconcile"], label);
   assert.equal(lines.some(line => line.includes("set up by the first command that needs them")), label === "fresh", label);
+}
+for (const outcome of ["failed", "partial", "ready"]) {
+  const broken = outcome !== "ready";
+  let held = false;
+  const lines: string[] = [];
+  const clients: UpdateRuntime = { ...rt, env: { COTAL_AUTO_UPDATE: "1" }, isCurrent: () => false,
+    reportRunningManager: async () => "none", reconcile: async () => {}, refreshConnectors: async () => {}, extensions: () => [],
+    claimUpdatePass: () => { held = true; return () => { held = false; }; },
+    refreshClients: async (onFailure) => {
+      assert.equal(held, false, "client refresh runs after the extension pass is released");
+      if (outcome === "failed") throw new Error("unreadable client settings");
+      if (outcome === "partial") onFailure?.("first client: unreadable client settings");
+      return ["client settings current"];
+    }, out: line => lines.push(line), err: line => lines.push(line),
+  };
+  assert.equal(await executeUpdate(true, clients), broken ? 1 : 0);
+  assert.equal(lines.some(line => line.includes("client settings current")), outcome !== "failed", "completed clients are reported even after a sibling failed");
+  assert.equal(lines.some(line => line.includes("unreadable client settings")), broken, "a partial refresh reports the client failure");
+  const attempt = JSON.parse(readFileSync(join(process.env.COTAL_HOME!, "update-attempt.json"), "utf8"));
+  assert.equal(attempt.result, broken ? "reconciliation failed at 0.13.1" : "updated to 0.13.1", "the receipt includes the client refresh outcome");
+  assert.equal(lines.some(line => line.includes("Inspect the machine and selected space")), !broken, "only completed reconciliation shows the success next step");
 }
 for (const consistent of [false, true]) {
   const actions: string[] = [];
@@ -113,6 +183,30 @@ for (const code of ["ENOTCACHED", "EAI_AGAIN", "E401"]) {
   assert.equal(await executeUpdate(false, plain), 0);
   assert.match(lines.join("\n"), /Registry latest:\s+not established/);
   assert.deepEqual(errors, []);
+}
+{
+  const actions: string[] = [], lines: string[] = [];
+  const plain: UpdateRuntime = { ...rt,
+    reportRunningManager: async () => "none", reconcile: async () => {}, refreshConnectors: async () => {},
+    extensions: () => [], claimUpdatePass: claimExtensionUpdatePass,
+    npm: args => {
+      assert.equal(args[0], "view");
+      assert.throws(() => claimExtensionMutation(), /another extension update or mutation is in progress/);
+      actions.push("npm view");
+      return { status: 0, stdout: '"0.13.2"', stderr: "" };
+    },
+    refreshClients: async () => {
+      claimExtensionMutation()();
+      actions.push("refresh clients");
+      throw new Error("unreadable client settings");
+    },
+    out: line => lines.push(line), err: line => lines.push(line),
+  };
+  assert.equal(await executeUpdate(false, plain), 1);
+  assert.deepEqual(actions, ["npm view", "refresh clients"]);
+  assert.match(lines.join("\n"), /Registry latest:\s+0\.13\.2/);
+  assert.match(lines.join("\n"), /unreadable client settings/);
+  assert.doesNotMatch(lines.join("\n"), /Install the validated CLI/);
 }
 async function closedPort(): Promise<number> {
   const server = createServer();
@@ -1523,6 +1617,111 @@ exec "${executable}" "$@"
 
 await repairRuntimeEntry(assert);
 
+function globalConfigFallbacks(): void {
+  const root = mkdtempSync(join(tmpdir(), "cotal-npm-config-fallback-"));
+  const pin = ["install", "--prefix", join(root, "stage"), "fixture"];
+  const path = join(root, "operator settings", "npmrc");
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "registry=http://127.0.0.1:1/\nsave-dev=true\n");
+    for (const [name, script] of [
+      ["timeout", "while :; do :; done"],
+      ["nonzero", `printf '%s\\n' '${path}'; exit 7`],
+      ["empty", ":"],
+      ["relative", "printf '%s\\n' 'relative/npmrc'"],
+      ["absolute", `printf '%s\\n' '${path}'`],
+    ] as const) {
+      const tools = join(root, name);
+      mkdirSync(tools);
+      writeFileSync(join(tools, "npm"), `#!/bin/sh\nprintf '%s\\n' 'probe diagnostic' >&2\n${script}\n`, { mode: 0o700 });
+      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_globalconfig$/i.test(key)));
+      env.PATH = `${tools}${delimiter}${env.PATH ?? ""}`;
+      const ordinary = npmInvocation(env, []);
+      const expected = { ...ordinary, args: [...ordinary.args, ...pin] };
+      const check = () => {
+        const { config, ...invocation } = npmInvocation(env, pin, root);
+        try {
+          if (name !== "absolute") return assert.deepEqual(invocation, expected, name);
+          assert.ok(config);
+          assert.notEqual(config!.file, path);
+          assert.equal(readFileSync(config!.file, "utf8"), "registry=http://127.0.0.1:1/\n");
+          assert.deepEqual(invocation, { ...expected, args: [...expected.args, "--logs-max=0", "--timing=false"], env: { ...expected.env, npm_config_globalconfig: config!.file } });
+        } finally { config?.dispose(); }
+      };
+      check();
+      if (name === "absolute") assert.deepEqual(npmInvocation(env, pin, path), expected, "an unusable scratch folder keeps npm's original invocation");
+      const started = Date.now();
+      check();
+      if (name === "timeout") assert.ok(Date.now() - started < 2_000, "a timed-out probe is not repeated");
+    }
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: root, USERPROFILE: root,
+      npm_config_prefix: join(root, "empty-prefix"), npm_config_userconfig: join(root, "empty-userconfig") };
+    for (const args of [["root", "-g"], ["install", "@cotal-ai/fixture"], ["install", "-g", "cotal-ai@1.0.0"],
+      ["install", "-g", "cotal-ai@0.9.0"], ["remove", "fixture"]]) {
+      const ordinary = npmInvocation(env, args);
+      const prefixed = npmInvocation(env, [...args, "--prefix", join(root, "stage")]);
+      assert.deepEqual(prefixed, { ...ordinary, args: [...ordinary.args, "--prefix", join(root, "stage")] });
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+if (process.platform !== "win32") globalConfigFallbacks();
+
+async function projectedClosureDiagnostics(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), "cotal-closure-diagnostics-"));
+  const npmKeys = Object.keys(process.env).filter(key => /^npm_config_/i.test(key));
+  const envBefore = new Map([...npmKeys, "PATH", "FIXTURE_CLOSURE_TOKEN"].map(key => [key, process.env[key]]));
+  const original = join(root, "original.npmrc"), name = "@cotal-ai/core", version = "99.0.0";
+  try {
+    for (const key of npmKeys) delete process.env[key];
+    process.env.PATH = `${root}${delimiter}${process.env.PATH ?? ""}`;
+    for (const [failure, user] of [["ETARGET", "cotal"], ["ENOSPC", "npm"]]) {
+      const token = failure === "ENOSPC" ? "code ENOSPC" : "No matching version found for";
+      process.env.FIXTURE_CLOSURE_TOKEN = token;
+      writeFileSync(original, `registry=http://127.0.0.1:1/\n//127.0.0.1:1/:username=${user}\n//127.0.0.1:1/:_password=eA==\n//127.0.0.1:1/:_authToken=\${FIXTURE_CLOSURE_TOKEN}\n`);
+      writeFileSync(join(root, "npm"), `#!${process.execPath}
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+if (process.argv[2] === 'config') { console.log(${JSON.stringify(original)}); process.exit(0); }
+assert(fs.readFileSync(process.env.npm_config_globalconfig, 'utf8').includes(':username=${user}'));
+console.error('npm error code ${failure}');
+console.error('npm error next fixture ' + process.env.FIXTURE_CLOSURE_TOKEN);
+console.log(JSON.stringify({error:{code:'${failure}',summary:'No matching version found for ${name}@${version}.'}}));
+process.exitCode = 1;
+`, { mode: 0o700 });
+      let now = 0;
+      const output: string[] = [];
+      const runtime: UpdateRuntime = { ...updateRuntime,
+        npm: runNpm, extensions: () => [{ pkg: name, version: "1.0.0", provides: [], commands: [] }],
+        npmAsync: async args => args[0] === "install" ? runNpmAsync(args) : args[0] === "view"
+          ? { status: 0, stdout: JSON.stringify({ name: "cotal-ai", version, dist: { tarball: "http://127.0.0.1:1/fixture.tgz", integrity: "sha512-fixture" } }), stderr: "" }
+          : { status: 0, stdout: "", stderr: "" },
+        now: () => now, sleep: async () => { now = 10 * 60_000; }, out: line => output.push(line),
+      };
+      await assert.rejects(waitForReleasePreflight(version, "1.0.0", runtime, () => true), (error: Error) => {
+        assert.ok(!error.message.includes(token));
+        if (failure === "ETARGET") {
+          assert.ok(error instanceof ReleaseNotAvailable);
+          assert.equal(error.message, `${name}@${version} is not yet available in the registry`);
+          assert.ok(output.some(line => line.includes(`Waiting for an installed extension: ${name}@${version}`)));
+        } else {
+          assert.ok(error instanceof DependencyCheckNoSpace);
+          assert.match(error.message, /npm error \[redacted\]\nnpm error next fixture \[redacted\]/);
+        }
+        return true;
+      });
+    }
+  } finally {
+    for (const [key, value] of envBefore) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+if (process.platform !== "win32") await projectedClosureDiagnostics();
+
 async function npmNodeEngine(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "cotal-npm-node-"));
   try {
@@ -2074,6 +2273,9 @@ if (process.platform !== "win32") {
     assert.doesNotMatch(during.output, /getcwd\(\) failed|this folder no longer exists|update preflight failed|registry cannot be reached/i);
   } finally { rmSync(home, { recursive: true, force: true }); }
 }
+
+await checkMissingInventory(assert);
+
 const totalSkipped = skippedCells + registryArrivalSkippedCount();
 console.log(`UPDATE CURRENT SMOKE OK (${counted.cells()} passed, 0 failed; ${totalSkipped} skipped)`);
 emitSentinel({ passed: counted.cells(), failed: 0 });

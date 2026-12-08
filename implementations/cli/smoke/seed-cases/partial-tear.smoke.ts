@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync, join, check, cotal, freshCfg, seedDir, writeJson, listNames, track, finishScenario } from "./harness.js";
+import { chmodSync, existsSync, readFileSync, rmSync, statSync, writeFileSync, join, check, cotal, freshCfg, seedDir, writeJson, listNames, track, finishScenario } from "./harness.js";
 
 try {
   // ── 2b. a `{}` cursor with a missing on-disk package is repaired, not falsely reported success ────
@@ -6,9 +6,11 @@ try {
     const cfg = track(freshCfg());
     listNames(cfg);
     // PARTIAL tear: keep the manifest entry AND package.json, delete only the built entry (dist/index.js),
-    // and leave an unactionable `{}` cursor. --repair must conservatively reinstall+verify every seeded
-    // built-in (a surviving package.json is NOT proof of integrity) — never clear the cursor + succeed.
+    // and leave an unactionable `{}` cursor. Repair must restore the missing artifact without
+    // replacing healthy copies. A surviving package.json is not proof of integrity.
     const pkgDir = join(cfg, "cotal", "extensions", "node_modules", "@cotal-ai", "connector-hermes");
+    const sibling = join(pkgDir, "..", "connector-claude-code", "dist", "index.js");
+    const before = statSync(sibling);
     const mainEntry = join(pkgDir, "dist", "index.js");
     if (existsSync(mainEntry)) {
       rmSync(mainEntry, { force: true }); // package.json survives; the built entry does not
@@ -16,6 +18,8 @@ try {
       const rep = cotal(cfg, ["ext", "seed", "--repair"]);
       check("partial tear: --repair exits 0", rep.status === 0, rep.stderr);
       check("partial tear: the torn connector's entry file is actually restored", existsSync(mainEntry));
+      const after = statSync(sibling);
+      check("partial tear: the healthy connector is not replaced", before.ino === after.ino && before.mtimeMs === after.mtimeMs, rep);
     } else {
       check("partial tear: hermes main entry present to tear", false, mainEntry);
     }

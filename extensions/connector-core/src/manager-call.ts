@@ -36,6 +36,11 @@ import type { AgentConfig } from "./config.js";
 import { CONNECTOR_VERSION } from "./version.generated.js";
 
 type ManagerConfig = Pick<AgentConfig, "space" | "servers" | "tls" | "lifecycleUid" | "userAuth" | "managerInstanceId">;
+type UserAuth = NonNullable<AgentConfig["userAuth"]>;
+
+function managerBearerArgv(argv: string[], instanceId?: string): string[] {
+  return [...argv, "--manager-call", ...(instanceId ? ["--manager-instance", instanceId] : [])];
+}
 
 /** A manager-call bearer is reused only while more than this remains before its `exp`, so a
  *  control connection opened with it outlives the longest call it carries (the spawn deadline). */
@@ -62,7 +67,10 @@ function bearerExpiryMs(token: string): number | undefined {
  *  other callers when one of them gives up. */
 function abortable<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return p;
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) {
+    void p.catch(() => {});
+    return Promise.reject(signal.reason);
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
@@ -92,14 +100,36 @@ export class AgentManagerCalls {
     this.managerBearers.clear();
   }
 
-  dropBearer(argv: string[]): void {
-    this.managerBearers.delete(JSON.stringify(argv));
+  /** The control credential is independent of the bearer used by the standing connection. */
+  managerCredential(instanceId?: string): { bearer: (signal?: AbortSignal) => Promise<string>; drop?: () => void } | undefined {
+    const user = this.config.userAuth;
+    if (user?.bearerCmd) {
+      const argv = managerBearerArgv(user.bearerCmd, instanceId);
+      return { bearer: (signal) => this.managerCallBearer(argv, signal), drop: () => { this.managerBearers.delete(JSON.stringify(argv)); } };
+    }
+    if (user?.managerBearer) return { bearer: (signal) => this.freshManagerBearer(user, instanceId, signal) };
+    return undefined;
+  }
+
+  private async freshManagerBearer(user: UserAuth, managerInstanceId?: string, signal?: AbortSignal, timeoutMs = 30_000): Promise<string> {
+    if (user.bearerCmd) return this.execBearerCmd(managerBearerArgv(user.bearerCmd, managerInstanceId), signal, timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      bounded.throwIfAborted();
+      const exchange = user.managerBearer!({ managerInstanceId, signal: bounded });
+      return await abortable(exchange, bounded);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      const message = (e instanceof Error ? e.message : String(e)).replace("--manager-instance <instanceId>", "the instance argument");
+      throw new EpEnvelopeError(e instanceof EpEnvelopeError ? e.code : "unavailable", message, undefined, "not-executed");
+    }
   }
 
   /** The registry listing as this session's manager-call credential sees it (SPEC 13.20), asked
    *  over a connection opened on that credential and described on this session's own. On a static
-   *  mesh manager calls ride this session's credential, and a host-issued bearer has no manager-call
-   *  credential: `none` says which. `unbound`: that credential carries no listing binding. */
+   *  mesh manager calls ride this session's credential. `none` means there is no separate credential
+   *  source. `unbound` means the manager-call credential carries no listing binding. */
   async listManagerEndpoints(input: RegistryEndpointsInput, instance?: string): Promise<
     | { none: string }
     | { unbound: true }
@@ -107,10 +137,11 @@ export class AgentManagerCalls {
   > {
     const user = this.config.userAuth;
     if (!user) return { none: "manager calls ride this session's own credential on this mesh, so the session view covers them" };
-    if (!user.bearerCmd) return { none: "this session's bearer comes from its host, which issues no manager-call bearer, so the manager view has no credential" };
     const managerInstanceId = instance ?? this.config.managerInstanceId;
-    const token = await this.managerCallBearer([...user.bearerCmd, "--manager-call", ...(managerInstanceId ? ["--manager-instance", managerInstanceId] : [])]).catch((e: unknown) => {
-      throw e instanceof Error ? new Error(e.message.replace("--manager-instance <instanceId>", "the instance argument")) : e;
+    const credential = this.managerCredential(managerInstanceId);
+    if (!credential) return { none: "this session's bearer comes from its host, which issues no manager-call bearer, so the manager view has no credential" };
+    const token = await credential.bearer().catch((e: unknown) => {
+      throw user.bearerCmd && e instanceof Error ? new Error(e.message.replace("--manager-instance <instanceId>", "the instance argument")) : e;
     });
     const exp = bearerExpiryMs(token);
     return withUserManagerListing({ ...this.config, managerInstanceId }, token, exp === undefined ? undefined : exp / 1000, async (nc, listing) =>
@@ -124,7 +155,7 @@ export class AgentManagerCalls {
    *  authorization decision; any failed call drops the entry, so the next one exchanges afresh. */
   private managerBearers = new Map<string, { flight: Promise<string>; refreshAt?: number }>();
 
-  managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
+  private managerCallBearer(argv: string[], signal?: AbortSignal): Promise<string> {
     const key = JSON.stringify(argv);
     const held = this.managerBearers.get(key);
     if (held && (held.refreshAt === undefined || Date.now() < held.refreshAt)) return abortable(held.flight, signal);
@@ -162,16 +193,16 @@ export class AgentManagerCalls {
     let dropBearer: (() => void) | undefined;
     try {
       const input = clean && Object.keys(clean).length ? clean : undefined;
-      if (this.config.userAuth) {
-        const bearerCmd = this.config.userAuth.bearerCmd;
-        if (!bearerCmd)
-          throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
+      const user = this.config.userAuth;
+      if (user) {
         const managerInstanceId = opts.instanceId ?? this.config.managerInstanceId;
+        const credential = this.managerCredential(managerInstanceId);
+        if (!credential)
+          throw new EpEnvelopeError("failed-precondition", `${command}: this agent's bearer comes from its host, which issues no manager-call bearer, so manager operations are unavailable`, undefined, "not-executed");
         const { instanceId: _instanceId, follow, ...invokeOpts } = opts;
         // An ambiguity refusal names the bearer command's own selector. This caller passes it from
         // the tool's `instance` argument, so the tool's caller is told that argument instead.
-        const bearerArgv = [...bearerCmd, "--manager-call", ...(managerInstanceId ? ["--manager-instance", managerInstanceId] : [])];
-        const bearer = (signal?: AbortSignal) => this.managerCallBearer(bearerArgv, signal).catch((e: unknown) => {
+        const bearer = (signal?: AbortSignal) => credential.bearer(signal).catch((e: unknown) => {
           if (signal?.aborted || !(e instanceof Error) || e instanceof EpEnvelopeError) throw e;
           const message = e.message.replace("--manager-instance <instanceId>", "the instance argument");
           if (typeof (e as Error & { retryAfterSeconds?: number }).retryAfterSeconds === "number")
@@ -181,7 +212,7 @@ export class AgentManagerCalls {
             throw new EpEnvelopeError("permission-denied", message, undefined, "not-executed");
           throw new Error(message);
         });
-        dropBearer = () => { this.managerBearers.delete(JSON.stringify(bearerArgv)); };
+        dropBearer = credential.drop;
         // Subscribe before submission on the renewing main connection. A long accepted launch
         // must not inherit the short-lived control credential's expiry.
         r = await invokeUserManager({ ...this.config, managerInstanceId }, bearer, command, input, {
@@ -191,14 +222,11 @@ export class AgentManagerCalls {
             reconcile: async (goalId, attributed, context) => {
               const instanceId = attributed.responder?.instanceId;
               if (!instanceId) throw new Error("accepted goal has no broker-attributed manager instance");
-              const bearer = (signal?: AbortSignal) => this.execBearerCmd([
-                ...bearerCmd,
-                "--manager-call", "--manager-instance", instanceId,
-              ], signal, Math.min(30_000, context.deadlineMs));
+              const bearer = (signal?: AbortSignal) => this.freshManagerBearer(user, instanceId, signal, Math.min(30_000, context.deadlineMs));
               // Validate the renewed bearer against the accepting identity, not mutable session state.
               const config = {
                 ...this.config, managerInstanceId: instanceId, lifecycleUid: context.caller.uid,
-                userAuth: { ...this.config.userAuth!, owner: context.caller.owner, actor: context.caller.actor },
+                userAuth: { ...user, owner: context.caller.owner, actor: context.caller.actor },
               };
               const queryRes = await invokeUserManager(config, bearer, "goal-result", { goalId }, {
                 signal: context.signal, deadlineMs: Math.min(invokeOpts.deadlineMs ?? 10_000, context.deadlineMs),

@@ -1,0 +1,2 @@
+# Prepare for a manager instance another member holds, through the public face of a real auth service and broker.
+smoke:manager-prepare-foreign-owner-broker

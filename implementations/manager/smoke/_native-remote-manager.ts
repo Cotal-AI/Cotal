@@ -32,12 +32,18 @@ export async function nativeRemoteManager(args: {
     mintSessionServing: async (a) => r.materialCredential(await args.call(r.remoteManagerAuthorityRequest(state, "cli", "session", { registrationProof: remoteManagerRegistrationProof(owner, state), session: { id: a.identity.id, endpoint: a.endpoint, sessionId: a.sessionId, epoch: a.epoch, exp: a.exp } })), "sessionServing", a.identity),
     mintRetirementRequester: async (a) => r.materialCredential(await args.call(r.remoteManagerAuthorityRequest(state, "cli", "retire", { registrationProof: remoteManagerRegistrationProof(owner, state), retirement: { id: a.identity.id, target: a.target, opId: a.opId, serveEpoch: a.serveEpoch } })), "retirementRequester", a.identity),
     prepareAgentRetirement: async (a) => { const q = r.remoteManagedAgentPrepareRetirementRequest(state, "cli", proof, epoch, a.target, a.opId); r.remoteManagedAgentRetirementPrepared(await args.call(q), q); },
-    validateRetainedAgent: async (a) => { const q = r.remoteRetainedAgentValidationRequest(state, "cli", proof, epoch, a, a.actorToken, a.sentinelCreds); return r.retainedAgentAuthority(await args.call(q), q); },
-    enrollManagedAgent: async ({ target }) => { const q = r.remoteManagedAgentEnrollmentRequest(state, "cli", proof, epoch, target); return r.remoteManagedAgentEnrollmentMaterial(await args.call(q), q); },
+    validateRetainedAgent: async ({ owner: targetOwner, actor, lifecycleUid, actorToken, sentinelCreds }) => {
+      const q = r.remoteRetainedAgentValidationRequest(state, "cli", proof, epoch, { owner: targetOwner, actor, lifecycleUid }, actorToken, sentinelCreds);
+      return r.retainedAgentAuthority(await args.call(q), q);
+    },
+    enrollManagedAgent: async ({ target, spawn, requestId }) => {
+      const q = r.remoteManagedAgentEnrollmentRequest(state, "cli", proof, epoch, target, spawn, requestId);
+      return r.remoteManagedAgentEnrollmentMaterial(await args.call(q), q);
+    },
     authorizeParticipation: async (caller) => { const q = r.remoteManagerParticipationAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerParticipationAuthorized(await args.call(q), q, owner); },
     authorizeAdmin: async (caller) => { const q = r.remoteManagerAdminAuthorizationRequest(state, "cli", proof, epoch, caller); return r.remoteManagerAdminAuthorized(await args.call(q), q, owner); },
     scanGoalIndex: async () => { const q = r.remoteManagerGoalIndexScanRequest(state, "cli", proof, epoch); return r.remoteManagerGoalIndexEntries(await args.call(q), q, owner); },
-    ...(args.execution === "runtime" ? { runHosting: r.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: epoch, requestRunAdmission: args.call, requestRunSubmission: args.call, requestRunAttempt: args.call, requestRunRevoke: args.call, call: args.call }) } : {}),
+    ...(args.execution === "runtime" ? { runHosting: r.remoteRunHosting({ state, owner, registrationProof: proof, accountPublicKey: standing.accountPublicKey, processEpoch: epoch, requestRunAdmission: args.call, requestRunSubmission: args.call, requestRunAttempt: args.call, requestRunRevoke: args.call, requestRunCancel: args.call, call: args.call }) } : {}),
   };
   const ManagerClass = args.ManagerClass ?? Manager;
   const manager = new ManagerClass({ space: args.space, servers: args.servers, workspaceRoot: args.root, execution: args.execution,

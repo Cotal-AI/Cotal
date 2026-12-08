@@ -1,0 +1,3 @@
+# Revision 11 native controls on a Hermes seat through connector-core's native lane: typed reads,
+# opaque ids, history paging, and session writes only on a managed profile with Hermes's read-back.
+smoke:hermes-native-controls

@@ -9,7 +9,7 @@ import { instanceProjection, processServiceHost, serviceInstanceStore, type Serv
 import { assertPrivateSystemdGeneration, seedPrivateSystemdStore } from "./service-private-seed.js";
 import { fingerprintPrivateSystemdTree } from "./service-private-tree.js";
 import { assertSystemdSource } from "./service-systemd-files.js";
-import { observeRecordedSupervisor } from "./service-systemd.js";
+import { observeRecordedSupervisor, settledSystemdUnit, systemdServiceExit } from "./service-systemd.js";
 import { renderSystemdServiceEnvironment } from "./service-systemd-unit.js";
 import { serviceSupervisorStore } from "./service-supervision.js";
 import { advanceServiceUnitAction, beginServiceUnitAction, serviceUnitActionFor, serviceUnitActionStore, type ServiceUnitAction } from "./service-unit-action.js";
@@ -37,8 +37,9 @@ export function reseedSystemdService(definition: ServiceDefinitionSnapshot, sele
     if (environment.sha256 !== receipt.environmentSha256) throw new CommandFailure("refused", "CONFLICT", "the current controller home cannot reproduce the unit's retained private environment");
     try { assertSystemdSource(receipt.unitPath, receipt.unitSha256); assertSystemdSource(environmentFile, receipt.environmentSha256, true); }
     catch { throw new CommandFailure("refused", "CONFLICT", "the exact unit or private environment differs from its recorded source; no seed was submitted"); }
-    const row = instanceProjection(selected), native = observeRecordedSupervisor(selected.record.value, row.supervisorRecord);
-    if (!["stopped", "failed"].includes(row.recordedState) || !["gone", "previous-boot"].includes(row.observedProcess) || native.state !== "observed" || native.loadState !== "loaded" || native.activeState !== "inactive" || native.mainPid !== null || native.unitFileState !== "enabled" || native.daemonReloadRequired || native.dropInsReported) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the exact owned unit is not stopped, loaded and unchanged; private seeding did not begin");
+    const row = instanceProjection(selected), main = {};
+    const native = observeRecordedSupervisor(selected.record.value, row.supervisorRecord, main);
+    if (!settledSystemdUnit(selected.record.value, native, systemdServiceExit(selected.record.value, native, main))) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "the exact owned unit is not stopped, loaded and unchanged; private seeding did not begin");
     let priorTree: string;
     try { priorTree = fingerprintPrivateSystemdTree(receipt.privateHome); }
     catch { throw new CommandFailure("refused", "CONFLICT", "the private store cannot be read as unchanged owned content; no reseed was submitted"); }

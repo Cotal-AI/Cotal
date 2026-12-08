@@ -80,6 +80,26 @@ try {
     noLiveErr,
   );
 
+  const sameAddress = `${server}/`;
+  const sameErr = captureFailure(() => throwScatterFailure(noLiveScatter, { space, scope: "all-managers" },
+    { root, space, server: sameAddress }, "ps", { server: sameAddress }));
+  check("an equivalent explicit broker address keeps the local stack diagnosis", sameErr?.message === noLiveErr?.message && !!sameErr);
+  const other = "nats://other.invalid:4222";
+  const remoteErr = captureFailure(() => throwScatterFailure(noLiveScatter, { space, scope: "all-managers" },
+    { root, space, server: other }, "ps", { server: other }));
+  check("another broker's empty registry does not establish local process absence", remoteErr?.code === "TARGET_UNAVAILABLE" &&
+    remoteErr.message.startsWith("no manager is registered") && !remoteErr.remedy?.includes(root), remoteErr);
+
+  const registryTimeout: ScatterReply = {
+    ok: false, code: "failed-precondition", error: "manager registry is unreadable: timeout",
+    preSubmitRefusal: true, targetRefusal: "TARGET_UNAVAILABLE",
+  };
+  const timeoutErr = captureFailure(() =>
+    throwScatterFailure(registryTimeout, { space, scope: "all-managers" }, { root, space, server }, "ps", {}),
+  );
+  check("a registry timeout is reported before local Manager guesses", timeoutErr?.code === "TARGET_UNAVAILABLE" &&
+    timeoutErr.message === registryTimeout.error && (timeoutErr.native as { code?: string } | undefined)?.code === "failed-precondition", timeoutErr);
+
   // 2. Registered standalone manager is unresponsive (deadline-exceeded, unanswered: true):
   //    must report that the registered manager did not answer, NOT "no manager is running" or bare `cotal up`.
   const deadlineDetail = "no manager reachable on the ep rails (deadline-exceeded: no describe reply from manager within 10000ms on the ep rail)";

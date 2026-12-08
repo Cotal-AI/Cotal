@@ -270,6 +270,12 @@ if (mode === "plain" || mode === "stdio") {
     check("a --stdio dm whose to parses as a principal is sent to that principal, absent and unheard",
       viaStdio?.outcome === "stored" && stdioRecipient?.id === "u_z.alice" && sent.join() === "u_z.alice,u_z.alice", { line, viaStdio, sent });
     check("the peer whose display name spells the principal received nothing", !sent.includes("u_d.mallory"), sent);
+    endpoint.getRoster = () => [{ card: { id: "u_z.alice", name: "alice", kind: "agent" }, status: "asleep", ts: Date.now() }];
+    const stored = line.ok ? (await dispatch(session, line.request)).record : undefined;
+    const result = stored?.result as { warning?: string; recipientStatusAtSend?: string } | undefined;
+    check("a stored --stdio DM to a sleeper includes the unconfirmed-delivery warning",
+      stored?.outcome === "stored" && result?.recipientStatusAtSend === "asleep" &&
+        result.warning === "The recipient is asleep. Delivery is not confirmed.", stored);
   }
 
   console.log("4b. transport loss and bind readiness remain separate");

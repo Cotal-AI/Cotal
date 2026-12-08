@@ -1,4 +1,5 @@
-import { chatSubject, eventChannel, eventPayloadSubject, isAguiFramePart, oneLine, type CotalEndpoint, type CotalMessage } from "@cotal-ai/core";
+import { chatSubject, eventChannel, eventPayloadSubject, oneLine, type CotalEndpoint, type CotalMessage } from "@cotal-ai/core";
+import { decodeFrame, type FramePlane } from "@cotal-ai/owner-session";
 
 export interface ConsoleToolCall {
   id: string;
@@ -33,28 +34,26 @@ export class ConsoleTools {
 
   private changed(): void { for (const listener of this.listeners) listener(); }
 
-  ingest(msg: CotalMessage): void {
+  /** Take one message from the agent's event channel or payload rail, naming the rail it came from.
+   *  The shared session reader decodes its frame, so a frame another sender put on the agent's
+   *  channel is dropped, and so is an event on the wrong rail: tool arguments and results come only
+   *  from the payload rail. Calls pair by thread, run, epoch and call id, whichever rail brought each
+   *  part. */
+  ingest(msg: CotalMessage, plane: FramePlane = "events"): void {
     if (this.seen.has(msg.id)) return;
     this.seen.add(msg.id);
     if (this.seen.size > 2000) this.seen.delete(this.seen.values().next().value!);
-    if (!Array.isArray(msg.parts)) return;
-    for (const part of msg.parts) {
-      if (!isAguiFramePart(part)) continue;
-      const frame = part as unknown as Record<string, unknown>;
-      if (!Array.isArray(frame.events)) continue;
-      for (const event of frame.events) {
-        if (!event || typeof event !== "object") continue;
-        const e = event as Record<string, unknown>;
-        if (typeof e.toolCallId !== "string") continue;
-        if (e.type !== "TOOL_CALL_START" && e.type !== "TOOL_CALL_ARGS" && e.type !== "TOOL_CALL_RESULT") continue;
-        const id = JSON.stringify([frame.threadId, frame.runId, frame.epoch, e.toolCallId]);
-        const call = this.calls.get(id) ?? { id, name: e.toolCallId };
-        if (e.type === "TOOL_CALL_START" && typeof e.toolCallName === "string") call.name = e.toolCallName;
-        if (e.type === "TOOL_CALL_ARGS" && typeof e.delta === "string") call.args = bounded((call.args ?? "") + e.delta);
-        if (e.type === "TOOL_CALL_RESULT" && typeof e.content === "string") call.result = bounded(e.content);
-        this.calls.set(id, call);
-        if (this.calls.size > MAX_CALLS) this.calls.delete(this.calls.keys().next().value!);
-      }
+    const frame = decodeFrame(msg, plane);
+    for (const e of frame?.events ?? []) {
+      if (typeof e.toolCallId !== "string") continue;
+      if (e.type !== "TOOL_CALL_START" && e.type !== "TOOL_CALL_ARGS" && e.type !== "TOOL_CALL_RESULT") continue;
+      const id = JSON.stringify([frame!.threadId, frame!.runId, frame!.epoch, e.toolCallId]);
+      const call = this.calls.get(id) ?? { id, name: e.toolCallId };
+      if (e.type === "TOOL_CALL_START" && typeof e.toolCallName === "string") call.name = e.toolCallName;
+      if (e.type === "TOOL_CALL_ARGS" && typeof e.delta === "string") call.args = bounded((call.args ?? "") + e.delta);
+      if (e.type === "TOOL_CALL_RESULT" && typeof e.content === "string") call.result = bounded(e.content);
+      this.calls.set(id, call);
+      if (this.calls.size > MAX_CALLS) this.calls.delete(this.calls.keys().next().value!);
     }
     this.changed();
   }
@@ -79,13 +78,13 @@ export function consoleTools(ep: CotalEndpoint, owner: string, actor: string): C
   if (existing) return existing;
   const model = new ConsoleTools();
   principals.set(key, model);
-  const receive = (_subject: string, msg: CotalMessage | undefined) => { if (msg) model.ingest(msg); };
-  ep.tap(receive, { subject: eventPayloadSubject(ep.space, owner, actor) });
+  const fromRail = (plane: FramePlane) => (_subject: string, msg: CotalMessage | undefined) => { if (msg) model.ingest(msg, plane); };
+  ep.tap(fromRail("payloads"), { subject: eventPayloadSubject(ep.space, owner, actor) });
   // Metadata supplies names while payload frames supply args and results, joined by run and call id.
-  ep.tap(receive, { subject: chatSubject(ep.space, owner, actor, eventChannel({ owner, actor })) });
+  ep.tap(fromRail("events"), { subject: chatSubject(ep.space, owner, actor, eventChannel({ owner, actor })) });
   void ep.channelHistory(eventChannel({ owner, actor }), { limit: 100, publisher: { owner, actor } })
-    .then((rows) => { for (const row of rows) model.ingest(row); }).catch((error: unknown) => model.unavailable(error));
+    .then((rows) => { for (const row of rows) model.ingest(row, "events"); }).catch((error: unknown) => model.unavailable(error));
   void ep.eventPayloadHistory(owner, actor, { limit: 100 })
-    .then((rows) => { for (const row of rows) model.ingest(row); }).catch((error: unknown) => model.unavailable(error));
+    .then((rows) => { for (const row of rows) model.ingest(row, "payloads"); }).catch((error: unknown) => model.unavailable(error));
   return model;
 }

@@ -59,7 +59,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   Cotal never answers it. A managed seat that stops on it fails at the startup bound, and the error
   names both ways forward: accept it yourself once with `claude --permission-mode bypassPermissions`
   in a terminal, or launch with `--opt permission-mode=default`. A launch with `askPermissions`
-  ([opt-in launch fields](connectors.mdx#opt-in-launch-fields)) starts in `--permission-mode default`,
+  ([opt-in launch fields](connector-runtime-reference.mdx)) starts in `--permission-mode default`,
   managed or foreground, and refuses a launch option that sets `permission-mode` or
   `dangerously-skip-permissions` as well. Windows does not take `askPermissions`, because nothing
   serves the prompts there.
@@ -69,7 +69,7 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`), `ANTHROPIC_API_KEY` /
   `ANTHROPIC_AUTH_TOKEN`, and the cloud-provider flags plus their credential vars. Host-session
   markers (`CLAUDE_CODE_CHILD_SESSION`, `CLAUDECODE`) stay out so a nested seat still saves a
-  transcript. See [Deploy](deploy.mdx).
+  transcript. See [Deploy](operate-and-upgrade.mdx).
 - **Persona privacy.** The persona body is written to a private file and Claude receives only
   `--append-system-prompt-file <path>`. The body never appears in the spawned process argv. The
   carrier is a 0600 file inside a 0700 directory on POSIX, with equivalent owner-only ACL hardening
@@ -101,9 +101,9 @@ claude --mcp-config '{"mcpServers":{"cotal":{…}}}' \
   per-project installs as they are. A session Cotal launches loads the package's own copy with `--plugin-dir`,
   which replaces the installed one for that session, so it still runs one cotal server.
   The repo's `.claude-plugin/marketplace.json` lists the committed plugin tree under
-  `claude-plugin/`, which each release regenerates with the built bundles, the skills and the
-  release version, so an install from the repo or from a pinned commit runs without a build
-  ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
+  `claude-plugin/`, which each release regenerates with the built bundles, both Windows process
+  identity bindings, the skills and the release version. You can install from the repo or from a
+  pinned commit without a build ([Release](release.md)). `cotal setup` (npx, no clone) materializes the same marketplace under
   `~/.cotal/claude-plugin/` from the installed CLI (each plugin dir is rebuilt from scratch and
   atomically replaced, never merged, so no stale file rides in). The
   `cotal-skills` plugin installs from that same marketplace at user scope (`claude plugin install
@@ -213,8 +213,11 @@ This is the native plugin's `cotal_connect` argument. It takes precedence over t
 and the project folder, without changing either. `cotal space` lists this machine's registered
 spaces. A blank or unknown space is refused; it is never replaced by another mesh. With no `space`,
 the plugin uses the mesh a bare `cotal spawn` from the session's directory would pick, following
-[the CLI's selection rules](cli.mdx#selecting-a-space). Do not rename `.cotal` directories or add
+[the CLI's selection rules](cli-reference.mdx#selecting-a-space). Do not rename `.cotal` directories or add
 `COTAL_SPACE` to choose a personal conversation's target.
+
+If mesh startup fails in a personal Claude Code or Codex conversation, `cotal_connect` reports the
+failure and the plugin server stays available in that conversation.
 
 A connected conversation must call `cotal_disconnect` before choosing another name, space or grant.
 Before it connects, you can change a pending name or permissions by calling `cotal_connect` with the
@@ -304,8 +307,8 @@ A connection is offered the tools its grant can use: `cotal_spawn`, `cotal_perso
 `cotal_turn_participate` and `cotal_yield` with `run`, plus `cotal_reconnect`.
 Its manager calls exchange the conversation's own secret for a manager-call view, so they carry only
 its grant and name the manager instance when more than one could answer. A conversation is not a
-managed seat. `cotal_despawn` without a name refuses rather than stopping your app, and
-`cotal_disconnect` retires only that connection.
+managed seat. `cotal_despawn` without a name refuses rather than stopping your app. For a signed-in
+native connection, `cotal_disconnect` retires approvals for that conversation, not other conversations.
 
 `cotal_turn_participate` opts the exact personal lifecycle into workflow turns for a short lease.
 Call it before starting a program that uses `participant()`, and renew it before expiry or after a
@@ -349,25 +352,41 @@ An older unversioned cap sentence can explain the limit but cannot release recov
 Already-issued identities keep their lifecycle record even if a later response claims a cap refusal.
 Retiring a request that is still pending drops it, and no identity is issued for it. An identity
 issued before connection approval keeps working, and its recovery stays exact.
-If the signed-in space supports conversation approval resume, `cotal_connect` with the same native
-conversation, name, space and requested permissions can reuse the approved identity after the server
-exits. Use the new `connection_id` the tool returns. The connector keeps an owner-private proof on
-this computer. The connector requires an unexpired local sign-in for the account that requested the
-approval. The authority checks that the approval is still valid each time the conversation resumes.
-The stock connector will not use a copied proof in a
-different conversation or on a different computer. With the default layout, a copy of the Cotal home
+If the signed-in space supports conversation approval resume, reopen the same native conversation
+and call `cotal_connect` with the saved name and space. Omit `channels`, `role` and `capabilities`
+to take back only what the person approved, even if they edited the original proposal. The
+original proposal and an exact restatement of the approved selection also work. An explicitly
+empty selection is refused. A different name, selection or signed-in space needs its own approval.
+The saved grant stays in force while the person decides. A name that is still in use is refused.
+If the resume exchange is temporarily unavailable, retry the same request when it returns.
+A saved approval does not block a local mesh.
+An old `connection_id` is refused. When the connector can identify this conversation's saved approval,
+the refusal names its approved access and how to reconnect. Use the new ID that `cotal_connect` returns.
+The connector keeps an owner-private proof on this computer and requires an unexpired local sign-in
+for the account that requested the approval. The authority checks that the approval is still valid
+each time the conversation resumes. An approval made before 0.183.0, or when the space did not
+offer resume, has no resume proof. A restarted conversation cannot take it back without approval.
+If the earlier conversation is gone for good, revoke its identity at the space to free its name.
+The connector does not carry approval to a fork with a new native session ID or use a copied proof
+on another computer. With the default layout, a copy of the Cotal home
 includes both the proof and the device key. Anyone who also has the original computer's public OS
 machine identity can derive the actor credential and use the ordinary exchange while its grant is
 live. Protect backups of the Cotal home as credentials.
-If the authority refuses to resume, the connector explains why and starts a fresh approval request.
-If the authority cannot be reached, the connector keeps the saved proof for a later retry.
+If the authority refuses to resume, the connector waits 10 seconds and tries once more if the
+approving account is still signed in.
+If the authority refuses again, the connector keeps the original approval while asking for a replacement.
+If the authority cannot be reached or cannot complete the check, the connector keeps the saved proof for a later retry.
 
 An approval can last until you disconnect, sign out or revoke the identity. Disconnect conversations
 you no longer use with `cotal_disconnect`, or revoke the identity on the space's agent management
-page. Sign-out attempts to retire the signed-out account's resumable conversations and reports any it
-could not confirm. `cotal meshes rm` and `cotal space forget` remove local registrations, not the
-resumable identities at their authorities. Other conversations stay connected when you disconnect one. On spaces without approval resume,
-session end or server exit also retires the identity. A disconnect waits at most 3 seconds for the
+page. Sign-out attempts to retire saved conversations at that provider for the signed-out account,
+including records without a known account, and reports any it could not confirm. `cotal meshes rm`
+and `cotal space forget` remove local registrations, not the grants at their authorities. Explicit
+disconnect on a signed-in native connection retires that conversation's saved approvals, including
+on other spaces, and reports any it cannot confirm. Other conversations stay connected.
+Ending or restarting the plugin process does not retire an approved signed-in identity. Its agents
+can keep renewing while it is away. There is no separate inactivity timeout on the saved grant. The
+space still decides whether it remains valid at each bearer exchange. A disconnect waits at most 3 seconds for the
 conversation's event plane to finish publishing, then stops the connection. Events it did not publish stay in the
 transcript. When the mesh reports retirement pending or does not confirm it, the
 conversation stays disconnected and keeps its saved record. Every tool then reports the same
@@ -386,12 +405,11 @@ credentials and do not confirm retirement. No credential is sent to the replacem
 If the earlier identity still holds its name, a matching terminal refusal releases only the fresh,
 unissued request. The person can then choose another name and approve a new connection, or retire
 an earlier agent they no longer use before reusing its name. Offline alone does not mean unused.
-A different issuer or audience never authorizes reuse of the old request. After each connection, the plugin
-retires the same mesh's saved identities whose plugin server process no longer exists, such as one
-killed before it could retire them. This runs in the background, so the connection does not wait
-for it. A server process that still exists keeps its identity, and a retirement that does not finish
-stays saved for a later run. A mesh requiring events refuses a connection without a native
-transcript source.
+A different issuer or audience never authorizes reuse of the old request. After each connection,
+the plugin checks the same mesh's records in the background. It reaps dead consumers' unclaimed
+requests and retries unfinished retirement. It keeps claimed approvals, but drops a dead proofless
+consumer's raw exchange secret. A live consumer keeps its credential. A mesh requiring events
+refuses a connection without a native transcript source.
 
 The gateway's MCP annotations distinguish read-only queries from updates. Orientation, connection
 status, the roster, the docs and channel information are read-only. Sending messages, connecting and joining
@@ -480,13 +498,20 @@ or offline waits on the stream. Two things move a message from inbox to model; o
 delivers, the other only wakes:
 
 - **Hook drain (delivery).** `SessionStart` / `UserPromptSubmit` hooks read automatic inbox items and
-  inject them as `additionalContext`. This is the single authoritative path: deterministic and works
-  on any Claude Code build. Quiet ambient is excluded and stays buffered for `cotal_inbox`.
+  inject them as `additionalContext` for a session using classic hooks. If the automatic queue
+  makes no progress for ten minutes, the next main-conversation `PostToolBatch` also retries delivery.
+  This runs before the next model request and does not change delivery timing for a healthy queue.
+  A successful batch that moves the queue head ends the retry for that stall. Any remaining
+  messages wait for another prompt, an inbox read, or another stall window.
+  Quiet ambient is excluded and stays buffered for `cotal_inbox`.
   Each hook context stays within 9,000 characters, below Claude Code's 10,000-character
   inline limit. Complete messages that fit are handed off. The reply counts the messages
   still waiting, which remain unacknowledged for another hook or `cotal_inbox`. A message
   too large for one hook is left for the inbox, which can return it in parts. The budget
   includes the orientation card, the session briefing, run turns, repeat labels and waiting notice.
+  A main-conversation `PreToolUse` hook can also deliver a pending `once` task as context alongside
+  the tool result. This lets a turn that starts without `UserPromptSubmit` pick up the task. The
+  task is claimed once and confirmed only on the handoff receipt for the hook that carries it.
   If a channel notice accompanies a batch the hook already delivered, an empty `cotal_inbox`
   reply identifies the most recent confirmed hook handoff by count and event. It does not return
   those bodies again or describe the receipt as a new message. A confirmed handoff means the
@@ -508,10 +533,11 @@ delivers, the other only wakes:
   A hook whose handler throws still returns an empty reply so the session is never blocked, and
   that reply carries nothing, so it commits nothing: the batch it had started to surface stays
   un-acked and goes out on a later frame. A manager-launched seat pulls its run turns
-  (`turn-pending`) when its manager's turn notice arrives, when it connects, and after a reconnect
-  while it holds a turn. The manager repeats a notice until the seat pulls the new turn, so an idle
-  seat sends nothing. A pull that fails because the manager is down or unanswered is
-  retried once every 15 seconds until one succeeds; a refusal is logged and not retried. The seat
+  (`turn-pending`) when its manager's turn notice arrives, when it first connects, and after a
+  reconnect if it holds a turn or still owes a pull. The manager repeats a notice until the seat
+  pulls the new turn. A pull that fails because the manager is down or unanswered is retried every
+  15 seconds until one succeeds. If the retry falls while the seat is offline, it runs on reconnect.
+  A refusal is logged and not retried on a timer. The seat
   also drops any `turn-pending` row that breaks
   the manager contract, such as a run's turn with no integer deadline, and says so once in its log. A reply
   with no `turns` array changes nothing: the seat keeps the turns it already holds.
@@ -536,6 +562,14 @@ delivers, the other only wakes:
 `@mentions` us) always nudges. *Ambient* channel chatter does not nudge mid-turn; it
 accumulates, and the `Stop` → idle transition fires one batch nudge so the backlog drains
 together.
+
+A stalled Claude Code session shows the queue count and oldest receive time in its roster activity,
+for example `inbound: 2 automatic queued, oldest since 2026-01-01T00:00:00.000Z`.
+The note precedes any existing activity text.
+Its Cotal tool results also tell it to read the waiting messages with `cotal_inbox`, even if the
+delivery hook or the native reader is not handing over messages. A classic prompt or tool batch
+that cannot carry any queued messages gives the same advice when it has room. These notices do not
+acknowledge a message. The notices clear when the queue head moves, even if some messages are left.
 
 **Constraints (accepted).** Channels are a Claude Code research preview (≥ v2.1.80;
 permission relay ≥ v2.1.81): Anthropic auth only, admin-enabled on Team/Enterprise, and a
@@ -670,8 +704,8 @@ A `SessionStart` during an open turn, including compaction, preserves the curren
 |---|---|
 | `SessionStart` | `idle` only when no turn is open (join; surfaces the inbox; captures the live model into `meta.model` when no pin) |
 | `UserPromptSubmit` | `working` (turn starts; surfaces the inbox) |
-| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`; records only the tool name for a permission wait. A subagent tool does not open the main turn. |
-| `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields; a subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing |
+| `PreToolUse` | `working` on the first main-agent tool if no turn is open, including a mesh turn without `UserPromptSubmit`. A classic main-agent hook can also deliver a pending `once` task. The hook records only the tool name for a permission wait. A subagent tool does not open the main turn. |
+| `PostToolBatch` | `working` when the main agent's batch resolves after a prompt left the seat `waiting`, which clears its condition so the turn's `Stop` yields. While the main turn is open, a classic hook also retries a stalled inbox. A subagent's batch (it carries `agent_id`) or one relayed after the turn's terminal changes nothing. |
 | `Notification` (`permission_prompt` / `agent_needs_input`) | `waiting` with condition `approval` / `input` (activity names only the pending tool, e.g. `Bash`, without command text or arguments) |
 | `Stop` / `StopFailure` | `idle` (turn done / died on an API error; flushes anything held while busy). `StopFailure` also relays Claude Code's native error value as `condition.source` and maps it to the closed condition vocabulary. On the [event plane](#event-plane) it closes the run with `RUN_ERROR`. |
 | `SessionEnd` | `offline` (graceful leave) |
@@ -765,7 +799,7 @@ A seat and a plain Claude Code session run
 `hooks/commands.js`. The mod needs Claude Code 2.1.330 or later with mods on. The session's MCP
 server serves a command socket for its Claude Code process, in a private directory under the
 system temp directory. The mod starts a reader that connects to it and says hello with its
-connector version and Claude Code's version, and each answer goes back through a one-shot helper.
+connector version and Claude Code's version, and each answer goes back through a one-shot helper. Interactive sessions start the reader at startup. A noninteractive SDK conversation starts it when `cotal_connect` binds that native session. An unconnected one-shot run does not start it.
 
 The list is Claude Code's own `/` list, without the entries it hides and the commands that do not
 run remotely. Claude does not say which entries are skills, and it runs a skill the same way as a
@@ -817,6 +851,20 @@ names it on a line of its own, `[Image 1: <path>]`. The model reads the file wit
 launch lets it read that folder without a permission prompt, and removes the folder once the seat
 ends. A plain Claude Code session that Cotal did not launch has no such folder, so it
 takes no images.
+
+`steer` hands the owner's words to the turn Claude Code is running, on a seat that publishes its
+activity. The run a steer names is the one the event plane shows open, and the connector resolves it
+to the prompt whose transcript record opened that run. The mod takes the words only while a main turn
+runs on that same prompt, and refuses them otherwise, so a turn that ended in between takes nothing.
+Claude Code accepts a person's prompt only between turns, so the words join the running turn as the
+plugin's note, with the model's next request: after the turn's next tool call, or at the turn's end,
+which the mod then holds open for one more request. The note begins `Cotal: your owner sent this`,
+and the mod adds a line to the session's system prompt that says such a note is the person's own
+message. The event
+plane shows the words as a user message inside the run. A steer never starts a turn: an interrupt or
+an error that ends the turn first drops the words it had not taken, and the seat's log says so. A
+run that a background task's notification began, and one that was open when the session's MCP server
+restarted, name no prompt, so a steer on either is refused.
 
 `usage` reports what Claude Code's status line shows: the input tokens of the last response over the
 model's context window, and the session's cost in US dollars as `/cost` totals it. Before the first
@@ -872,6 +920,13 @@ typed, assistant replies, run boundaries, and each tool call's start and end. To
 results publish by default on a separately authorized payload rail (below). A turn a peer message
 started opens a run without republishing that message. Native wake and inline prompts attributed
 to the Cotal plugin follow the same rule, including when they arrive during an open run.
+A prompt another Claude Code plugin submits opens a run too: as the person's when the plugin
+submits it as the user, otherwise as a program's with its text withheld. A prompt whose origin the
+connector does not know opens a run marked `unknown` with its text withheld, and the connector's
+log names the value; it does not stop the plane. A turn that begins when a background task
+finishes opens its run at the agent's first activity, marked `notification`; the notification's
+own text is not published. A prompt Claude Code fires on a schedule, such as each round of `/loop`
+or a scheduled wakeup, opens a run marked `auto-continuation` with its text withheld.
 Reasoning is off by default. A launch with `reasoningEvents` publishes it as `REASONING_*` events,
 and sets `showThinkingSummaries: true` in the launch's one `--settings` flag, beside any modes:
 without that setting Claude records each thinking block with empty text, and an empty block
@@ -910,7 +965,7 @@ terminal, so it publishes.
 Claude Code's terminal turns its to-do tools off for current models, so a seat on one keeps no task
 list and a client shows no plan for it. The connector leaves that as Claude Code sets it. An
 operator can opt in: set `CLAUDE_CODE_ENABLE_TODO_TOOLS=true` in the environment that starts the
-Manager, and name it on `spawn.env` ([Launcher variables](config.mdx#launcher-variables)). The
+Manager, and name it on `spawn.env` ([Launcher variables](config-reference.mdx#launcher-variables)). The
 seat's task tool calls, such as `TaskCreate` and `TaskUpdate`, then publish as tool calls, and an
 ACP client shows them as the thread's plan.
 
@@ -919,16 +974,24 @@ on every space. The connector log records `AG-UI emitter stopped` with the reaso
 before it re-establishes the plane: at once after a failure, then every second while the plane
 stays down, so the plane is back within a second of the fault clearing. A halt is a refusal that a
 retry cannot clear by itself, such as a channel tip another writer moved. After a halt the wait
-starts at one second and doubles with each further halt, up to five minutes. The re-establish
-is a fresh start: it reopens the write-ahead log, settles any frame it left pending, builds the
-mapper from the run the log has open, and reads on from the stored cursor, which is the same
-recovery a connector restart runs. A pending frame that the broker stored before its
-acknowledgement was lost is settled as published when the broker's two-minute duplicate window
-still holds its id, or when the seat may read its own event channel and that frame is the newest
-one there. Otherwise the plane halts, because nothing proves the frame at the tip is that frame.
-Before a new thread publishes, it also settles pending frames in earlier thread logs under the
-same principal and state root. Their frozen ids and expectations are preserved. A new thread
-does not discard an ended session's pending frame or publish against its stale subject record.
+starts at one second and doubles while the cause is unchanged, up to five minutes. The halt backoff
+resets when the cause changes, the emitter recovers, or a failure is not a halt. A moving subject
+tip does not change the cause of a refusal to publish the same frame. At the ceiling the emitter
+retries at most once every five minutes, and restarting the connector retries at once. The log
+records the full cause once, then summarizes unchanged retries at most once a minute.
+Re-establishing the plane reopens the write-ahead log, settles any frame it left pending, builds
+the mapper from the run the log has open, and reads on from the stored cursor. Restarting the
+connector uses the same recovery. A pending frame that the broker stored before its acknowledgement
+was lost is settled as published when the broker's two-minute duplicate window still holds its id,
+or when the seat may read its own event channel and that frame is the newest one there. Otherwise
+the plane halts, because nothing proves the frame at the tip is that frame.
+Before a new thread publishes, it also settles pending frames in readable, valid earlier thread
+logs under the same principal and state root. It preserves their frozen ids and expectations.
+When the shared subject record is already available, the connector can skip an earlier thread's
+malformed log or invalid pending frame. It logs the skip, leaves the file intact, and still
+refuses to resume that thread from the same file.
+A symlinked thread directory, a linked or non-regular log file, or a read error such as
+permission denied still blocks startup for new threads.
 A local unacknowledged frame lets startup reach that recovery even when no acknowledgement has
 yet been recorded. A state root with no such frame and no acknowledged frontier still refuses
 when the broker retains this principal's events.
@@ -942,7 +1005,7 @@ attribution. Every turn that ends while the plane is down keeps its own terminal
 to the last turn the transcript had begun when its hook fired: the connector reports a turn's
 terminal once that turn's records are written and before the next turn's are, so the position the
 transcript has reached at the hook names the turn, including a turn the connector opens no run for,
-such as a task notification, which takes its terminal and publishes nothing. A terminal repeated
+such as a local command's output, which takes its terminal and publishes nothing. A terminal repeated
 for a turn that has one replaces nothing and is kept for no later turn. A line the connector cannot
 read, written past that position while the plane was down, does not hold the terminal: the
 re-establish reports the gap and places the terminal after the records before it. A record no read
@@ -998,6 +1061,12 @@ still carries no tool inputs or outputs. It keeps tool boundaries and the `CUSTO
 `cotal.toolResult` with `{ toolCallId, isError }`, so metadata-only readers keep completion status.
 A connector whose harness record does not say whether a call failed leaves `isError` out.
 
+The arguments of `Bash`, `Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Glob`, `Grep`,
+`LS`, `WebFetch`, `WebSearch` and `ExitPlanMode` carry a `cotal.view` on the payload rail: the
+call's kind, a one-line title, the file it touches and, for an edit or a write, its diff
+([SPEC 13.19](../SPEC.md#1319-private-tool-results)). The view is built from the call's own input.
+`TodoWrite`, `TaskCreate`, `TaskUpdate`, MCP tools and every other tool carry none.
+
 On an older host, a missing payload stream or a publish permission refusal on
 `$JS.API.STREAM.INFO.EVP_<space>` keeps the emitter publishing names and times only.
 It logs one warning naming the missing stream or permission and does not retry that read while
@@ -1026,7 +1095,10 @@ later chat retention changes. Binary handling depends on the connector mapping; 
 promise that every native content type has a qualified mapping.
 
 WAL v4 freezes both publications, writes the payload first, and advances the source cursor only
-after both are settled. Old pending metadata frames migrate without reconstructed payloads. An old
+after both are settled. If the broker stored the payload but its acknowledgement was lost, the seat
+can recover the acknowledgement by matching the frozen payload to the newest frame on its own payload
+subject. This uses the seat's existing payload history access, even after the duplicate window closes.
+Old pending metadata frames migrate without reconstructed payloads. An old
 emitter refuses v4. A frozen public frame containing payload events still halts recovery rather
 than exposing them on the public channel. Enabling withholding with a frozen sibling pending is
 refused until it is settled under its prior policy. Old ordinary-channel readers still see only
@@ -1188,6 +1260,19 @@ into the mesh. It **forks**: Claude mints a *new* session id from that transcrip
 (`--resume <id> --fork-session`), so the meshed agent gets its own session and the
 original is untouched.
 
+The local saved-session picker on Linux with Claude Code 2.1.332 lists sessions with transcripts
+up to 4 MiB from a project store writable only by the host user. The connector checks the
+approved directory, store and revision, then creates the
+new native fork before any model turn. If the source changed before copying, list it again.
+Manager recovery reopens that fork, including one that never took a turn. A missing or replaced
+copy is refused without forking the original again.
+
+On Linux, the picker can also fork a running managed Claude Code seat's current session into a new
+agent. The seat reads its transcript, 2 MiB at most, only between two answers from its command mod
+that agree no main turn is running and none started, and reads it twice. It needs the command mod,
+so Claude Code 2.1.330 or later with mods on. The new agent forks that copy the same way as a saved
+session, before any model turn. The source session is not changed and keeps running.
+
 - `cotal spawn --resume <id>` (foreground) is the primary surface: the transcript is on
   *your* machine, and errors are Claude's own stderr, inline.
 - `--detach --resume <id> --on <instance>` carries a session held on *your* machine to that
@@ -1229,7 +1314,7 @@ original is untouched.
 - Resume is an **operator surface only**, deliberately not exposed on MCP `cotal_spawn`
   (a mesh peer naming host-local transcripts would widen `spawn` into transcript
   disclosure). Claude, Hermes, Jcode and pi support it, each by forking; OpenCode and Codex fail
-  loud ([Connectors](connectors.mdx)).
+  loud ([Connectors](connect-apps.mdx)).
 - Needs a `claude` new enough for `--resume … --fork-session` (verified on 2.1.197).
 
 ## MCP configuration
@@ -1387,11 +1472,24 @@ commands cannot overwrite a generation while another command verifies it. Disabl
 stay disabled during an update. Claude Code can apply an update run in a project folder to an
 enclosing project that has its own installation, so the folder's local or project installation stays
 old. That installation does not stop the refresh or later commands: Cotal prints a warning naming the
-folder and the `claude plugin uninstall` command to run there to remove it. A user-scope installation
-that does not update is still an error. `cotal status` checks the resolved payload's manifest version and
-file contents. A folder-backed plugin can retain older version metadata in Claude's installation
-records; that metadata does not override the files Claude loads. Running sessions keep the
-code they loaded; reload plugins or reopen Claude to load the update.
+folder and the `claude plugin uninstall` command to run there to remove it. If neither `claude` on
+`PATH` nor Desktop's bundled Code executable is available, an update leaves the installed plugins
+unchanged and reports that the refresh was deferred. Run `cotal update` from a shell that has
+`claude`, then reopen Claude Code. If a file occupies the marketplace path, the update defers the
+refresh and leaves the file untouched. `cotal status` marks the plugin stale and names the file to
+move before you retry. Explicit setup still fails at that path. Other failures to update a
+user-scope plugin remain errors unless the update defers them. `cotal status` checks the resolved
+payload's manifest version and file contents. If Claude Code cannot run, status can report a plugin version mismatch from the
+on-disk records without claiming to have checked the payload Claude loads. A folder-backed plugin
+can retain older version metadata in Claude's installation records; that metadata does not override
+the files Claude loads. Running sessions keep the code they loaded. When a newer release is installed
+in the folder the running session uses, the command hook shows a restart reminder on your next prompt and adds it to
+the conversation so the agent sees it too. The reminder appears once per Claude Code process. On
+Windows, the hook uses the process creation time to distinguish reused process IDs. Resuming in a
+new process loads the update without a reminder. If the hook cannot identify the Claude Code
+process, it skips the reminder. A Git marketplace update that installs a separate versioned cache
+does not change the folder the running hook reads. Existing tools stay available. A plugin reload
+can show the new plugin version while its MCP server still runs the previous release.
 The `cotal-mesh` marketplace and user MCP entry `cotal` belong to one Cotal home per Claude
 profile. Setup, skills installation and refresh refuse a registration pointing into another
 home before changing either registration. The error names the existing home. Run with that

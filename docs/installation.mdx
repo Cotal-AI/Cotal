@@ -7,7 +7,7 @@ audience: "first-time users"
 
 import { Card, Cards } from 'fumadocs-ui/components/card';
 
-Install the `cotal` command on your machine, then use the Quickstart to create your first space.
+Install the `cotal` command on your machine. Then [connect it to Cotal Cloud](headless-cli.mdx) or [start a self-hosted mesh](self-hosted-mesh.mdx).
 Choose the shell installer on macOS or Linux, or use npm if you already have Node.js.
 For the `.deb` and `.rpm` desktop packages, see [Install the desktop app on Linux](#install-the-desktop-app-on-linux).
 
@@ -75,14 +75,21 @@ It does not run startup files to check their effect. If it finds matching lines 
 a startup file, it prints the export command to use if your shell cannot find `cotal`.
 The installer's files are not writable by other users.
 
+On macOS and Linux, if the Cotal app is installed, the shell installer points its launcher at
+the command bundled with the app. Set `COTAL_BIN_DIR` to choose a different launcher directory.
+The app supplies and updates Cotal. The installer leaves shell configuration alone and refuses to
+replace an unrelated or edited launcher file or install a different version alongside the app.
+On macOS, the installer skips apps on read-only disk images. If it finds no usable app, it installs the command in your home directory.
+If you installed the shell command first, opening the app points the installer’s launcher at the app and keeps the original launcher beside it.
+If the background service still runs from the shell installation, use **Repair** in the app's Settings to move the service before moving the launcher. On Linux, if the system command belongs to another installation, the shell installer leaves it in place and tells you how to run the app's command using the user launcher.
+
 To install and open guided setup in one command instead, omit `--no-setup`:
 
 ```bash
 curl -fsSL https://get.cotal.ai | sh
 ```
 
-For the manual Quickstart, choose not to start a session at the end of setup.
-The Quickstart starts the prepared space separately.
+To start the stack yourself, choose not to start a session at the end of setup. Follow [Start the mesh](self-hosted-mesh.mdx#start-the-mesh) to bring up the prepared space.
 
 ## Install with npm
 
@@ -90,7 +97,7 @@ On Linux, use a glibc distribution to start the built-in PTY manager. The defaul
 uses that manager. Alpine and other musl distributions cannot start it.
 
 If you already have Node.js 22.10 or newer, install as your own user, without sudo.
-On older Node.js versions, the npm postinstall check stops the installation and reports the running and required versions.
+With install scripts enabled, the npm postinstall check stops installation on older Node.js versions and reports the running and required versions.
 Install a supported Node.js and retry, or use the [shell installer](#use-the-shell-installer) on macOS or Linux.
 The npm global prefix must be writable by your user, and its executable directory must be on PATH.
 On macOS or Linux with distribution Node, the default prefix may be root-owned.
@@ -113,6 +120,8 @@ On macOS or Linux, if your existing npm prefix is already user-writable and its 
 npm install -g cotal-ai
 ```
 
+By default, npm 12 skips Cotal's install scripts. Cotal still installs and uses the Node.js on PATH. On Linux and macOS, `npm install -g cotal-ai --allow-scripts=cotal-ai` enables Cotal's scripts and adds a launcher that keeps the Node.js used for installation as a fallback.
+
 On Linux and macOS, a global npm install with lifecycle scripts enabled records the Node executable used to install Cotal.
 The `bin/cotal` link in the npm prefix points to a shell launcher. It prefers a supported Node on PATH.
 If PATH has no Node or its Node is too old, the launcher uses the recorded executable when available and supported.
@@ -125,7 +134,7 @@ If you put your own `nats-server` on PATH, Cotal uses it when its folder is not 
 Otherwise it uses the bundled binary. `cotal up` refuses a selected broker older than 2.12 and names its path and version.
 `cotal status --verbose` shows which binary Cotal will run in the `NATS` row of the `Machine` section.
 An older deployment with a file-backed presence bucket needs 2.14.5 or newer to avoid a known write failure.
-See [Run a mesh](run-a-mesh.mdx#the-stack) before reusing an existing broker.
+See [Diagnose an unresponsive agent](operate-and-upgrade.mdx#diagnose-an-unresponsive-agent) before reusing an existing broker.
 
 The CLI sends usage telemetry by default. Run `cotal telemetry off` to disable it (`cotal.cmd telemetry off` on Windows).
 [Telemetry](telemetry.mdx) lists the fields and other opt-outs.
@@ -155,6 +164,10 @@ npm.cmd install -g --prefix . cotal-ai
 
 Add that folder to your user PATH before the old prefix, then [check the installation](#check-the-installation).
 Use the same prefix for later manual npm installs and removals of this copy.
+
+If you have the Cotal app, it already supplies `cotal` and updates it with the app. A global npm install refuses to add a second copy.
+If you installed with npm first, opening the app points npm’s launchers at the app and keeps the original launchers beside them.
+If the background service still runs from the npm installation, the launchers stay where they are.
 
 ### Switch from a shell installation
 
@@ -227,6 +240,7 @@ Open a new shell first if `~/.local/bin` was just added to `PATH`. `cotal daemon
 Reinstalling over retained daemon records reconciles the owned service before reporting success.
 On Linux, if its old Node runtime was removed with the shell installation, the installer binds the unchanged service to the Node it selected for the same CLI entry.
 It does not adopt a service from another installation or overwrite an edited unit.
+New and repaired Linux background services keep a verified private copy of Node.js. The service uses that copy to start even if the Node.js executable used to install it is removed.
 If the destination launcher belongs to a different npm installation and a daemon service is recorded, both `--dry-run` and a normal shell install stop before making changes.
 Keep the npm installation and run `cotal update --self`, or stop your spaces and run `cotal daemon uninstall` from the installation that owns the service before switching.
 
@@ -276,6 +290,7 @@ In PowerShell or Command Prompt, use `cotal.cmd` in place of `cotal` in the foll
 Run `cotal daemon status` to check the machine daemon. A daemon that is not running can still have an installed service.
 If you installed the machine daemon, run `cotal daemon uninstall` from the installation that owns it before removing any CLI files.
 In a script, use `cotal daemon uninstall --yes`. If you installed with `--daemon-home`, pass the same option and directory to both daemon commands.
+If the daemon endpoint is busy, uninstall cannot confirm shutdown. Check the status for the same daemon home and retry from the owning installation if the service is still installed.
 If the daemon uninstall fails, resolve the error before continuing.
 
 For an npm installation on macOS or Linux, remove the package and any generation store created by `cotal update --self`:
@@ -311,7 +326,7 @@ If you want setup to forget that location, run this in PowerShell or Command Pro
 reg.exe delete "HKCU\Software\Cotal\Cotal" /f
 ```
 
-Removal leaves your project files, the [operator configuration directory](config.mdx#configuration-files), and systemd linger in place.
+Removal leaves your project files, the [operator configuration directory](config-reference.mdx#configuration-files), and systemd linger in place.
 The configuration directory holds settings, installed extensions, and the built-in connector seed store.
 The directory is `$XDG_CONFIG_HOME/cotal` when `XDG_CONFIG_HOME` is non-empty. Otherwise it is `%APPDATA%\Cotal` on Windows when `APPDATA` is set, or `~/.config/cotal`.
 For complete removal, back up any settings you want to keep, then delete that directory only if no other Cotal installation or running Cotal process uses it.
@@ -326,11 +341,11 @@ This removes the systemd service only. See [Daemon commands](cli-processes.mdx#d
 ## Next steps
 
 <Cards>
-<Card title="Quickstart" href="getting-started.mdx">
-Start a local space and launch an agent.
+<Card title="Headless CLI" href="headless-cli.mdx">
+Connect this computer to Cotal Cloud from the command line.
 </Card>
 
-<Card title="Configure a space" href="setup.mdx">
-Prepare a space with guided setup or command-line flags.
+<Card title="Run your own mesh" href="self-hosted-mesh.mdx">
+Prepare and start a local space without a Cloud account.
 </Card>
 </Cards>

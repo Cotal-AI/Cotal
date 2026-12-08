@@ -99,13 +99,13 @@ export interface TurnAskDeps {
   actionCtx(): Promise<ActionContext>;
   manager(command: string, instanceId?: string): Promise<ResolvedService>;
   invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }): Promise<EpAttributedReply>;
-  relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string): Promise<ResolvedService>;
+  relayManagerBeforeSubmit(seat: SeatAddress, ref: GoalRef, kind: "turn", label: string, signal: CancelSignal): Promise<ResolvedService>;
   arm(ref: CheckpointRef, deadline: number): Promise<void>;
   expired(ref: CheckpointRef | undefined): Promise<CheckpointSettleFact | undefined>;
   cancelTimer(ref: CheckpointRef): Promise<void>;
   settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean): Promise<CheckpointSettleFact>;
   presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>): Promise<"superseded" | "lapsed" | undefined>;
-  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string): Promise<void>;
+  relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask", step: string, signal: CancelSignal): Promise<void>;
   withdrawCancelledRelay(goalId: string, deadlineAt?: number): Promise<void>;
   recordTurnGoal(handle: string, goalId: string): void;
   recordHandoffMemo(scope: string, to: string, fromGoalId: string): void;
@@ -131,17 +131,11 @@ export class TurnAsk {
   private invokeManager(service: ResolvedService, command: string, args: Record<string, unknown> | undefined, opts: { target?: EpVerbTarget; deadlineMs?: number; id?: string }) {
     return this.deps.invokeManager(service, command, args, opts);
   }
-  private relayManagerBeforeSubmit(host: string | undefined, command: string, ref: GoalRef, kind: "turn" | "ask" | "checkpoint", label: string) {
-    return this.deps.relayManagerBeforeSubmit(host, command, ref, kind, label);
-  }
   private arm(ref: CheckpointRef, deadline: number) { return this.deps.arm(ref, deadline); }
   private expired(ref: CheckpointRef | undefined) { return this.deps.expired(ref); }
   private cancelTimer(ref: CheckpointRef) { return this.deps.cancelTimer(ref); }
   private settle(ref: CheckpointRef, signal?: CancelSignal, relayed?: boolean) { return this.deps.settle(ref, signal, relayed); }
   private presenceDeath(name: string, uid: string, watch: DeathWatch, decided: () => Promise<boolean>) { return this.deps.presenceDeath(name, uid, watch, decided); }
-  private relayToSeat(seat: SeatAddress, goalId: string, payload: string, deadlineAt: number, kind: "ask" | "checkpoint", step: string) {
-    return this.deps.relayToSeat(seat, goalId, payload, deadlineAt, kind, step);
-  }
   private withdrawCancelledRelay(goalId: string, deadlineAt?: number) { return this.deps.withdrawCancelledRelay(goalId, deadlineAt); }
   private recordTurnGoal(handle: string, goalId: string): void { this.deps.recordTurnGoal(handle, goalId); }
   private recordHandoffMemo(scope: string, to: string, fromGoalId: string): void { this.deps.recordHandoffMemo(scope, to, fromGoalId); }
@@ -185,7 +179,8 @@ export class TurnAsk {
           throw new Error(`turn(${name}#${uid}) addresses an agent that is not in this run's roster; a turn wakes an agent this run spawned`);
         throw new Error(`turn(${name}#${uid}) has no address: the spawn's acceptance floor was never served, so the seat's owner/actor coordinates are unknown`);
       }
-      const { owner, actor, host } = seat.address;
+      const address = seat.address;
+      const { owner, actor, host } = address;
       // The permits are the roster entry's, not the address's: a budget is spent per spawn, and
       // the address is only where this turn is sent.
       const entry = this.roster.get(name)!;
@@ -216,24 +211,19 @@ export class TurnAsk {
           throw new EffectError("L4001", "permit-wall-clock", `turn(${name}#${uid}): a ${deadlineMs}ms deadline runs past the agent's remaining wall clock (${remaining}ms of its ${entry.permits.wallClockMs}ms permit)`);
       }
       const payload = JSON.stringify({ run: this.binding.runId, step, context, noticeIds: notices.map((n) => n.noticeId) });
-      let submitted = false;
-      const submit = async (): Promise<EpAttributedReply> => {
-        const service = submitted ? await this.manager("turn", host)
-          : await this.relayManagerBeforeSubmit(host, "turn", ref, "turn", `turn(${name}#${uid})`);
-        // After invocation may have run, retain the existing goal reconciliation.
-        submitted = true;
-        return this.invokeManager(service, "turn",
+      const submit = (service: ResolvedService): Promise<EpAttributedReply> =>
+        this.invokeManager(service, "turn",
           { payload, deadlineMs, ...(handoffFrom !== undefined ? { handoffFrom } : {}) }, {
             id: goalId,
             deadlineMs: TURN_ACCEPT_DEADLINE_MS,
             target: { mode: "owner", owner, actor, lifecycleUid: uid },
           });
-      };
 
       let reply: EpAttributedReply | undefined;
       try {
-        reply = await submit();
+        reply = await submit(await this.deps.relayManagerBeforeSubmit(address, ref, "turn", `turn(${name}#${uid})`, ctx.signal));
       } catch (err) {
+        if (err instanceof Cancelled) throw err;
         // The invoke did not come back — the goal record is the arbiter, exactly as in `spawn`.
         if ((await readGoalStatus(await this.actionCtx(), ref)) === undefined) throw err;
       }
@@ -255,7 +245,7 @@ export class TurnAsk {
       if (reply === undefined) {
         // The acceptance carries the deadline authority, so a lost reply is asked for again: the
         // same goalId under the same fingerprint is served from the manager's acceptance cache.
-        reply = await submit();
+        reply = await submit(await this.manager("turn", host));
         if (reply.reply.ok === false) throw refusal(reply, true);
       }
       const floor = reply.reply.data as { deadlineAt?: unknown } | undefined;
@@ -588,6 +578,6 @@ export class TurnAsk {
       run: this.binding.runId, step, context, noticeIds: [],
       ask: { token, schema: seat.schema, attempt: ask.attempt, attempts: ask.attempts, deadlineAt: ask.deadlineAt, ...(ask.refused !== undefined ? { refused: ask.refused } : {}) },
     });
-    await this.relayToSeat(seat, token, payload, ask.deadlineAt, "ask", step);
+    await this.deps.relayToSeat(seat, token, payload, ask.deadlineAt, "ask", step, ctx.signal);
   }
 }

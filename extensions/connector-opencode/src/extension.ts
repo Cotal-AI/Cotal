@@ -1,12 +1,15 @@
-import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
-import { registry, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
-import { aclEnv, nameEnv, connectorLaunchOptions, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
+import { registry, writeLaunchArtifact, type Connector, type LaunchOpts, type LaunchSpec, type ModelCatalog, type ModelCatalogOpts, type ModelInfo } from "@cotal-ai/core";
+import { approvedForkLaunch } from "./approved-fork2.js";
+import { captureOpenCodeSavedSession, listOpenCodeSavedSessions } from "./saved-sessions2.js";
+import { OPENCODE_FORK_FILE_ENV, FORK_FILE_NAME, OPENCODE_FORK_REVISION_ENV } from "./fork-snapshot2.js";
+import { aclEnv, nameEnv, eventChannel, firstCommandEnv, launchArmsEvents, launchEnv, controlEndpoint, materialEnv, MODEL_PROVIDER_KEYS } from "@cotal-ai/connector-core";
 import { listOpenCode2Models } from "./catalog2.js";
+import { runCatalogCommand } from "./catalog-command.js";
 import { openCodeCommandCatalog } from "./command-catalog.js";
+import { applyOpenCodeConfig } from "./launch-config.js";
 import { opencodeLine } from "./opencode-line.js";
-import { RECONNECT_COMMAND } from "./reconnect-command.js";
+import { assertContinuationLaunch, mintSessionStatePath } from "./session-continuation.js";
 import { OPENCODE_READINESS_TIMEOUT_MS } from "./startup.js";
 
 /** The bundled in-process plugin (esbuild → `dist/plugin/index.js`). A DIRECTORY target, not a
@@ -21,33 +24,8 @@ const PLUGIN_DIR = fileURLToPath(new URL("./plugin", import.meta.url));
 /** The launcher shim (`dist/serve.js`): starts `opencode serve` with the plugin, then attaches a
  *  foreground `opencode` TUI to the exact session the plugin drives (see launch.ts). */
 const SERVE_SHIM = fileURLToPath(new URL("./serve.js", import.meta.url));
-
-/** The permission rules of a launch with `askPermissions`: T3 Code's OpenCode approval-required
- *  rules (`openCodePermissionRules`), in the config shape 1.x reads and 2.x translates. Every tool
- *  asks except the ones T3 always allows and the agent's own `cotal_*` tools, and reading an `.env`
- *  file asks. The last matching rule wins, so the catch-all comes first. */
-const ASKING_PERMISSION = {
-  "*": "ask",
-  question: "allow",
-  read: { "*": "allow", "*.env": "ask", "*.env.*": "ask", "*.env.example": "allow" },
-  glob: "allow",
-  grep: "allow",
-  lsp: "allow",
-  todowrite: "allow",
-  task: "allow",
-  skill: "allow",
-  "cotal_*": "allow",
-};
-
-/** The permission rules a launch runs under: everything allowed, so a supervised agent does not stall
- *  on an approval no one is there to give, or {@link ASKING_PERMISSION} for an `askPermissions`
- *  launch. Such a launch may not set `permission` in its launch options, which would override them. */
-function launchPermission(opts: LaunchOpts): unknown {
-  if (!opts.askPermissions) return "allow";
-  if (connectorLaunchOptions("opencode", opts.launchOptions).some(([k]) => k === "permission"))
-    throw new Error("opencode connector: askPermissions sets the permission rules, so the launch options may not set `permission` too");
-  return ASKING_PERMISSION;
-}
+const CATALOG_VERSION_TIMEOUT_MS = 5_000;
+const CATALOG_MODELS_TIMEOUT_MS = 10_000;
 
 function discoveryEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
@@ -107,7 +85,7 @@ function parseModels(stdout: string): ModelInfo[] {
   return models;
 }
 
-function listOpenCodeModels(opts: ModelCatalogOpts = {}): ModelCatalog | Promise<ModelCatalog> {
+async function listOpenCodeModels(opts: ModelCatalogOpts = {}): Promise<ModelCatalog> {
   const env = discoveryEnv();
   // The file a launch runs: the operator pin, then the path boot resolved, then the bare name. The
   // pin is read here because discoveryEnv strips every COTAL_* key, which is what keeps a catalog
@@ -116,22 +94,13 @@ function listOpenCodeModels(opts: ModelCatalogOpts = {}): ModelCatalog | Promise
   // Detect the line first (same rule launch.ts uses), on that file, before running any 2.x-incompatible
   // subcommand: `opencode models --pure --verbose` exits 1 on 2.x with the help text rather than a
   // real catalog.
-  const versionRaw = execFileSync(bin, ["--version"], {
-    encoding: "utf8", windowsHide: true,
-    env,
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trim();
+  const versionRaw = (await runCatalogCommand(bin, ["--version"], env, CATALOG_VERSION_TIMEOUT_MS, 1024 * 1024)).trim();
   const line = opencodeLine(versionRaw, "opencode");
   if (line === 2) return listOpenCode2Models(bin, env);
   const args = ["models", "--pure", "--verbose"];
   if (opts.refresh) args.push("--refresh");
   try {
-    const stdout = execFileSync(bin, args, {
-      encoding: "utf8", windowsHide: true,
-      env,
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const stdout = await runCatalogCommand(bin, args, env, CATALOG_MODELS_TIMEOUT_MS, 16 * 1024 * 1024);
     return { source: "opencode models --pure --verbose", models: parseModels(stdout) };
   } catch (e) {
     throw new Error(`opencode models failed: ${execErrorMessage(e)}`);
@@ -157,6 +126,12 @@ export const opencodeConnector: Connector = {
   kind: "connector",
   name: "opencode",
   supportsFreshStart: true,
+  // Exact-session sleep continuation: the plugin reopens the recorded session
+  // id from the seat's isolated store (session-continuation.ts) and the control endpoint serves
+  // `session`, `quiesce` and `unquiesce` from live plugin state. Default-deny, as Pi's declarations.
+  supportsSessionContinuation: true,
+  supportsSessionReopen: true,
+  supportsSleep: true,
   requires: ["opencode"],
   // OpenCode publishes no Windows installer, only zips and an npm package.
   install: {
@@ -194,17 +169,15 @@ export const opencodeConnector: Connector = {
   // The mappers publish reasoning as REASONING_* when the launch material asks (agui-map.ts, agui-map2.ts).
   supportsReasoningEvents: true,
   supportsLaunchValidation: true,
+  ...(process.platform === "linux" && { supportsSnapshotFork: true as const }),
+  // The operator's saved sessions, read through their running OpenCode service and forked through
+  // the same approved path as a live source (saved-sessions2.ts). A raw session id is still refused.
+  sessions: { list: listOpenCodeSavedSessions, capture: captureOpenCodeSavedSession },
   buildLaunch(opts: LaunchOpts): LaunchSpec {
-    if (opts.continueSession) throw new Error("opencode connector does not support exact-session continuation");
-    // Resuming an existing session isn't wired for opencode: the connector runs `opencode serve` +
-    // a plugin that CREATES its own session then attaches a TUI, so a fork must plumb into
-    // session-creation (SDK fork / the serve attach), not argv. Throw rather than spawn fresh
-    // silently (no fallbacks). Tracked as a follow-up (issue #154).
-    if (opts.resume)
-      throw new Error(
-        "opencode connector: resuming an existing session (resume) is not implemented — it needs " +
-          "session-creation plumbing (SDK fork), not an argv flag. Tracked in issue #154.",
-      );
+    // Exact-session continuation: `assertContinuationLaunch` (session-continuation.ts)
+    // holds the one definition of a legal continued/reopened launch.
+    assertContinuationLaunch(opts);
+    const fork = approvedForkLaunch(opts);
     // Tool-sharing isn't wired for opencode: its OPENCODE_CONFIG_CONTENT is a merge layer, so an
     // opencode agent already INHERITS the operator's MCP servers (the opposite default to Claude's
     // strict isolation). A `connectors.opencode.mcpServers` entry would need inverse (opt-OUT)
@@ -278,50 +251,16 @@ export const opencodeConnector: Connector = {
     // workspace → root it at the launch dir (this process's cwd, which the child inherits), the
     // prior behavior. launch.ts requires this env (no silent cwd fallback).
     env.COTAL_OPENCODE_HOME = opts.workspaceRoot ?? process.cwd();
+    applyOpenCodeConfig(env, opts, PLUGIN_DIR);
 
-    const config: Record<string, unknown> = {
-      $schema: "https://opencode.ai/config.json",
-      permission: launchPermission(opts),
-      plugin: [PLUGIN_DIR],
-      // `/reconnect`: see reconnect-command.ts.
-      command: { [RECONNECT_COMMAND.name]: { description: RECONNECT_COMMAND.description, template: RECONNECT_COMMAND.template } },
-    };
+    // Continuation carriers: a present field is a request, including an empty one, which
+    // assertContinuationLaunch has already refused. The ids ride the child ENV, never argv.
+    if (opts.continueSession !== undefined) env.COTAL_OPENCODE_CONTINUE_SESSION = opts.continueSession;
+    if (opts.reopenSession !== undefined) env.COTAL_OPENCODE_REOPEN_SESSION = opts.reopenSession;
 
-    // An agent file carries identity (read in-session via COTAL_AGENT_FILE) plus persona, which the
-    // plugin applies in-session (opencode has no `--append-system-prompt`).
-    if (opts.configPath) env.COTAL_AGENT_FILE = resolve(opts.configPath);
-    // The model/variant are config defaults (the session — and the attached TUI — use them). Pin
-    // them to a dedicated primary agent made the default, so an operator's own `default_agent` in
-    // ~/.config/opencode (with its own model) can't override what a Cotal spawn asks for — the session
-    // the plugin drives runs the persona's selectors, not the operator's default agent's.
-    const { model, variant } = opts;
-    const cotalAgent: Record<string, unknown> = { mode: "primary" };
-    if (model) {
-      config.model = model;
-      env.COTAL_MODEL = model;
-      cotalAgent.model = model;
-    }
-    if (variant) {
-      env.COTAL_VARIANT = variant;
-      cotalAgent.variant = variant;
-    }
-    // Opaque connector options → config for the cotal agent (the session the plugin drives), RAW
-    // passthrough: each option is merged into the agent config as-is and validated by opencode's own
-    // config schema. No deny-list — the spawn capability is the trust boundary (see
-    // connectorLaunchOptions), not the config keys. `mode`/`model`/`variant` are still set by the
-    // connector; an option of the same name simply overrides that default (last write wins), same as
-    // any other config field.
-    let hasLaunchOptions = false;
-    for (const [k, v] of connectorLaunchOptions("opencode", opts.launchOptions)) {
-      cotalAgent[k] = v;
-      hasLaunchOptions = true;
-    }
-    if (model || variant || hasLaunchOptions) {
-      config.agent = { cotal: cotalAgent };
-      config.default_agent = "cotal";
-    }
-
-    env.OPENCODE_CONFIG_CONTENT = JSON.stringify(config);
+    // The per-lifecycle session-state file: `mintSessionStatePath`
+    // (session-continuation.ts) mints, removes stale, and carries it on the env.
+    const sessionStatePath = mintSessionStatePath(env, opts);
 
     // Local control endpoint: the manager sends a cooperative {op:"shutdown"} here on a signal-less
     // runtime (ConPTY/Windows), where a hard kill skips cleanup and the agent lingers until its
@@ -345,6 +284,10 @@ export const opencodeConnector: Connector = {
     // the reader; it runs no tools of its own.
     Object.assign(env, materialEnv({ creds: opts.creds, servers: opts.servers, control, eventsRequired: opts.eventsRequired, eventPayloads: opts.eventPayloads, reasoningEvents: opts.reasoningEvents, userAuth: opts.userAuth }, artifacts));
     Object.assign(env, firstCommandEnv(opts.firstCommand, artifacts));
+    if (fork) {
+      env[OPENCODE_FORK_FILE_ENV] = writeLaunchArtifact(artifacts, "cotal-opencode-fork-", FORK_FILE_NAME, fork.text);
+      env[OPENCODE_FORK_REVISION_ENV] = fork.revision;
+    }
 
     // Run the shim (node dist/serve.js): `opencode serve` + an attached foreground TUI.
     return {
@@ -352,6 +295,7 @@ export const opencodeConnector: Connector = {
       args: [SERVE_SHIM],
       env,
       control,
+      ...(sessionStatePath ? { sessionStatePath } : {}),
       ...(artifacts.length > 0 ? { artifacts } : {}),
     };
   },

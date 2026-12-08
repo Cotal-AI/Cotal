@@ -1,0 +1,477 @@
+{
+ "mcpServerStatus/list": {
+  "data": [
+   {
+    "name": "broken",
+    "environmentId": null,
+    "runtimeStatus": "failed",
+    "pluginId": null,
+    "httpOrigin": null,
+    "serverInfo": null,
+    "serverCapabilities": null,
+    "toolListMeta": null,
+    "tools": {},
+    "toolsError": "MCP startup failed: No such file or directory (os error 2)",
+    "resources": [],
+    "resourceTemplates": [],
+    "authStatus": "unsupported"
+   },
+   {
+    "name": "fixture",
+    "environmentId": null,
+    "runtimeStatus": "notStarted",
+    "pluginId": null,
+    "httpOrigin": null,
+    "serverInfo": {
+     "name": "fixture",
+     "title": null,
+     "version": "1.0.0",
+     "description": null,
+     "icons": null,
+     "websiteUrl": null
+    },
+    "serverCapabilities": {
+     "tools": {}
+    },
+    "toolListMeta": null,
+    "tools": {
+     "one": {
+      "name": "one",
+      "description": "x",
+      "inputSchema": {
+       "type": "object"
+      }
+     },
+     "two": {
+      "name": "two",
+      "description": "y",
+      "inputSchema": {
+       "type": "object"
+      }
+     }
+    },
+    "toolsError": null,
+    "resources": [],
+    "resourceTemplates": [],
+    "authStatus": "unsupported"
+   },
+   {
+    "name": "web",
+    "environmentId": null,
+    "runtimeStatus": "failed",
+    "pluginId": null,
+    "httpOrigin": "http://127.0.0.1:9",
+    "serverInfo": null,
+    "serverCapabilities": null,
+    "toolListMeta": null,
+    "tools": {},
+    "toolsError": "MCP startup failed: handshaking with MCP server failed: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:9/mcp), when send initialize request: Send message error Transport [codex_rmcp_client::tool_list_changes::ToolListChanges<codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<codex_rmcp_client::http_client_adapter::StreamableHttpClientAdapter>>>>] error: Client error: HTTP request failed: http/request failed: error sending request for url (http://127.0.0.1:9/mcp), when send initialize request",
+    "resources": [],
+    "resourceTemplates": [],
+    "authStatus": "unknown"
+   }
+  ],
+  "nextCursor": null
+ },
+ "config/read": {
+  "config": {
+   "mcp_servers": {
+    "web": {
+     "url": "http://127.0.0.1:9/mcp",
+     "environment_id": "local",
+     "enabled": true,
+     "tool_timeout_sec": null
+    },
+    "broken": {
+     "command": "/home/someone/does-not-exist",
+     "args": [],
+     "environment_id": "local",
+     "enabled": true,
+     "tool_timeout_sec": null
+    },
+    "fixture": {
+     "command": "/usr/bin/node",
+     "args": [
+      "/home/someone/mcp-fixture.mjs"
+     ],
+     "environment_id": "local",
+     "enabled": true,
+     "tool_timeout_sec": null
+    }
+   }
+  },
+  "origins": {
+   "mcp_servers.fixture.args.0": {
+    "name": {
+     "type": "sessionFlags"
+    },
+    "version": "sha256:872fc696d6351334c4997c97b33db154e7a41d21cef91f845a4ba7dd906ab732"
+   },
+   "mcp_servers.fixture.command": {
+    "name": {
+     "type": "sessionFlags"
+    },
+    "version": "sha256:872fc696d6351334c4997c97b33db154e7a41d21cef91f845a4ba7dd906ab732"
+   },
+   "mcp_servers.broken.command": {
+    "name": {
+     "type": "sessionFlags"
+    },
+    "version": "sha256:872fc696d6351334c4997c97b33db154e7a41d21cef91f845a4ba7dd906ab732"
+   },
+   "mcp_servers.web.url": {
+    "name": {
+     "type": "sessionFlags"
+    },
+    "version": "sha256:872fc696d6351334c4997c97b33db154e7a41d21cef91f845a4ba7dd906ab732"
+   }
+  },
+  "layers": null
+ },
+ "plugin/installed": {
+  "marketplaces": [],
+  "marketplaceLoadErrors": []
+ },
+ "skills/list": {
+  "data": [
+   {
+    "cwd": "/home/someone/work",
+    "skills": [
+     {
+      "name": "create-statusline",
+      "description": "Build and enable a custom MCP statusline for the Codex CLI. Use when someone wants a provider that displays information in the terminal footer.",
+      "path": "/home/someone/ch/skills/.system/create-statusline/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     },
+     {
+      "name": "imagegen",
+      "description": "Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas.",
+      "interface": {
+       "displayName": "Image Gen",
+       "shortDescription": "Generate or edit images for websites, games, and more",
+       "iconSmall": "/home/someone/ch/skills/.system/imagegen/assets/imagegen-small.svg",
+       "iconLarge": "/home/someone/ch/skills/.system/imagegen/assets/imagegen.png",
+       "iconSmallUrl": null,
+       "iconLargeUrl": null,
+       "brandColor": null,
+       "defaultPrompt": "Use $imagegen to make or edit an image for this project."
+      },
+      "path": "/home/someone/ch/skills/.system/imagegen/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     },
+     {
+      "name": "openai-docs",
+      "description": "API first-timers, Codex/Work Q&A. If the user already has an OpenAI API integration, skip this skill for API questions and use the developer docs. Read this skill before answering how Codex or ChatGPT Work behaves, where to find a feature, or how to configure or troubleshoot this app or coding agent. This includes conversation history, model and cache behavior, instruction precedence, permissions, and tool availability. Use for API onboarding only when the user is connecting to the OpenAI API for the first time. Skip action requests, such as scheduling an automation, and tasks fully answered by supplied text or data.",
+      "interface": {
+       "displayName": "OpenAI Docs",
+       "shortDescription": "Codex and ChatGPT Work Q&A, plus first-time API setup",
+       "iconSmall": "/home/someone/ch/skills/.system/openai-docs/assets/openai-small.svg",
+       "iconLarge": "/home/someone/ch/skills/.system/openai-docs/assets/openai.png",
+       "iconSmallUrl": null,
+       "iconLargeUrl": null,
+       "brandColor": null,
+       "defaultPrompt": "Use $openai-docs to explain a Codex or ChatGPT Work feature, help with my first OpenAI API integration, or migrate a request to my chosen model."
+      },
+      "path": "/home/someone/ch/skills/.system/openai-docs/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     },
+     {
+      "name": "review-agent",
+      "description": "Perform a read-only, defect-first review of a specified code change and return every actionable finding. Use when another agent delegates review of uncommitted changes, a base-branch diff, a commit, or custom review instructions.",
+      "interface": {
+       "displayName": "Review Agent",
+       "shortDescription": "Find actionable bugs in code changes",
+       "iconSmall": null,
+       "iconLarge": null,
+       "iconSmallUrl": null,
+       "iconLargeUrl": null,
+       "brandColor": null,
+       "defaultPrompt": "Use $review-agent to review the requested code changes and return actionable findings."
+      },
+      "path": "/home/someone/ch/skills/.system/review-agent/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     },
+     {
+      "name": "skill-creator",
+      "description": "Create or update a Codex skill with appropriately scoped instructions and any needed supporting resources.",
+      "shortDescription": "Create or update a skill",
+      "interface": {
+       "displayName": "Skill Creator",
+       "shortDescription": "Create or update a skill",
+       "iconSmall": "/home/someone/ch/skills/.system/skill-creator/assets/skill-creator-small.svg",
+       "iconLarge": "/home/someone/ch/skills/.system/skill-creator/assets/skill-creator.png",
+       "iconSmallUrl": null,
+       "iconLargeUrl": null,
+       "brandColor": null,
+       "defaultPrompt": null
+      },
+      "path": "/home/someone/ch/skills/.system/skill-creator/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     },
+     {
+      "name": "skill-installer",
+      "description": "Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos).",
+      "shortDescription": "Install curated skills from openai/skills or other repos",
+      "interface": {
+       "displayName": "Skill Installer",
+       "shortDescription": "Install curated skills from openai/skills or other repos",
+       "iconSmall": "/home/someone/ch/skills/.system/skill-installer/assets/skill-installer-small.svg",
+       "iconLarge": "/home/someone/ch/skills/.system/skill-installer/assets/skill-installer.png",
+       "iconSmallUrl": null,
+       "iconLargeUrl": null,
+       "brandColor": null,
+       "defaultPrompt": null
+      },
+      "path": "/home/someone/ch/skills/.system/skill-installer/SKILL.md",
+      "scope": "system",
+      "enabled": true,
+      "pluginId": null
+     }
+    ],
+    "errors": []
+   }
+  ]
+ },
+ "thread/read": {
+  "thread": {
+   "id": "01a230b4-ed6e-7782-b257-2ece1cccda41",
+   "environments": [
+    {
+     "environmentId": "local",
+     "cwd": "/home/someone/work",
+     "runtimeWorkspaceRoots": [
+      "/home/someone/work"
+     ]
+    }
+   ],
+   "extra": null,
+   "sessionId": "01a230b4-ed6e-7782-b257-2ece1cccda41",
+   "forkedFromId": null,
+   "attachedToThreadId": null,
+   "parentThreadId": null,
+   "preview": "hello TOKEN-ONE",
+   "ephemeral": false,
+   "section": null,
+   "sectionEnteredAt": null,
+   "projectId": null,
+   "historyMode": "paginated",
+   "modelProvider": "mock",
+   "model": "gpt-6.2-sol",
+   "reasoningEffort": null,
+   "createdAt": 1796116434,
+   "updatedAt": 1796116434,
+   "recencyAt": 1796116434,
+   "status": {
+    "type": "active",
+    "activeFlags": []
+   },
+   "path": "/home/someone/ch/sessions/2026/12/01/rollout-2026-12-01T10-13-54-01a230b4-ed6e-7782-b257-2ece1cccda41.jsonl",
+   "cwd": "/home/someone/work",
+   "cliVersion": "0.172.0",
+   "originator": "fixture",
+   "source": "vscode",
+   "canAcceptDirectInput": true,
+   "threadSource": null,
+   "agentNickname": null,
+   "agentRole": null,
+   "gitInfo": null,
+   "name": null,
+   "daybreakEnabled": null,
+   "daybreakProgramPropagationEnrolled": false,
+   "turns": []
+  },
+  "readState": {
+   "firstUnread": null,
+   "revision": "initial:01a230b4-ed6e-7782-b257-2ece1cccda41"
+  }
+ },
+ "thread/list": {
+  "data": [
+   {
+    "id": "01a230b4-ed6e-7782-b257-2ece1cccda41",
+    "environments": [
+     {
+      "environmentId": "local",
+      "cwd": "/home/someone/work",
+      "runtimeWorkspaceRoots": [
+       "/home/someone/work"
+      ]
+     }
+    ],
+    "extra": null,
+    "sessionId": "01a230b4-ed6e-7782-b257-2ece1cccda41",
+    "forkedFromId": null,
+    "attachedToThreadId": null,
+    "parentThreadId": null,
+    "preview": "hello TOKEN-ONE",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "mock",
+    "model": "gpt-6.2-sol",
+    "reasoningEffort": null,
+    "createdAt": 1796116434,
+    "updatedAt": 1796116434,
+    "recencyAt": 1796116434,
+    "status": {
+     "type": "active",
+     "activeFlags": []
+    },
+    "path": "/home/someone/ch/sessions/2026/12/01/rollout-2026-12-01T10-13-54-01a230b4-ed6e-7782-b257-2ece1cccda41.jsonl",
+    "cwd": "/home/someone/work",
+    "cliVersion": "0.172.0",
+    "originator": "fixture",
+    "source": "vscode",
+    "canAcceptDirectInput": null,
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": null,
+    "daybreakEnabled": null,
+    "daybreakProgramPropagationEnrolled": false,
+    "turns": []
+   }
+  ],
+  "readStates": {
+   "01a230b4-ed6e-7782-b257-2ece1cccda41": {
+    "firstUnread": null,
+    "revision": "initial:01a230b4-ed6e-7782-b257-2ece1cccda41"
+   }
+  },
+  "nextCursor": null,
+  "backwardsCursor": "2026-12-01T09:13:54.814Z"
+ },
+ "thread/list archived": {
+  "data": [
+   {
+    "id": "01a230b5-06ff-7a33-86ba-3d754e3e27aa",
+    "environments": null,
+    "extra": null,
+    "sessionId": "01a230b5-06ff-7a33-86ba-3d754e3e27aa",
+    "forkedFromId": null,
+    "attachedToThreadId": null,
+    "parentThreadId": null,
+    "preview": "second thread words",
+    "ephemeral": false,
+    "section": null,
+    "sectionEnteredAt": null,
+    "projectId": null,
+    "historyMode": "paginated",
+    "modelProvider": "mock",
+    "model": "gpt-6.2-sol",
+    "reasoningEffort": null,
+    "createdAt": 1796116431,
+    "updatedAt": 1796116434,
+    "recencyAt": 1796116431,
+    "status": {
+     "type": "notLoaded"
+    },
+    "path": "/home/someone/ch/archived_sessions/rollout-2026-12-01T10-13-51-01a230b5-06ff-7a33-86ba-3d754e3e27aa.jsonl",
+    "cwd": "/home/someone/work",
+    "cliVersion": "0.172.0",
+    "originator": "fixture",
+    "source": "vscode",
+    "canAcceptDirectInput": null,
+    "threadSource": null,
+    "agentNickname": null,
+    "agentRole": null,
+    "gitInfo": null,
+    "name": "Second thread title",
+    "daybreakEnabled": null,
+    "daybreakProgramPropagationEnrolled": null,
+    "turns": []
+   }
+  ],
+  "readStates": {
+   "01a230b5-06ff-7a33-86ba-3d754e3e27aa": {
+    "firstUnread": null,
+    "revision": "initial:01a230b5-06ff-7a33-86ba-3d754e3e27aa"
+   }
+  },
+  "nextCursor": null,
+  "backwardsCursor": "2026-12-01T09:13:54.522Z"
+ },
+ "thread/items/list": {
+  "data": [
+   {
+    "turnId": "01a230c0-0000-7000-8000-000000000002",
+    "item": {
+     "type": "userMessage",
+     "id": "01a230c0-0000-7000-8000-000000000003",
+     "clientId": null,
+     "content": [
+      {
+       "type": "text",
+       "text": "hello TOKEN-ONE",
+       "text_elements": []
+      }
+     ],
+     "startedAtMs": 1796116434818,
+     "completedAtMs": 1796116434819
+    },
+    "startedAtMs": 1796116434818,
+    "completedAtMs": 1796116434819
+   }
+  ],
+  "nextCursor": null,
+  "backwardsCursor": "{\"requestedThreadId\":\"01a230b4-ed6e-7782-b257-2ece1cccda41\",\"rolloutOrdinal\":12,\"includeAnchor\":true,\"scope\":{\"kind\":\"itemsByCreatedAtOrdinal\"}}"
+ },
+ "thread/backgroundTerminals/list": {
+  "data": [],
+  "nextCursor": null
+ },
+ "thread/goal/get": {
+  "goal": null
+ },
+ "account/read": {
+  "account": null,
+  "userId": null,
+  "requiresOpenaiAuth": false,
+  "workspaceRouting": null
+ },
+ "hooks/list": {
+  "data": [
+   {
+    "cwd": "/home/someone/work",
+    "hooks": [
+     {
+      "key": "/<session-flags>/config.toml:session_start:0:0",
+      "eventName": "sessionStart",
+      "handlerType": "command",
+      "command": "/bin/true",
+      "async": false,
+      "matcher": null,
+      "timeoutSec": 600,
+      "statusMessage": null,
+      "additionalContextLimit": null,
+      "sourcePath": "/<session-flags>/config.toml",
+      "source": "sessionFlags",
+      "pluginId": null,
+      "environmentId": null,
+      "displayOrder": 0,
+      "enabled": true,
+      "isManaged": false,
+      "currentHash": "sha256:82903ea5f1d8e24884f563a15e3b222403cfc58863b7710c540eb2d8b99d5329",
+      "trustStatus": "untrusted"
+     }
+    ],
+    "warnings": [],
+    "errors": []
+   }
+  ]
+ },
+ "account/rateLimits/read error": "account/rateLimits/read: codex account authentication required to read rate limits"
+}

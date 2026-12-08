@@ -4,6 +4,8 @@ import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { validUpdateAdmission, type UpdateAdmission } from "@cotal-ai/workspace";
 import type { ExecutionPreinstallRequest } from "./execution-preinstall.js";
+import { SERVICE_LOCK_WAIT_LINE } from "./startup-recovery.js";
+import { linuxUpdateStopConsent } from "./update-watcher-admission.js";
 
 export interface ExecutionPreinstallReceipt {
   readonly v: 1;
@@ -23,17 +25,22 @@ export async function targetExecutionPreinstall(root: string, installedEntry: st
   const entry = realpathSync(join(root, meta.cotalPreinstall.entry));
   const rel = relative(realpathSync(root), entry);
   if (isAbsolute(rel) || rel === ".." || rel.startsWith(`..${sep}`)) throw new Error("target pre-install entry escapes retained package");
-  const request: ExecutionPreinstallRequest = { v: 1, nonce: randomBytes(16).toString("hex"), installedEntry,
+  const request: ExecutionPreinstallRequest = { v: 1, nonce: randomBytes(16).toString("hex"), installedEntry, retainHosted: true,
+    ...(linuxUpdateStopConsent(flags["stop-agents"]) ? { stopAgents: true as const } : {}),
     daemonArgv, flags: Object.fromEntries(Object.entries(flags).filter(([key, value]) => ["space", "server", "creds", "on"].includes(key) && typeof value === "string")),
   };
   const result = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
     const child = spawn(process.execPath, [entry, JSON.stringify(request)], { env: { ...process.env, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    let stdout = "", stderr = "", failure = "";
+    let stdout = "", stderr = "", failure = "", announced = false;
     let escalation: ReturnType<typeof setTimeout> | undefined;
     const terminate = () => { child.kill("SIGTERM"); escalation ??= setTimeout(() => child.kill("SIGKILL"), 2000); };
     const collect = (chunk: Buffer, stream: "stdout" | "stderr") => {
       if (failure) return;
       if (stream === "stdout") stdout += chunk.toString(); else stderr += chunk.toString();
+      if (!announced && stderr.split(/\r?\n/).includes(SERVICE_LOCK_WAIT_LINE)) {
+        announced = true;
+        console.error(SERVICE_LOCK_WAIT_LINE);
+      }
       if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 1024 * 1024) { failure = "target pre-install output exceeded its limit"; terminate(); }
     };
     child.stdout.on("data", chunk => collect(chunk, "stdout"));

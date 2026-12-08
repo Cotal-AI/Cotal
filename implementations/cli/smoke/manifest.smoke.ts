@@ -13,6 +13,8 @@ import { preparePersonas } from "../src/lib/manifest/preflight.js";
 import { registry } from "@cotal-ai/core";
 import type { Connector } from "@cotal-ai/core";
 import { renderTopology } from "../src/lib/manifest/render.js";
+import { buildLedger } from "../src/lib/manifest/ledger.js";
+import { classifyAgents, detectUnmanagedActors } from "../src/lib/manifest/spawn-plan.js";
 import type { ResolvedAgent, ResolvedManifest } from "../src/lib/manifest/model.js";
 
 const PATH = "/tmp/cotal.yaml";
@@ -400,6 +402,22 @@ for (const personaPermissions of ["include", "reject"] as const)
   fails(source(""), "cwd");
   fails(source("bad\0path"), "cwd");
   fails(`${HEAD}agents:\n  worker: { model: opus, cwd: 42 }\nchannels: {}\n`, "cwd");
+}
+
+// Matching a ledger name remains a deploy no-op even when the peer is asleep.
+{
+  const prepared = prepareAgent(agent({}), undefined, declared).prepared;
+  const card = { id: "local.sleeper", name: "sleeper", kind: "agent" } as const;
+  const prior = buildLedger({ runId: "test", space: "experiment-1", server: "nats://localhost:4222", manifestHash: "abc", manifestPath: PATH,
+    channels: [], agents: [{ requested: prepared.name, name: card.name, id: card.id, hash: hashAgent(prepared) }] });
+  for (const status of ["idle", "asleep", "offline"] as const) {
+    const roster = [{ card, status, ts: Date.now() }];
+    const plan = classifyAgents([prepared], roster, prior);
+    assert.equal(plan.entries[0]?.running, status === "idle");
+    assert.equal(plan.entries[0]?.disposition, "already-owned");
+    assert.equal(plan.willCreate.length, 0);
+    assert.equal(detectUnmanagedActors([], null, roster, { ids: new Set(), names: new Set() }).presentUnowned.length, status === "offline" ? 0 : 1);
+  }
 }
 
 // --- connector preflight: a prompt on a connector without supportsPrompt is refused (#315) ------

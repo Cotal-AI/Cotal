@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { recordMesh } from "@cotal-ai/workspace";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-login-signals smoke: Linux only");
 const keep = process.env.COTAL_DAEMON_SMOKE_KEEP === "1";
@@ -55,7 +55,7 @@ await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
 const children = new Set<ChildProcess>();
 function run(args: string[]) {
-  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
   child.stdout.on("data", (b) => { out += String(b); });
@@ -164,6 +164,23 @@ try {
     assert.equal(result.code, 1);
     assert.match(result.err, /signal-smoke-unknown/);
     assert.match(result.err, /Usage\n/);
+  });
+  await cell("a second Ctrl-C exits while the daemon cannot acknowledge cancellation", async () => {
+    const attempt = run(["login", "--idp", url, "--json"]);
+    try {
+      await until(() => attempt.stderr().includes("Approval code"), "device prompt");
+      assert.ok(daemon.child.kill("SIGSTOP"));
+      assert.ok(attempt.child.kill("SIGINT"));
+      await sleep(250);
+      assert.equal(attempt.child.exitCode, null);
+      assert.equal(attempt.child.signalCode, null, "the first interrupt waits for cancellation");
+      assert.ok(attempt.child.kill("SIGINT"));
+      const result = await attempt.done;
+      assert.equal(result.signal, "SIGINT");
+      assert.equal(existsSync(sessionFile), false);
+    } finally {
+      daemon.child.kill("SIGCONT");
+    }
   });
   await cell("approval still signs in and saves a session", async () => {
     const ready = await run(["status", "--json"]).done;

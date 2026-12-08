@@ -37,6 +37,7 @@ function NodeDot({ status, x, y }: { status: Status; x: number; y: number }) {
         </>
       )}
       {(status === "idle" || status === "offline") && <circle cx={x} cy={y} r={4.4} />}
+      {status === "asleep" && <path d={`M${x + 2} ${y - 4} a4.4 4.4 0 1 0 0 8 a5 5 0 0 1 0 -8`} />}
     </g>
   );
 }
@@ -199,7 +200,7 @@ export function TopologyGraph({ model, width = 400, height = 420, drawingScale =
             <line
               key={`${l.source}\u0000${l.target}`}
               data-link={`${l.source}>${l.target}`}
-              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === "offline")}
+              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === "offline" || byId.get(l.source)?.status === "asleep")}
               x1={a.x}
               y1={a.y}
               x2={b.x}

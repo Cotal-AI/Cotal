@@ -7,52 +7,38 @@ import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLockAsync, writeSecretFile } from "@cotal-ai/core";
-import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli";
+import { submitSystemdUnitControl, submitSystemdUnitRegistration } from "@cotal-ai/cli/service-systemd";
 import { CommandFailure } from "@cotal-ai/workspace";
 import { daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
 import { openVerified } from "./client.js";
 import { processBirth, readLifetimeRecord } from "./lifetime.js";
 import { nativeRun } from "./install-native-run.js";
-import { scheduledTaskService } from "./install-win32.js";
 import { assertDesktopSetupComplete } from "./desktop-setup.js";
-import { recordedUnit, requestInstalledDaemon, restartWindowsInstalled, type NativeService, type UninstallPlan } from "./install.js";
+import { prepareLinuxAccountResume, recordedUnit, requestInstalledDaemon, restartWindowsInstalled, withRecoveredVersion, type DaemonStartPlan, type NativeService, type UninstallPlan } from "./install.js";
+import { claimSuspendableServiceRepairLock, startSystemdDaemonUnit } from "./startup-recovery.js";
 
 /** Start only the recorded, unchanged service. This does not restart an already-running daemon.
  *  `resume` turns automatic start back on. `cotal daemon start`, setup and the app's Start pass it,
  *  so a service the person stopped starts again and stays set to start on its own. */
-export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windowsFailure?: unknown | (() => unknown); enabled?: () => boolean; setEnabled?: (enabled: boolean) => void }): Promise<UninstallPlan> {
-  const lock = process.platform === "darwin" || process.platform === "linux" ? await acquireLockAsync(join(paths.state, "service-repair.lock")) : undefined;
+export async function startInstalled(paths: DaemonPaths, daemonHome: string | undefined, expectedVersion?: string, report?: (detail: string) => void, resume = false, probe?: { service?: NativeService; windows?: true; windowsFailure?: unknown }, resumeAccountInstall?: boolean, restoreRegistration = false): Promise<DaemonStartPlan> {
+  const lock = await claimSuspendableServiceRepairLock(join(paths.state, "service-repair.lock"));
   try {
   assertDesktopSetupComplete();
-  if (process.platform === "win32" || probe?.windowsFailure !== undefined || probe?.enabled) {
+  if (process.platform === "win32" || probe?.windowsFailure !== undefined || probe?.windows) {
     try {
-      const failure = typeof probe?.windowsFailure === "function" ? probe.windowsFailure() : probe?.windowsFailure;
-      if (failure !== undefined) throw failure;
-      const started = await restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, undefined, resume);
+      if (probe?.windowsFailure !== undefined) throw probe.windowsFailure;
+      const started = await restartWindowsInstalled(paths, daemonHome, expectedVersion, report, true, resume, restoreRegistration);
       if (resume) clearPersonStop(paths);
       return started;
     } catch (error) {
-      // The inner catch marks a start that was attempted. Anything else was refused before a start, so it keeps its own code, sentence and next step.
-      const carried = error instanceof CommandFailure ? error.cause : undefined;
-      if (error instanceof CommandFailure && carried !== "disabled" && carried !== "enabled") throw error;
-      // A start that was attempted and not proven ends disabled, the marker kept, exit 3. The marker stays because nothing started.
-      let disabled = false;
-      const disable = (): void => {
-        if (probe?.setEnabled) { probe.setEnabled(false); disabled = true; return; }
-        const current = recordedUnit(paths, daemonHome);
-        scheduledTaskService(nativeRun).prepareStop(current.receipt);
-        disabled = true;
-      };
-      try { disable(); }
-      catch { try { disable(); } catch { disabled = false; } }
-      const message = error instanceof CommandFailure ? error.message : error instanceof Error ? error.message : String(error);
-      const settled = carried === "disabled" || carried === "enabled" ? carried === "disabled" : disabled;
+      if (!(error instanceof CommandFailure) || (error.cause !== "disabled" && error.cause !== "enabled")) throw error;
+      const message = error.message;
+      const settled = error.cause === "disabled";
       const ended = settled
         ? `Nothing was started. ${message} Automatic start is off. Run \`cotal daemon start\` again.`
         : `${message} Automatic start is on, and it could not be turned off. Run \`cotal daemon stop\` to turn it off, or \`cotal daemon start\` to start it.`;
       const remedy = settled ? "run `cotal daemon start` again" : "run `cotal daemon stop` to turn it off, or `cotal daemon start` to start it";
-      if (error instanceof CommandFailure) throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ended, { remedy, native: error.native, cause: error });
-      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ended, { remedy, cause: error });
+      throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ended, { remedy, native: error.native, cause: error });
     }
   }
   const recorded = recordedUnit(paths, daemonHome);
@@ -60,16 +46,24 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
   const service = probe?.service ?? recorded.service;
   let automaticOn = false;
   if (!service && resume && process.platform === "linux") {
-    const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
-    if (read.status !== 0) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `systemctl --user show ${plan.unit} did not confirm UnitFileState (${read.detail}); nothing was started`);
-    const state = read.stdout.trim();
+    let state = resumeAccountInstall ? prepareLinuxAccountResume(recorded) : undefined;
+    if (state === undefined) {
+      const read = nativeRun("systemctl", ["--user", "--no-ask-password", "--no-pager", "show", plan.unit, "--property=UnitFileState", "--value"], daemonUserServiceEnv());
+      if (read.status !== 0) throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `systemctl --user show ${plan.unit} did not confirm UnitFileState (${read.detail}); nothing was started`);
+      state = read.stdout.trim();
+    }
     if (state === "disabled") submitSystemdUnitRegistration("enable", plan.unit);
     else if (state !== "enabled" && state !== "static") throw new CommandFailure("refused", "TARGET_UNAVAILABLE", `the recorded service ${plan.unit} is ${state || "unreadable"}; automatic start was not changed and it was not started`);
     automaticOn = true;
   }
+  let recoveredVersion: string | undefined;
   try {
     if (service) service.start(receipt, resume);
-    else submitSystemdUnitControl("start", plan.unit);
+    else ({ recoveredVersion } = await startSystemdDaemonUnit(paths, daemonHome, plan.unit, {
+      refusalStyle: "unit-control",
+      serviceEnv: process.env,
+      suspendServiceLock: lock.suspend,
+    }));
     if (service && resume) {
       try { automaticOn = service.isEnabled?.(receipt) === true; }
       catch (error) {
@@ -97,8 +91,8 @@ export async function startInstalled(paths: DaemonPaths, daemonHome: string | un
     throw resumeStartFailed(error, automaticOn);
   }
   if (resume) clearPersonStop(paths);
-  return plan;
-  } finally { lock?.release(); }
+  return withRecoveredVersion(plan, recoveredVersion);
+  } finally { lock.release(); }
 }
 
 /** The person stopped the service. A disabled unit on its own is not this: a restart can disable one too. */
@@ -197,6 +191,13 @@ export async function stopInstalled(paths: DaemonPaths, daemonHome: string | und
       if (state !== "disabled" && state !== "static") throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `the recorded service ${plan.unit} did not confirm automatic start off (${state || "empty"}); it was not stopped`);
       try { submitSystemdUnitControl("stop", plan.unit); }
       catch (error) { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", `automatic start is already off for ${plan.unit}, and the service did not stop. Start it again with \`cotal daemon start\` to turn automatic start back on.`, { cause: error }); }
+    }
+    if (process.platform === "linux" || process.platform === "darwin" || process.platform === "win32") {
+      const { excludeLifetime } = await import("./lifetime.js");
+      const { stopIndependentManagers } = await import("./manager-unit-offline.js");
+      const held = excludeLifetime(paths.lock);
+      try { await stopIndependentManagers(paths, daemonHome); }
+      finally { held.release(); }
     }
     markPersonStop(paths);
     return { ...plan, agents };

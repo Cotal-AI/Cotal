@@ -591,7 +591,7 @@ export function Shell(props: { quit: (farewell?: string) => void; readCatalog: (
   Keymap.createLayer(() => ({ mode: "global", commands: pane() ? [] : commands.filter((c) => c.global).map(toLayer) }))
 
   const statusFg = (p: Presence) =>
-    ({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, offline: theme.text.faint })[p.status]
+    ({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, asleep: theme.text.muted, offline: theme.text.faint })[p.status]
 
   // A name keeps the color it got first. A new name starts at its hash and takes the next color no
   // name holds yet, so a few agents never share one. You are gold.

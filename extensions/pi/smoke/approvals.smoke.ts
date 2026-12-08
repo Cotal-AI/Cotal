@@ -8,16 +8,20 @@
  * Deny blocks it with the owner's note or a default; Pi finishing the call confirms the answer; a
  * stopped turn withdraws the prompt and blocks the call; an unserved desk, a full desk and a desk
  * that closes block the call with the cause; an input over the size limit is shown by size with
- * only Deny; the connector declares the field and carries it to the seat.
+ * only Deny; the connector declares the field and carries it to the seat. The seat's
+ * `ask-before-tools` setting turns the gate on whenever a prompt desk is served, and off only where
+ * the launch's `fixedOptions` allows `false` or the launch itself did not ask.
  *
  * Run: pnpm smoke:pi-approvals
  */
 import { isDeepStrictEqual } from "node:util";
-import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, type AgentPrompt, type CotalEndpoint, type EpPrincipalServeContext, type PromptState, type PromptsOutput } from "@cotal-ai/core";
+import { LAUNCH_MATERIAL_ENV, readLaunchMaterial, type AgentPrompt, type CotalEndpoint, type EpPrincipalServeContext, type FixedOptions, type LaunchOpts, type PromptState, type PromptsOutput } from "@cotal-ai/core";
+import { OptionRefused } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { createPromptDesk, type ServedPromptDesk } from "../../connector-core/src/prompt-desk.js";
 import { askBeforeTools, type PiToolCallAnswer } from "../src/approvals.js";
 import { piConnector } from "../src/connector.js";
+import { piOptionDispatcher, type AskGate } from "../src/options.js";
 
 const { check, finish } = createSuite();
 const flush = async (): Promise<void> => {
@@ -160,6 +164,67 @@ console.log("the launch field");
     readLaunchMaterial(piConnector.buildLaunch({ space: "test", name: "pi", events: false, creds: "creds", ...(askPermissions ? { askPermissions } : {}) }).env![LAUNCH_MATERIAL_ENV]!);
   check("an asking launch carries the field to the seat", launch(true).askPermissions === true);
   check("a launch without it carries nothing", launch().askPermissions === undefined);
+}
+
+console.log("the ask-before-tools setting (options, set-option)");
+{
+  const read = async (d: ReturnType<typeof piOptionDispatcher>) => {
+    const r = await d.options!();
+    return r.supported ? r.options[0] : undefined;
+  };
+  const write = (d: ReturnType<typeof piOptionDispatcher>, value: unknown): Promise<string> =>
+    d.setOption!("ask-before-tools", value as boolean).then(() => "ok", (e: unknown) => (e instanceof OptionRefused ? `${e.code}: ${e.message}` : `other: ${(e as Error).message}`));
+  /** A seat's gate, desk and dispatcher, wired as extension.ts wires them. */
+  const seat = (o: { asking: boolean; fixed?: FixedOptions; policed?: string; served?: boolean }) => {
+    let seq = 0;
+    const ep = { nextPromptsSeq: () => ++seq, setPromptsPresence: async () => {}, maxPayload: 1 << 20 } as unknown as CotalEndpoint;
+    const desk = createPromptDesk(ep, () => {});
+    const gate: AskGate = { asking: o.asking };
+    const handlers = new Map<string, Handler>();
+    askBeforeTools({ on: (name: string, h: Handler) => handlers.set(name, h) } as never, () => (o.served === false ? undefined : desk), gate);
+    let moved = 0;
+    const d = piOptionDispatcher({ gate, launchedAsking: o.asking, fixed: o.fixed, policed: o.policed, deskServed: () => o.served !== false });
+    d.watchOptions!(() => void moved++);
+    const toolCall = () => handlers.get("tool_call")!({ type: "tool_call", toolCallId: `opt_${++calls}`, toolName: "bash", input: { command: "ls" } }, { cwd: "/work" });
+    return { d, gate, desk, toolCall, moved: () => moved };
+  };
+
+  const locked = seat({ asking: true });
+  const shown = await read(locked.d);
+  check("an asking seat lists ask-before-tools on, a boolean applying now",
+    shown?.id === "ask-before-tools" && shown.type === "boolean" && shown.value === true && shown.applies === "now", shown);
+  check("with no launch map, turning it off is locked and refused failed-precondition",
+    typeof shown?.locked === "string" && /^failed-precondition: .*did not name this setting/.test(await write(locked.d, false)) && locked.gate.asking, shown);
+  check("and its tool calls keep asking", (await peek(locked.toolCall() as Promise<PiToolCallAnswer>)) === "pending");
+
+  const allowed = seat({ asking: true, fixed: { "ask-before-tools": ["true", "false"] } });
+  check("a launch that allows false lists it writable", (await read(allowed.d))?.locked === undefined);
+  check("turning it off answers and moves options.seq", (await write(allowed.d, false)) === "ok" && !allowed.gate.asking && allowed.moved() === 1);
+  check("the next tool call runs without a prompt", (await peek(allowed.toolCall() as Promise<PiToolCallAnswer>)) === undefined);
+  check("turning it back on answers, and the next call asks again",
+    (await write(allowed.d, true)) === "ok" && allowed.gate.asking && (await peek(allowed.toolCall() as Promise<PiToolCallAnswer>)) === "pending");
+
+  const policed = seat({ asking: true, fixed: { "ask-before-tools": ["true", "false"] }, policed: "reviewer" });
+  check("under a role's model policy turning it off is refused whatever the map allows", /modelPolicy\.reviewer/.test(await write(policed.d, false)) && policed.gate.asking);
+
+  const quiet = seat({ asking: false });
+  check("a seat launched not asking lists it off, and writable on", (await read(quiet.d))?.value === false && (await read(quiet.d))?.locked === undefined);
+  check("turning it on narrows, so it needs no map, and the next call asks",
+    (await write(quiet.d, true)) === "ok" && (await peek(quiet.toolCall() as Promise<PiToolCallAnswer>)) === "pending");
+  check("and turning it back off returns to what was launched", (await write(quiet.d, false)) === "ok" && !quiet.gate.asking);
+  const deskless = seat({ asking: false, served: false });
+  check("turning it on with no prompt desk served is refused, as no call could be asked",
+    /^failed-precondition: .*does not serve its prompt desk/.test(await write(deskless.d, true)) && (await read(deskless.d))?.locked !== undefined);
+  check("a value that is not a boolean is bad-request, and an unknown setting not-found",
+    (await write(allowed.d, "off")).startsWith("bad-request") && (await allowed.d.setOption!("sandbox", true).then(() => "", (e: OptionRefused) => e.code)) === "not-found");
+
+  const build = (o: Partial<LaunchOpts>) => () => piConnector.buildLaunch({ space: "test", name: "pi", events: false, creds: "creds", ...o });
+  const refusal = (f: () => unknown): string => { try { f(); return ""; } catch (e) { return (e as Error).message; } };
+  check("pi enforces ask-before-tools from a launch's fixedOptions", isDeepStrictEqual(piConnector.fixedOptions, ["ask-before-tools"]));
+  check("the map rides the launch material", isDeepStrictEqual(readLaunchMaterial(build({ askPermissions: true, fixedOptions: { "ask-before-tools": ["true", "false"] } })().env![LAUNCH_MATERIAL_ENV]!).fixedOptions, { "ask-before-tools": ["true", "false"] }));
+  check("a launch that starts not asking under a map that allows only true is refused",
+    /starts with ask-before-tools false, which its fixedOptions do not allow \(true\)/.test(refusal(build({ fixedOptions: { "ask-before-tools": ["true"] } }))));
+  check("a map value that is not true or false is refused", /lists "maybe"/.test(refusal(build({ askPermissions: true, fixedOptions: { "ask-before-tools": ["maybe"] } }))));
 }
 
 finish();

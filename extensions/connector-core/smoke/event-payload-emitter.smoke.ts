@@ -108,3 +108,116 @@ for (const threadId of ["first", "second"]) {
 }
 assert.equal(payloadTip, 2);
 console.log("PASS same space/principal sibling threads share payload subject frontier");
+
+// A tool call view (SPEC 13.19) shares the frame's budget with the arguments, rides the payload
+// rail only, and never stops the event plane.
+async function viewRun(o: { label: string; limit: number; name?: string; withhold?: boolean; argsView: unknown; resultView?: unknown; startView?: unknown; delta?: string }) {
+  const dir = await mkdtemp(join(tmpdir(), `payload-view-${o.label}-`));
+  await mkdir(join(dir, "thread"));
+  const sourcePath = join(dir, "source.jsonl");
+  await writeFile(sourcePath, "");
+  const viewWal = await EventWal.open(join(dir, "thread", "wal.json"), { space: "payload", threadId: "native", principal: "local.seat", subjectMayExist: false });
+  const rails: { rail: string; parts: Part[] }[] = [];
+  const viewEp: EmitterEndpoint = { ...ep, eventPayloadLimit: async () => o.limit,
+    multicastExpecting: async m => { rails.push({ rail: "public", parts: m.parts }); return { ack: { seq: rails.length, duplicate: false } }; },
+    publishEventPayload: async m => { rails.push({ rail: "payload", parts: m.parts }); return { ack: { seq: rails.length, duplicate: false } }; } };
+  const meta = (view: unknown) => (view === undefined ? {} : { cotal: { view, providerMessageId: "keep" } as never });
+  const name = o.name ?? "Edit";
+  const viewEmitter = await AguiEmitter.start({ endpoint: viewEp, withholdPayloads: o.withhold === true, wal: viewWal, subjectFrontier: memorySubjectFrontier(), source: new JsonlFileSource(sourcePath), map: () => ({ runId: "run", events: [
+    runStarted({ threadId: "native", runId: "run", timestamp: 1 }),
+    toolCallStart({ toolCallId: "call", toolCallName: name, timestamp: 2, ...meta(o.startView) }),
+    toolCallArgs({ toolCallId: "call", delta: o.delta ?? '{"file_path":"a.ts"}', timestamp: 2, ...meta(o.argsView) }),
+    toolCallEnd({ toolCallId: "call", timestamp: 3 }),
+    toolCallResult({ messageId: "result", toolCallId: "call", content: "ok", timestamp: 3, ...meta(o.resultView) }),
+    toolResultMarker({ toolCallId: "call", isError: false, timestamp: 3 }),
+  ] }) });
+  await viewEmitter.pump(); await writeFile(sourcePath, "{}\n"); await viewEmitter.pump();
+  const events = (rail: string) => rails.filter(r => r.rail === rail).flatMap(r => r.parts.flatMap(p => (p as unknown as { events: Record<string, unknown>[] }).events));
+  return { rails, payload: events("payload"), public: events("public"), wal: viewWal };
+}
+const view = { kind: "edit", title: "Edit a.ts", locations: [{ path: "a.ts" }], diffs: [{ path: "a.ts", oldText: "old-canary", newText: "new-canary" }] };
+const argsOf = (events: Record<string, unknown>[]) => events.find(e => e.type === "TOOL_CALL_ARGS") as { delta: string; cotal?: { view?: unknown; providerMessageId?: string } } | undefined;
+
+const fits = await viewRun({ label: "fits", limit: 100000, argsView: view, startView: view, resultView: view });
+assert.deepEqual(fits.rails.map(r => r.rail), ["payload", "public"]);
+assert.deepEqual(argsOf(fits.payload)?.cotal?.view, view);
+assert.equal(argsOf(fits.payload)?.cotal?.providerMessageId, "keep");
+assert.ok(!("view" in ((fits.payload.find(e => e.type === "TOOL_CALL_RESULT")?.cotal ?? {}) as object)), "a view on a result is dropped");
+assert.ok(!JSON.stringify(fits.public).includes("canary"), "no view reaches the event channel");
+assert.ok(fits.public.some(e => e.type === "TOOL_CALL_START" && (e.cotal as { providerMessageId?: string } | undefined)?.providerMessageId === "keep"), "the rest of cotal stays on the start");
+console.log("PASS a view that fits rides its TOOL_CALL_ARGS on the payload rail only, with the rest of cotal kept");
+
+const bad = await viewRun({ label: "bad", limit: 100000, argsView: { ...view, rawInput: { secret: "canary" } } });
+assert.ok(argsOf(bad.payload) && !("view" in (argsOf(bad.payload)!.cotal ?? {})), "a view outside the closed shape is dropped");
+assert.equal(argsOf(bad.payload)?.delta, '{"file_path":"a.ts"}');
+assert.ok(!JSON.stringify(bad.rails).includes("canary"));
+console.log("PASS a view outside the closed shape is dropped and the arguments kept");
+
+const big = { kind: "edit", title: "Edit a.ts", diffs: [{ path: "a.ts", oldText: null, newText: "v".repeat(4000) }] };
+const viewOnly = await viewRun({ label: "view-only", limit: 1500, argsView: big });
+assert.deepEqual(viewOnly.rails.map(r => r.rail), ["payload", "public"]);
+assert.equal(argsOf(viewOnly.payload)?.delta, '{"file_path":"a.ts"}', "the arguments fit once the view is gone, so they are not cut");
+assert.ok(!("view" in (argsOf(viewOnly.payload)?.cotal ?? {})));
+assert.ok(!JSON.stringify(viewOnly.rails).includes("cotalPayloadCut"));
+console.log("PASS a view that alone overflows the frame is dropped first, and the arguments stay whole");
+
+const both = await viewRun({ label: "both", limit: 1500, argsView: big, delta: JSON.stringify({ content: "a".repeat(4000) }) });
+assert.deepEqual(both.rails.map(r => r.rail), ["payload", "public"]);
+assert.ok(argsOf(both.payload)?.delta.includes("cotalPayloadCut"), "the arguments are cut");
+assert.ok(!("view" in (argsOf(both.payload)?.cotal ?? {})), "no view beside cut arguments");
+assert.equal(both.wal.pending, null);
+console.log("PASS arguments cut to fit carry no view, and the event plane continues");
+
+const huge = await viewRun({ label: "huge", limit: 1500, argsView: { kind: "edit", title: "Edit a.ts", diffs: [{ path: "a.ts", oldText: null, newText: "h".repeat(2_000_000) }] } });
+assert.deepEqual(huge.rails.map(r => r.rail), ["payload", "public"]);
+assert.ok(!JSON.stringify(huge.rails).includes("hhhh"));
+assert.equal(huge.wal.pending, null);
+console.log("PASS a view over its own 1 MiB bound never stops the event plane");
+
+const withheldView = await viewRun({ label: "withheld", limit: 100000, withhold: true, argsView: view });
+assert.deepEqual(withheldView.rails.map(r => r.rail), ["public"]);
+assert.ok(!JSON.stringify(withheldView.rails).includes("canary"));
+console.log("PASS withheld arguments take their view with them");
+
+const ownToolNames = [
+  "mcp__cotal__cotal_send",
+  "mcp__plugin_cotal_cotal__cotal_inbox",
+  "mcp__cotal__cotal_wait",
+  "cotal_connect",
+  "cotal_disconnect",
+  "mcp__plugin_cotal_cotal__cotal_turn_participate",
+  "mcp__renamed_server__cotal_inbox",
+];
+const ownToolRails = [];
+for (const name of ownToolNames) {
+  const own = await viewRun({ label: name, limit: 100000, name, argsView: view });
+  assert.ok(own.public.some(e => e.type === "TOOL_CALL_START" && e.toolCallName === name), name);
+  assert.ok(!JSON.stringify(own.public).includes("canary"), name);
+  ownToolRails.push({ name, rails: own.rails.map(r => r.rail) });
+}
+assert.deepEqual(ownToolRails, ownToolNames.map(name => ({ name, rails: ["public"] })));
+console.log("PASS registered Cotal tools publish metadata only across host name forms");
+
+const unregistered = await viewRun({ label: "unregistered", limit: 100000, name: "mcp__other__cotal_unregistered", argsView: view });
+assert.deepEqual(unregistered.rails.map(r => r.rail), ["payload", "public"]);
+assert.deepEqual(unregistered.payload.map(e => e.type), ["TOOL_CALL_ARGS", "TOOL_CALL_RESULT"]);
+console.log("PASS unregistered tools with Cotal-style names still publish payloads");
+
+// The shared builders every connector's mapper calls: each answers a view inside core's shape.
+{
+  const { boundedView, editView, executeView, patchView, readView, searchView, writeView, fetchView } = await import("../src/tool-view-build.js");
+  const { toolViewDefect } = await import("@cotal-ai/core");
+  const built = [
+    executeView(["bash", "-lc", "npm test"], "shell"), executeView("x\n".repeat(400), "bash"), readView("a.ts", "Read", 12), readView(undefined, "Read"),
+    searchView("needle", "Grep", "src"), fetchView("https://example.com", "WebFetch"), editView("a.ts", "Edit", [{ path: "a.ts", oldText: "a", newText: "b" }]),
+    writeView("b.ts", "Write", "body"), patchView("*** Begin Patch\n*** Add File: n.ts\n+one\n*** Update File: o.ts\n@@\n-two\n+three\n*** Delete File: d.ts\n*** End Patch", "apply_patch"),
+    editView("p".repeat(5000), "Edit"),
+  ];
+  assert.deepEqual(built.map(v => toolViewDefect(boundedView(v))), built.map(() => undefined));
+  assert.equal(Array.from(boundedView(built[1]!)!.title).length, 256);
+  assert.deepEqual(patchView("*** Begin Patch\n*** Add File: n.ts\n+one\n*** Update File: o.ts\n@@\n-two\n+three\n*** Delete File: d.ts\n*** End Patch", "apply_patch").diffs,
+    [{ path: "n.ts", oldText: null, newText: "one" }, { path: "o.ts", oldText: "two", newText: "three" }, { path: "d.ts", oldText: "", newText: "" }]);
+  assert.deepEqual(editView("p".repeat(5000), "Edit"), { kind: "edit", title: "Edit" });
+  assert.equal(boundedView({ kind: "edit", title: "t", diffs: [{ path: "a", oldText: null, newText: "\ud800" }] }), undefined);
+  console.log("PASS the shared view builders answer views inside core's closed shape");
+}

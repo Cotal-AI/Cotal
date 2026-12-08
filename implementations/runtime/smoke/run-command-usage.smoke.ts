@@ -61,13 +61,30 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
     ["revoke --local --json", ["revoke", "run-1"], { local: true, by: "a", reason: "b", json: true }, "run revoke prints no --json output", "remove --json from the original command and rerun it"],
     ["revoke --local --plain", ["revoke", "run-1"], { local: true, by: "a", reason: "b", plain: true }, "run revoke prints no --plain output", "remove --plain from the original command and rerun it"],
     ["check --plain", ["check", "run-1", "p.cotal.js"], { plain: true }, "run check prints no --plain output", "run it without --plain: `cotal run check run-1 --file p.cotal.js`"],
-    ["start --local --json", ["start", "p.cotal.js"], { local: true, "admit-read": "none", "admit-publish": "none", json: true }, "run start --local prints no --json output", "remove --json from the original command to keep driving it locally, or start it on the manager with `cotal run start --file p.cotal.js --json`"],
-    ["resume --local --json", ["resume", "run-1"], { local: true, json: true }, "run resume --local prints no --json output", "remove --json from the original command to keep driving it locally, or resume it on the manager with `cotal run resume run-1 --json`"],
   ];
+  for (const flag of ["json", "plain"] as const) {
+    const local = { local: true, endpoint: "alternate", [flag]: true };
+    const remedy = `remove --${flag} from the original command to keep driving it locally`;
+    cases.push(
+      [`start --local --${flag}`, ["start", "p.cotal.js"], { ...local, "admit-read": "none", "admit-publish": "team" }, `run start --local prints no --${flag} output`, remedy],
+      [`resume --local --${flag}`, ["resume", "run-1"], { ...local, file: "edited.js" }, `run resume --local prints no --${flag} output`, remedy],
+    );
+  }
   for (const [what, positionals, values, message, remedy] of cases) {
     const got = gate(positionals, values);
     c(`${what} names the supported form and prints no help`,
       usageRefusal(got, message) && isCommandFailure(got) && got.message === message && got.remedy === remedy && got.selfContained === true, got);
+  }
+}
+
+// A run ID can itself look like a flag. Parse the printed retry without injecting any options.
+{
+  const run = registry.all<Command>("command").find(cmd => cmd.name === "run")!;
+  for (const flag of ["json", "plain"] as const) {
+    const got = gate(["check", "--help"], { file: "edited.js", space: "demo", [flag]: true });
+    const words = isCommandFailure(got) && got.remedy?.match(/`cotal run ([^`]+)`/)?.[1];
+    const retry = words && workflowArguments(parseCommandArgs(run, words.split(" ")));
+    c(`the --${flag} correction still checks the run named --help`, !!retry && retry.verb === "migrate" && retry.a === "--help" && retry.values.file === "edited.js" && retry.values.space === "demo" && !retry.values[flag]);
   }
 }
 
@@ -145,6 +162,19 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
   const schemaRefusal = (got: unknown, says: string) =>
     isCommandFailure(got) && got.outcome === "refused" && got.code === "SCHEMA_INVALID" && got.message.includes(says) && got.message.includes("nothing was sent");
   const answerWith = (value: string) => gate(["answer", "run-0", "/checkpoint:probe#0"], { value });
+  for (const verb of ["answer", "amend"]) {
+    const positionals = [verb, "run-0", "/checkpoint:probe#0"];
+    const options = { space: "usage", json: true };
+    const value = "private-answer";
+    const got = gate(positionals, { ...options, value });
+    c(`${verb} gives a correction for malformed JSON without echoing the value`,
+      usageRefusal(got, "--value must be valid JSON") && isCommandFailure(got) && got.selfContained === true &&
+      (got.remedy ?? "").includes('replace only the value of --value') && (got.remedy ?? "").includes('`"yes"`') &&
+      !`${got.message} ${got.remedy}`.includes(value), got);
+    const retry = gate(positionals, { ...options, value: JSON.stringify(value) });
+    c(`${verb} accepts the corrected JSON string with the same target and output options`,
+      !(retry instanceof Error) && retry.verb === verb && retry.values.space === options.space && retry.values.json === true, retry);
+  }
   const duplicate = answerWith('{"a":1,"a":2}');
   c("an answer value that names a key twice is refused SCHEMA_INVALID", schemaRefusal(duplicate, '--value names "a" twice in one object'), duplicate);
   const huge = answerWith('{"n":[1e999]}');
@@ -201,6 +231,14 @@ const gate = (positionals: string[], values: Record<string, string | boolean> = 
     const target = ` --space beta --server '${server}' --on ${on} --json`;
     c("the suggested list and show read the requested manager", isCommandFailure(got) && got.remedy === `\`cotal run${target}\` lists the runs; run \`cotal run show <run-id>${target}\``, got);
   }
+  for (const [verb, ids, output] of [["show", [], "json"], ["journal", ["bad/id"], "plain"]] as const) {
+    const got = gate([verb, ...ids], { space: "beta", server, on: "short", [output]: true });
+    c(`${verb} corrects an invalid pin before suggesting a run ID lookup`, usageRefusal(got, "--on requires a full Manager instance ID") &&
+      isCommandFailure(got) && got.remedy === `find the full Manager instance ID with \`cotal ps --space beta --server '${server}' --${output}\`, then repeat the original command with --on <instance> and all other options unchanged`, got);
+  }
+  const conflicting = gate(["show"], { local: true, on, json: true });
+  c("a missing journal ID does not suggest keeping a Manager pin on a local read", usageRefusal(conflicting, "local and offline commands take no manager instance") &&
+    isCommandFailure(conflicting) && conflicting.remedy === undefined, conflicting);
   for (const [kind, ids, correction] of [
     ["missing", [], "Then add a run ID after `run resume` in the original command"],
     ["malformed", ["bad/id"], "Then replace only the run ID in the original command"],
@@ -420,7 +458,7 @@ const VERBS = ["start", "resume", "ps", "journal", "answer", "amend", "revoke", 
   const write = process.stdout.write;
   try {
     writeFileSync(program, example("workflows", "## An example program", "js"));
-    writeFileSync(handler, example("cli-runs", "### Offline commands", "json"));
+    writeFileSync(handler, example("cli-runs-reference", "### Offline commands", "json"));
     process.stdout.write = ((chunk: string | Uint8Array) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
     await runWorkflow({ values: { handler, json: true }, positionals: ["simulate", program], raw: [] });
   } finally {

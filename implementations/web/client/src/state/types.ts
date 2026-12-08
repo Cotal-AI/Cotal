@@ -46,6 +46,7 @@ export interface Outgoing {
 export interface Draft {
   text: string;
   refused?: string;
+  warning?: string;
   outgoing: Outgoing[];
 }
 

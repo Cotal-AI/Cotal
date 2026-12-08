@@ -1,15 +1,67 @@
+import { spawnSync } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
-import { acquireLock, acquireLockAsync, writeSecretFileAtomic } from "@cotal-ai/core";
-import { assertSystemdSource, submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli";
+import { dirname, isAbsolute, join, normalize } from "node:path";
+import { userInfo } from "node:os";
+import { acquireLock, acquireLockAsync, mkSecretDir, writeSecretFileAtomic } from "@cotal-ai/core";
+import { assertSystemdSource } from "@cotal-ai/cli/service-systemd-files";
+import { submitSystemdUnitRegistration, systemdUserUnitDirectory } from "@cotal-ai/cli/service-systemd";
 import { codeSpan, CommandFailure, readLocalRecordSource } from "@cotal-ai/workspace";
-import { checkDir, daemonUserServiceEnv, type DaemonPaths } from "./endpoint.js";
+import { checkDir, daemonUserServiceEnv, EndpointRefusal, type DaemonPaths } from "./endpoint.js";
+import { openVerified, recoverServiceLifetime } from "./client.js";
+import { processBirth } from "./lifetime.js";
 import { daemonCommandCopy } from "./guidance.js";
 import { recordedSourceIdentity, recordedSystemdArgv } from "./install-identity.js";
+import { matchingLinuxServiceNode } from "./service-node.js";
 import { nativeRun } from "./install-native-run.js";
-import { readReceipt, unitReceiptFile } from "./install-receipt.js";
+import { readReceipt, unitReceiptFile, writeReceipt } from "./install-receipt.js";
 import { assertServiceRepairPair, readServiceRepair, servicePolicyRepairFile, sourceDigest, type ServiceRepairIntent } from "./service-repair.js";
 import { daemonServeArgv, type NativeRun, type UnitReceipt } from "./install.js";
+
+/** Restore only the lifetime of the running process bound to the verified unit. */
+export async function restoreLinuxLifetime(paths: DaemonPaths, receipt: UnitReceipt): Promise<void> {
+  try {
+    const socket = await openVerified({ paths });
+    socket.destroy();
+    return;
+  } catch (error) {
+    if (error instanceof EndpointRefusal && error.code === "NOT_RUNNING") return;
+    if (!(error instanceof EndpointRefusal && error.code === "PEER_NOT_LOCK_OWNER")) throw error;
+  }
+  try {
+    const source = readLocalRecordSource(receipt.unitPath, 64 * 1024, true)?.toString("utf8");
+    if (!source || sourceDigest(source) !== receipt.unitSha256) throw new Error("the unit source changed");
+    const observe = () => observeSystemdRepairUnit((file, args, env, timeout) => nativeRun(file, args, env ?? daemonUserServiceEnv(), timeout), receipt, source, undefined, "lifetime");
+    const before = observe();
+    const birth = before.pid > 0 ? processBirth(before.pid) : undefined;
+    if (!birth) throw new Error("no live native daemon was verified");
+    const verify = () => {
+      const current = observe();
+      if (current.pid !== before.pid || current.invocation !== before.invocation || processBirth(current.pid) !== birth) throw new Error("the native daemon lifetime changed");
+    };
+    await recoverServiceLifetime(paths, before.pid, birth, verify);
+    verify();
+  } catch (cause) {
+    throw new CommandFailure("refused", "TARGET_UNAVAILABLE", "Cotal couldn't verify the running background service again. The service and its agents were left running.", { native: { code: "LIFETIME_RESTORE_UNAVAILABLE" }, cause });
+  }
+}
+
+export async function repairLinuxLifetime(paths: DaemonPaths, digest: string, inspect: () => Promise<UnitReceipt | undefined>): Promise<void> {
+  mkSecretDir(paths.state);
+  const lock = await acquireLockAsync(join(paths.state, "service-repair.lock"));
+  try {
+    const receipt = await inspect();
+    if (!receipt || receipt.unitSha256 !== digest) throw new CommandFailure("refused", "CONFLICT", "The background service record changed. Nothing was stopped.");
+    await restoreLinuxLifetime(paths, receipt);
+    if (!readReceipt(paths)) writeReceipt(paths, receipt);
+  } finally { lock.release(); }
+}
+
+/** systemd unquotes a whole item, then expands specifiers and `ExecStart` variables. */
+export function unitValue(value: string, exec = false): string {
+  if (!value || value.length > 4096 || /[\u0000-\u001f\u007f]/u.test(value)) throw new CommandFailure("refused", "USAGE_INVALID", "the daemon unit needs bounded arguments without terminal controls; no unit bytes were prepared");
+  const escaped = value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("%", "%%");
+  return `"${exec ? escaped.replaceAll("$", "$$") : escaped}"`;
+}
 
 /** Only a missing runtime or CLI entry makes the recorded program a repair candidate. */
 export function missingSystemdProgram(source: string): boolean {
@@ -31,7 +83,7 @@ export function missingSystemdProgram(source: string): boolean {
 }
 
 /** Verify the loaded effective command separately from the fragment's on-disk digest. */
-export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, source: string, previousSource?: string): { pid: number; settled: boolean; enabled: boolean; invocation: string } {
+export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, source: string, previousSource?: string, purpose?: "lifetime"): { pid: number; settled: boolean; enabled: boolean; invocation: string } {
   const unavailable = () => new CommandFailure("refused", "TARGET_UNAVAILABLE", "the recorded systemd unit's loaded definition could not be verified; nothing was changed");
   const conflict = () => new CommandFailure("refused", "CONFLICT", "the loaded systemd unit does not prove the recorded source and command; nothing was changed");
   const fields = ["Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload", "Transient", "MainPID", "ControlPID", "ActiveState", "SubState", "UnitFileState", "InvocationID", "WorkingDirectory", "Job"];
@@ -46,7 +98,13 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   if (values.size !== fields.length) throw unavailable();
   const needsReload = values.get("NeedDaemonReload");
   if (values.get("Id") !== receipt.unit || values.get("LoadState") !== "loaded" || values.get("FragmentPath") !== receipt.unitPath || values.get("DropInPaths") !== "" || (needsReload !== "no" && !(previousSource && needsReload === "yes")) || values.get("Transient") !== "no") throw conflict();
-  if (values.get("WorkingDirectory") !== "") throw conflict();
+  // User systemd can expose its implicit optional account-home directory instead of an empty property.
+  const cwd = values.get("WorkingDirectory");
+  if (cwd !== "") {
+    const accountHome = userInfo().homedir;
+    const defaultHome = normalize(accountHome).replace(/\/$/, "") || "/";
+    if (!isAbsolute(accountHome) || cwd !== `!${defaultHome}` || /^\s*WorkingDirectory\s*=/m.test(source)) throw conflict();
+  }
   if (values.get("Job") !== "0" && values.get("Job") !== "") throw unavailable();
   const enabled = values.get("UnitFileState");
   const pid = Number(values.get("MainPID")), invocation = values.get("InvocationID")!;
@@ -70,7 +128,9 @@ export function observeSystemdRepairUnit(run: NativeRun, receipt: UnitReceipt, s
   const matches = (expected: string[]) => program === expected[0] && JSON.stringify(args) === JSON.stringify(expected.map((part, i) => i ? part.replaceAll("$", "$$$$") : part));
   if (JSON.stringify(flags) !== "[]" || (!matches(argv) && !(previousSource && settled && matches(recordedSystemdArgv(previousSource))))) throw conflict();
   // Reload can replace ExecStart while retaining MainPID from an earlier command.
-  if (pid > 0 && value.data[0][7] !== pid) throw conflict();
+  // A zero PID is usable only by lifetime recovery, which also verifies the socket peer and rechecks the invocation.
+  const execPid = value.data[0][7];
+  if (pid > 0 && execPid !== pid && !(execPid === 0 && purpose === "lifetime")) throw conflict();
   if (needsReload !== "no" && !settled) throw conflict();
   return { pid, settled, enabled: enabled === "enabled", invocation };
 }
@@ -218,6 +278,16 @@ function readSystemdPolicyUnitState(run: NativeRun, unit: string, unitPath: stri
   } catch { return { loaded: false }; }
 }
 
+export function reloadRecoveredSystemdSource(receipt: UnitReceipt): void {
+  const env = daemonUserServiceEnv();
+  const state = readSystemdPolicyUnitState(nativeRun, receipt.unit, receipt.unitPath, env);
+  if (!state.loaded || state.dropInPaths !== "" || state.dropInOnDisk
+    || (state.needsReload && observeOtherUnitsNeedDaemonReload(nativeRun, receipt.unit, env) !== "none")) {
+    throw new CommandFailure("refused", "CONFLICT", "Cotal couldn't confirm that reloading the background service definition would leave other services unchanged. Nothing was reloaded.");
+  }
+  if (state.needsReload) submitSystemdUnitRegistration("reload", receipt.unit, env);
+}
+
 function isInPlaceOomPolicyIntent(intent: ServiceRepairIntent): boolean {
   return (intent.receipt.mechanism ?? "systemd-user") === "systemd-user" && upgradedSystemdOomPolicy(intent.previousSource) === intent.nextSource;
 }
@@ -242,12 +312,9 @@ function systemdUnavailableReason(error: unknown): string {
 }
 
 function resolveUserUnitDirectory(env: NodeJS.ProcessEnv): { readonly dir: string } | { readonly reason: string } {
-  let probe: ReturnType<NativeRun>;
-  try {
-    probe = nativeRun("systemctl", ["--user", "show-environment"], env, 2000);
-  } catch (error) {
-    return { reason: systemdUnavailableReason(error) };
-  }
+  // Only the exit status matters, so the output is discarded and a large user environment cannot fail the probe.
+  const probe = spawnSync("systemctl", ["--user", "show-environment"], { env, stdio: "ignore", timeout: 2000, windowsHide: true });
+  if (probe.error) return { reason: systemdUnavailableReason(probe.error) };
   if (probe.status !== 0) return { reason: "the systemd user manager did not answer" };
   try { return { dir: systemdUserUnitDirectory(env) }; }
   catch (error) { return { reason: systemdUnavailableReason(error) }; }
@@ -389,7 +456,7 @@ export function reconcileInstalledSystemdOomPolicy(paths: Pick<DaemonPaths, "sta
     let argv: string[];
     try {
       argv = daemonServeArgv(daemonHome);
-      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv).same;
+      sameInstall = recordedSourceIdentity(receipt, "systemd-user", () => argv, executable => matchingLinuxServiceNode(paths.state, executable)).same;
     } catch { return skip(receipt.unit, "the recorded installation could not be verified"); }
     if (!sameInstall) return needsUpgrade ? skip(receipt.unit, "the service belongs to another Cotal installation") : false;
     let env: NodeJS.ProcessEnv;

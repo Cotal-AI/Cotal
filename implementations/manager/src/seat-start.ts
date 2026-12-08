@@ -1,20 +1,22 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
-import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type Connector, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
+import { agentFilePath, chatStream, checkEventStartup, controlReplyFromThrown, copyPersonaEndpoints, describeCleanupFailures, DEV_OWNER, EpEnvelopeError, eventChannelPrincipal, EventStateConflictError, grantOverreach, isPermissionDenied, lifecycleBlocked, loadCotalConfig, lowerPersonaEndpoints, managedRetirementOpId, mintAcceptedToken, mintGeneration, mintLifecycleUid, modelPolicyEnv, modelPolicyRefusal, newIdentity, parsePrincipalKey, principalKey, provisionAgent, rejectionText, renderLifecycleBlocked, resolveReadAcl, saveAgentFile, STANDING_RENEWABLE_TTL_SEC as MANAGED_STATIC_TTL_SEC, STATIC_GENERATION_HORIZON_SEC, type AgentDef, type CleanupFailure, type ControlReply, type CotalConfig, type CotalEndpoint, type EpCaller, type EpCapability, type GoalRef, type IssuedStore, type LaunchChoice, type LaunchOpts, type LaunchSpec, type LifecycleStateTransport, type PersonaEndpoint, type UserAuthLaunch } from "@cotal-ai/core";
 import { agentLifecycleSecretFilePaths, agentSecretKeyForFile, isTrustedProject, materializeSecretToFile, mergeLaunchOptions, retainConnectorSeat } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { CHAT_ALIAS_PREFIX } from "./chat-session.js";
+import { isSessionHandle } from "./harness-sessions.js";
 import { readContinuityAssignment, writeInlineSnapshot } from "./launch.js";
 import type { Manager } from "./manager.js";
 import type { ManagerParts } from "./manager-parts.js";
 import { withTimeout } from "./manager-timeout.js";
 import { enrolledAcl } from "./remote-authority.js";
-import { MAX_AGENTS, supervisePolicy } from "./resume.js";
+import { checkSeatRecordLaunch, HeldSeatRecordError, reportHeldSeatRecord, supervisePolicy } from "./resume.js";
 import type { TeardownTarget } from "./retirement.js";
-import type { AgentHandle, Runtime } from "./runtime/index.js";
+import type { AgentHandle, ExecutionRuntime } from "./runtime/index.js";
 import { watchConnectorHolder } from "./seat-custody.js";
-import { optInLaunchFields } from "./harness-resolution.js";
+import { launchFixedOptions, optInLaunchFields } from "./harness-resolution.js";
 import { foreignEventChannels, ownLists, ownPersona, userMeshEndpointsRefusal, type SeatLaunch, type SeatLaunchDeps } from "./seat-launch.js";
 import type { ManagedAgent, SpawnHooks, StartAgentOpts } from "./seat-types.js";
 import { activateStaticLifecycle, casStaticSlot, readStaticSlot } from "./static-lifecycle.js";
@@ -39,6 +41,25 @@ async function startupFailureDetail(a: ManagedAgent, outcome: "failed" | "exited
   return `${a.name}: ${failure}. See the manager log.`;
 }
 
+function clearStagedForkSource(launchOpts: LaunchOpts, hostFields: Pick<LaunchOpts, "resumeSource">, opts: StartAgentOpts): void {
+  if (launchOpts.resumeSource?.snapshot !== undefined) {
+    // The connector has staged its one-shot launch artifact. Recovery reopens the new native
+    // session using the destination checkpoint; it must never replay or retain the source.
+    delete launchOpts.resumeSource;
+    delete launchOpts.resumeFromHandle;
+    delete launchOpts.resume;
+    delete hostFields.resumeSource;
+    delete opts.resume;
+  }
+}
+
+// Reject an unsupported resume before the reserve/mint, so it cannot provision creds + durables
+// and then throw at buildLaunch. The launch builder remains the backstop.
+function resumeRefusal(connector: ExecutionConnector, agent: string, resume: string | undefined): ControlReply | undefined {
+  if (resume && !connector.supportsResume && !(connector.supportsSnapshotFork && isSessionHandle(resume)))
+    return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
+}
+
 /** Why a runtime that starts seats outside this host (`delegatedBy`) cannot take `opts`: a choice
  *  only this host can honour. Undefined when there is none. */
 function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | undefined {
@@ -52,6 +73,7 @@ function hostOnlyChoice(opts: StartAgentOpts, delegatedBy: string): string | und
 
 /** The {@link SeatLaunch} methods {@link SeatStart.startActive} calls. Each is read at call time. */
 export interface SeatStartLaunch {
+  sessionChoice: (...args: Parameters<SeatLaunch["sessionChoice"]>) => ReturnType<SeatLaunch["sessionChoice"]>;
   checkSpawnCwd: (...args: Parameters<SeatLaunch["checkSpawnCwd"]>) => ReturnType<SeatLaunch["checkSpawnCwd"]>;
   harnessUnavailableError: (...args: Parameters<SeatLaunch["harnessUnavailableError"]>) => ReturnType<SeatLaunch["harnessUnavailableError"]>;
   onceRefusal: (...args: Parameters<SeatLaunch["onceRefusal"]>) => ReturnType<SeatLaunch["onceRefusal"]>;
@@ -118,7 +140,7 @@ export class SeatStart {
 
   /** Why this manager cannot hand a seat a first command, or undefined when it can. The agent runs it
    *  on its `agent` endpoint, which it serves on every mesh mode, as its first turn. */
-  private firstCommandRefusal(runtime: Runtime, launch: { prompt?: string; once: boolean }): string | undefined {
+  private firstCommandRefusal(runtime: ExecutionRuntime, launch: { prompt?: string; once: boolean }): string | undefined {
     if (runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no first command (firstCommand)`;
     if (launch.prompt !== undefined) return "a spawn's first turn is its prompt or its first command, not both (prompt, firstCommand)";
     if (launch.once) return "a once seat's first turn is its task, so it takes no first command (once, firstCommand)";
@@ -127,7 +149,7 @@ export class SeatStart {
   /** Why this launch cannot run its variant or modes: a runtime that starts seats elsewhere carries no
    *  modes, and the connector's catalog, read with the harness files and spawn.env names the launch
    *  receives, must list both for the launched model. */
-  private choiceRefusal(connector: Connector, runtime: Runtime, launch: Pick<LaunchOpts, "resolvedBinaries" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
+  private choiceRefusal(connector: ExecutionConnector, runtime: ExecutionRuntime, launch: Pick<LaunchOpts, "resolvedBinaries" | "envAllow">, choice: LaunchChoice): string | Promise<string | undefined> {
     if (choice.modes && runtime.spawnDelegated) return `runtime "${runtime.kind}" starts seats outside this host and carries no modes (modes)`;
     return this.parts.harnessResolution.catalogRefusal(connector, launch.resolvedBinaries, launch.envAllow, choice);
   }
@@ -141,7 +163,7 @@ export class SeatStart {
   /** Why a delegated runtime cannot start this spawn, or undefined when it can. A delegated seat
    *  starts outside this host from values alone, so a choice only this host can honour is refused
    *  before enrollment, and named rather than dropped. */
-  private delegatedRefusal(runtime: Runtime, opts: StartAgentOpts, hostFields: ReturnType<Manager["hostLaunchFields"]>): string | undefined {
+  private delegatedRefusal(runtime: ExecutionRuntime, opts: StartAgentOpts, hostFields: ReturnType<Manager["hostLaunchFields"]>): string | undefined {
     const delegatedBy = `runtime "${runtime.kind}" starts seats outside this host`;
     if (!this.remoteAuthority?.enrollManagedAgent)
       return `${delegatedBy}, which needs a host that enrolls managed agents (remoteAuthority.enrollManagedAgent); a delegated seat has no local grant path`;
@@ -154,10 +176,25 @@ export class SeatStart {
     if (hostOnly) return hostOnly;
     if (opts.askPermissions || opts.reasoningEvents)
       return `${delegatedBy}, and its child launch takes neither askPermissions nor reasoningEvents`;
+    // The child launch has no launch material to carry the map, so its seat keeps every widening
+    // setting locked; a spawn that names fixed options is refused rather than run without them.
+    if (opts.fixedOptions && Object.keys(opts.fixedOptions).length)
+      return `${delegatedBy}, and its child launch cannot carry fixedOptions; its seat keeps every widening setting as launched`;
     const shared = Object.keys(hostFields.mcpServers!);
     if (shared.length)
       return `${delegatedBy}, so it cannot share MCP servers that run on this host (${shared.join(", ")}); pass --share-tools none`;
     return undefined;
+  }
+
+  private async prepareResume(connector: ExecutionConnector, agent: string, launch: LaunchOpts & { cwd: string }, exact: boolean, resumeFromHandle: boolean): Promise<string | undefined> {
+    const reopenSession = exact ? readContinuityAssignment(this.config.workspaceRoot, {
+      space: this.config.space, name: launch.name, connector: agent, cwd: launch.cwd,
+    }) : undefined;
+    if (resumeFromHandle && connector.supportsLaunchValidation) {
+      await connector.buildLaunch({ ...launch, resumeFromHandle: true, reopenSession,
+        prompt: reopenSession === undefined && launch.once !== true ? launch.prompt : undefined, validateOnly: true });
+    }
+    return reopenSession;
   }
 
   async startActive(opts: StartAgentOpts, spawner?: string, hooks?: SpawnHooks, authenticatedCaller?: EpCaller): Promise<ControlReply> {
@@ -175,7 +212,7 @@ export class SeatStart {
       if (!policy.success) return { ok: false, error: `supervise.${policy.error.issues[0]?.path.join(".")}: expected a positive integer` };
     }
     if (opts.once) opts.once = { deadlineMs: opts.once.deadlineMs };
-    let runtime: Runtime;
+    let runtime: ExecutionRuntime;
     try {
       await this.loadSeatRuntime(opts.runtime);
       runtime = this.runtimeFor(opts.runtime);
@@ -201,7 +238,7 @@ export class SeatStart {
     // cannot interleave that synchronous allocation. On the manifest binary this also honors a
     // live `cotal ext remove`: a removed connector is rejected here even if an earlier spawn already
     // imported it. A broken/missing connector fails loud here with a clear name + install hint.
-    let connector: Connector;
+    let connector: ExecutionConnector;
     try {
       connector = await this.resolveConnector(agent);
     } catch (e) {
@@ -211,12 +248,13 @@ export class SeatStart {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", error, undefined, "not-executed");
       return { ok: false, error };
     }
-    const connectorLaunchRestriction = connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
+    const connectorLaunchRestriction = await connector.launchUnavailable?.({ cwd: this.config.workspaceRoot, resume: opts.resume });
     if (connectorLaunchRestriction) {
       if (hooks?.onAccepted) throw new EpEnvelopeError("failed-precondition", connectorLaunchRestriction, undefined, "not-executed");
       return { ok: false, error: connectorLaunchRestriction };
     }
-    // Read here, beside the connector, so the capacity check and the reserve below take no new await.
+    // Resolve the run binding before launch preflight. The host checks here are fail-fast;
+    // the check beside the reservation is binding.
     const run = await this.spawnRun(authenticatedCaller, opts.runId);
     if (run !== undefined && "refused" in run) return { ok: false, error: `spawn: ${run.refused}` };
     const bound = await this.staticSpawnBound(authenticatedCaller, run);
@@ -229,24 +267,20 @@ export class SeatStart {
     // The final capacity check and the reserve below stay in the same tick or two concurrent
     // spawns could overshoot the ceiling or pick the same name.
     let occupancy = this.namesCapacity.occupancy(); // prunes expired cooling stamps; counts each name once
-    if (occupancy.used >= MAX_AGENTS) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
+    if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const recheck = this.parts.connectorInventory.refreshConnectors(connector.name, true);
     if (recheck) {
       await recheck;
       occupancy = this.namesCapacity.occupancy();
-      if (occupancy.used >= MAX_AGENTS) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
+      if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     }
 
-    // Harness preflight before reserving a slot or minting — a missing `claude`/`opencode` binary
-    // fails here with a clear name, not obscurely at process spawn. No fallback. All synchronous, so
-    // the reserve gate stays atomic. (The connector itself was resolved up top, before the capacity gate.)
+    // Check the harness before reserving a slot or minting. A missing `claude` or `opencode`
+    // binary is named here rather than discovered at process spawn. There is no fallback.
     const harness = this.parts.harnessResolution.launchHarness(connector);
     if ("refusal" in harness) return { ok: false, error: this.harnessUnavailableError(harness.refusal, opts.route) };
-    // Resume is a connector capability: reject an unsupported resume HERE, before the reserve/mint, so
-    // it can never provision creds + durables and then throw at buildLaunch (mint-then-orphan). Same
-    // reject-before-side-effects window as the harness preflight above; buildLaunch stays the backstop.
-    if (opts.resume && !connector.supportsResume)
-      return { ok: false, error: `${agent} connector does not support resuming an existing session (resume)` };
+    const refusedResume = resumeRefusal(connector, agent, opts.resume);
+    if (refusedResume) return refusedResume;
     // A carried resume (#1499) is checked here too, before anything is minted. The claim is only
     // looked at: the connector may still refuse the launch, and a refused launch leaves it unspent.
     let carried: TranscriptClaim | undefined;
@@ -281,7 +315,7 @@ export class SeatStart {
     // here too, before the spawn is accepted, so a sharing selection that names an undeclared server
     // is refused while there is nothing to roll back.
     let cotalConfig: CotalConfig;
-    let hostFields: ReturnType<Manager["hostLaunchFields"]>;
+    let hostFields: ReturnType<Manager["hostLaunchFields"]> & Pick<LaunchOpts, "resumeSource">;
     try {
       cotalConfig = loadCotalConfig(this.config.workspaceRoot, isTrustedProject);
       hostFields = this.hostLaunchFields(cotalConfig, agent, opts.shareTools, harness);
@@ -314,7 +348,7 @@ export class SeatStart {
     // + model/variant. Either from a fully-resolved manifest launch object (`opts.resolved`, whose `config`
     // is a materialized transient persona — the file is NOT the access authority), or from the
     // persona file. The number rides the IDENTITY (socrates → socrates_2), not the file ref — a
-    // redelivered identical spawn yields a fresh numbered agent (MAX_AGENTS bounds the blast radius).
+    // Redelivery of an identical spawn yields a fresh numbered agent, subject to the host ceiling.
     let identityName: string;
     let role: string | undefined;
     let subscribe: string[] | undefined;
@@ -422,7 +456,7 @@ export class SeatStart {
     // THE DELEGATION BOUND, on the grant as it will be minted: every channel and capability the
     // helper gets, from the persona, the raw overrides and the `callerAcl` default alike, and its own
     // event plane, so no door reaches the mint around it. Before any reserve or mint, so a refusal
-    // leaves nothing.
+    // leaves nothing. It is an authority refusal, as `define-persona` reports the same bound.
     const boundRefusal = this.spawnBoundRefusal(bound, {
       allowSubscribe,
       ...(allowPublish !== undefined ? { allowPublish } : {}),
@@ -430,7 +464,7 @@ export class SeatStart {
       ...(capabilities !== undefined ? { capabilities } : {}),
       ...(endpoints.length ? { endpoints } : {}),
     }, events);
-    if (boundRefusal) return { ok: false, error: boundRefusal };
+    if (boundRefusal) return { ok: false, code: "permission-denied", outcome: "not-executed", error: boundRefusal };
     // A run saves for the caller it was admitted for, whose catalog reads then find the copy.
     const savedBy = authenticatedCaller === undefined ? undefined : this.runHosting?.admittedCaller(authenticatedCaller);
     // What a saved copy keeps: the grant just checked, without the helper's own event row, which each
@@ -509,6 +543,8 @@ export class SeatStart {
     // outstanding. All the teardown ops are idempotent, and the rail request is single-flighted.
     if (this.staticLifecycle.isReconciling(identityName))
       return { ok: false, error: `the name "${identityName}" is still reconciling at manager startup; its prior lifecycle terminal owns this alias until it completes. Retry shortly.` };
+    if (this.namesCapacity.hasAsleep(identityName))
+      return { ok: false, code: "already-exists", error: `${identityName} is asleep on this Manager; wake it or stop it first` };
     const held = this.retirement.held(identityName);
     if (held !== undefined) {
       hooks?.onEffect?.();
@@ -522,20 +558,21 @@ export class SeatStart {
     // declared name. Refused before any reserve or mint when the connector cannot reopen an exact
     // session or the recorded assignment does not match this declaration.
     const exact = opts.resolved?.continuity === "exact";
-    const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, events })
+    const resumeFromHandle = isSessionHandle(opts.resume);
+    const unsupported = this.capabilityRefusal(connector, { variant, modes: opts.modes, prompt, firstCommand: opts.firstCommand, exact, askPermissions: opts.askPermissions, reasoningEvents: opts.reasoningEvents, fixedOptions: opts.fixedOptions, events })
       ?? (opts.firstCommand && this.firstCommandRefusal(runtime, { prompt, once: opts.once !== undefined }))
-      ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes });
+      ?? await this.choiceRefusal(connector, runtime, hostFields, { model, variant, modes: opts.modes })
+      ?? await this.launch.sessionChoice(connector, runtime, opts, launchOptions, resolvedCwd ?? this.config.workspaceRoot, hostFields, authenticatedCaller);
     if (unsupported) return { ok: false, error: unsupported };
-    const onceRefused = opts.once && this.onceRefusal(connector, runtime, { ...opts, launchOptions, prompt }, spawner, hooks);
+    const onceRefused = opts.once && await this.onceRefusal(connector, runtime, { ...opts, launchOptions, prompt }, spawner, hooks);
     if (onceRefused) return { ok: false, error: onceRefused };
     let reopenSession: string | undefined;
-    if (exact) {
-      try {
-        reopenSession = readContinuityAssignment(this.config.workspaceRoot, { space: this.config.space, name: identityName, connector: agent, cwd: resolvedCwd ?? this.config.workspaceRoot });
-      } catch (e) {
-        return { ok: false, error: rejectionText(e) };
-      }
-    }
+    try {
+      reopenSession = await this.prepareResume(connector, agent, { ...hostFields, name: identityName, role, configPath, model, variant,
+        modes: opts.modes, launchOptions, resume: opts.resume, cwd: resolvedCwd ?? this.config.workspaceRoot, events,
+        eventPayloads, prompt, ...(opts.once !== undefined ? { once: true } : {}), ...optInLaunchFields(opts), ...launchFixedOptions(opts),
+      }, exact, resumeFromHandle);
+    } catch (error) { return { ok: false, error: rejectionText(error) }; }
     // The child takes launch options as `--opt k=v`, so only string values can cross to it.
     const unportable = runtime.spawnDelegated ? Object.keys(launchOptions ?? {}).filter((k) => typeof launchOptions![k] !== "string") : [];
     if (unportable.length)
@@ -578,6 +615,15 @@ export class SeatStart {
         } catch (e) {
           return { ok: false, error: rejectionText(e) };
         }
+      }
+      try {
+        checkSeatRecordLaunch(this.config.workspaceRoot, this.config.space, name);
+      } catch (error) {
+        if (!(error instanceof HeldSeatRecordError)) throw error;
+        reportHeldSeatRecord(this.state, error);
+        if (hardPinned) return { ok: false, code: "already-exists", error: error.message };
+        unavailable.add(name);
+        continue;
       }
       // In user mode the name is the principal's actor. A fresh nkey in static/open mode
       // cannot collide with an earlier transcript. Use the connector's own startup proof.
@@ -623,12 +669,10 @@ export class SeatStart {
     // collision, a manifest name and a `--name` override all meet it, and before the reservation.
     if (name.startsWith(CHAT_ALIAS_PREFIX))
       return { ok: false, error: `the name "${name}" starts with "${CHAT_ALIAS_PREFIX}", which is reserved for chat sessions; pick another name` };
-    // THE PER-OWNER CEILING, read in the same synchronous window as the reserve below rather than
-    // beside the host capacity gate higher up: the count it takes must be the one the reservation
-    // lands against, or a burst of concurrent launches for one owner each reads a count taken
-    // before any of the others reserved, and they all pass. Nothing between here and the reserve
-    // awaits. It refuses BEFORE `onEffect`, so the launch states `not-executed` and leaves no
-    // name, no mint and no footprint behind.
+    // Read both limits after the preflight awaits and in the same synchronous window as the
+    // reservation. Refuse before `onEffect` so the launch leaves no name or provisioned state.
+    occupancy = this.namesCapacity.occupancy();
+    if (this.namesCapacity.exceedsCapacity(occupancy)) return { ok: false, error: this.namesCapacity.capacityRefusal(occupancy) };
     const overCap = this.parts.namesCapacity.seatCapRefusal(owner);
     if (overCap) return { ok: false, code: overCap.code, error: overCap.message, ...(overCap.details ? { details: overCap.details } : {}) };
     // Set once the agent's footprint (durables + creds, or the user-mode grant + secret files)
@@ -669,7 +713,7 @@ export class SeatStart {
       // launch. Minting it inside `runtime.spawn` (as it used to be) put the processes on disk
       // before anything recorded how to address them, so a crash in that window left a live seat
       // outside every manager and the successor retired the slot over it.
-      const custody = this.seatCustody.reserveCustody(runtime);
+      const custody = await this.seatCustody.reserveCustody(runtime);
       // ACCEPT SEAM (spawn-as-action): the incarnation identity is minted and NOTHING has
       // been provisioned yet — the action serve path binds the goal + replies the acceptance HERE. A
       // throw (bind conflict / duplicate goalId) aborts the spawn before provisioning: the catch below
@@ -727,7 +771,7 @@ export class SeatStart {
             `spawn: ${this.readerRemedy(agentTriple.owner, foreign[0]!)}`,
         );
       }
-      if (events) allowPublish = [...(allowPublish ?? []), connector.eventChannel!({ owner: agentTriple.owner, actor: agentTriple.actor })];
+      if (events) allowPublish = [...(allowPublish ?? []), await connector.eventChannel!({ owner: agentTriple.owner, actor: agentTriple.actor })];
       await hooks?.onReadinessWindow?.(readinessTimeoutMs);
       // The hosted enrollment arm accepts only once the host has answered: the floor names the uid
       // the agent runs at, and before the host picks it there is no such uid to name.
@@ -904,6 +948,7 @@ export class SeatStart {
         // control arg), never from `opts.resolved` — so the manifest launch path carries no resume by
         // construction. An unsupported connector throws here before any process is spawned.
         resume: opts.resume,
+        ...(resumeFromHandle ? { resumeFromHandle: true } : {}),
         reopenSession,
         // Initial prompt: the `--prompt` flag, or the manifest entry's `prompt:` on a resolved launch.
         // A reopened session already had its kickoff turn, so it is not submitted again. A once
@@ -927,6 +972,7 @@ export class SeatStart {
         events,
         eventPayloads,
         ...optInLaunchFields(opts),
+        ...launchFixedOptions(opts),
         cwd,
       };
       // A delegated seat gets no local launch at all: no launch-material file, control token or
@@ -938,8 +984,8 @@ export class SeatStart {
         if (this.delegatedLaunched.has(lifecycleUid))
           throw new Error(`lifecycle ${lifecycleUid} was already handed to runtime "${runtime.kind}"; a lifecycle is handed off at most once`);
         this.delegatedLaunched.add(lifecycleUid);
-        const holder = retainConnectorSeat(this.managerInstanceId, name);
-        handle = runtime.spawnDelegated(
+        const holder = await retainConnectorSeat(this.managerInstanceId, name);
+        handle = await runtime.spawnDelegated(
           { agent, persona: readFileSync(configPath, "utf8"), managerInstanceId: this.managerInstanceId, role, model, variant, prompt, launchOptions: launchOptions as Record<string, string> | undefined, events, eventPayloads },
           handoff,
         );
@@ -950,7 +996,8 @@ export class SeatStart {
           mkdirSync(seatHome, { recursive: true, mode: 0o700 });
           launchOpts.carried = { home: seatHome, transcript: carried.path, cwd };
         }
-        spec = connector.buildLaunch(launchOpts);
+        spec = await connector.buildLaunch(launchOpts);
+        clearStagedForkSource(launchOpts, hostFields, opts);
         if (carried) this.transcripts!.consume(opts.resumeClaim!, opts.resume!);
         spec.env = { ...spec.env, COTAL_MANAGER_INSTANCE: this.managerInstanceId, ...modelPolicyEnv(cotalConfig, role) };
         handle = await this.seatCustody.spawnCustodied(runtime, name, spec, cwd, custody, !this.userMode && !this.remoteAuthority);
@@ -1011,7 +1058,7 @@ export class SeatStart {
           eventPayloads,
           ...optInLaunchFields(opts),
           shareTools: opts.shareTools,
-          forkSource: opts.resume,
+          forkSource: opts.resume === undefined ? undefined : spec?.resumeRecordSource ?? opts.resume,
           ...(opts.resume !== undefined && spec?.resumeRecordPath ? { resumeRecordPath: spec.resumeRecordPath } : {}),
           ...(carried ? { carried: { transcriptSha256: carried.sha256, host: carried.sourceHost, transferredAt: carried.stagedAt } } : {}),
           // Opaque values may contain secrets. Preserve only their keys and require the referenced
@@ -1063,7 +1110,7 @@ export class SeatStart {
       // neither in time → uncertain. `✓ started` therefore means "it joined", never just "a process
       // launched", except for a launch whose options make the harness wait for the operator first: that
       // one is ready once its process runs, and its reply names the screen it waits at.
-      const operator = connector.waitsForOperator?.(launchOptions);
+      const operator = await connector.waitsForOperator?.(launchOptions);
       const readiness = await this.awaitReadiness(managed, readinessTimeoutMs, operator === undefined ? {} : { operator });
       // Deliberately stopped mid-launch: reaped by onExit, and the despawn/stop path owns the
       // goal terminal. Return BEFORE the failed/uncertain arms so this emits no competing
@@ -1161,10 +1208,8 @@ export class SeatStart {
           try {
             this.seatCustody.recordSeat(managed);
           } catch (error) {
-            const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
-            this.stopAndTrack(managed, "supervise-record-failed");
-            await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
-            return { ok: false, error: detail };
+            if (error instanceof HeldSeatRecordError) reportHeldSeatRecord(this.state, error);
+            else return await this.failSuperviseRecord(managed, error, hooks);
           }
         }
       }
@@ -1226,5 +1271,12 @@ export class SeatStart {
         this.trackDeprovision(orphan, "(orphaned spawn)");
       }
     }
+  }
+
+  private async failSuperviseRecord(managed: ManagedAgent, error: unknown, hooks?: SpawnHooks): Promise<ControlReply> {
+    const detail = `${managed.name} joined, but supervise cannot cover a manager restart for it: ${rejectionText(error)}`;
+    this.stopAndTrack(managed, "supervise-record-failed");
+    await hooks?.onOutcome?.({ kind: "failed", data: { error: detail } });
+    return { ok: false, error: detail };
   }
 }

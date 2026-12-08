@@ -3,7 +3,7 @@
  *  remembers who asked what. The mesh agent keeps one forwarder per public member. */
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
-  normalizeMentions,
+  normalizeMentions, principalKey, assertLifecycleToken,
   isConcreteChannel,
   resolvePeer as resolvePeerInRoster,
   shownPeerName,
@@ -13,12 +13,14 @@ import {
   type CotalMessage,
 } from "@cotal-ai/core";
 import { attributionSafe } from "./framing.js";
+import type { MeshAgentOptions } from "./agent-support.js";
 import type { InboxItem } from "./agent-inbox.js";
 import type { Correlation, MeshAgent } from "./agent.js";
 
 /** How many unanswered directed messages, asked questions, and DM or anycast senders one session
  *  remembers for reply correlation. */
 const MAX_CORRELATIONS = 1024;
+const MAX_REPLY_EXCERPT = 120;
 /** How many present names a DM miss lists before it starts counting them instead. */
 const NAMED_SIMILAR = 5;
 
@@ -67,6 +69,7 @@ function editDistanceAtMostOne(a: string, b: string): boolean {
 /** What {@link AgentMessaging} reads from the MeshAgent. Every entry is read at use, so a field the handler
  *  assigns after construction is always current, and a handler method a suite replaces is the one that runs. */
 export interface AgentMessagingDeps {
+  addressAuthority?: () => MeshAgentOptions["ownDmAddress"];
   config: () => MeshAgent["config"];
   ep: () => MeshAgent["ep"];
   id: () => MeshAgent["id"];
@@ -101,6 +104,28 @@ export class AgentMessaging {
   /** By `contextId`, the questions this seat asked inside a {@link withCorrelation} scope, and whom
    *  they went to (bounded). See {@link answersQuestion}. */
   private readonly asked = new Map<string, { peerId?: string; role?: string }>();
+  private readonly sentExcerpts = new Map<string, NonNullable<InboxItem["replyExcerpt"]> & { to?: string }>();
+
+  private recordSentExcerpt(msg: CotalMessage, text: string): void {
+    let excerpt = "";
+    let count = 0;
+    for (const point of text) {
+      if (++count > MAX_REPLY_EXCERPT) {
+        excerpt += "…";
+        break;
+      }
+      excerpt += point;
+    }
+    this.sentExcerpts.set(msg.id, { ts: msg.ts, text: excerpt, to: msg.to });
+    if (this.sentExcerpts.size > MAX_CORRELATIONS) this.sentExcerpts.delete(this.sentExcerpts.keys().next().value!);
+  }
+
+  /** Resolve only this session's own sends, and keep a private DM's quote in its peer conversation. */
+  replyExcerpt(msg: CotalMessage, kind: InboxItem["kind"]): InboxItem["replyExcerpt"] {
+    const sent = msg.replyTo && this.sentExcerpts.get(msg.replyTo);
+    if (!sent || (sent.to && (kind !== "dm" || sent.to !== msg.from.id))) return undefined;
+    return { ts: sent.ts, text: sent.text };
+  }
 
   /** Correlates outgoing messages to the host agent's current context/window. */
   setContextId(contextId: string | undefined): void {
@@ -135,10 +160,11 @@ export class AgentMessaging {
   /** The correlation a send carries, and the question it asks (a `contextId` the caller's scope
    *  owns, which {@link recordQuestion} remembers). `answered` is the message a DM answers: a reply
    *  copies its `contextId`, which belongs to the asker, and names it in `replyTo` (SPEC §5). */
-  private stamp(answered?: { id: string; contextId?: string }): { stamp: Correlation; own?: string } {
+  private stamp(answered?: { id: string; contextId?: string }, recipientId?: string): { stamp: Correlation; own?: string } {
     const c = this.correlation.getStore();
-    // A DM's own `replyTo` naming another message wins over the scope's, as in answering().
-    if (c?.replyTo && (!answered || answered.id === c.replyTo))
+    const bound = recipientId !== undefined && c?.replyTo ? this.unanswered.get(c.replyTo) : undefined;
+    // A DM's own `replyTo` wins, and a bound message from another peer cannot supply this DM's correlation.
+    if (c?.replyTo && (!bound || bound.fromId === recipientId) && (!answered || answered.id === c.replyTo))
       return { stamp: { replyTo: c.replyTo, contextId: c.contextId ?? answered?.contextId ?? this._contextId } };
     if (answered?.contextId) return { stamp: { replyTo: answered.id, contextId: answered.contextId } };
     // A scope's `contextId` is the caller's own only when the scope names no message it answers.
@@ -211,7 +237,9 @@ export class AgentMessaging {
     }
     const clean = normalizeMentions(mentions);
     if (clean) await this.assertKnownMentions(clean);
-    return this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    const msg = await this.ep.multicast(text, { channel, mentions: clean, ...this.stamp().stamp });
+    this.recordSentExcerpt(msg, text);
+    return msg;
   }
 
   /**
@@ -390,7 +418,7 @@ export class AgentMessaging {
     recipient: { id: string; name: string };
     ack: { seq: number; duplicate: boolean };
     /** `unrostered`: the recipient is a peer that messaged us and has no roster row (#384). */
-    recipientStatusAtSend: Presence["status"] | "unrostered";
+    recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved";
   }> {
     await this.requireConnected();
     // #384: a sender's exact id is as unambiguous as a roster id, so it is never read as a roster
@@ -406,23 +434,39 @@ export class AgentMessaging {
       ? undefined
       : this.heldSender(target, !failure, peer);
     if (!peer && !held) {
-      if (!failure) throw new Error(this.noPeer(target));
-      throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+      if (failure) throw this.cannotVerify(`peer "${target}"`, failure, "The DM was not sent.");
+      const authority = this.deps.addressAuthority?.();
+      const name = target.trim();
+      if (authority && this.config.userAuth && /^[A-Za-z0-9_-]{1,64}$/.test(name) && name !== this.ep.card.name) {
+        const { owner } = this.ep.principal;
+        const binding = await authority({ space: this.config.space, owner, name });
+        if (binding) {
+          if (binding.space !== this.config.space || binding.owner !== owner || binding.name !== name)
+            throw new Error("offline recipient binding differs from the requested address; nothing sent");
+          const id = principalKey(binding.owner, binding.actor).key;
+          if (id === this.id) throw new Error(this.noPeer(name));
+          return this.publishDm({ id, name }, text, opts, "unobserved", undefined,
+            { lifecycleUid: assertLifecycleToken(binding.lifecycleUid), sequence: binding.sequence });
+        }
+      }
+      throw new Error(this.noPeer(target));
     }
-    // The only status we can truthfully attribute is the roster snapshot taken right before the
-    // publish: recipient state can change the instant after, and the ack never tells us either way.
-    const recipientStatusAtSend = peer ? peer.status : "unrostered";
-    const recipient = peer ? { id: peer.card.id, name: peer.card.name } : held!;
+    return this.publishDm(peer ? { id: peer.card.id, name: peer.card.name } : held!, text, opts, peer?.status ?? "unrostered", peer);
+  }
+
+  private async publishDm(recipient: { id: string; name: string }, text: string, opts: { replyTo?: string },
+    recipientStatusAtSend: Presence["status"] | "unrostered" | "unobserved", peer?: Presence, addressFence?: { lifecycleUid: string; sequence: number }) {
     // A DM back to a peer answers the message `replyTo` names, or the oldest one it sent us that no
     // DM has answered yet (see answering()). It counts as answered only once the DM is published,
     // so a failed send leaves it to the retry.
     const answered = this.answering(recipient.id, opts.replyTo?.trim() || undefined);
     const entry = answered && this.unanswered.get(answered.id);
-    const { stamp, own } = this.stamp(answered);
+    const { stamp, own } = this.stamp(answered, recipient.id);
     this.recordQuestion(own, { peerId: recipient.id });
     if (entry) entry.pending = true;
     try {
-      const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, stamp);
+      const { msg, ack } = await this.ep.unicastAttributed(recipient.id, text, addressFence ? { ...stamp, addressFence } : stamp);
+      this.recordSentExcerpt(msg, text);
       if (answered) this.unanswered.delete(answered.id);
       return { msg, peer, recipient, ack, recipientStatusAtSend };
     } finally {

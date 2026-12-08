@@ -1,0 +1,3 @@
+# The ACP bridge, on a thread that drives a seat: the seat's own settings as config options, after the launch
+# options, with set_config_option sent to the seat as set-option. No broker, no manager.
+smoke:acp-seat-options

@@ -27,11 +27,16 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { hostname, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as wait } from "node:timers/promises";
 import { chatStream, CotalEndpoint, createSpaceAuth, DEFAULT_SPACE, dmStream, isReachable, mintCreds, mintLifecycleUid, newIdentity, presenceBucket, provisionAgent, seedChannelRegistry, serverConfig, setupSpaceStreams, taskStream } from "@cotal-ai/core";
 import { SMOKE_BROKER_TOKEN, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { authDir, recordMesh, removeMesh, saveSpaceAuth } from "@cotal-ai/workspace";
 import { jetstreamManager } from "@nats-io/jetstream";
 import { connect, credsAuthenticator } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
+import { AgentAlreadyRunning, settleHeldName } from "../src/lib/held-name.js";
+import { execWords } from "../src/lib/exec-words.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 const BIN = join(import.meta.dirname, "..", "..", "..", "bin", "dist", "cotal.js");
 if (!existsSync(BIN)) {
@@ -43,8 +48,9 @@ interface Envelope {
   schemaVersion: number;
   outcome: string;
   target: { space?: string; name?: string; post?: string[] | null; file?: string } | null;
-  result?: { stored?: boolean; messageId?: string; sender?: { principal: string } };
-  error?: { code: string; message?: string; remedy?: string };
+  result?: { stored?: boolean; messageId?: string; sender?: { principal: string }; items?: { id: string; name: string; status: string }[] };
+  warnings?: { code: string; message?: string }[];
+  error?: { code: string; message?: string; remedy?: string; cause?: { code?: string; outcome?: string } };
 }
 
 const { check, finish } = createSuite();
@@ -72,8 +78,8 @@ const releaseOpenBroker = teardownOnSignal(openBroker, dir);
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root, shell = false, preload?: string) => {
-  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [...(preload ? ["--import", pathToFileURL(preload).href] : []), BIN, ...args], { cwd, env, encoding: "utf8", timeout: 60_000 });
+const run = (args: string[], cwd = root, shell = false, preload?: string, childEnv: NodeJS.ProcessEnv = env) => {
+  const r = spawnSync(shell ? "sh" : process.execPath, shell ? args : [...(preload ? ["--import", pathToFileURL(preload).href] : []), BIN, ...args], { cwd, env: childEnv, encoding: "utf8", timeout: 60_000 });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
@@ -86,6 +92,42 @@ const retryBodySend = (refusal: ReturnType<typeof run>, cwd: string, body: strin
 };
 const firstLine = (text: string) => text.split("\n")[0];
 const credsPath = (label: string) => join(dir, `${label}.creds`);
+
+async function sleepingPresenceEvents(
+  args: string[], cwd: string, write: (status: "asleep" | "idle") => Promise<unknown>,
+): Promise<void> {
+  const joinMode = args[0] === "join";
+  const child = spawn(process.execPath, [BIN, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "", errors = "";
+  child.stdout.on("data", (chunk) => { output += String(chunk); });
+  child.stderr.on("data", (chunk) => { errors += String(chunk); });
+  const observed = async (match: RegExp) => {
+    for (const until = Date.now() + 10_000; Date.now() < until && child.exitCode === null; await wait(25)) {
+      if (match.test(output)) return true;
+    }
+    return match.test(output);
+  };
+  try {
+    if (!await observed(joinMode ? /holding presence/ : /watching space/)) {
+      check(`${args[0]} starts its live presence reader`, false, { output, errors });
+      return;
+    }
+    const asleepLine = joinMode ? /^• sleep-probe is asleep \(☾ asleep\)$/m : /\bstatus\s+sleep-probe is asleep \(asleep\)$/m;
+    await write("asleep");
+    check(`${args[0]} prints a first-seen sleeper without claiming it joined`,
+      await observed(asleepLine) && !/sleep-probe joined|join\s+sleep-probe/.test(output), { output, errors });
+    output = "";
+    await write("idle");
+    check(`${args[0]} prints wake as an idle update, not a join`,
+      await observed(joinMode ? /^• sleep-probe ○ idle$/m : /\bupdate\s+sleep-probe idle$/m) && !/sleep-probe joined|join\s+sleep-probe/.test(output), { output, errors });
+    output = "";
+    await write("asleep");
+    check(`${args[0]} prints a known peer going to sleep`, await observed(asleepLine), { output, errors });
+  } finally {
+    await killAndAwaitExit(child);
+  }
+}
+
 let issuer: CotalEndpoint | undefined;
 let recipient: CotalEndpoint | undefined;
 let inspector: Awaited<ReturnType<typeof connect>> | undefined;
@@ -103,14 +145,14 @@ try {
     const r = run(["send", "-t", absent, "hello", "--space", space, ...style]);
     check(`${label}: an absent recipient is refused, exit 2`, r.status === 2 && r.stderr.includes("TARGET_NOT_FOUND"), shown(r));
     check(`${label}: the refusal begins with Mesh: <space>`, firstLine(r.stderr) === `Mesh: ${space}`, shown(r));
-    check(`${label}: the refusal says what to run next`, r.stderr.includes(`\`cotal who --all --space ${space}${style.length ? " --plain" : ""}\``), shown(r));
+    check(`${label}: the refusal says what to run next`, r.stderr.includes(` who --all --space ${space}${style.length ? " --plain" : ""}\``), shown(r));
   }
 
   const json = run(["send", "-t", absent, "hello", "--space", space, "--json"]);
   check("json: the refusal envelope is TARGET_NOT_FOUND", json.status === 2 && json.envelope?.outcome === "refused" && json.envelope.error?.code === "TARGET_NOT_FOUND", shown(json));
   check("json: the envelope target carries the resolved space and the name", json.envelope?.target?.space === space && json.envelope.target.name === absent, json.envelope?.target);
   check("json: the envelope alone reports the refusal, with nothing on stderr", json.stderr === "", shown(json));
-  check("json: the remedy names the roster and its output format", json.envelope?.error?.remedy?.includes(`\`cotal who --all --space ${space} --json\``) === true, json.envelope?.error);
+  check("json: the remedy names the roster and its output format", json.envelope?.error?.remedy?.includes(` who --all --space ${space} --json\``) === true, json.envelope?.error);
 
   const probeCreds = join(dir, "probe.creds");
   writeFileSync(probeCreds, await mintCreds(auth, newIdentity(), "probe"), { mode: 0o600 });
@@ -158,6 +200,19 @@ try {
     const { messages, last_seq } = (await jsm.streams.info(stream)).state;
     return { messages, last_seq };
   };
+  const chat = chatStream(space);
+  const withAcks = await state(chat);
+  try {
+    await jsm.streams.update(chat, { no_ack: true });
+    const refused = run(["send", "-c", "general", "do not store", "--space", space, "--json"]);
+    const after = await jsm.streams.info(chat);
+    check("send refuses before publication when the destination stream disables publish acknowledgements",
+      refused.status === 2 && refused.envelope?.error?.code === "UNSUPPORTED" &&
+      refused.envelope.error.message?.includes("no message was sent") === true && refused.envelope.error.remedy?.includes("no_ack: false") === true &&
+      after.config.no_ack === true && after.state.messages === withAcks.messages && after.state.last_seq === withAcks.last_seq, shown(refused));
+  } finally {
+    await jsm.streams.update(chat, { no_ack: false });
+  }
   for (const [label, flags] of [
     ["observer", ["--profile", "observer"]], ["admin", ["--profile", "admin"]],
     ["readonly", ["--allow-subscribe", "general", "--no-persona"]], ["poster", ["--allow-publish", "general", "--no-persona"]],
@@ -181,7 +236,7 @@ try {
       check(`${fault} roster ${flags[0]}: report that the recipient could not be confirmed and store nothing`,
         JSON.parse(readFileSync(trace, "utf8")).events.includes(`observed ${fault}`) && status === 2 && reply.error?.code === "TARGET_UNAVAILABLE"
         && reply.target?.name === name && reply.target.space === space && reply.error.message?.includes(fault) === true
-        && reply.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
+        && reply.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && reply.error.remedy.includes("observer.creds") && reply.error.remedy.includes(" --json`")
         && before.messages === after.messages && before.last_seq === after.last_seq, { status, reply, before, after });
     }
   }
@@ -191,11 +246,16 @@ try {
 import { appendFileSync } from 'node:fs';
 const get = CotalEndpoint.prototype.getRoster;
 CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify(reads)}, '.'); return get.call(this); };`);
-  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", credsPath("observer"), "--json"], root, false, preload);
+  const relativeCreds = "fixture observer.creds";
+  copyFileSync(credsPath("observer"), join(root, relativeCreds));
+  const mention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", space, "--server", servers, "--creds", relativeCreds, "--json"], root, false, preload);
   check("a missing mention on a live observer watch is checked again", existsSync(reads) && readFileSync(reads, "utf8").length > 1, shown(mention));
   check("mention: the roster retry keeps the space, server and credential file",
     mention.status === 2 && mention.envelope?.error?.code === "TARGET_NOT_FOUND" && mention.envelope.target?.space === space &&
-    mention.envelope.error.remedy?.includes(`cotal who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
+    mention.envelope.error.remedy?.includes(` who --all --space ${space} --server ${servers} --creds `) === true && mention.envelope.error.remedy.includes("observer.creds") && mention.envelope.error.remedy.includes(" --json`"), shown(mention));
+  const rosterWords = / (who --all [^`]+)`/.exec(mention.envelope?.error?.remedy ?? "")?.[1];
+  const rosterRead = rosterWords ? run(execWords(rosterWords), empty) : undefined;
+  check("the printed roster read uses the original credential from a different folder", rosterRead?.status === 0 && rosterRead.envelope?.target?.space === space, { status: rosterRead?.status, code: rosterRead?.envelope?.error?.code });
   const generalMint = `cotal auth mint <label> --space ${space} --allow-publish general --no-persona --out <file>`;
   for (const [flag, destination, stream] of [
     ["-t", "alice", dmStream(space)], ["-r", "reviewer", taskStream(space)], ["-c", "general", chatStream(space)],
@@ -276,10 +336,12 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   writeFileSync(reads, "");
   const absentOpen = run(["send", "-t", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty, false, preload);
   check("open: an absent direct recipient is looked up once in the fixed roster", existsSync(reads) && readFileSync(reads, "utf8") === ".", shown(absentOpen));
-  const rosterCommand = /`cotal (who --all [^`]+)`/.exec(absentOpen.envelope?.error?.remedy ?? "");
-  const roster = rosterCommand && run(rosterCommand[1]!.split(" "), empty);
-  check("open: following the absent-recipient hint lists the unregistered space on its broker",
-    absentOpen.status === 2 && absentOpen.envelope?.error?.code === "TARGET_NOT_FOUND" && roster?.status === 0 && roster.envelope?.target?.space === openSpace, { send: shown(absentOpen), roster: roster && shown(roster) });
+  const noGlobal = { ...env, PATH: "" };
+  const missingMention = run(["send", "-c", "general", "--mention", absent, "hello", "--space", openSpace, "--server", openServers, "--json"], empty, false, undefined, noGlobal);
+  const rosterCommand = /`([^`]+ who --all [^`]+)`/.exec(missingMention.envelope?.error?.remedy ?? "")?.[1];
+  const roster = rosterCommand && spawnSync(rosterCommand, { shell: true, cwd: empty, env: noGlobal, encoding: "utf8", timeout: 60_000 });
+  check("open: the printed roster command lists this space on this broker without a global CLI",
+    absentOpen.status === 2 && absentOpen.envelope?.error?.code === "TARGET_NOT_FOUND" && missingMention.status === 2 && missingMention.envelope?.error?.code === "TARGET_NOT_FOUND" && !!roster && roster.status === 0 && JSON.parse(roster.stdout).target?.space === openSpace);
   const openHistory = run(["history", "general", "--space", openSpace, "--server", openServers, "--json"]);
   const openTexts = (JSON.parse(openHistory.stdout || "{}") as { result?: { items?: { text?: string }[] } }).result?.items?.map((m) => m.text).join("|");
   check("open: its history holds that message", openHistory.status === 0 && openTexts === "first-open", shown(openHistory));
@@ -328,6 +390,80 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
     check("open: an unmatched loopback host inside the registered project refuses without creating a chat stream for main",
       alias.status === 2 && alias.envelope?.error?.code === "TARGET_NOT_FOUND" && alias.envelope.error.message?.includes(`${openSpace} (${openServers})`) === true
         && streamNames.includes(chatStream(openSpace)) && !streamNames.includes(chatStream(DEFAULT_SPACE)), { reply: shown(alias), streamNames });
+
+    await setupSpaceStreams({ servers: openServers, space: openSpace });
+    const kv = await new Kvm(openInspector).open(presenceBucket(openSpace));
+    const sleeper = "local.sleeper";
+    const writeSleeper = () => kv.put(sleeper, JSON.stringify({ card: { id: sleeper, name: "sleeper", kind: "agent", role: "sleeper-role" }, status: "asleep", ts: Date.now() }));
+    const target = ["--space", openSpace, "--server", openServers];
+    const sleepAt = Date.UTC(2026, 0, 2, 3, 4, 5);
+    await kv.put("local.input-sleeper", JSON.stringify({
+      card: { id: "local.input-sleeper", name: "input-sleeper", kind: "agent" },
+      status: "asleep", sleep: { at: sleepAt }, ts: Date.now(),
+    }));
+    const sleepingInput = run(["input", "input-sleeper", "do not type this", ...target, "--json"], empty);
+    check("input refuses a sleeping seat before asking for a manager",
+      sleepingInput.status === 2 && sleepingInput.envelope?.outcome === "refused"
+      && sleepingInput.envelope.target?.space === openSpace && sleepingInput.envelope.error?.code === "LIFECYCLE_BLOCKED"
+      && sleepingInput.envelope.error.cause?.code === "L4030" && sleepingInput.envelope.error.cause.outcome === "not-executed"
+      && sleepingInput.envelope.error.message === `input-sleeper is asleep since ${new Date(sleepAt).toISOString()}. Ask the Manager that holds it to wake it.`, shown(sleepingInput));
+    await kv.put("local.input-sleeper", JSON.stringify({
+      card: { id: "local.input-sleeper", name: "input-sleeper", kind: "agent" },
+      status: "asleep", sleep: { at: "invalid" }, ts: Date.now(),
+    }));
+    const undatedInput = run(["input", "input-sleeper", "do not stage this", ...target, "--no-enter", "--plain"], empty);
+    check("input refuses to stage text for a sleeper without claiming an unknown sleep time",
+      undatedInput.status === 2 && undatedInput.stderr.replace(/\s+/g, " ").includes("input-sleeper is asleep. Ask the Manager that holds it to wake it."), shown(undatedInput));
+    await writeSleeper();
+    const sleepingWho = run(["who", ...target, "--plain"], empty);
+    check("who shows asleep as its own state", sleepingWho.status === 0 && /sleeper\/sleeper-role\s+asleep/.test(sleepingWho.stdout), shown(sleepingWho));
+    await writeSleeper();
+    const sleepingJson = run(["who", ...target, "--json"], empty);
+    check("who JSON preserves the sleeper's identity and asleep status",
+      sleepingJson.status === 0 && sleepingJson.envelope?.target?.space === openSpace &&
+      sleepingJson.envelope.result?.items?.some((row) => row.id === sleeper && row.name === "sleeper" && row.status === "asleep") === true, shown(sleepingJson));
+
+    mkdirSync(join(openRoot, ".cotal", "agents"), { recursive: true });
+    for (const name of ["sleeper", "awake"])
+      writeFileSync(join(openRoot, ".cotal", "agents", `${name}.md`), `---\nname: ${name}\nsubscribe: []\n---\nFixture only.\n`);
+    await kv.put("local.awake", JSON.stringify({ card: { id: "local.awake", name: "awake", kind: "agent" }, status: "idle", ts: Date.now() }));
+    await writeSleeper();
+    const overlay = run(["personas", "list", "--running", ...target], openRoot);
+    check("personas marks a sleeping persona not running and an idle persona running",
+      overlay.status === 0 && /^sleeper\s+○ not running$/m.test(overlay.stdout) && /^awake\s+● running$/m.test(overlay.stdout), shown(overlay));
+
+    await writeSleeper();
+    let attempts = 0;
+    let released = false;
+    const collision = await settleHeldName({ space: openSpace, server: openServers }, async () => { attempts++; },
+      () => ({ kind: "held", agent: "sleeper", held: { agentId: sleeper, lifecycleUid: mintLifecycleUid(), custody: { state: "absent" }, presence: "offline" }, live: true, reason: "name occupied" }),
+      async () => { released = true; throw new Error("must not release a sleeper"); }).catch((error: unknown) => error);
+    check("held-name settlement keeps an asleep name occupied without release or retry",
+      collision instanceof AgentAlreadyRunning && collision.message === 'agent "sleeper" is asleep and still holds its name' &&
+      attempts === 1 && !released, collision);
+    await writeSleeper();
+    const sleepingDm = run(["send", ...target, "-t", "sleeper", "hello", "--plain"], empty);
+    check("send resolves an asleep agent by name and shows sleep without claiming delivery",
+      sleepingDm.status === 0 && sleepingDm.stdout.includes("Message stored") && sleepingDm.stderr.includes("The recipient is asleep. Delivery is not confirmed."), shown(sleepingDm));
+    await writeSleeper();
+    const sleepingDmJson = run(["send", ...target, "-t", "sleeper", "hello", "--json"], empty);
+    const sleepingDmWarnings = sleepingDmJson.envelope?.warnings ?? [];
+    check("send JSON records storage and the asleep warning without calling the recipient offline",
+      sleepingDmJson.status === 0 && sleepingDmJson.envelope?.result?.stored === true &&
+        sleepingDmWarnings.some((w) => w.code === "RECIPIENT_ASLEEP" && w.message === "The recipient is asleep. Delivery is not confirmed.") &&
+        !sleepingDmWarnings.some((w) => w.code === "RECIPIENT_OFFLINE"), shown(sleepingDmJson));
+    await writeSleeper();
+    const sleepingRole = run(["send", ...target, "--role", "sleeper-role", "hello", "--json"], empty);
+    check("a sleeping seat is not an online role holder, but the task still queues",
+      sleepingRole.status === 0 && sleepingRole.envelope?.result?.stored === true && sleepingRole.envelope.warnings?.some((w) =>
+        w.code === "ROLE_NOT_HELD" && w.message?.endsWith("No running participant holds a role.")) === true, shown(sleepingRole));
+
+    const sleepProbe = "local.sleep-probe";
+    const writeProbe = (status: "asleep" | "idle") => kv.put(sleepProbe, JSON.stringify({ card: { id: sleepProbe, name: "sleep-probe", kind: "agent" }, status, ts: Date.now() }));
+    for (const args of [["join", "--name", "join-probe"], ["console", "--plain"]]) {
+      await sleepingPresenceEvents([...args, ...target], empty, writeProbe);
+      await kv.delete(sleepProbe);
+    }
   } finally {
     await openInspector.close();
   }
@@ -340,6 +476,44 @@ CotalEndpoint.prototype.getRoster = function() { appendFileSync(${JSON.stringify
   recordMesh({ space: hereSpace, server: openServers, root: hereRoot, mode: "open", ts: new Date().toISOString() });
   const gone = run(["send", "-c", "general", "never-stored", "--space", hereSpace, "--json"], hereRoot);
   check("open: a space this machine started whose streams are gone still refuses TARGET_UNAVAILABLE, exit 2", gone.status === 2 && gone.envelope?.error?.code === "TARGET_UNAVAILABLE" && gone.envelope.error.message?.includes(`the streams of ${hereSpace} are not on its broker`) === true, shown(gone));
+
+  const capPort = await freePort(), capServer = `nats://127.0.0.1:${capPort}`;
+  const capSpace = `${hereSpace}-cap`, capStore = join(dir, "cap-js private fixture"), capConfig = join(dir, "cap.conf");
+  writeFileSync(capConfig, `jetstream {\n  store_dir: ${JSON.stringify(capStore)}\n  max_file_store: 1\n}\n`);
+  const capBroker = spawn("nats-server", ["-c", capConfig, "-a", "127.0.0.1", "-p", String(capPort)], { stdio: "ignore" });
+  const releaseCapBroker = teardownOnSignal(capBroker, dir);
+  try {
+    await awaitBrokerReady(() => isReachable(capServer), { servers: capServer, attempts: 25, delayMs: 200 });
+    const sendToCap = (text: string) => run(["send", "-c", "general", text, "--space", capSpace, "--server", capServer, "--json"], hereRoot);
+    const initial = sendToCap("retained fixture message");
+    check("fixture stores one message on the small broker", initial.status === 0 && initial.envelope?.result?.stored === true, shown(initial));
+    const local = { space: capSpace, root: hereRoot, mode: "open", origin: "up", ts: new Date().toISOString() } as const;
+    const otherStore = join(dir, "other-broker-store");
+    recordMesh({ ...local, server: openServers, storeDir: otherStore, maxFileStore: 12345 });
+    const override = sendToCap("refused fixture message");
+    check("capacity refusal for an override excludes the other broker's recorded store and cap", override.status === 2 &&
+      override.envelope?.error?.code === "DEPENDENCY_UNAVAILABLE" && override.envelope.error.cause?.code === "10023" &&
+      !override.envelope.error.message?.includes(otherStore) && !override.envelope.error.message?.includes("12345"), shown(override));
+    recordMesh({ ...local, server: capServer, storeDir: capStore, maxFileStore: 1 });
+    const intake = await openTelemetryIntake();
+    try {
+      const args = [BIN, "send", "-c", "general", "another refused fixture message", "--space", capSpace, "--server", capServer, "--json"];
+      const telemetryEnv = { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url };
+      const matched = await new Promise<{ status: number | string; stdout: string }>(resolve =>
+        execFile(process.execPath, args, { env: telemetryEnv, cwd: hereRoot, timeout: 60_000 }, (error, stdout) => resolve({ status: error ? error.code ?? "failed" : 0, stdout })));
+      const refusal = (JSON.parse(matched.stdout) as Envelope).error;
+      check("capacity refusal on the recorded broker still names its store and cap", matched.status === 2 && refusal?.cause?.code === "10023" &&
+        refusal.message?.includes(`${capStore} is full at its --max-file-store cap of 1 bytes`) === true);
+      await intake.waitForCommand();
+      const event = intake.received.find(body => body.event === "command" && body.command === "send");
+      check("the full-store refusal sends its stable code without any local path text or stack", event?.outcome === "refused" &&
+        event.errorCode === "DEPENDENCY_UNAVAILABLE" && event.errorMessage === null && event.errorStack === null && !JSON.stringify(intake.received).includes("private fixture"));
+    } finally { intake.server.close(); }
+  } finally {
+    await killAndAwaitExit(capBroker);
+    releaseCapBroker();
+    removeMesh(capSpace);
+  }
 } catch (error) {
   check("scenario completed", false, (error as Error).stack ?? String(error));
 } finally {

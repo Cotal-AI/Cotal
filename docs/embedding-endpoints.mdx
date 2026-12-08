@@ -70,13 +70,13 @@ A missing observation means unknown. A change to runtime metadata notifies prese
 The endpoint rejects a presence row when any of these checks fails:
 
 - The row and `card` are objects, and `card.id` equals the KV key.
-- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, or `offline`.
+- `card.name` is a non-blank string, and `status` is one of `idle`, `waiting`, `working`, `asleep`, or `offline`.
 - `ts` is a finite number.
 - Each present `card.role`, `activity`, and `attention` is a string.
 - A present `condition` is an object with a string `code`.
 - A present `prompts` is an object with non-negative integer `open` and `seq`.
 
-A rejection uses the recoverable warning path.
+A rejection uses the recoverable warning path. An unknown status is reported once per key and status instead of on each heartbeat.
 A `condition` of `null`, a bare string, or an object without `code` is rejected.
 These checks prevent a malformed timestamp from leaving a row live indefinitely and a nonstring display value from breaking roster rendering.
 They are separate from the timestamp checks used to render optional ages.
@@ -204,7 +204,10 @@ stored message on the reply read, and any message on the no-responders sentinel 
 broker's no-responders status are not the reply, and the call keeps waiting. It throws `unavailable` when
 no process serves that address, `permission-denied` when this credential holds no row, and
 `deadline-exceeded` when no reply came. A `deadlineMs` over 30000 throws `bad-request` before
-anything is published. The subjects, rows and refusals are in
+anything is published. A request larger than this connection's `max_payload` throws
+`resource-exhausted`, `not-executed`, before anything is published, and its
+`ai.cotal.ep.request-size` detail (`requestSizeFrom(error)`) gives the request's `bytes` and the
+connection's `limit`. The subjects, rows and refusals are in
 [SPEC §13.21](../SPEC.md#1321-principal-route), and the commands in
 [SPEC §13.22](../SPEC.md#1322-the-agent-endpoint).
 
@@ -265,6 +268,7 @@ The watch reports state changes. The caller decides whether it still owns the sh
 If the membership store is replaced under the same name, the watch rearms on the replacement when the broker consumer recovers.
 The replacement replay carries `update: false` and ends with a `replayed` change. Revisions belong to one store and can go back when it is replaced.
 A replay is the complete current set. If you apply updates to a local copy, rebuild it from the replay instead of merging the replay into it.
+During endpoint shutdown, `CotalEndpoint.stop()` closes the connection before reporting an unexpected membership consumer cleanup error.
 
 ## Watch cleanup [#watch-cleanup]
 

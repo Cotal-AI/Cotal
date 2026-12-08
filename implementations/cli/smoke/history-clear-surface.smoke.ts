@@ -15,15 +15,17 @@
  *
  * Run: pnpm smoke:history-clear-surface
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chatStream, dmStream } from "@cotal-ai/core";
-import { assertSmokeSandboxDown, createSuite, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
+import { pathToFileURL } from "node:url";
+import { chatStream, dmStream, isReachable, openServerConfig, probeServedCert } from "@cotal-ai/core";
+import { assertSmokeSandboxDown, awaitBrokerReady, createSuite, freePort, killAndAwaitExit, recordSmokeSandbox, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { recordMesh, spaceKey } from "@cotal-ai/workspace";
 import { readDocument } from "@cotal-ai/docs-content";
 import { execWords } from "../src/lib/exec-words.js";
+import { ConsoleSession, clean } from "./_console-pty.js";
 
 const REPO = join(import.meta.dirname, "..", "..", "..");
 const BIN = join(REPO, "bin", "dist", "cotal.js");
@@ -52,13 +54,170 @@ process.env.COTAL_HOME = join(home, ".cotal");
 
 const HOST_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("COTAL_") && k !== "FORCE_COLOR" && k !== "NO_COLOR"));
 const env = { ...HOST_ENV, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_RUNTIME_DIR: join(home, "runtime"), COTAL_HOME: join(home, ".cotal"), COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1", NO_COLOR: "1" };
-const run = (args: string[], cwd = root) => {
-  const r = spawnSync(process.execPath, [BIN, ...args], { cwd, env, encoding: "utf8", timeout: 120_000 });
+const run = (args: string[], cwd = root, extraEnv: NodeJS.ProcessEnv = {}, preload?: string, timeout = 120_000) => {
+  const r = spawnSync(process.execPath, [...(preload ? ["--import", preload] : []), BIN, ...args], { cwd, env: { ...env, ...extraEnv }, encoding: "utf8", timeout });
   let envelope: Envelope | undefined;
   try { envelope = JSON.parse(r.stdout ?? "") as Envelope; } catch { envelope = undefined; }
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", envelope };
 };
 const shown = (r: ReturnType<typeof run>) => ({ status: r.status, stdout: r.stdout.slice(0, 900), stderr: r.stderr.slice(0, 600) });
+
+const tlsOperations: { args: string[]; dials: number }[] = [
+  { args: ["history", "clear", "--yes"], dials: 2 },
+  { args: ["clean", "history", "--force"], dials: 2 },
+  { args: ["channel", "set", "tls-policy", "--desc", "Compatibility fixture"], dials: 2 },
+  { args: ["channel", "defaults", "--no-replay"], dials: 2 },
+  // Two preflights, the registry precheck, the purge, and the registry delete.
+  { args: ["channel", "remove", "tls-policy", "--purge", "--yes"], dials: 5 },
+];
+
+async function checkOperationTls(dir: string, server: string, space: string, ca: Record<string, string>): Promise<void> {
+  const observed = join(dir, "tls-options");
+  const hook = join(dir, "observe-dial.mjs");
+  writeFileSync(hook, `
+    import { registerHooks } from "node:module";
+    import { appendFileSync } from "node:fs";
+    globalThis[Symbol.for("cotal.smoke.observe.tls")] = (options) => {
+      const servers = Array.isArray(options.servers) ? options.servers : String(options.servers).split(",");
+      if (servers.some((address) => address.trim() === ${JSON.stringify(server)})) {
+        const kind = options.name ? 'named' : 'bare';
+        appendFileSync(${JSON.stringify(observed)}, kind + ':' + (options.tls != null ? "required" : "optional") + "\\n");
+      }
+    };
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier !== "@nats-io/transport-node") return next(specifier, context);
+      const { url } = next(specifier, context);
+      const source = 'export * from ' + JSON.stringify(url) + '; import { connect as realConnect } from ' + JSON.stringify(url) + ';'
+        + 'export function connect(options) { globalThis[Symbol.for("cotal.smoke.observe.tls")](options); return realConnect(options); }';
+      return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+    } });
+  `);
+  const readDials = () => readFileSync(observed, "utf8").trim().split("\n").filter(Boolean);
+  for (const { args, dials: count } of tlsOperations) {
+    writeFileSync(observed, "");
+    const reply = run([...args, "--space", space], dir, ca, hook);
+    const dials = readDials();
+    check(`${args.slice(0, 2).join(" ")} requires TLS on preflight and every operation dial`,
+      reply.status === 0 && dials.length === count && dials.every((dial) => dial === "bare:required"), { ...shown(reply), dials, count });
+  }
+  writeFileSync(observed, "");
+  const seeded = run(["send", "-c", "general", "console fixture", "--space", space], dir, ca, hook);
+  const sendDials = readDials();
+  check("send seeds the live space and uses three TLS-required dials", seeded.status === 0
+    && sendDials.join() === "bare:required,named:required,bare:required", { ...shown(seeded), dials: sendDials });
+  for (const { args, ready } of [
+    { args: ["console", "--plain"], ready: `watching space ${space}` },
+    { args: ["watch", "--json"], ready: '"connected":true' },
+  ]) {
+    writeFileSync(observed, "");
+    const reply = run([...args, "--space", space], dir, ca, hook, 8_000);
+    const dials = readDials();
+    check(`${args[0]} requires recorded TLS on its preflight and observer`,
+      dials.join() === "bare:required,named:required" && reply.stdout.includes(ready), { ...shown(reply), dials });
+  }
+  await checkConsoleTls(dir, server, space, ca, hook, observed, readDials);
+}
+
+async function checkConsoleTls(dir: string, server: string, space: string, ca: Record<string, string>, hook: string, observed: string, readDials: () => string[]): Promise<void> {
+  writeFileSync(observed, "");
+  const terminal = new ConsoleSession(["--server", server], env.COTAL_HOME, {
+    HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: env.XDG_CONFIG_HOME,
+    XDG_RUNTIME_DIR: env.XDG_RUNTIME_DIR, ...ca, NODE_OPTIONS: `--import=${pathToFileURL(hook).href}`,
+  }, { cols: 140, rows: 36, cwd: dir });
+  try {
+    const pickerReady = await terminal.waitFor(`▸ ${space} `, 30_000);
+    check("the console space picker lists the space on a TLS-required dial", pickerReady
+      && readDials().join() === "bare:required,bare:required", { dials: readDials(), exit: terminal.exited, output: clean(terminal.out).slice(-600) });
+    if (!pickerReady) return;
+    terminal.write("\r");
+    // The open fixture has no manager. The initial managed-row poll makes a preflight and
+    // a control dial, then stops. Wait for its notice so neither dial races the assertions.
+    const feedReady = await terminal.waitFor(`${space} · all`, 15_000)
+      && await terminal.waitFor("no managed-agent rows", 15_000);
+    check("selecting a space opens the TLS-required console observer", feedReady
+      && readDials().join() === "bare:required,bare:required,named:required,bare:required,bare:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+    if (!feedReady) return;
+    await terminal.compose("recorded TLS first send");
+    const joined = await terminal.waitFor("on roster", 10_000);
+    check("the console first send opens one TLS-required participant", joined
+      && readDials().join() === "bare:required,bare:required,named:required,bare:required,bare:required,named:required", { dials: readDials(), output: clean(terminal.out).slice(-600) });
+    await checkConsoleDeleteTls(terminal, space, readDials);
+    check("the TLS-required interactive console quits cleanly", await terminal.quit());
+  } finally {
+    await terminal.close();
+  }
+}
+
+async function checkConsoleDeleteTls(terminal: ConsoleSession, space: string, readDials: () => string[]): Promise<void> {
+  const from = terminal.mark();
+  terminal.write("b");
+  if (!await terminal.waitFor(`▸ ${space} `, 10_000, from)) {
+    check("the console returns to the picker before deleting", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write("D");
+  if (!await terminal.waitFor(`Delete space ${space}`, 5_000, from)) {
+    check("the console asks for the space name before deleting", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write(space);
+  if (!await terminal.waitFor("Enter = delete", 5_000, from)) {
+    check("the exact space name arms deletion", false, clean(terminal.out).slice(-600));
+    return;
+  }
+  terminal.write("\r");
+  const gone = await terminal.waitFor("no spaces found on this server", 10_000, from);
+  // Returning, deleting and refreshing each use one more scoped connection.
+  const dials = readDials();
+  check("the picker deletes the sandbox space and refreshes on TLS-required dials", gone
+    && dials.length === 9 && dials.slice(6).every((dial) => dial === "bare:required"), { dials, output: clean(terminal.out).slice(-600) });
+}
+
+async function checkRecordedTls(): Promise<void> {
+  for (const transport of ["plaintext", "tls-required"] as const) {
+    const dir = mkdtempSync(join(home, SMOKE_BROKER_TOKEN));
+    const port = await freePort();
+    const space = transport === "plaintext" ? "hcplain" : "hctls";
+    const server = `${transport === "plaintext" ? "nats" : "tls"}://127.0.0.1:${port}`;
+    const certFile = join(dir, "cert.pem"), keyFile = join(dir, "key.pem");
+    if (transport === "tls-required") {
+      const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", keyFile, "-out", certFile], { encoding: "utf8" });
+      if (cert.status !== 0) throw new Error(`openssl could not mint a temporary certificate: ${cert.stderr}`);
+    }
+    const config = join(dir, "nats.conf");
+    writeFileSync(config, openServerConfig({ port, storeDir: join(dir, "store"), transport: transport === "plaintext" ? { kind: transport } : { kind: transport, certFile, keyFile } }));
+    const broker = spawn("nats-server", ["-c", config], { stdio: "ignore" });
+    const releaseBroker = teardownOnSignal(broker, dir);
+    const ca: Record<string, string> = transport === "tls-required" ? { NODE_EXTRA_CA_CERTS: certFile } : {};
+    try {
+      await awaitBrokerReady(() => transport === "plaintext" ? isReachable(server, { timeoutMs: 100 })
+        : probeServedCert({ host: "127.0.0.1", port, timeoutMs: 100 }).then(() => true, () => false),
+      { servers: server, attempts: 50, delayMs: 100 });
+      recordMesh({ space, server, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), ...(transport === "tls-required" ? { tlsRequired: true } : {}) });
+      for (const { args } of tlsOperations) {
+        const reply = run([...args, "--space", space], dir, ca);
+        check(`${args.slice(0, 2).join(" ")} works with the ${transport} record`, reply.status === 0, shown(reply));
+      }
+      if (transport === "tls-required") {
+        const recordedServer = `nats://127.0.0.1:${port}`;
+        recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString() });
+        const opportunistic = run(["channel", "set", "general", "--desc", "TLS offer control", "--space", space], dir, ca);
+        check("a mesh without a recorded requirement still works with a TLS-offering broker", opportunistic.status === 0, shown(opportunistic));
+        recordMesh({ space, server: recordedServer, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
+        await checkOperationTls(dir, recordedServer, space, ca);
+        continue;
+      }
+      recordMesh({ space, server, root: dir, origin: "manual", mode: "open", ts: new Date().toISOString(), tlsRequired: true });
+      for (const { args } of tlsOperations) {
+        const reply = run([...args, "--space", space], dir);
+        check(`${args.slice(0, 2).join(" ")} refuses a listener without required TLS`, reply.status !== null && reply.status !== 0 && /does not offer the required TLS/i.test(reply.stderr), shown(reply));
+      }
+    } finally {
+      await killAndAwaitExit(broker);
+      releaseBroker();
+    }
+  }
+}
 
 function checkJsonClearRemedy(server: string): void {
   const target = ["--space", "hcdry", "--server", server];
@@ -171,6 +330,13 @@ recordMesh({ space: "hcother", server: `nats://127.0.0.1:${port}`, root: otherRo
 const preview = run(["history", "clear", "--dry-run", "--space", "hcother", "--json"]);
 check("control: a registered space previews without a broker, exit 0", preview.status === 0 && preview.envelope?.outcome === "ok" && preview.envelope.result?.kind === "history-clear-preview", shown(preview));
 check("control: the preview names its space and chat stream and purges nothing", preview.envelope?.target?.space === "hcother" && (preview.envelope.result?.streams ?? []).includes(chatStream("hcother")) && preview.envelope.result?.purged === false, preview.envelope);
+const implicit = run(["history", "clear", "--dms", "--json"], otherRoot);
+const suggested = [...(implicit.envelope?.error?.remedy ?? "").matchAll(/`([^`]+)`/g)].map(match => execWords(match[1]!));
+const expected = ["--dry-run", "--yes"].map(action => ["cotal", "history", "clear", "--space", "hcother", "--dms", action, "--json"]);
+const matches = implicit.status === 1 && JSON.stringify(suggested) === JSON.stringify(expected);
+const retried = matches ? run(suggested[0]!.slice(1), root) : undefined;
+check("both suggestions pin the original project and its preview reads only that space from another folder",
+  matches && retried?.status === 0 && retried.envelope?.target?.space === "hcother" && retried.envelope.result?.purged === false, shown(implicit));
 const previewPlain = run(["history", "clear", "--dry-run", "--space", "hcother", "--plain"]);
 check("control: the plain preview begins with Mesh: <space>", previewPlain.status === 0 && previewPlain.stdout.split("\n")[0] === "Mesh: hcother", shown(previewPlain));
 const plainClear = run(["history", "clear", "--space", "hcother", "--creds", "unused purger.creds", "--dms", "--plain"]);
@@ -282,7 +448,7 @@ check("history help tells reads and previews to omit --force", rootHelp.status =
 const help = run(["history", "clear", "--help"]);
 check("help for history clear lists --yes, --dry-run and its structured outputs", help.status === 0 && help.stdout.includes("--yes") && help.stdout.includes("--dry-run") && help.stdout.includes("Structured output: json, plain"), help.stdout.slice(0, 1600));
 
-const docs = (await readDocument(join(REPO, "docs", "cli-messaging.mdx"))).markdown;
+const docs = (await readDocument(join(REPO, "docs", "cli-messaging-reference.mdx"))).markdown;
 const start = docs.indexOf("\n## history\n");
 const section = docs.slice(start, docs.indexOf("\n## ", start + 1));
 const clearLine = section.split("\n").find((line) => line.startsWith("cotal history clear")) ?? "";
@@ -308,5 +474,6 @@ for (const dir of ["examples", "scripts", "bin/smoke", ...readdirSync(join(REPO,
 const stale = scanned.filter((path) => REMOVED.some((pattern) => pattern.test(readFileSync(path, "utf8")))).map((path) => path.slice(REPO.length + 1));
 check("no script, example or smoke passes the removed history clear --force", scanned.length > 0 && stale.length === 0, stale);
 
+await checkRecordedTls();
 finish();
 process.exit(process.exitCode ?? 0);

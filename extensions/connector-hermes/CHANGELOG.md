@@ -1,5 +1,101 @@
 # @cotal-ai/connector-hermes
 
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Patch Changes
+
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
+## 0.198.0
+
+No changes in this release.
+
+## 0.197.1
+
+No changes in this release.
+
+## 0.197.0
+
+No changes in this release.
+
+## 0.196.0
+
+### Minor Changes
+
+- c47384c: On Linux, a managed Hermes 0.19.0 seat can be forked while it runs. The seat serves the Manager's fork-source request with an export of its operator session, at most 2 MiB, read only while no operator turn runs and refused when one started during the read. The new seat checks the export against the approved revision, folder and session, and copies it into its own profile before its first turn.
+
+## 0.195.0
+
+No changes in this release.
+
+## 0.194.0
+
+No changes in this release.
+
+## 0.193.1
+
+No changes in this release.
+
+## 0.193.0
+
+### Minor Changes
+
+- 40c6f6e: Let owners of Hermes seats read the gateway's MCP servers, plugins and skills, sessions, saved history and approval mode, and rename, archive or unarchive a session on a managed profile. The seat no longer lists or runs `/yolo` or any other command that widens the approvals its launch set.
+
+### Patch Changes
+
+- 4358e36: See the message ID for each successful DM or channel post and a short quote with the original send time when a reply answers a recent message you sent.
+- 1fc544b: Verify an approved Hermes fork source against the directory, store, and revision in the read that copies its transcript. Explicit resume is unchanged, and the saved-session picker remains unavailable for Hermes.
+- dac86e6: Refresh native Checkpoints when a managed Hermes operator turn finishes and its conversation points are readable.
+- 4de7276: Show read-only conversation points for the current idle session on managed Hermes 0.19.0 seats.
+- c9afebf: Distinguish Hermes 0.19.0 plugin load failures from disabled or unselected plugins in Session Extensions without exposing native diagnostics.
+- 948417f: Show whether automatic context compression is enabled for the current operator session on a managed Hermes 0.19.0 seat. The setting is read-only and stays absent until Hermes has loaded the session's agent.
+- 575686e: Let owners search the running provider's models and Hermes effort settings on managed Hermes 0.19.0 seats on Linux with a custom Chat Completions endpoint. Search does not start a turn or change settings.
+- 75d84a4: Use a local opaque reference for a Hermes fork created from an approved saved-session source. Recover only the retained copy and refuse if it is missing or changed. Explicit ID resumes are unchanged, and the Hermes picker remains unavailable.
+- 189ae72: Offer closed saved sessions from the exact selected directory in the owner launch picker for locally installed Linux Hermes 0.19.0. Open the approved snapshot as a new fork, without previewing transcript content or exposing the native source ID.
+- 1c5a72b: Show the current session's background delegation status in Tasks on managed Hermes 0.19.0 seats, with no actions or task content.
+- 4107fac: Use Hermes's native Cotal-platform skill policy in Session. Show discovered disabled skills as Off and leave them out of the runnable command catalog.
+
+## 0.192.0
+
+No changes in this release.
+
+## 0.191.0
+
+No changes in this release.
+
+## 0.190.0
+
+### Minor Changes
+
+- 2f99281: A Hermes agent's owner can now switch the model and the reasoning effort it runs with `set-model`. The switch applies to the whole gateway, in every chat, from each chat's next turn. The variant is Hermes's reasoning effort, as at launch. The connector checks the effort against the efforts Hermes takes and the model against the provider's list, and refuses with nothing changed. It writes both to the managed profile, clears any `/model` or `/reasoning` a chat ran on its own, and answers with what Hermes resolves afterwards. An adopted profile is the operator's own and is not edited, so it still answers `unimplemented`.
+
+## 0.189.0
+
+No changes in this release.
+
+## 0.188.0
+
+No changes in this release.
+
+## 0.187.0
+
+### Patch Changes
+
+- c118b78: A Hermes seat now publishes a view with the arguments of its terminal, file, patch, search and web tool calls, so a client shows the command, the file and each edit's diff without knowing Hermes's tools. `todo` and MCP tools carry no view.
+
+## 0.186.0
+
+No changes in this release.
+
 ## 0.185.4
 
 No changes in this release.

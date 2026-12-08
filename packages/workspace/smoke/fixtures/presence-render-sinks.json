@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1164,
-    "honest-text": 71,
-    "presence-only-glyph/count": 138,
-    "command-ack": 13,
-    "non-render/control": 942
+    "total": 1248,
+    "honest-text": 77,
+    "presence-only-glyph/count": 143,
+    "command-ack": 25,
+    "non-render/control": 1003
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -24,6 +24,98 @@
     }
   ],
   "entries": [
+    {
+      "path": "implementations/cli/src/lib/extension-remove-cache.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "Names the npm configuration setting that disables registry requests, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "mesh={mesh}",
+      "class": "non-render/control",
+      "rationale": "The prop identifies the mesh for a transport diagnostic, not a presence state."
+    },
+    {
+      "path": "implementations/cli/src/console/root.tsx",
+      "kind": "derived-output",
+      "anchor": "{mesh}",
+      "class": "non-render/control",
+      "rationale": "The expression forwards the mesh name to the space picker for a transport diagnostic."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "status-token",
+      "anchor": "\"working\"",
+      "class": "non-render/control",
+      "rationale": "Status comparison selects the scoped progress wording."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${name}: ${status}${activity ? `. ${activity}` : \"\"}`",
+      "class": "honest-text",
+      "rationale": "The overview names a working status, unknown progress, and the reported activity separately.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/gateway.smoke.ts",
+        "anchor": "check(\"overview names a working agent with unknown progress and its reported activity\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "Offline peers are excluded from the present count."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${present.length} ${present.length === 1 ? \"agent\" : \"agents\"} present.`",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts present agents and labels a last-known snapshot without making a progress claim."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "matches(present)",
+      "class": "non-render/control",
+      "rationale": "Resolves the requested display name among the present agents."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "`${lastKnown}${peerLine(candidates[0], true)}`",
+      "class": "honest-text",
+      "rationale": "The targeted read uses the same honest status wording and discloses last-known data.",
+      "proof": {
+        "path": "extensions/connector-core/smoke/gateway.smoke.ts",
+        "anchor": "check(\"the agent filter reports only the matching agent's presence and activity\""
+      }
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "presenceLines(peers, target, agent.connected && presenceLiveness(agent, read).live)",
+      "class": "non-render/control",
+      "rationale": "Supplies observed rows and freshness to the classified presence formatting branches."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "presence.join(\"\\n\").length + footer.length + 1 + previews.length * 45",
+      "class": "non-render/control",
+      "rationale": "Reserves preview space by measuring already formatted text."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-overview.ts",
+      "kind": "derived-output",
+      "anchor": "return text;",
+      "class": "non-render/control",
+      "rationale": "Returns the already classified output when there are no previews to add."
+    },
     {
       "path": "implementations/cli/src/commands/agents.ts",
       "kind": "derived-output",
@@ -227,18 +319,6 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "status-token",
-      "anchor": "string {\n  return s === \"working\" ? \"●\" : s === \"waiting\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"working\" ? \"●\" : s === \"waiting\" ? \"◐\" : s === \"idle\" ? ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
       "anchor": "progress = p.status === \"working\" ? `working${condition} ",
       "class": "non-render/control"
     },
@@ -281,12 +361,6 @@
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
       "anchor": "`Re-send cotal_dm with the exact instance id as \"to\":\\n${who}`",
-      "class": "non-render/control"
-    },
-    {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "tus: z\n          .enum([\"idle\", \"working\", \"waiting\"])",
       "class": "non-render/control"
     },
     {
@@ -419,6 +493,41 @@
       "anchor": "`Windows npm intermediary exited ${closed.status}; descendant completion is unproved`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "status-token",
+      "anchor": "\"offline\"",
+      "class": "non-render/control",
+      "rationale": "This is the npm configuration key for cache-only operations, not a peer presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "copyCachedArchive(local, cache, digests)",
+      "class": "non-render/control",
+      "rationale": "This selects an npm archive source and does not render peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "`archive for ${spec} could not be verified${code ? `: npm ${code}` : \"\"}`",
+      "class": "non-render/control",
+      "rationale": "This reports npm archive verification failure, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "not be verified${code ? `: npm ${code}` : \"\"}`);\n    }\n  }\n  co",
+      "class": "non-render/control",
+      "rationale": "This controls archive verification after an npm exit status, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "archiveMatchesIntegrity(path, digests)",
+      "class": "non-render/control",
+      "rationale": "This checks the archived bytes before install and does not render peer presence."
     },
     {
       "path": "implementations/cli/src/commands/join.ts",
@@ -576,6 +685,62 @@
       "anchor": "`process exited ${result.status}`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "`npm exited ${result.status}`",
+      "class": "non-render/control",
+      "rationale": "This diagnostic reports npm's process exit, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "`target staging failed: ${result.scrub?.(text) ?? text}`",
+      "class": "non-render/control",
+      "rationale": "This diagnostic reports npm staging failure, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "arget staging failed: ${result.scrub?.(text) ?? text}`);\n  stagingDi",
+      "class": "non-render/control",
+      "rationale": "This diagnostic reports npm staging failure, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "stagingDiagnostic.set(error, `target staging failed: ${text}`)",
+      "class": "non-render/control",
+      "rationale": "The raw npm diagnostic is kept for internal staging classification, not displayed as peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "`target staging failed: ${text}`",
+      "class": "non-render/control",
+      "rationale": "The raw npm diagnostic is kept for internal staging classification, not displayed as peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "return error;",
+      "class": "non-render/control",
+      "rationale": "The returned error reports npm staging failure, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": "stagingNpmFailure(result)",
+      "class": "non-render/control",
+      "rationale": "The result carries npm stage failure diagnostics, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/update-process.ts",
+      "kind": "derived-output",
+      "anchor": ";\n  return raw ? text : result.scrub?.(text) ?? text;\n}\n\nexport func",
+      "class": "non-render/control",
+      "rationale": "This formatter handles npm subprocess diagnostics, not peer work progress."
     },
     {
       "path": "implementations/cli/src/commands/update-windows-install.ts",
@@ -1014,30 +1179,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"working\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"waiting\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"idle\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/Tiles.tsx",
-      "kind": "status-token",
-      "anchor": "\"offline\"",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/console/ui/theme.ts",
       "kind": "status-token",
       "anchor": "\"working\"",
@@ -1059,18 +1200,6 @@
       "path": "implementations/cli/src/console/ui/theme.ts",
       "kind": "status-token",
       "anchor": "\"offline\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
-      "kind": "status-token",
-      "anchor": "| (agentNode?.status ?? \"offline\") === \"offline\";\n    con",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
-      "kind": "status-token",
-      "anchor": "tatus ?? \"offline\") === \"offline\";\n    const row = hubRow",
       "class": "non-render/control"
     },
     {
@@ -1182,12 +1311,6 @@
       "path": "implementations/cli/src/console/ui/topo/model.ts",
       "kind": "derived-output",
       "anchor": "src.key + \"→\" + dst.key",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
-      "kind": "status-token",
-      "anchor": "ter((p) => p.status !== \"offline\").map((p) => p.card.name",
       "class": "non-render/control"
     },
     {
@@ -1554,54 +1677,6 @@
     {
       "path": "implementations/web/client/src/lib/roster.ts",
       "kind": "status-token",
-      "anchor": ";\n\nexport type Status = \"working\" | \"waiting\" | \"idle\" | ",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "pe Status = \"working\" | \"waiting\" | \"idle\" | \"offline\";\n\n",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "\"working\" | \"waiting\" | \"idle\" | \"offline\";\n\n/** Waiti",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " | \"waiting\" | \"idle\" | \"offline\";\n\n/** Waiting first: th",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ATUS_ORDER: Status[] = [\"waiting\", \"working\", \"idle\", \"of",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " Status[] = [\"waiting\", \"working\", \"idle\", \"offline\"];\n\ne",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": " [\"waiting\", \"working\", \"idle\", \"offline\"];\n\nexport in",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ng\", \"working\", \"idle\", \"offline\"];\n\nexport interface Ros",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
       "anchor": "Offline || p.status !== \"offline\")\n    .sort((a, b) => ra",
       "class": "non-render/control"
     },
@@ -1625,18 +1700,6 @@
       "anchor": "counts[r.status]",
       "class": "presence-only-glyph/count",
       "rationale": "Narrow presence glyph, color, or aggregate count; it makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status === \"waiting\");\n\n/** Stalest heartbea",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/lib/roster.ts",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status !== \"offline\" && typeof r.ts === \"num",
-      "class": "non-render/control"
     },
     {
       "path": "implementations/web/client/src/lib/snapshot.ts",
@@ -1775,42 +1838,8 @@
     },
     {
       "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "status-token",
-      "anchor": "ter((r) => r.status !== \"offline\").length;\n  const lastSe",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{!empty && (\n          <span className=\"ui-topic\">\n            {lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, <span className=\"ui-num\">{agents.length - live}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}\n          </span>\n        )}",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, <span className=\"ui-num\">{agents.length - live}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
       "kind": "derived-output",
       "anchor": "span className=\"ui-num\">{live}</span> last seen</>\n   ",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "span className=\"ui-num\">{live}</span> live, <span clas",
-      "class": "presence-only-glyph/count",
-      "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
-      "kind": "derived-output",
-      "anchor": "{agents.length - live}",
       "class": "presence-only-glyph/count",
       "rationale": "Header counts of live and offline agents: an aggregate count that makes no textual progress claim."
     },
@@ -2530,34 +2559,6 @@
       "anchor": "characterMarkup(node.vendor, status)",
       "class": "presence-only-glyph/count",
       "rationale": "Draws the agent's character with the face its status gives it, as an aria-hidden SVG: a presence glyph with no textual progress claim."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "{model.links.map((l) => {\n          const a = place(l.source);\n          const b = place(l.target);\n          return (\n            <line\n              key={`${l.source}\\u0000${l.target}`}\n              data-link={`${l.source}>${l.target}`}\n              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}\n              x1={a.x}\n              y1={a.y}\n              x2={b.x}\n              y2={b.y}\n            />\n          );\n        })}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "derived-output",
-      "anchor": "{linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\")}",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
-    },
-    {
-      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
-      "kind": "status-token",
-      "anchor": "t(l.source)?.status === \"offline\")}\n              x1={a.x",
-      "class": "non-render/control",
-      "rationale": "Styling: link classes in the topology graph, dimmed where the source agent is offline; no text is rendered from the status."
     },
     {
       "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
@@ -3576,12 +3577,6 @@
       "rationale": "The run turn's yield status (done, blocked or handoff) the manager accepted, kept so a later yield is refused with it; it is not presence status."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "status-token",
-      "anchor": "\"waiting\" ? \"◐\" : s === \"idle\" ? \"○\" : \"·\";\n}\n\n/** The",
-      "class": "non-render/control"
-    },
-    {
       "path": "extensions/connector-core/src/feedback.ts",
       "kind": "derived-output",
       "anchor": "receipt(res.status, reply)",
@@ -3878,12 +3873,6 @@
       "class": "non-render/control"
     },
     {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "{compose ? (\n        <Prompt\n          label={composeLabel(compose)}\n          value={compose.value}\n          width={size.cols}\n          onChange={(v) => setCompose((c) => (c ? { ...c, value: v } : c))}\n          onSubmit={submitCompose}\n          onCancel={() => setCompose(null)}\n        />\n      ) : searchRow ? (\n        <Search\n          query={search.query}\n          active={search.active}\n          width={size.cols}\n          onChange={(q) => setSearch((s) => ({ ...s, query: q }))}\n          onSubmit={() => setSearch((s) => ({ ...s, active: false }))}\n          onCancel={() => setSearch({ active: false, query: \"\" })}\n        />\n      ) : null}",
-      "class": "non-render/control"
-    },
-    {
       "path": "implementations/cli/src/console/commands.ts",
       "kind": "derived-output",
       "anchor": "`${consoleLabel(a)} · ${a.agent} · ${a.mode} · ${a.status} · mesh ${meshWord(a)} · up ${Math.round(a.uptimeMs / 60000)}m`",
@@ -3962,17 +3951,6 @@
       }
     },
     {
-      "path": "implementations/cli/src/render.ts",
-      "kind": "renderer-call",
-      "anchor": "statusBadge(ev.presence.status, !ascii)",
-      "class": "honest-text",
-      "rationale": "Textual presence status; the cited output assertion or checked renderer makes working progress uncertainty explicit.",
-      "proof": {
-        "path": "implementations/cli/src/ui.ts",
-        "anchor": "return c.green(`${mark(\"●\")}working · progress unknown`);"
-      }
-    },
-    {
       "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "indexed-map",
       "anchor": "STATUS_ORDER[a.status]",
@@ -3986,20 +3964,8 @@
     },
     {
       "path": "packages/workspace/src/view/mesh-view.ts",
-      "kind": "indexed-map",
-      "anchor": "counts[p.status as keyof StatusCounts]",
-      "class": "non-render/control"
-    },
-    {
-      "path": "packages/workspace/src/view/mesh-view.ts",
       "kind": "status-token",
       "anchor": "\"waiting\"",
-      "class": "non-render/control"
-    },
-    {
-      "path": "packages/workspace/src/view/mesh-view.ts",
-      "kind": "status-token",
-      "anchor": "ter((p) => p.status !== \"offline\");\n    return {\n      co",
       "class": "non-render/control"
     },
     {
@@ -4011,7 +3977,7 @@
     {
       "path": "extensions/connector-core/src/agent-presence.ts",
       "kind": "derived-output",
-      "anchor": "this.ep.setStatus(status, activity)",
+      "anchor": "this.ep.setStatus(status, activity === undefined ? undefined : this.withActivityNote(activity))",
       "class": "non-render/control",
       "rationale": "Connector lifecycle: hands the status to the embedded endpoint, which owns the wire protocol; no rendering."
     },
@@ -4065,12 +4031,6 @@
       "path": "implementations/cli/src/commands/who.ts",
       "kind": "status-token",
       "anchor": "waiting || p.status === \"waiting\" || p.condition !== unde",
-      "class": "non-render/control"
-    },
-    {
-      "path": "implementations/cli/src/commands/who.ts",
-      "kind": "status-token",
-      "anchor": "working: \"ok\", waiting: \"waiting\", idle: undefined, offli",
       "class": "non-render/control"
     },
     {
@@ -4662,6 +4622,20 @@
       "rationale": "Static chat control path: reports a session-open request that was not sent, with the reply's error; no presence is rendered."
     },
     {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`cotal status --space${mesh.space.startsWith(\"-\") ? \"=\" : \" \"}${shellPath(mesh.space)}`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: builds the cotal status command span a remedy names; the value is a command, not a presence status."
+    },
+    {
+      "path": "packages/workspace/src/chat/static-session.ts",
+      "kind": "derived-output",
+      "anchor": "`run ${status} to check whether this space's manager answers; a stack manager that runs but does not answer is named there with its pid and the way to end it`",
+      "class": "non-render/control",
+      "rationale": "Static chat control path: remedy text that names the status command to run; it makes no claim about an agent's work progress."
+    },
+    {
       "path": "implementations/cli/src/chat/stdio.ts",
       "kind": "status-token",
       "anchor": "tring; readonly status: \"idle\" | \"working\" | \"waiting\"",
@@ -4772,13 +4746,6 @@
       "anchor": "\"offline\"",
       "class": "non-render/control",
       "rationale": "Comparison that chooses whether to add the offline-recipient notice after a send; the token itself is not rendered."
-    },
-    {
-      "path": "packages/workspace/src/chat/compose.ts",
-      "kind": "status-token",
-      "anchor": " draft, notice: { tone: \"waiting\", text: offlineRecipient",
-      "class": "non-render/control",
-      "rationale": "Chat offline-recipient notice: \"waiting\" is the notice's color tone; the notice text comes from offlineRecipientNotice."
     },
     {
       "path": "packages/workspace/src/chat/compose.ts",
@@ -5003,6 +4970,20 @@
       "anchor": "return selected;",
       "class": "non-render/control",
       "rationale": "Attach picker control flow: returns the chosen attach target to the caller; nothing is rendered."
+    },
+    {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": "ould not be loaded\");\n  process.exit(status);\n}\n\n/** An ACP client t",
+      "class": "non-render/control",
+      "rationale": "Exits with the status of the ACP load-failure answer after recording a fixed telemetry class; an exit status is not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": " (status !== undefined) process.exit(status);\n}\n\nasync function runS",
+      "class": "non-render/control",
+      "rationale": "Exits with the status the ACP missing-extension answer returned; a process exit code, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/backup-read.ts",
@@ -5320,13 +5301,6 @@
       "rationale": "HTTP response plumbing: the feedback intake's status code as the native code of an unconfirmed outcome; no agent presence is rendered."
     },
     {
-      "path": "implementations/cli/src/commands/join.ts",
-      "kind": "status-token",
-      "anchor": "    if (peer.status === \"offline\") print(c.yellow(offline",
-      "class": "non-render/control",
-      "rationale": "Comparison that chooses whether the join DM echo adds the offline-recipient notice; the token itself is not rendered."
-    },
-    {
       "path": "implementations/cli/src/commands/models.ts",
       "kind": "status-token",
       "anchor": "\"waiting\"",
@@ -5451,13 +5425,6 @@
       "anchor": "list(post)",
       "class": "non-render/control",
       "rationale": "Send refusal remedy: formats the identity's post ACL; not presence."
-    },
-    {
-      "path": "implementations/cli/src/commands/send.ts",
-      "kind": "status-token",
-      "anchor": "Map((p) => p.status !== \"offline\" && p.card.role ? [p.car",
-      "class": "non-render/control",
-      "rationale": "Send role warning: names the roles present participants hold; presence only filters the roster, and no status word is rendered."
     },
     {
       "path": "implementations/cli/src/commands/send.ts",
@@ -6062,20 +6029,6 @@
       "rationale": "Comparison that chooses whether the console DM label appends the offline-recipient notice; the token itself is not rendered."
     },
     {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "onSubmit={submitCompose}",
-      "class": "non-render/control",
-      "rationale": "Console compose wiring: passes the submit handler to the input box; no status text is rendered."
-    },
-    {
-      "path": "implementations/cli/src/console/app.tsx",
-      "kind": "derived-output",
-      "anchor": "{submitCompose}",
-      "class": "non-render/control",
-      "rationale": "Console compose wiring: the submit handler expression; no status text is rendered."
-    },
-    {
       "path": "implementations/cli/src/console/commands.ts",
       "kind": "status-token",
       "anchor": "\"offline\"",
@@ -6095,6 +6048,13 @@
       "anchor": "g folder first.\", tone: \"waiting\" }] }] });\n  else if (un",
       "class": "non-render/control",
       "rationale": "Help context line: \"waiting\" is the color tone for a folder that no longer exists, not any peer's presence."
+    },
+    {
+      "path": "implementations/cli/src/lib/broker-store-health.ts",
+      "kind": "derived-output",
+      "anchor": "storeLocation(root, recorded)",
+      "class": "non-render/control",
+      "rationale": "Looks up a local broker store path and optional byte cap from the stack journal or registry, with a default path under the project root. It reads no peer presence."
     },
     {
       "path": "implementations/cli/src/lib/controller-preserve.ts",
@@ -6456,6 +6416,41 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
+      "anchor": "trust(mergedOriginal)",
+      "class": "non-render/control",
+      "rationale": "Hashes the original registration merged with the discovered pins and adopts it only when it matches saved trust; an authority comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "spaceSegment(space)",
+      "class": "non-render/control",
+      "rationale": "Derives the space's folder name under the auth directory to look for the original sentinel credentials; a path segment, not display output."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "join(canonicalStateDir, leaf)",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "nonicalStateDir, leaf), join(canonicalStateDir, \"sentinel.creds\"));\n                }\n   ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "sentinelCandidates.push(join(canonicalStateDir, \"sentinel.creds\"));\n              }\n     ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
       "anchor": "ord.retirementTarget && trust(target) !== record.trust)\n     ",
       "class": "non-render/control",
       "rationale": "Guards retirement by comparing explicit retirement pins with the saved trust hash and refuses a mismatch before sending; it does not render presence."
@@ -6470,7 +6465,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "try { authority = await discoverConversationAuthority(target); }\n        catch (error",
+      "anchor": "discoverConversationAuthority(target, signal)",
       "class": "non-render/control",
       "rationale": "Discovers the retirement authority and marks it unavailable on failure so credentials stay recoverable; the call renders no peer status."
     },
@@ -6491,7 +6486,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote))",
+      "anchor": "checkConversationMaterial(material, authority, record.requestId, record.selection, approvalExpectation(record.remote), \"retire\")",
       "class": "non-render/control",
       "rationale": "Revalidates recovered credentials, request binding, selection and approval against the retirement authority; no presence or progress text is produced."
     },
@@ -6547,7 +6542,14 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "`conversation identity ${what} answered HTTP ${response.status}; its original request was retained`",
+      "anchor": "`. ${explanation}${accountSignInHint(remote.idpUrl)}`",
+      "class": "non-render/control",
+      "rationale": "This reports a fixed HTTP refusal explanation and the provider sign-in command, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "`conversation identity ${what} answered HTTP ${response.status}; its original request was retained${hint}`",
       "class": "non-render/control",
       "rationale": "This HTTP response handling reports request readiness or refusal, not peer work progress."
     },
@@ -6776,6 +6778,13 @@
       "rationale": "HTTP response plumbing: the owned process's readiness check status code; no agent presence is rendered."
     },
     {
+      "path": "implementations/cli/src/lib/service-systemd.ts",
+      "kind": "derived-output",
+      "anchor": "mainExit.exit = { code: code === \"1\" ? status : null, signal: signal ?? null }",
+      "class": "non-render/control",
+      "rationale": "Records the process exit code or signal from systemd's ExecMainStatus. This assignment reads no peer presence."
+    },
+    {
       "path": "implementations/cli/src/lib/stack-journal.ts",
       "kind": "derived-output",
       "anchor": "`stop its running members with ${running.map((row) => `\\`cotal service stop ${row.name} --instance ${row.instanceId} --space ${row.space} --yes\\``).join(\", then \")}, then remove ${path} and run \\`cotal up\\` from ${root}`",
@@ -6846,25 +6855,11 @@
       "rationale": "Status extensions row: \"waiting\" is the color tone for an extension version skew, not any peer's presence."
     },
     {
-      "path": "implementations/cli/src/lib/manager-choice.ts",
-      "kind": "status-token",
-      "anchor": "== name && p.status !== \"offline\");\n}\n\n/** `argv` with `-",
-      "class": "non-render/control",
-      "rationale": "Manager choice: tests whether a live peer holds the name; the status is a filter predicate, not rendered."
-    },
-    {
       "path": "packages/workspace/src/control/seat.ts",
       "kind": "status-token",
       "anchor": "visor}` && p.status !== \"offline\")));\n  return { managers",
       "class": "non-render/control",
       "rationale": "Manager choice: skips an offline supervisor presence when reading a manager's host; the status is a filter predicate, not rendered."
-    },
-    {
-      "path": "packages/workspace/src/control/seat.ts",
-      "kind": "status-token",
-      "anchor": "eer) => peer.status !== \"offline\");\n      const address =",
-      "class": "non-render/control",
-      "rationale": "Seat resolution excludes offline peers from live name lookup before deciding whether to offer a foreground remedy."
     },
     {
       "path": "packages/workspace/src/control/seat.ts",
@@ -6953,16 +6948,16 @@
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "`add it where that manager runs, such as ${extAddFor(absent)}, then restart that manager; it reads its agent applications when it starts`",
+      "anchor": "missingManagerConnectorRemedy(absent)",
       "class": "non-render/control",
       "rationale": "Spawn refusal remedy: how to add the missing connector; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
-      "anchor": "extAddFor(absent)",
+      "anchor": "recordConfirmedLaunchFailure(reply)",
       "class": "non-render/control",
-      "rationale": "Spawn refusal remedy: builds the ext add command for the missing connector; the spawn reply is tainted only through the local `mesh` registry target used to release a held name; no peer presence is rendered."
+      "rationale": "Telemetry classification: records that the manager confirmed a failed launch, from the reply's own outcome fields; it writes a fixed sentence to local telemetry and renders no peer presence."
     },
     {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
@@ -7068,13 +7063,6 @@
       "anchor": "jetstreamManager(nc)",
       "class": "non-render/control",
       "rationale": "Live-lease down control path: opens the JetStream manager for the lease read; no rendering."
-    },
-    {
-      "path": "implementations/tui/src/app.tsx",
-      "kind": "indexed-map",
-      "anchor": "({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, offline: theme.text.faint })[p.status]",
-      "class": "presence-only-glyph/count",
-      "rationale": "App tree row: the status glyph color; presence emphasis only."
     },
     {
       "path": "implementations/tui/src/app.tsx",
@@ -7209,13 +7197,6 @@
     {
       "path": "implementations/tui/src/screen.ts",
       "kind": "status-token",
-      "anchor": "ter((a) => a.status !== \"offline\").length\n  items.push({ ",
-      "class": "non-render/control",
-      "rationale": "App agents header: the offline filter feeding the live-agent count; routing only."
-    },
-    {
-      "path": "implementations/tui/src/screen.ts",
-      "kind": "status-token",
       "anchor": "\"chat\" || (p.status !== \"offline\" && p.card.id !== self))",
       "class": "non-render/control",
       "rationale": "App tree endpoints: the offline filter that leaves an ended chat session out of the tree; it picks rows and renders no status word."
@@ -7294,13 +7275,6 @@
       "anchor": "us].word}${p.status === \"working\" ? \" · progress unknown\"",
       "class": "non-render/control",
       "rationale": "App overview status: the working check that adds the unknown-progress qualifier; routing only."
-    },
-    {
-      "path": "implementations/tui/src/screen.ts",
-      "kind": "status-token",
-      "anchor": " 0))\n    : p.status !== \"offline\" && p.runtime\n      ? du",
-      "class": "non-render/control",
-      "rationale": "App overview uptime: the offline check picks the unmanaged uptime branch; no status word is rendered."
     },
     {
       "path": "implementations/tui/src/screen.ts",
@@ -7477,19 +7451,6 @@
       "anchor": "return talk",
       "class": "non-render/control",
       "rationale": "App chat session: returns the session object, whose /status method sets presence; the return renders nothing."
-    },
-    {
-      "path": "extensions/connector-core/src/agent.ts",
-      "kind": "status-token",
-      "anchor": "== role && p.status !== \"offline\").map((p) => ({ id: p.ca",
-      "class": "non-render/control",
-      "rationale": "Anycast bookkeeping: counts the role's non-offline holders at send for the result; the status is a filter predicate, not rendered."
-    },
-    {
-      "path": "extensions/connector-core/src/agent.ts",
-      "kind": "status-token",
-      "anchor": "ilter(p => p.status !== \"offline\" &&\n        (!this.confi",
-      "class": "non-render/control"
     },
     {
       "path": "extensions/connector-core/src/agent.ts",
@@ -7710,13 +7671,6 @@
       "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
     },
     {
-      "path": "extensions/connector-core/src/tool-specs.ts",
-      "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
-      "class": "command-ack",
-      "rationale": "Command result or ambiguity guidance reports the status involved in that operation, not observed work progress."
-    },
-    {
       "path": "implementations/cli/src/commands/spawn-managed-launch.ts",
       "kind": "derived-output",
       "anchor": "joinedAgentRows(result)",
@@ -7752,6 +7706,13 @@
       "rationale": "The resumed update inherits its child process exit status, not an agent presence or activity state."
     },
     {
+      "path": "implementations/cli/src/lib/stream-setup-failure.ts",
+      "kind": "derived-output",
+      "anchor": "process.exit(status)",
+      "class": "non-render/control",
+      "rationale": "A JSON follow that failed during setup exits with its command status after writing its records, not an agent presence or activity state."
+    },
+    {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
       "anchor": "          const entry = rt.verifyGlobalEntry(root, version);\n          if (realpath",
@@ -7768,7 +7729,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "onst reconciled = await rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, true);\n          if (reconcil",
+      "anchor": "rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, true)",
       "class": "non-render/control",
       "rationale": "Paused recovery launches the verified reconciliation child under global install custody, not peer presence."
     },
@@ -7803,7 +7764,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "onst reconciled = await rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, true);\n        if (reconciled",
+      "anchor": "rt.spawnGlobal(root, \"reconcile\", rt.nodePath, [entry, \"update\"], env, !isWaitingRestore(record))",
       "class": "non-render/control",
       "rationale": "Interrupted recovery executes the verified previous generation's reconciliation child, not peer presence."
     },
@@ -7838,7 +7799,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    rt.err(c.red(`✗ ",
+      "anchor": "f (!isAbsolute(root) || /[\\r\\n]/.test(root)) {\n    recordTelemetryF",
       "class": "non-render/control",
       "rationale": "The regular expression rejects multi-line npm root output before mutation, not peer presence."
     },
@@ -7855,6 +7816,13 @@
       "anchor": "realpathSync(root)",
       "class": "non-render/control",
       "rationale": "The updater canonicalizes the validated installation path to identify its owning package, not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/commands/update.ts",
+      "kind": "derived-output",
+      "anchor": "return status;",
+      "class": "non-render/control",
+      "rationale": "Returns the exit status of settling the recovery archive check as the update's exit code, not an agent presence state."
     },
     {
       "path": "implementations/cli/src/commands/update.ts",
@@ -7943,7 +7911,7 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
-      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n\n  rt.out(\"Veri",
+      "anchor": "lobal install failed: ${failure(installed)}`);\n  }\n  rt.out(\"Verif",
       "class": "non-render/control",
       "rationale": "The recovery reason formats an npm child process failure before verification, not peer presence."
     },
@@ -8060,6 +8028,20 @@
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
     },
     {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "`extension set npm install failed: ${npmInstallFailure(result.output, result.scrub, reason)}`",
+      "class": "non-render/control",
+      "rationale": "Wraps an npm install failure in the extension set error; the text reports an npm child outcome, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "npmInstallFailure(result.output, result.scrub, reason)",
+      "class": "non-render/control",
+      "rationale": "Formats the npm install output and registry reason for a diagnostic; it reports a child process outcome, not peer presence."
+    },
+    {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
       "anchor": "of wedging.\n            abortMaintenanceCut(lock);\n            clearPrese",
@@ -8097,7 +8079,7 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "writeMaintenanceResumeDocument(lock, {\n            version: MAINTENANCE_RESUME_DOCUMENT_VERSION,\n            inventory: replan.inventory as JsonValue,\n            launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },\n          })",
+      "anchor": "writeMaintenanceResumeDocument(lock, {\n            version: maintenanceResumeVersion(replan.inventory),\n            inventory: replan.inventory as JsonValue,\n            launch: { attemptId, space: mesh.space, server: mesh.server, storeDir, ...cap, mode: mesh.mode },\n          })",
       "class": "non-render/control",
       "rationale": "Preserve control flow: writes the resume document through the maintenance lock handle; the inventory is stored, not rendered."
     },
@@ -8132,7 +8114,7 @@
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
       "kind": "derived-output",
-      "anchor": "writeMaintenanceResumeDocument(lock, {\n        version: MAINTENANCE_RESUME_DOCUMENT_VERSION,\n        inventory: plan.inventory as JsonValue,\n        launch: {\n          attemptId,\n          space: mesh.space,\n          server: mesh.server,\n          storeDir,\n          ...cap,\n          mode: mesh.mode,\n        },\n      })",
+      "anchor": "writeMaintenanceResumeDocument(lock, {\n        version: maintenanceResumeVersion(plan.inventory),\n        inventory: plan.inventory as JsonValue,\n        launch: {\n          attemptId,\n          space: mesh.space,\n          server: mesh.server,\n          storeDir,\n          ...cap,\n          mode: mesh.mode,\n        },\n      })",
       "class": "non-render/control",
       "rationale": "Preserve control flow: writes the resume document through the maintenance lock handle; the inventory is stored, not rendered."
     },
@@ -8247,6 +8229,628 @@
       "anchor": "d, env) === resolved && npmEngine(resolved) ? { resolved } : {};\n}\n",
       "class": "non-render/control",
       "rationale": "Update npm resolution: accepts `asdf which npm` / `asdf where` output only when `npmEngine` recognises it as npm or Corepack; executable identity check, not peer presence."
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "== role && p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\").map((p) => ({ id: p.ca",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ilter(p => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/agent.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" &&\n        (!this.confi",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "Map((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" && p.card.role ? [p.car",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "status-token",
+      "anchor": "ome((p) => p.status === \"asleep\") ? \"No running particip",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/who.ts",
+      "kind": "status-token",
+      "anchor": "working: \"ok\", waiting: \"waiting\", idle: undefined, aslee",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/theme.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "| (agentNode?.status ?? \"offline\") === \"offline\" || agent",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "tatus ?? \"offline\") === \"offline\" || agentNode?.status ==",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/console/ui/topo/Map.tsx",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/ui.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "status-token",
+      "anchor": "ter((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat.ts",
+      "kind": "status-token",
+      "anchor": "eer) => peer.status !== \"offline\" && peer.status !== \"asl",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/control/seat.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/chat/session.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status !== \"offline\" && r.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{status === \"asleep\" && <path d={`M${x + 2} ${y - 4} a4.4 4.4 0 1 0 0 8 a5 5 0 0 1 0 -8`} />}",
+      "class": "presence-only-glyph/count",
+      "rationale": "The topology marker distinguishes sleeping agents by shape."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "} />}\n      {status === \"asleep\" && <path d={`M${x + 2} ",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{model.links.map((l) => {\n          const a = place(l.source);\n          const b = place(l.target);\n          return (\n            <line\n              key={`${l.source}\\u0000${l.target}`}\n              data-link={`${l.source}>${l.target}`}\n              className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}\n              x1={a.x}\n              y1={a.y}\n              x2={b.x}\n              y2={b.y}\n            />\n          );\n        })}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "className={linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "derived-output",
+      "anchor": "{linkClass(l.kind, l.hot, byId.get(l.source)?.status === \"offline\" || byId.get(l.source)?.status === \"asleep\")}",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "t(l.source)?.status === \"offline\" || byId.get(l.source)?.",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/graph/TopologyGraph.tsx",
+      "kind": "status-token",
+      "anchor": "t(l.source)?.status === \"asleep\")}\n              x1={a.x",
+      "class": "non-render/control",
+      "rationale": "Topology links dim for offline or asleep agents; link styling does not report work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status !== \"offline\" && r.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ffline\" && r.status !== \"asleep\").length;\n  const asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "status-token",
+      "anchor": "ter((r) => r.status === \"asleep\").length;\n  const lastSe",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{!empty && (\n          <span className=\"ui-topic\">\n            {lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, {asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}<span className=\"ui-num\">{agents.length - live - asleep}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}\n          </span>\n        )}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{lastSeen ? (\n              <><span className=\"ui-num\">{live}</span> last seen</>\n            ) : (\n              <><span className=\"ui-num\">{live}</span> live, {asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}<span className=\"ui-num\">{agents.length - live - asleep}</span> offline{space === null ? \"\" : ` on ${space}`}</>\n            )}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "span className=\"ui-num\">{live}</span> live, {asleep > ",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{asleep > 0 && <><span className=\"ui-num\">{asleep}</span> asleep, </>}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{asleep}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/web/client/src/ui/views/AgentsView.tsx",
+      "kind": "derived-output",
+      "anchor": "{agents.length - live - asleep}",
+      "class": "presence-only-glyph/count",
+      "rationale": "Header counts of running, asleep and offline agents, without a claim about work progress."
+    },
+    {
+      "path": "implementations/tui/src/app.tsx",
+      "kind": "indexed-map",
+      "anchor": "({ working: theme.text.feedback.success.base, waiting: theme.text.feedback.warning.base, idle: theme.text.muted, asleep: theme.text.muted, offline: theme.text.faint })[p.status]",
+      "class": "presence-only-glyph/count",
+      "rationale": "App tree row: the status glyph color; presence emphasis only."
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ter((a) => a.status !== \"offline\" && a.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && a.status !== \"asleep\").length\n  items.push({ ",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "eep: { mark: \"☾\", word: \"asleep\" },\n  offline: { mark: \"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": " 0))\n    : p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/tui/src/screen.ts",
+      "kind": "status-token",
+      "anchor": "ffline\" && p.status !== \"asleep\" && p.runtime\n      ? du",
+      "class": "non-render/control"
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "status-token",
+      "anchor": "\"idle\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/personas.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/cli/src/lib/held-name.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": " lifecycleUid))) return \"asleep\";\n    if (p.card.name ==",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": " {\n    if (p.status === \"offline\") continue;\n    if (p.st",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "== name && p.status !== \"asleep\") online = true;\n  }\n  r",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "e;\n    if (p.status === \"asleep\" && (p.card.name === nam",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manager-choice.ts",
+      "kind": "status-token",
+      "anchor": "ng): Promise<\"online\" | \"asleep\" | undefined> {\n  let on",
+      "class": "non-render/control",
+      "rationale": "Distinguishes an occupied sleeping name from an online seat without releasing its lifecycle."
+    },
+    {
+      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/cli/src/lib/manifest/spawn-plan.ts",
+      "kind": "status-token",
+      "anchor": "ter((p) => p.status !== \"offline\" && p.status !== \"asleep",
+      "class": "non-render/control",
+      "rationale": "Excludes sleepers from running status without changing the seat's name occupancy."
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/client/src/lib/roster.ts",
+      "kind": "status-token",
+      "anchor": "\"waiting\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "indexed-map",
+      "anchor": "counts[p.status]",
+      "class": "presence-only-glyph/count",
+      "rationale": "Counts each decoded presence state, including asleep, without claiming work progress."
+    },
+    {
+      "path": "packages/workspace/src/view/mesh-view.ts",
+      "kind": "derived-output",
+      "anchor": "Object.hasOwn(counts, p.status)",
+      "class": "non-render/control",
+      "rationale": "Keeps an unrecognized state out of the numeric counts instead of rendering it."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/tool-specs.ts",
+      "kind": "derived-output",
+      "anchor": "receipt + `\\nmessage_id: ${sent.id}`",
+      "class": "command-ack",
+      "rationale": "The published message ID is part of the storage receipt. It does not confirm delivery or report work progress."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.records.set(input.key, record)",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.slot = record",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "d.act!(request, settle)",
+      "class": "non-render/control",
+      "rationale": "Native action state: binds the action record, its admission slot or its hand-over to the connector; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "`native-action ${r.action}: the sign-in answer was refused: ${why ?? \"its expiry is not a time\"}`",
+      "class": "non-render/control",
+      "rationale": "Native action state: a connector-fault warning for the operator log naming the broken rule; not a presence claim."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "Math.min(until, this.wall() + AGENT_NATIVE_SIGN_IN_TTL_MS)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "us: \"unknown\" });\n      r.expiresAt = at;\n      this.mark(r, { s",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "rl: res.url, expiresAt: iso(at) });\n      this.expireAt",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.expireAt(r, at)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "Math.min(until, this.wall() + AGENT_NATIVE_PREVIEW_TTL_MS)",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": ".restorable, expiresAt: iso(at),\n        ...(res.filesA",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "nown\" });\n      }\n      r.expiresAt = at;\n      return this.end(",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "this.end(r, state)",
+      "class": "non-render/control",
+      "rationale": "Native action state: moves the revision 11 action record between its own states (applying, applied, refused, unknown, authorizing, preview); this is the action state, not presence."
+    },
+    {
+      "path": "extensions/connector-core/src/native-lane.ts",
+      "kind": "derived-output",
+      "anchor": "r.expiry = setTimeout(() => {\n      if (!r.settled && r.state.status === \"authorizing\") this.mark(r, { status: \"unknown\" });\n    }, Math.max(0, at - this.wall()))",
+      "class": "non-render/control",
+      "rationale": "Native action state: computes or schedules the expiry of a sign-in link or preview held in the action record; no presence is rendered."
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "`${c.dim(\"•\")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status)})`",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "renderer-call",
+      "anchor": "nce.card)} is asleep (${statusBadge(ev.presence.status)})`);\n    else\n      pri",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "status-token",
+      "anchor": "us) ?? (peer.status === \"offline\" ? offlineRecipientNotic",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/commands/join.ts",
+      "kind": "derived-output",
+      "anchor": "c.yellow(notice)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/send.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/app.tsx",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/app.tsx",
+      "kind": "derived-output",
+      "anchor": "`${lead}${shown}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": ");\n      const notice = sleepingDmNotice(peer.status) ?? (peer.status === \"of",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": "`→ ${name}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": ");\n      const notice = sleepingDmNotice(peer.status);\n      ctx.notify(notic",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/console/commands.ts",
+      "kind": "derived-output",
+      "anchor": "`called ${name}  ${notice}`",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "status-token",
+      "anchor": "\"asleep\"",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "derived-output",
+      "anchor": "`${ts(Date.now())} ${c.dim(\"status \")} ${who(ev.presence.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "renderer-call",
+      "anchor": "nce.card)} is asleep (${statusBadge(ev.presence.status, !ascii)})`;\n  const label =\n   ",
+      "class": "honest-text",
+      "rationale": "An asleep status event says the named peer is asleep, not that it joined or made work progress.",
+      "proof": {
+        "path": "implementations/cli/smoke/send-refusal-mesh.smoke.ts",
+        "anchor": "check(`${args[0]} prints a first-seen sleeper without claiming it joined`,"
+      }
+    },
+    {
+      "path": "implementations/cli/src/render.ts",
+      "kind": "renderer-call",
+      "anchor": "ho(ev.presence.card)} ${statusBadge(ev.presence.status, !ascii)}${presenceDetail(ev.pre",
+      "class": "honest-text",
+      "rationale": "The shared status badge explicitly qualifies a working row with unknown progress.",
+      "proof": {
+        "path": "implementations/cli/src/ui.ts",
+        "anchor": "return c.green(`${mark(\"●\")}working · progress unknown`);"
+      }
+    },
+    {
+      "path": "packages/workspace/src/control/seat-presence.ts",
+      "kind": "derived-output",
+      "anchor": "freshRelaySleepRefusal(peer, peer?.card.name || name)",
+      "class": "command-ack",
+      "rationale": "Refuses a fresh input relay before execution and explains how to wake its target."
+    },
+    {
+      "path": "packages/workspace/src/chat/compose.ts",
+      "kind": "status-token",
+      "anchor": " draft, notice: { tone: \"waiting\", text: notice } } : { r",
+      "class": "non-render/control"
+    },
+    {
+      "path": "implementations/web/src/web-post.ts",
+      "kind": "derived-output",
+      "anchor": "sleepingDmNotice(peer.status)",
+      "class": "command-ack",
+      "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     }
   ]
 }

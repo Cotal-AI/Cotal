@@ -117,6 +117,7 @@ const W = {
   foreignGrantee: who(B, "builder", "managed-agent"),
   self: who(A, "term", "interactive"),
   selfPlain: who(A, "term2", "interactive"),
+  reopened: who(A, "reopen", "managed-agent"),
 };
 const ledger = new Map(Object.values(W).map((w) => [w.uid, w]));
 const resolveAcl: AclResolver = (t) => {
@@ -260,7 +261,7 @@ try {
   provisioner.on("error", () => {});
   stops.push(() => provisioner.stop());
   await provisioner.start();
-  for (const w of [W.withDispatcher, W.noDispatcher, W.byHand, W.sibling, W.meshWithDispatcher, W.meshNoDispatcher, W.meshServed, W.meshEarly, W.meshStopping])
+  for (const w of [W.withDispatcher, W.noDispatcher, W.byHand, W.sibling, W.meshWithDispatcher, W.meshNoDispatcher, W.meshServed, W.meshEarly, W.meshStopping, W.reopened])
     await provisionAgentDurables(provisioner, { owner: w.owner, actor: w.actor, lifecycleUid: w.uid }, { durableMembership: false });
   calloutNc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(callout.calloutCreds)) });
   startAuthCallout(calloutNc as never, {
@@ -563,8 +564,8 @@ try {
     check("the owner's turn is accepted at once with an id of the grammar, and reads queued", ID.test(id ?? "") && waiting === "queued", { verdict: verdict(q), waiting });
     const took = await lane.commands.dispatchNext();
     const done = await stateOf(W.byHand, id);
-    check("once taken, the harness got the owner's text and images, and the turn reads started",
-      took === "dispatched" && done === "started" && same(laneHarness.turns.at(-1), { text: "look at this", images: [image] }), { took, done, turn: laneHarness.turns.at(-1) });
+    check("once taken, the harness got the owner's text and images under the turn's own id, and the turn reads started",
+      took === "dispatched" && done === "started" && same(laneHarness.turns.at(-1), { text: "look at this", images: [image], id }), { took, done, turn: laneHarness.turns.at(-1) });
     const r = await settled(call(webEp, W.byHand, "turn", { text: "refuse me" }));
     const rid = r.ok && r.value.ok ? (r.value.data as { id?: string }).id : undefined;
     await lane.commands.dispatchNext();
@@ -721,6 +722,32 @@ try {
       pending.every((p) => p.verdict === "ok") && took < 3000 && after.every((s) => s === "unavailable/not-executed"), { pending: pending.map((p) => p.verdict), took, after });
   }
 
+  console.log("\nthe read-back store across a reopen");
+  {
+    // The same endpoint and runtime: close the agent endpoint, open it again, and read `sent`.
+    const reEp = await userEndpoint(W.reopened, { registerPresence: true });
+    const harness = fake({ turn: async () => {} });
+    const first = await openAgentEndpoint(reEp, { warn: () => {}, dispatcher: harness, authed: true });
+    for (const text of ["one", "two"]) await settled(call(webEp, W.reopened, "turn", { text }));
+    const before = await settled(call(webEp, W.reopened, "sent", {}));
+    const was = before.ok && before.value.ok ? (before.value.data as { seq: number; runtime: { id: string }; items: unknown[] }) : undefined;
+    await first.close();
+    const second = await openAgentEndpoint(reEp, { warn: () => {}, dispatcher: harness, authed: true });
+    stops.push(() => second.close());
+    const after = await settled(call(webEp, W.reopened, "sent", {}));
+    const now = after.ok && after.value.ok ? (after.value.data as { seq: number; runtime: { id: string }; items: unknown[] }) : undefined;
+    check("the reopened store is empty, under the same runtime, and its seq is above every seq the first store showed",
+      was !== undefined && now !== undefined && was.items.length === 2 && now.items.length === 0 && now.runtime.id === was.runtime.id && now.seq > was.seq,
+      { was: was && { seq: was.seq, items: was.items.length }, now: now && { seq: now.seq, items: now.items.length } });
+    await settled(call(webEp, W.reopened, "turn", { text: "three" }));
+    const later = await settled(call(webEp, W.reopened, "sent", {}));
+    const l = later.ok && later.value.ok ? (later.value.data as { seq: number; items: { n: number }[] }) : undefined;
+    check("its first item is n 1 and its seq still climbs", l !== undefined && l.items.length === 1 && l.items[0]!.n === 1 && now !== undefined && l.seq > now.seq, l);
+    await until(() => (rosterOf(W.reopened)?.sent?.seq ?? -1) === l?.seq, 5000);
+    check("presence shows the new store's seq", rosterOf(W.reopened)?.sent?.seq === l?.seq, rosterOf(W.reopened)?.sent);
+    await second.close();
+  }
+
   console.log("\na MeshAgent on a per-user mesh");
   const servedBy = (w: Who) => until(() => rosterOf(w)?.prompts !== undefined, 10_000);
   {
@@ -763,7 +790,7 @@ try {
       list.ok && list.value.ok && same(list.value.data, { supported: false }) && verdict(run) === "unimplemented/not-executed", [verdict(list), verdict(run)]);
     check("...and has nothing waiting to dispatch", plain.queuedCommands === 0 && await plain.dispatchNextCommand() === "empty");
     const shown = rosterOf(W.meshNoDispatcher)?.agentEndpoint;
-    check("...and its presence shows agentEndpoint with all five false", same(shown, { interrupt: false, turn: false, images: false, usage: false, setModel: false }), shown);
+    check("...and its presence shows agentEndpoint with all five false, and sent, since an authenticated seat keeps a read-back copy", same(shown, { interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }), shown);
   }
   {
     let cause: string | undefined;
@@ -775,7 +802,7 @@ try {
     stops.push(() => agent.stop());
     await agent.start();
     const shown = () => rosterOf(W.meshServed)?.agentEndpoint;
-    const ALL = { interrupt: true, turn: true, images: true, usage: true, setModel: true };
+    const ALL = { interrupt: true, turn: true, images: true, usage: true, setModel: true, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false };
     check("a MeshAgent with a pi-like dispatcher shows agentEndpoint with interrupt, turn, images, usage and setModel once it serves", await until(() => same(shown(), ALL), 10_000), shown());
     const metaOf = () => (rosterOf(W.meshServed)?.card.meta ?? {}) as Record<string, unknown>;
     const switched = await settled(call(webEp, W.meshServed, "set-model", { model: "big", variant: "high" }));
@@ -787,7 +814,7 @@ try {
     cause = "the command mod is not running";
     changed?.();
     check("when its dispatcher reports that unsupported() names a cause, presence shows none of the five",
-      await until(() => same(shown(), { interrupt: false, turn: false, images: false, usage: false, setModel: false })), shown());
+      await until(() => same(shown(), { interrupt: false, turn: false, images: false, usage: false, setModel: false, sent: true, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false })), shown());
     const notNow = await settled(call(webEp, W.meshServed, "set-model", { model: "small" }));
     check("...and set-model is unimplemented, not-executed, naming the cause", verdict(notNow) === "unimplemented/not-executed"
       && notNow.ok && !notNow.value.ok && notNow.value.error.message.includes("the command mod is not running"), notNow.ok ? notNow.value : verdict(notNow));
@@ -868,7 +895,7 @@ try {
       const served = await until(() => watcher.getRoster().find((p: Presence) => p.card.id === open.id)?.prompts !== undefined, 8000);
       const presence = watcher.getRoster().find((p: Presence) => p.card.id === open.id);
       check("a MeshAgent with a dispatcher on an open mesh serves its agent endpoint, logs nothing about it, and its presence shows the prompts and agentEndpoint fields",
-        open.connected && served && presence?.prompts !== undefined && same(presence?.agentEndpoint, { interrupt: true, turn: false, images: false, usage: false, setModel: false }) && said.length === 0,
+        open.connected && served && presence?.prompts !== undefined && same(presence?.agentEndpoint, { interrupt: true, turn: false, images: false, usage: false, setModel: false, sent: false, steer: false, options: false, setOption: false, nativeControls: false, nativeActions: false }) && said.length === 0,
         { prompts: presence?.prompts, agentEndpoint: presence?.agentEndpoint, said });
       // No row exists on an open mesh: any client that reaches the broker calls as the owner.
       const at = { owner: presence!.card.owner ?? "local", actor: open.id.split(".").pop()!, uid: presence!.lifecycleUid!, runtimeId: presence!.runtime!.id };

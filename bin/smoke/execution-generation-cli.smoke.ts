@@ -2,10 +2,67 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { executionDescriptorPath } from "../cotal.js";
 import { describeExecutionGeneration, retainExecutionGeneration, writeExecutionDescriptor } from "../execution-store.js";
+
+function testPrunedRelease(repo: string, scratch: string): void {
+  const release = (original: string, redirects: Record<string, string> = {}, extra: string[] = []) => {
+    const root = join(scratch, "pruned", original), source = join(repo, original);
+    mkdirSync(root, { recursive: true });
+    for (const item of ["dist", "package.json", ...extra]) cpSync(join(source, item), join(root, item), { recursive: true });
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+    for (const name of Object.keys(pkg.dependencies ?? {})) {
+      const link = join(root, "node_modules", name);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(redirects[name] ?? join(source, "node_modules", name), link, "junction");
+    }
+    return root;
+  };
+  const seatBuilt = existsSync(join(repo, "packages/seat/build/Release", `${process.platform}-${process.arch}`, "peercred.node"));
+  assert.ok(process.platform !== "linux" || seatBuilt, "build the Linux seat helper before running this suite");
+  const seat = seatBuilt ? release("packages/seat", {}, ["build/Release"]) : undefined;
+  const manager = release("implementations/manager");
+  const bin = release("bin", { "@cotal-ai/manager": manager });
+  const entry = (root: string, file: string) => JSON.stringify(pathToFileURL(join(root, file)).href);
+  writeFileSync(join(bin, "manager-preload.mjs"), 'import "@cotal-ai/manager";');
+  const probe = join(scratch, "pruned.mjs");
+  writeFileSync(probe, `
+    import assert from "node:assert/strict";
+    import { closeSync, openSync, rmSync } from "node:fs";
+    import { setTimeout as pause } from "node:timers/promises";
+    ${seat ? `import { flockExclusiveNb, lockExclusiveNb } from ${entry(seat, "dist/index.js")};` : ""}
+    import ${entry(bin, "manager-preload.mjs")};
+    import { createHostedManagers } from ${entry(bin, "dist/daemon/manager.js")};
+    import { createAccountComputer } from ${entry(bin, "dist/daemon/account.js")};
+
+    const home = ${JSON.stringify(join(scratch, "pruned", "home"))};
+    const managers = createHostedManagers(home, "0.0.0");
+    const account = createAccountComputer(home, "0.0.0", { retainAccounts() {}, async settled() {} });
+    for (const file of [${[entry(manager, "dist"), ...(seat ? [entry(seat, "build/Release")] : [])].join(", ")}]) {
+      rmSync(new URL(file), { recursive: true });
+    }
+    try {
+      ${seat ? `const fd = openSync(${JSON.stringify(join(scratch, "pruned.lock"))}, "w");
+      try { assert.equal((process.platform === "linux" ? flockExclusiveNb : lockExclusiveNb)(fd), true); }
+      finally { closeSync(fd); }` : ""}
+      await managers.preflightDisconnect("pruned", { local: true });
+      await managers.disconnect("pruned", { local: true });
+      assert.equal((await managers.repairCleanup("pruned")).repair.state, "kept");
+      await account.start();
+      for (let i = 0; i < 100 && !account.vitals() && !account.vitalsError(); i++) await pause(25);
+      assert.ok(account.vitals(), account.vitalsError() ?? "no vitals sample arrived");
+    } finally { await account.close(); await managers.close(); }
+  `);
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_")));
+  const result = spawnSync(process.execPath, [probe], {
+    env: { ...cleanEnv, HOME: scratch, COTAL_HOME: join(scratch, "home"), XDG_CONFIG_HOME: join(scratch, "config"), DO_NOT_TRACK: "1" },
+    cwd: scratch, encoding: "utf8", timeout: 15_000, windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr.slice(-4000));
+  console.log(`execution generation CLI: ${seat ? "seat lock, " : ""}Manager cleanup and computer vitals survive release pruning`);
+}
 
 if (!["linux", "darwin"].includes(process.platform)) {
   console.log("execution generation CLI: retained execution is unsupported on this platform");
@@ -88,5 +145,6 @@ console.log(updateRuntime.version(), installedCliVersion());`], { env: process.e
     assert.match(stopped.stderr, /ERR_MODULE_NOT_FOUND/);
     assert.ok(readFileSync(executionDescriptorPath(installed)).length > 0);
     console.log("execution generation CLI: version retires the superseded descriptor and refuses a retained package missing its closure");
+    testPrunedRelease(repo, scratch);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

@@ -52,11 +52,12 @@ export async function deleteChannel(ctx: ControlCtx, channel: string): Promise<{
     assertValidChannel(channel);
     if (!isConcreteChannel(channel)) return { ok: false, error: `"${channel}" is a wildcard, not a deletable channel` };
     const conn = await connectOrThrow(ctx, "channel-purger");
+    const target = { servers: conn.server, space: conn.space, tls: conn.tls, channel };
     const r = conn.bearer
       ? await userViewAuth(conn, "channel-purger").then((p) =>
-          clearChannel({ servers: conn.server, space: conn.space, channel, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
+          clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds }),
         )
-      : await clearChannel({ servers: conn.server, space: conn.space, channel, creds: conn.creds });
+      : await clearChannel({ ...target, creds: conn.creds });
     return { ok: true, purged: r.purged };
   } catch (e) {
     return { ok: false, error: (e as Error).message };

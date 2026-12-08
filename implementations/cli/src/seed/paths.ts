@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectorConfigDir, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
+import { connectorConfigDir, extensionsDir, extensionsManifestPath, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
 
 /**
  * Filesystem layout + version identity for the connector seeding engine. Everything the reconcile
@@ -18,6 +18,28 @@ import { connectorConfigDir, SEEDED_EXTENSIONS } from "@cotal-ai/workspace";
 /** The first-party seeded extensions, in a stable seed order: the connectors plus the web dashboard.
  *  Keys of {@link SEEDED_EXTENSIONS}. */
 export const SEED_BUILTINS: readonly string[] = Object.keys(SEEDED_EXTENSIONS);
+
+/** A witnessed prefix whose inventory file is gone while npm still has packages installed. A prefix
+ *  that was never seeded, or an empty prefix, is not this state: there is no inventory to restore. */
+function entryExists(path: string): boolean {
+  try {
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+export function extensionsInventoryMissing(): boolean {
+  if (!existsSync(witnessPath())) return false;
+  if (entryExists(extensionsManifestPath())) return false;
+  const prefix = extensionsDir();
+  try {
+    return lstatSync(join(prefix, "package-lock.json"), { throwIfNoEntry: false })?.isFile() === true
+      || lstatSync(join(prefix, "node_modules"), { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch {
+    return false;
+  }
+}
 
 /** `<config>/cotal/seed` — the seed engine's own state root (NOT inside the npm prefix). */
 export function seedDir(): string {
@@ -68,8 +90,8 @@ export function reconcileChildPath(): string {
 
 /** The durable maintenance-recovery obligation `{rebuildFromDisk?, repairAllSeeded?}`: a `--repair`/
  *  `--reset` writes it BEFORE it destructively quarantines a corrupt manifest/cursor, so a SIGKILL
- *  after the quarantine but before the reinstalls doesn't forget that the built-ins must be rebuilt
- *  from disk (or all reinstalled). Cleared only at the final commit. */
+ *  after the quarantine but before repair commits doesn't forget to rebuild the inventory from
+ *  disk or check all built-ins for damage. Cleared only at the final commit. */
 export function reconcileRecoveryPath(): string {
   return join(seedDir(), "reconcile.recovery.json");
 }
@@ -267,11 +289,11 @@ function repoRootFromHere(): string {
  * prepublish copy). Fails loud if neither carries a `package.json` — a build missing its seeded
  * connectors.
  */
-export function shippedSourceDir(name: string): string {
+export function shippedSourceDir(name: string, bundledOnly = false): string {
   const ext = SEEDED_EXTENSIONS[name];
   if (!ext) throw new Error(`"${name}" is not a first-party seeded extension; only ${SEED_BUILTINS.join(", ")} are seeded`);
   const devDir = join(repoRootFromHere(), ext.srcDir);
-  if (existsSync(join(devDir, "package.json"))) return devDir;
+  if (!bundledOnly && existsSync(join(devDir, "package.json"))) return devDir;
   const pubDir = join(dirname(entryScript()), "..", "seeded-connectors", name);
   if (existsSync(join(pubDir, "package.json"))) return pubDir;
   throw new Error(

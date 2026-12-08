@@ -170,10 +170,10 @@ try {
   // A docs page on a terminal is drawn: headings are titles, a table too wide is one record per row,
   // and it wraps to 80 columns. Only a line that is one word, or one span in backticks, stays wider.
   const unbreakable = (line: string) => !/\S \S/.test(line.trim()) || /^[("']*`[^`]+`[)"',.;:]*$/.test(line.trim());
-  const page = await helpAt(["docs", "cli"], 80);
-  check("cotal docs cli on an 80-column terminal draws its heading and internal link destinations",
-    page.exitCode === 0 && page.all.includes("CLI reference") && !page.all.some((line) => /^#{1,6} /.test(line)) && page.all.some((line) => line.includes("<cli-processes.mdx#daemon>")), page.all.slice(0, 12));
-  check("cotal docs cli on an 80-column terminal fits every line that can break", page.exitCode === 0 && page.all.some((line) => line.includes("<cli-installation.mdx#telemetry>")) && fit(page.all.join("\n"), 80).every(unbreakable), fit(page.all.join("\n"), 80));
+  const page = await helpAt(["docs", "cli-reference"], 80);
+  check("cotal docs cli-reference on an 80-column terminal draws its heading and internal link destinations",
+    page.exitCode === 0 && page.all.includes("CLI reference (full)") && !page.all.some((line) => /^#{1,6} /.test(line)) && page.all.some((line) => line.includes("<cli-processes.mdx#daemon>")), page.all.slice(0, 12));
+  check("cotal docs cli-reference on an 80-column terminal fits every line that can break", page.exitCode === 0 && page.all.some((line) => line.includes("<cli-installation.mdx#telemetry>")) && fit(page.all.join("\n"), 80).every(unbreakable), fit(page.all.join("\n"), 80));
   const usagePage = await helpAt(["docs", "cli-usage"], 80);
   check("cotal docs cli-usage on an 80-column terminal draws a wide table as labeled records",
     usagePage.exitCode === 0 && usagePage.all.includes("CLI usage") && !usagePage.all.some((line) => /^#{1,6} /.test(line) || /^\s*\|[\s:|-]+\|\s*$/.test(line)) && usagePage.all.some((line) => /^ {2}field: +`schemaVersion`$/.test(line)), usagePage.all.filter((line) => line.includes("schemaVersion")));
@@ -237,8 +237,7 @@ try {
   check("cotal help on a 40-column terminal fits every line", listing.exitCode === 0 && fit(listing.shown, 40).length === 0 && listing.all.length > 10, fit(listing.shown, 40));
   check("on 40 columns cotal help wraps its title", listing.all[0] === "cotal - lateral agent coordination over" && listing.all[1] === "NATS", listing.all.slice(0, 2));
 
-  // A classified failure is a report: its message, a labeled record of outcome and code, and the
-  // remedy under `Next`, which wraps at spaces with its continuation under its text.
+  // At 40 columns, the diagnosis wraps and the login command appears below Next.
   const failPty = cotalPty(["ps"], { cwd: home, env, cols: 40, rows: 20 });
   ptys.push(failPty);
   const f = session(failPty);
@@ -247,10 +246,10 @@ try {
   check(
     "a failure on a 40-column terminal wraps under its text",
     f.exitCode === 2 && fit(f.text(), 40).length === 0 &&
-      failLines.join("\n") === [
-        "Request refused", "  no mesh running", "  Outcome", "    refused", "  Code", "    TARGET_NOT_FOUND",
-        "Next", "  sign in to Cotal Cloud with", "  `cotal login`, run `cotal up` in a", "  project, or pass `--server`",
-      ].join("\n"),
+      ["cotal", "cotal.cmd", "pnpm cotal"].some((cli) => failLines.join("\n") === [
+        "Request refused", "  You are not signed in, and no local", "  space is available.",
+        "  Outcome", "    refused", "  Code", "    TARGET_NOT_FOUND", "Next", `  ${cli} login`,
+      ].join("\n")),
     failLines,
   );
 

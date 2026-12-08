@@ -11,8 +11,9 @@ audience: integrators
 a service that serves Cotal to a hosted MCP client over HTTP. A hosted client can send many
 conversations through one bearer and one MCP session, so a request does not say which conversation
 sent it. Each conversation calls `cotal_connect` and passes the `connection_id` it returns on every
-other tool call. A missing, unknown or other-account handle returns `CONNECTION_REQUIRED` and runs
-nothing. No call falls back to another connection of the account.
+other tool call, except a presence-only `cotal_overview` on a host that supports it. A missing,
+unknown or other-account handle returns `CONNECTION_REQUIRED` and runs nothing. No call falls back
+to another connection of the account.
 
 
 ### Host contract
@@ -21,7 +22,7 @@ The host implements `GatewayHost`:
 
 - `account(auth)` returns the account the request authenticated as, read from the SDK's `AuthInfo`.
   It throws when the request has none, and the tool then runs nothing.
-- `open(account, name, context?, selection?, approvalId?)` starts a connection only after the person
+- `open(account, name, context?, selection?, approvalId?, space?)` starts a connection only after the person
   approves its permissions. `selection` is a proposal. Throw `ApprovalRequired` with the request ID,
   approval page, expiry and proposal while they decide. The tool returns a structured pending result
   and a readable link, with no connection handle. `approvalId` resumes one unchanged request when
@@ -31,19 +32,30 @@ The host implements `GatewayHost`:
   variants up to `GATEWAY_NAME_ATTEMPTS`, shortening the base as needed to fit the suffix within
   the name limit. A resumed approval never renames. The collision check and issue must be atomic.
   Other errors reach the caller without renaming and must not carry secrets.
+  When `options.space` is enabled, `open` receives the requested space. Use the host's default when
+  the argument is omitted. Check membership and require permission approval for the resolved space
+  before issuing a connection. If the requested space is not available to the account, refuse the call.
 - `find(account, id)` and `close(account, id)` act only on a connection that account owns.
+- Optional `overview(account, agent?)` reads presence visible to the authenticated account without
+  opening or selecting a connection. Return agent rows with `name`, `status` and optional `activity`
+  (`OverviewPresence`). Filter by the display name if supplied. The gateway limits and formats the
+  reply. Throw if live presence cannot be read. Omit the method if no viewer is available.
+
+`cotal_overview` with `connection_id` uses only the connection that the account owns. If the host
+implements `overview`, the caller may omit `connection_id`, and the call returns presence and activity
+only. On any other host the tool requires `connection_id`. The caller cannot select the account or space in the tool arguments. An invalid
+`connection_id` never falls back to the host viewer. Personal Codex and Claude Code require a
+connection.
 
 `cotal_connect` refuses a name `assertValidName` rejects before it calls `open`. Its reply names
 the channels the new connection reads, may join and may post to, from the configuration its grant
 produced, then carries the connection's orientation card and the shared
 [agent briefing](agent-briefing.mdx), because a conversation that joins here had no launch-time
-system prompt. `GATEWAY_TOOLS` names the mesh tools the gateway offers, `cotal_docs` included. A native
-embedder whose host issues each conversation its own grant may pass `options.tools` from
-`NATIVE_GATEWAY_TOOLS`, which adds spawn, despawn, persona, run and reconnect but not yield.
-The briefing names only tools the connection can call. Registering a tool offers it to no
-connection by itself: a connection calls only the tools its
-host lists in `GatewayConnection.tools`, default `GATEWAY_TOOLS`, and only those its credential's
-capabilities allow. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
+system prompt. `GATEWAY_TOOLS` names the default mesh tools, including `cotal_docs`. An embedder
+may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS`. The MCP tool list is shared
+across connections. Each connection can call only the registered tools its host lists in
+`GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
+reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,
 builds a canonical proposal with core's `conversationSelection`, and hands it to `open`. Its
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
@@ -70,6 +82,12 @@ messages, role requests and @mentions always, other channel traffic only in `ope
 messages, such as quiet channel posts, don't wake a wait. With no wake, the wait returns after
 `options.waitSeconds`, which defaults to `GATEWAY_WAIT_SECONDS` (50). If pull-only messages are
 buffered at timeout, the reply directs the client to `cotal_inbox` without returning those messages.
+A message that wakes a wait called from ChatGPT, which names every tool call's conversation in
+`_meta["openai/session"]`, ends with `WAIT_REPORT_NOW`: a line telling the model to tell the person
+now and not to wait again in this turn. ChatGPT shows a reply, and in voice speaks it, only when the
+model's tool run ends, and a model asked to keep listening chains waits for a minute or more first.
+With the line, the message is shown or spoken within seconds. A voice session asked to keep
+listening then starts the next wait by itself.
 When the connection cannot hear from the broker, the timeout opens with the warning `cotal_inbox`
 gives. Keep `waitSeconds` under
 every proxy and client timeout in front of the service. The reply is one JSON body, so nothing is
@@ -80,21 +98,55 @@ would clear messages clears nothing, so neither takes a message it cannot delive
 when its connection closes, also while the broker is unreachable; it listens for `MeshAgent`'s
 `stopping` event. In `focus` an @mention is not buffered, so the gateway counts the ones
 since the last read, and a wait that starts after one returns it at once. Every other routed tool
-except `cotal_inbox` adds a line to its result when wake-worthy messages are waiting.
+except `cotal_inbox` and `cotal_overview` adds a line to its result when wake-worthy messages are
+waiting.
 
 ### HTTP adapter
 
-`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, waitSeconds? })`
+`handleGatewayRequest(host, { req, res, body?, auth?, source?, instructions?, approvalResume?, selection?, space?, tools?, waitSeconds? })`
 serves one HTTP request to the endpoint with the package's own MCP server, so the embedding service
 never imports an MCP SDK or a zod version of its own. The service authenticates the request, answers
 401 itself when that fails, and passes the result as `auth`. A framework that already parsed the JSON body passes it
-as `body`. `selection` turns on the permission request described above for a hosted endpoint. The endpoint is stateless: each POST gets a fresh server and a JSON response, and every
-other method answers 405. A `cotal_wait` call holds its POST open for up to `waitSeconds`.
+as `body`. `selection` turns on the permission request described above for a hosted endpoint.
+Set `space: true` to offer the optional `space` argument on `cotal_connect`. Otherwise the tool
+does not accept it. The argument selects a target for this connection without changing the default.
+The endpoint is stateless: each POST gets a fresh server and a JSON response, and every other method
+answers 405. A `cotal_wait` call holds its POST open for up to `waitSeconds`.
+Pass the same `tools` set on each request to register tools for that endpoint, or omit it for
+`GATEWAY_TOOLS`.
 `GATEWAY_INSTRUCTIONS` is the server instructions text sent when `instructions` is omitted.
+Its first 512 characters explain what Cotal does, direct the chat to the Cotal tools instead of the
+`cotal` command line, and explain how to connect. If `cotal_connect` returns a pending approval,
+the chat shows the link and waits for the person's decision. After connecting, `cotal_overview`
+answers who is here and what is new, and `cotal_roster` lists everyone. The chat calls `cotal_wait` only when the person asks it to listen.
+If you supply your own instructions for a chat that can join a signed-in space, keep that guidance
+in the first 512 characters and put host-specific details after it. A local-only adapter can describe
+its direct connection path instead. The `cotal mcp` adapter connects directly to local open and
+static spaces and directs signed-in spaces to a hosted or native connector. Keep connection and
+approval IDs local to each conversation.
+
+### Manager calls from a hosted connection
+
+On a user-auth mesh, an in-process `MeshAgent` uses `AgentConfig.userAuth.bearer` for its standing
+connection. To enable manager calls, also supply `userAuth.managerBearer({ managerInstanceId, signal })`.
+Have it obtain a fresh `manager-caller` bearer from the issuer for this connection's space, owner,
+actor and lifecycle. Use the given instance when present, and let the issuer select or refuse when
+it is absent. Return the issuer's refusal with its candidate IDs so the caller can retry with
+`instance`. To keep the issuer's error code, such as `permission-denied` or `resource-exhausted`,
+throw an `EpEnvelopeError` from `@cotal-ai/core` with that code. Any other error reaches the caller
+as `unavailable`. Honor the abort signal and keep secrets out of errors. The connector checks the
+binding and presents the bearer on a separate connection. The broker and manager still enforce
+the issued grant. With only `userAuth.bearer`, manager calls remain unavailable over HTTP and stdio.
+
+To offer manager tools such as `cotal_spawn`, `cotal_despawn`, `cotal_persona`, `cotal_personas` or
+`cotal_run`, add those names to the endpoint's `tools` set and to `GatewayConnection.tools` only for
+a connection whose approved grant includes the capability each tool needs, such as `spawn`. Set
+`AgentConfig.capabilities` from the approved grant, too. Registering the tools does not supply the
+credential or grant permission.
 
 ### Stdio adapter
 
-`serveGatewayStdio(host, { input?, output?, source?, instructions?, waitSeconds?, wake? })` serves the same
+`serveGatewayStdio(host, { input?, output?, source?, instructions?, tools?, waitSeconds?, wake? })` serves the same
 surface over stdio, for a local client such as Claude Desktop that launches one process for all of
 its conversations. A stdio request carries no authentication, so `host.account` receives `undefined`
 and names the local user. A client that cancels a call aborts its signal, so a cancelled wait stops
@@ -120,8 +172,9 @@ a refused handoff. Ordinary inbox reads and waits also clear the latch. An adapt
 inline messages can use `prepareInlineDelivery`: hold whole automatic messages, validate the final
 transport size, recheck the batch before admission, then settle it with the native result. A failed
 or unknown admission releases the hold without committing. Never settle successfully on a preview,
-socket write or queued native call. `GATEWAY_INSTRUCTIONS` combines `GATEWAY_CONNECTING` and
-`GATEWAY_LISTENING`, so an embedder can supply its own listening instructions.
+socket write or queued native call. Start with `GATEWAY_CONNECTING` for the shared guidance.
+Append your own delivery instructions for a client with automatic delivery, or use
+`GATEWAY_LISTENING` for a client that needs to call a tool to receive messages.
 
 ## Private tool results [#private-tool-results]
 
@@ -207,7 +260,9 @@ grants, and their own agents' commands whatever the scope: `inspect`, `ps`, and 
 (`define-persona`, `remove-persona`, `list-personas`, `show-persona`) and
 `goal-result`, plus the reads `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that one
 instance. That `ps` lists only the person's own agents, unless their grant holds `admin`, whose `ps`
-lists every owner's. Operator reads such as `slots` come only with `admin`, and the broker refuses a
+lists every owner's. A person's own view that carries `spawn` also carries
+[`harness-sessions`](control-discovery.mdx#harness-sessions) there, which no managed agent's or
+operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
 
@@ -222,6 +277,126 @@ the returned fact, including its outcome digest, through Web Crypto. Nothing her
 outcomes stay distinct: an error reply is a refusal; a goal accepted but not seen to finish answers
 outcome `unknown` and is read back, never submitted again; a request no instance answered throws
 the stock unanswered error (`unansweredRequest`).
+
+### Agent contract in a browser [#agent-contract-in-a-browser]
+
+`@cotal-ai/core/agent-contract` is what a page needs to read an agent's own endpoint
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)) with no Node built-in: the command names and
+bounds, the input and output types, the closed schemas as data and the command rows
+(`AGENT_COMMANDS`), the AG-UI frame kind, and `eventChannel`, `eventChannelPrincipal` and
+`isEventChannel`, which check the sender of a frame on an agent's event channel. Loading it
+computes no digest. `agentPromptDigestAsync(content)` recomputes a prompt's digest with Web Crypto
+and equals the package root's synchronous `agentPromptDigest` on every input. The compiled
+contracts, the cluster document and the synchronous digest stay on the package root.
+
+A host generates the agent cluster's validators at its build as it does the Manager's: pass
+`agentBrowserContractSource()` from `@cotal-ai/core` to `generateBrowserContracts`. It returns the
+cluster document, its closure digest and each distinct schema root.
+
+### Owner session reader [#owner-session-reader]
+
+`@cotal-ai/owner-session` reads one agent's session for its owner, in a browser or in Node, at agent
+cluster revision 12. It depends on `@cotal-ai/core/agent-contract` only. `openSession(transport)`
+takes a host's `SessionTransport` for one seat and gives one state a UI subscribes to, with `turn`,
+`steer`, `interrupt`, `prompt`, `answer`, `commands`, `run`, `cancel`, `follow`, `modelChoices`,
+`setModel`, `options`, `setOption`, `sentDetail` and `usage`:
+
+- `modelChoices({ query })` searches the selected process's model and effort IDs when the connector
+  serves that read. A reply is discarded if the process changed. Use `setModel` separately to apply
+  a choice. Readers of revision 11 keep their existing native controls.
+- What the agent serves comes from its presence. A control it does not serve rejects with
+  `NotServed` before anything is sent, and nothing falls back to another path.
+- Calls are pinned to the process presence shows, and a sent item is read back from the process
+  that queued it. A host's refusal is a `CallRefused` with its outcome. A turn, command or steer
+  whose effect is `executed` or `unknown`, or whose reply names no usable id, stays in `sent` as
+  `lost` and is never sent again. A steer keeps its key. Asking again with it is a lookup only once
+  the agent has answered for that key, with the steer's item or its own state: the agent binds a key
+  when it hands the words over, and then answers what it answered first without handing them over
+  twice. A steer whose first request got no such answer is not sent again under its key, since that
+  request may never have reached the agent and the same key would start a new steer. The read-back
+  list shows whether its words arrived, and sending them again is a new steer that may hand them
+  over twice. The session keeps its steer keys apart from the rows it shows, at most
+  `STEER_KEYS_MAX`, and sends a lookup only for a key it made, with the same words and run, to the
+  same process, within `STEER_KEY_HELD_MS`, and not while another request under it is out. That
+  age is measured on a monotonic clock (`performance.now()`, or the host's `elapsed`), so a wall
+  clock set back never makes an expired key young.
+- The session holds its transport's one seat. Frames of another seat are refused and counted, and
+  with the delivery subject the decoder checks the sender the broker polices. Frames are ordered by
+  epoch, as history lists them, and by sequence, kept once, and paired. A payload frame that names
+  another thread or run than the event frame at its slot is left out and counted. A missing head
+  shows as a gap, a payload frame with no event frame is counted, and a failed payload read keeps the
+  transcript and says why.
+- Prompts follow the reader rules of SPEC 13.22: the digest is recomputed with Web Crypto, a reply
+  for another prompt or with a malformed state is refused, states never go back from `closed`, the
+  list is read again when presence moves and after a reconnect, and a failed read leaves it stale
+  rather than empty. `unavailable` retires the prompts shown. The settings and the read-back list
+  follow the same rule, and a read-back list that contradicts the one held is read again. A read a
+  reconnect or a second presence move overtook is read again, up to four reads.
+- Every reply is judged against the newest runtime and counter the session has seen, also while a
+  read is out: a reply from a process presence has replaced is not shown as the seat's, for the
+  prompts, the read-back list, the settings, `commands` and `usage`. A prompt a list drops keeps its
+  state while a read that started earlier is out, so a late full read never takes it back from
+  `closed`.
+- It is bounded: 2000 event frames, 256 waiting payload frames, 256 sent items, and a 30 s
+  deadline on its own reads. It notifies a subscriber only when the state it shows changed.
+
+#### Native controls [#owner-session-native-controls]
+
+At agent revision 11 the session reads and acts on the agent's native controls
+([SPEC §13.22](../SPEC.md#1322-the-agent-endpoint)), with three methods and `state().native`:
+
+- `readNativeControls("catalog")` lists the kinds the agent serves. `readNativeControls(kind, { limit?, next?, resourceId? })`
+  reads the first page of that kind's view, or with `next: true` the page after the last one held.
+  `limit` is 1 to 32, 20 when absent. A `history` read names its session with `resourceId`, a row
+  of the latest `sessions` view.
+- `runNativeAction(action, resourceId, args?)` carries out one action on a row of the latest view
+  of its kind. `args` is the action's closed argument object, such as `{ title }` for
+  `session-rename`. Nothing is sent unless the view, from the process presence shows, holds the row
+  and offers the action enabled. The session makes the action's key and never sends the action
+  again.
+- `readNativeActionState(key)` reads how far an action this session sent got, from the process
+  that took it.
+
+The session keeps these rules:
+
+- Every call is pinned to the process presence shows and carries its `runtimeId`. An action's state
+  is read only from the process that took it. When presence shows another runtime, the session
+  drops the catalog and every view, and the actions sent to the old process are marked `gone`. Their
+  state is no longer read, and one that had not settled reads `unknown`.
+- A view holds the pages of one revision, contiguous from the first page. A next page of another
+  revision, or one that repeats a row held, is not taken. A cursor the agent refused, or one older
+  than 120 s on the session's monotonic clock, is not sent again. In each case the rows held stay,
+  marked `restart`, and the next read starts from the first page. A failed read leaves the view
+  held and marked `stale`, never empty. A page that breaks the row rules is refused.
+- `runNativeAction` rejects only when the agent refused before anything ran (`not-executed`). It
+  then keeps no record, and after a stale revision or a missing row it reads the views again. Any
+  other failure, such as a lost reply, resolves with the state `unknown`. The session reads that
+  state again when the presence counter moves.
+- States are typed: `applying`, `applied`, `refused` with its code and reason, `unknown`,
+  `authorizing` and `preview`. A state an action cannot answer reads `unknown`, and `applied`,
+  `refused` and `preview` never change once taken. A preview past its expiry is marked `expired`.
+- A sign-in's link is in the resolved value of `runNativeAction` and `readNativeActionState` only,
+  held in memory until its expiry. `state()` shows the sign-in's expiry and never its link. Past the
+  expiry the state reads `unknown` and the link is dropped.
+- The catalog, the views and the open actions are read again when presence's `nativeControls.seq`
+  moves past the last refresh, after an action settles, and after a reconnect. Nothing is read
+  until the caller asks for a view.
+- A seat whose presence does not show `nativeControls` (or `nativeActions` for an action) is refused
+  with `NotServed` before anything is sent.
+
+`NativeView` is the same reducer with no I/O, for a reader that keeps its own state.
+
+`@cotal-ai/workspace/owner-session` carries the same commands on a `Mesh`: `readNativeControls`,
+`runNativeAction` and `readNativeActionState` each take the seat, the `runtimeId` to pin and the
+command's input without `runtimeId`. They route to that runtime only and never look the runtime up
+again. `nativeCounter(seat)` reads the presence counter. `listHarnessSessions(managerInstanceId, { agent, cwd, cursor?, limit? })`
+asks one Manager instance for a harness's saved sessions before launch
+([`harness-sessions`](control-discovery.mdx#harness-sessions)) and rejects with `AgentCallFailed` when
+that Manager does not list them.
+
+`decodeFrame`, `FrameLog`, `PromptList`, `SentTracker`, `SentList`, `OptionList` and the option
+helpers are exported for a reader that keeps its own state. On this machine,
+`@cotal-ai/workspace/owner-session` reads a space over NATS for the ACP bridge and the CLI console.
 
 ### Manager instance list
 

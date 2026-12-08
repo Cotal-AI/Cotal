@@ -1,9 +1,10 @@
+import type { ExecutionConnector } from "./execution-connector.js";
 /**
  * The manager's `harness-commands` read (SPEC 13.22): the commands and skills a harness would offer a
  * seat started in a directory on this host, read before any seat exists, under the names the seat's
  * `command` takes. Each connector reads them from its own harness (`Connector.commands`).
  */
-import { EpEnvelopeError, fitCommandEntries, loadCotalConfig, ProjectConfigTrustError, rejectionText, spawnEnvAllow, type CommandEntry, type Connector } from "@cotal-ai/core";
+import { EpEnvelopeError, fitCommandEntries, loadCotalConfig, ProjectConfigTrustError, rejectionText, spawnEnvAllow, type CommandEntry } from "@cotal-ai/core";
 import { isCommandFailure, isTrustedProject } from "@cotal-ai/workspace";
 import type { ManagerParts } from "./manager-parts.js";
 
@@ -18,7 +19,7 @@ export async function listHarnessCommands(
 ): Promise<HarnessCommandsOutput> {
   // The same directory rule a spawn's cwd meets, which also refuses a manager whose seats run elsewhere.
   const { cwd } = parts.seatLaunch.resolveSpawnCwd(args.cwd);
-  let connector: Connector;
+  let connector: ExecutionConnector;
   try {
     connector = await parts.harnessResolution.resolveConnector(String(args.agent));
   } catch (e) {

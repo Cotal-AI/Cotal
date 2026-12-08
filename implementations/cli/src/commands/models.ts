@@ -4,6 +4,7 @@ import { extensionNames } from "../ext-loader.js";
 import { cliControl, onFlag, onRerun, refuseControlCreds } from "../lib/control.js";
 import { managerPin } from "../lib/manager-choice.js";
 import { completingFlagValue } from "../lib/completion.js";
+import { recordTelemetryFailure } from "../telemetry.js";
 import { askManager, readFailure, refuseUnregisteredManager, refuseWithoutLiveManager } from "@cotal-ai/workspace/control";
 
 export const modelsFlags = [
@@ -88,6 +89,7 @@ export async function models(args: ParsedArgs): Promise<void> {
       return modelsView(result, atBroker(v.refresh ? `${base} --refresh` : base), atBroker(`${base}${v.harness === undefined ? " -H <application>" : ""} --refresh`), defaults);
     },
   );
+  if (failed.length) recordTelemetryFailure("partial", "OPERATION_PARTIAL", "one or more model catalogs could not be read");
 }
 
 function modelsView(result: ModelsResult, read: string, refresh: string, defaults: string): Report {

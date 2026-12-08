@@ -116,7 +116,7 @@ export interface StatusResult {
     skills: { state: "current" | "not-installed" | "behind" | "unreadable"; total: number; behind: number; retired: number; error: string | null };
     web: { installed: boolean | null; installedError: string | null; url: string | null; urlError: string | null };
   };
-  extensions: { root: string; items: { package: string; label: string; version: string }[] | null };
+  extensions: { root: string; items: { package: string; label: string; version: string; note?: string }[] | null };
   folder: {
     root: string;
     auth: { state: "space" | "spaces" | "none" | "unreadable"; spaces: string[]; userAuth: boolean; error: string | null };
@@ -192,7 +192,7 @@ export interface StatusResult {
   store?: StoreWriteObservation;
   /** One probe of the selected space's running stack manager's own endpoint. Its process record alone
    *  stays `running` while it hangs; absent when no stack manager runs, and older inputs may omit it. */
-  stackManager?: { instanceId: string; pid: number; endpoint: ManagerEndpoint };
+  stackManager?: { instanceId: string; pid: number; endpoint: ManagerEndpoint; suspended?: true };
   /** The selected space's manager endpoint when this stack intentionally omitted its manager. */
   outsideStackManager?: ManagerObservation;
   hints: string[];

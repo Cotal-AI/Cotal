@@ -89,7 +89,7 @@ function hard(condition: unknown, name: string): asserts condition {
 /** The count is a FLOOR. A derived tally proves the suite RAN its assertions, not that it still
  *  CONTAINS them: delete one and the tally quietly reads lower and the shard still passes. Raise it
  *  deliberately when you add a cell; a drop means one vanished. */
-const EXPECTED_CELLS = 56;
+const EXPECTED_CELLS = 57;
 
 if (process.platform === "win32") skipSuite("the Hermes connector is Unix-only");
 
@@ -152,6 +152,8 @@ assert.equal(columnZeroLines(subject.honest).length, 1, "an honest message is on
 assert.ok(subject.honest.startsWith("[dm from Ada / agent] "), `an honest message keeps its attribution: ${subject.honest}`);
 assert.ok(subject.honest.endsWith("just a normal message"), `an honest message keeps its body: ${subject.honest}`);
 assert.equal(control.honest, subject.honest, "the control and the subject agree on honest input, so they differ only on forgeries");
+assert.equal(subject.reply_excerpt, '[dm from Ada] (your message at 2026-12-01T15:00:00.000Z: "Which deployment passed?") It passed.',
+  "a reply shows the original send's time and quote before the reply body");
 
 // The body half. A separator a peer can write is a separator a peer can forge a message with.
 for (const key of ["body_newline", "body_cr", "body_u2028"] as const) {

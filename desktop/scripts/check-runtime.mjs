@@ -127,6 +127,7 @@ try {
     'node_modules/@cotal-ai/connector-core/dist/docs-index.bin',
     'node_modules/@cotal-ai/lang/conformance/corpus.json',
     'node_modules/@cotal-ai/lang/dist/engine/worker-entry.js',
+    'node_modules/@cotal-ai/lang/dist/engine/worker-entry.retained.js',
     'node_modules/@cotal-ai/manager/dist/console/index.html',
     'node_modules/@cotal-ai/manager/dist/console/app.js',
     'node_modules/@cotal-ai/manager/dist/console/session-bundle.js',

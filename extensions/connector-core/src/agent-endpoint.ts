@@ -8,12 +8,20 @@ import { createCommandLane, servedCommands, type CommandDispatcher, type Command
 import { createModelLane } from "./agent-model.js";
 import { createNameLane } from "./agent-name.js";
 import { PROMPT_DESK_MIN_MAX_PAYLOAD, createPromptDesk, type PromptDesk } from "./prompt-desk.js";
+import { steerHandler, steerLaneFor } from "./agent-steer.js";
+import type { SteerAttachment } from "./steer-lane.js";
+import { optionHandlers, optionLaneFor } from "./agent-options.js";
+import { nativeHandlers, nativeLaneFor } from "./agent-native.js";
+import { createSentStore, type SentReports } from "./sent-store.js";
 
 export interface AgentEndpoint {
   /** The prompt desk, where an adapter opens its harness's dialogs. */
   readonly prompts: PromptDesk;
   /** The commands waiting for an idle turn, which the connector runs one per turn. */
   readonly commands: CommandQueue;
+  /** Where a connector reports, late, the run an owner's turn shows in and a command's answer, for
+   *  the read-back store `sent` lists. A report for an id the store has evicted is dropped. */
+  readonly sent: SentReports;
   /** Close every prompt and reply to every caller still waiting, refuse every queued command and
    *  every later `set-name`, `set-label` and `set-model`, then stop serving and wait for the handlers
    *  in flight.
@@ -31,7 +39,8 @@ export interface AgentEndpoint {
  * when an owner's `set-name` or `set-label` is about to change the name or the label. `showModel`
  * puts the model and variant an owner's `set-model` switched the harness to on the agent's card;
  * without it the card takes them as they are. `policed` names the role whose `modelPolicy` the agent launched under, and then every
- * `set-model` is refused.
+ * `set-model` is refused. `authed` says the seat's connection authenticates its owner; only then does
+ * the agent keep a read-back copy and serve `sent` and `sent-item` (SPEC 13.22).
  *
  * Rejects without a lifecycle UID, when the broker refuses the subscription (a credential minted
  * before the rows existed), and when the connection's
@@ -42,7 +51,7 @@ export interface AgentEndpoint {
  */
 export async function openAgentEndpoint(
   ep: CotalEndpoint,
-  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string },
+  opts: { warn(msg: string): void; dispatcher?: CommandDispatcher; onQueued?(): void; first?: FirstCommand; onNamed?(): void; showModel?(switched: SetModelOutput): Promise<void>; policed?: string; authed?: boolean },
 ): Promise<AgentEndpoint> {
   if (typeof opts?.warn !== "function") throw new TypeError("openAgentEndpoint needs opts.warn");
   const max = ep.maxPayload;
@@ -54,21 +63,79 @@ export async function openAgentEndpoint(
     } catch { /* a logger that throws stops nothing */ }
   };
   const desk = createPromptDesk(ep, warn);
-  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first);
+  let showSent = (): void => {};
+  // A store opened again under this runtime starts above every `seq` an earlier one used, and records
+  // each step, so a reader never sees a lower counter for one runtime (SPEC 13.22).
+  const authed = opts.authed === true;
+  const store = createSentStore({
+    authed,
+    ...(authed ? { seqStart: ep.nextSentSeqStart() } : {}),
+    changed: (now) => {
+      ep.noteSentSeq(now.seq);
+      showSent();
+    },
+  });
+  const lane = createCommandLane(opts.dispatcher, opts.onQueued ?? (() => {}), opts.first, store.serves ? store : undefined);
   const naming = createNameLane(ep, warn, opts.onNamed);
-  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed });
-  const serve = ep.servePrincipal({ handlers: [...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler] });
+  // The settings lane is the runtime's, and `set-model` runs through it. A serve attaches only once
+  // `servePrincipal` accepted it, so a second serve this endpoint refuses leaves the first serve's
+  // connector in place, and detaches when the close starts.
+  let showOptions = (): void => {};
+  const options = optionLaneFor(ep.runtimeId, { warn });
+  const model = createModelLane(opts.dispatcher, { show: opts.showModel ?? ((s) => ep.setCardModel(s.model, s.variant)), warn, policed: opts.policed, authed, exclusive: (fn) => options.runExclusive(fn) });
+  // The steer lane is the runtime's: attach once the serve is accepted, detach when the close starts,
+  // so no steer is handed over while the serve drains.
+  const steerLane = steerLaneFor(ep.runtimeId, warn);
+  // The native lane is the runtime's too. It serves only where the connection authenticates the
+  // owner, so an open mesh answers every revision 11 command `unimplemented`.
+  let onNative = (): void => {};
+  const native = nativeLaneFor(ep.runtimeId, { warn });
+  let steer: SteerAttachment | undefined;
+  const steerFor: SteerAttachment = {
+    served: () => steer?.served() ?? false,
+    steer: (req, budget, signal) => steer!.steer(req, budget, signal),
+    detach: () => steer?.detach(),
+  };
+  const serve = ep.servePrincipal({ handlers: [
+    ...desk.handlers(), ...lane.handlers, ...naming.handlers, model.handler, model.choices,
+    ...store.handlers, steerHandler(steerFor), ...optionHandlers(options), ...nativeHandlers(native),
+  ] });
+  steer = steerLane.attach(opts.dispatcher?.steer);
+  const detachOptions = options.attach(opts.dispatcher?.options, () => showOptions());
+  const detachNative = native.attach(opts.dispatcher?.native, authed, () => onNative());
   desk.served(serve.ready);
 
   let closing: Promise<void> | undefined;
   const showServed = (): void => {
     if (closing) return;
-    ep.setAgentEndpointPresence(servedCommands(opts.dispatcher)).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The native flags and the native counter go out in one presence record (SPEC §6), so no reader
+    // sees the flag without its counter or a counter beside a false flag.
+    const nativeFlagsNow = native.flags();
+    ep.setAgentEndpointPresence({ ...servedCommands(opts.dispatcher), sent: store.serves, steer: steerFor.served(), ...options.flags(), ...nativeFlagsNow },
+      nativeFlagsNow.nativeControls ? { seq: native.seq } : null).catch((e) => warn(`presence does not show what the agent endpoint serves: ${(e as Error).message}`));
+    // The settings counter is shown exactly while the flag says `options` is served (SPEC §6).
+    showOptions();
+  };
+  showOptions = (): void => {
+    if (closing) return;
+    const cursor = options.flags().options ? { seq: options.seq } : undefined;
+    ep.setOptionsPresence(cursor).catch((e) => warn(`presence does not show the settings counter: ${(e as Error).message}`));
+  };
+  // A native change can also change whether the connector serves native controls now, so it
+  // derives both flags again, and the counter with them.
+  onNative = showServed;
+  showSent = (): void => {
+    if (closing || !store.serves) return;
+    ep.setSentPresence(store.presence()).catch((e) => warn(`presence does not show the read-back store: ${(e as Error).message}`));
   };
   showServed();
+  showSent();
   opts.dispatcher?.watch?.(showServed);
   const close = (): Promise<void> => (closing ??= (() => {
     ep.off("transport", onTransport);
+    steerFor.detach();
+    detachOptions();
+    detachNative();
     desk.close();
     lane.close();
     naming.close();
@@ -99,5 +166,5 @@ export async function openAgentEndpoint(
     void close();
     throw e;
   }
-  return { prompts: desk, commands: lane, close };
+  return { prompts: desk, commands: lane, sent: store, close };
 }

@@ -9,9 +9,9 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { connect } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
 import {
@@ -44,6 +44,7 @@ import {
 import { authDir, createManagerInstanceIdentity, saveSpaceAuth, workspaceSecretStore } from "@cotal-ai/workspace";
 import { Manager } from "../src/manager.js";
 import { MANAGER_CONTRACTS, MANAGER_ENDPOINT, type ManagerStatus } from "../src/manager-service-contract.js";
+import { seatRecordPath } from "../src/resume.js";
 import {
   activateStaticLifecycle,
   appendStaticCredentialRow,
@@ -230,7 +231,7 @@ try {
       await firstEvictionRelease;
     }
     const failMiddleOnce = alias === "orphan-middle" && count === 1;
-    const failPersistent = alias === "orphan-persistent";
+    const failPersistent = alias === "orphan-persistent" || (alias === "orphan-held" && count === 1);
     const verifiedGone = !(failMiddleOnce || failPersistent);
     return { principal, kicked: verifiedGone ? 1 : 0, remaining: verifiedGone ? 0 : 1, scanComplete: true, verifiedGone };
   };
@@ -314,6 +315,25 @@ try {
   await internals.reconcileStaticLifecycles();
   const foreignRow = internals.managerStatusData().staticReconciliation.failures.find((row) => row.alias === "orphan-foreign");
   check("a foreign frozen retirement is refused literally and never reaches eviction", foreignRow?.disposition === "refused-foreign" && attempts.get("orphan-foreign") === undefined, { foreignRow, attempts: Object.fromEntries(attempts) });
+
+  await writeOrphan("orphan-held");
+  await internals.reconcileStaticLifecycles();
+  const heldKey = JSON.stringify([DEV_OWNER, "orphan-held", identities.get("orphan-held")!.uid]);
+  const heldItem = internals.staticLifecycle.staticReconcileItems.get(heldKey)!;
+  const heldPath = seatRecordPath(root, space, "orphan-held");
+  const heldBytes = '{"version":"cotal-seat-record/v3"}\n';
+  mkdirSync(dirname(heldPath), { recursive: true });
+  writeFileSync(heldPath, heldBytes);
+  if (heldItem.timer) clearTimeout(heldItem.timer);
+  heldItem.timer = undefined;
+  await internals.staticLifecycle.retryStaticReconcile(heldKey);
+  await internals.reconcileStaticLifecycles();
+  const heldStatus = internals.managerStatusData().staticReconciliation.failures.find((row) => row.alias === "orphan-held");
+  check("retry re-reads the newly held record, keeps the slot and bytes, and retains status across sweeps",
+    attempts.get("orphan-held") === 1 && (await slot("orphan-held"))?.phase === "terminalizing" &&
+    readFileSync(heldPath, "utf8") === heldBytes && heldStatus?.disposition === "refused" && heldStatus.lastError === "the seat record holds the durable slot" &&
+    heldStatus.remedy === "Upgrade this Manager to a release that can continue that agent, or start a new agent under another name." &&
+    logs.filter((line) => line.includes(heldPath) && line.includes("unsupported version")).length === 1, heldStatus);
 
   // Shutdown control. A second logical manager can coexist in this space, which isolates its owned
   // rows from the main redrive scenario above. Gate its first exact terminal, request stop, then

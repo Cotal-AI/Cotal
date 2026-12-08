@@ -18,13 +18,14 @@
  *
  * Run: pnpm smoke:up-broker-early-exit
  */
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createSuite, freePort, skipSuite, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
 import { displayWidth } from "@cotal-ai/workspace";
 import { assertScratchHeld, makeScratch } from "../../../bin/smoke/_scratch.js";
 import { clean, nodePty } from "./_console-pty.js";
+import { openTelemetryIntake } from "./_telemetry-intake.js";
 
 if (process.platform === "win32") skipSuite("the stand-in nats-server is a POSIX shell script");
 const scratch = makeScratch(`${SMOKE_BROKER_TOKEN}broker-early-exit-`);
@@ -61,7 +62,23 @@ try {
   mkdirSync(root);
   assertScratchHeld(root, "the project folder");
   const env = envFor(join(scratch, "bin-code"));
-  const foreground = spawnSync(process.execPath, [cli, "up", "--foreground", "--server", `nats://127.0.0.1:${await freePort()}`], { cwd: root, env, encoding: "utf8", timeout: 120_000 });
+  const foregroundServer = `nats://127.0.0.1:${await freePort()}`;
+  const { DO_NOT_TRACK: _optOut, ...foregroundEnv } = env;
+  const intake = await openTelemetryIntake();
+  const foreground = await new Promise<{ status: number | string | null; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, [cli, "up", "--foreground", "--server", foregroundServer], {
+      cwd: root, env: { ...foregroundEnv, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url }, encoding: "utf8", timeout: 120_000,
+    }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout, stderr }));
+  }).finally(async () => {
+    await intake.waitForCommand();
+    await new Promise<void>((resolve) => intake.server.close(() => resolve()));
+  });
+  const event = intake.received.find(row => row.event === "command" && row.command === "up");
+  const sent = JSON.stringify(intake.received);
+  suite.check("foreground: telemetry identifies the broker exit without its private details",
+    event?.outcome === "error" && event.exitCode === 5 && event.errorCode === "OPERATION_FAILED" &&
+    event.errorMessage === "the foreground broker exited unexpectedly" && event.errorStack === null &&
+    !sent.includes(scratch) && !sent.includes(foregroundServer) && !sent.includes("stand-in nats-server"));
   const line = flat(foreground.stderr);
   suite.check("foreground: a broker that exits 1 ends up with exit 5, not its own 1", foreground.status === 5, `${foreground.status} ${line}`);
   suite.check("foreground: its line names the exit and says it came before the mesh was recorded", line.includes(`✗ nats-server exited unexpectedly (code 1) before the mesh "fg" was recorded;`) && !line.includes("stays recorded"), line);

@@ -18,6 +18,8 @@ export interface CredentialState {
   /** Consecutive failed bearer renewals: the retry's step, and whether this run of failures has
    *  already been surfaced. */
   bearerRenewalFailures: number;
+  /** Safe operator text for a missing spawner grant, cleared when a fresh bearer is adopted. */
+  bearerRenewalRefusal?: string;
   /** When the held bearer was adopted: its lifetime's start when it carries no `iat`. */
   bearerAdoptedAtMs: number;
   /** Arms against the credential authenticated on the current wire. nats-core 3.4.0 discards the

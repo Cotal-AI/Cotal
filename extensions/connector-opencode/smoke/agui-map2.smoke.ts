@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { AguiBrackets, AGUI_EVENT_TYPE as T, TOOL_RESULT_EVENT, applyAguiEgressPolicy, type AguiEvent } from "@cotal-ai/connector-core";
 import { createSuite } from "@cotal-ai/smoke-kit";
-import { OpenCode2SessionSource, type OpenCode2Message } from "../src/agui-source2.js";
+import { OpenCode2SessionSource, type OpenCode2Element, type OpenCode2Message } from "../src/agui-source2.js";
 import { createOpenCode2Mapper, type OpenCode2MapperOptions } from "../src/agui-map2.js";
 
 const { check, finish, passed, failed } = createSuite();
@@ -264,6 +264,27 @@ for (const s of all) {
     { types: done.types, violation });
 }
 
-const EXPECTED = 26;
+{
+  const { map } = createOpenCode2Mapper({ threadId: THREAD, mintRunId: () => "run-view" });
+  map({ message: { id: "msg_v1", type: "user", time: { created: 60 }, text: "[user]" } as OpenCode2Message, index: -1 });
+  const tool = (id: string, name: string, input: Record<string, unknown>) => ({ type: "tool" as const, id, name, state: { status: "running" as const, input }, time: { created: 61, ran: 62 } });
+  const content = [
+    tool("v_patch", "apply_patch", { patchText: "*** Begin Patch\n*** Add File: n.ts\n+one\n*** End Patch" }),
+    tool("v_read", "read", { path: "/w/b.ts", offset: 10 }),
+    tool("v_todo", "todowrite", { todos: [] }),
+  ];
+  const step = { id: "msg_v2", type: "assistant", time: { created: 61, streamed: 62 }, content } as unknown as OpenCode2Message;
+  const events = content.flatMap((element, index) => {
+    const u = map({ message: step, index, element: element as unknown as OpenCode2Element, call: true });
+    return (u && "events" in u ? u.events : []) as unknown as { type: string; toolCallId?: string; cotal?: { view?: unknown } }[];
+  });
+  const viewOf = (id: string) => events.find((e) => e.type === T.TOOL_CALL_ARGS && e.toolCallId === id)?.cotal?.view;
+  check("view:apply_patch's ARGS carries one diff per file of its envelope", JSON.stringify(viewOf("v_patch")) === JSON.stringify({
+    kind: "edit", title: "Edit n.ts", locations: [{ path: "n.ts" }], diffs: [{ path: "n.ts", oldText: null, newText: "one" }] }), viewOf("v_patch"));
+  check("view:read takes 2.x's path and the line its offset names", JSON.stringify(viewOf("v_read")) === JSON.stringify({ kind: "read", title: "Read /w/b.ts", locations: [{ path: "/w/b.ts", line: 10 }] }), viewOf("v_read"));
+  check("view:todowrite carries none, and no event but ARGS carries one", viewOf("v_todo") === undefined && events.every((e) => e.type === T.TOOL_CALL_ARGS || e.cotal?.view === undefined), events);
+}
+
+const EXPECTED = 29;
 check(`meta:every cell ran - ${EXPECTED} expected`, passed() + failed() === EXPECTED, `${passed() + failed()} cells reported`);
 finish();

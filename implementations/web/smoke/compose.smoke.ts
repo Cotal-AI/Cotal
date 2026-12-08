@@ -208,6 +208,15 @@ const answer = (id: string, operatorId = OP): SendAnswer => ({ ok: true, id, ope
   same("2.5 the row goes once the feed delivers the message itself", h.store.get().drafts[composeKey(REVIEW)].outgoing, []);
 }
 {
+  const warning = "The recipient is asleep. Delivery is not confirmed.";
+  const h = harness({ send: async () => ({ ...answer("dm-1"), warning }) });
+  h.store.set({ roster });
+  await h.ctl.send(RV2, "hello");
+  const { drafts, operatorId } = h.store.get();
+  ok("a stored sleeper DM shows the server warning in the dashboard composer",
+    textOf(note(centre({ drafts, operatorId }, rv2Route))) === warning, drafts);
+}
+{
   const h = harness({ send: async () => { throw new SendRefused(502, BROKER); } });
   h.store.set({ roster });
   let thrown: unknown;

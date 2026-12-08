@@ -9,10 +9,10 @@ import {
 } from "@cotal-ai/core";
 import {
   ConfirmationRequired,
-  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, plainFlag, presentationOf, recordOperationWarning, targetFlags, writeResult,
+  checkServer, codeSpan, CommandFailure, findMesh, jsonFlag, plainFlag, presentationOf, recordOperationWarning, targetFlags, userViewAuthOrThrow, writeResult,
   type Presentation, type Report,
 } from "@cotal-ai/workspace";
-import { connectOrThrow, userViewAuthOrExit } from "../lib/connect.js";
+import { connectOrThrow } from "../lib/connect.js";
 import { batchedRead } from "../lib/transient.js";
 import { MAX_BUFFER } from "@cotal-ai/workspace/chat";
 import { canPrompt } from "./meshes-wizard.js";
@@ -142,11 +142,11 @@ export async function channels(args: ParsedArgs): Promise<void> {
   const connection = await connectOrThrow(values, profile);
   if (values.delivery === "durable" && connection.mode !== "auth" && connection.mode !== "user")
     throw new CommandFailure("refused", "UNSUPPORTED", "the selected mesh has no recorded authenticated delivery service; durable membership was not promised by a metadata write", { target: { space: connection.space, mode: connection.mode ?? "unrecorded" }, remedy: "select a registered authenticated space with its delivery service, or use --delivery live for a live-only channel" });
-  const user = connection.bearer && writes ? await userViewAuthOrExit(connection, profile === "channel-purger" ? "channel-purger" : "channel-writer") : undefined;
+  const user = connection.bearer && writes ? await userViewAuthOrThrow(connection, profile === "channel-purger" ? "channel-purger" : "channel-writer") : undefined;
   const auth = user ? { bearer: user.bearer, sentinelCreds: user.sentinelCreds }
     : connection.bearer ? { bearer: connection.bearer, sentinelCreds: connection.sentinelCreds }
     : { creds: connection.creds };
-  const options = { servers: connection.server, space: connection.space, ...auth };
+  const options = { servers: connection.server, space: connection.space, tls: connection.tls, ...auth };
   const target = { space: connection.space, ...(name ? { channel: name } : {}) };
   if (!writes) {
     const full = await readChannelRegistry({ ...options, directGet: batchedRead(connection, channelBucket(connection.space)) });
@@ -172,6 +172,10 @@ export async function channels(args: ParsedArgs): Promise<void> {
       wrote = await seedChannelRegistry({ ...options, file });
     }
   } catch (error) {
+    if (error instanceof Error && error.cause instanceof Error && error.cause.message === "server does not support 'tls'") {
+      if (purged === undefined) throw new CommandFailure("refused", "DEPENDENCY_UNAVAILABLE", error.message, { target });
+      throw new CommandFailure("partial", "OPERATION_PARTIAL", error.message, { target, changed: [{ kind: "channel-history", channel: name, purged }] });
+    }
     // The purge went through and the registry step did not: report the partial outcome below.
     if (error instanceof ChannelRegistryRemovalFailed) purged = error.purged;
     // A write that kept losing the revision race to other writers saved nothing.
@@ -237,7 +241,7 @@ export async function refuseUnknownChannel(name: string, values: Values, target:
   const reader = await connectOrThrow(values, "operator");
   const auth = reader.bearer ? { bearer: reader.bearer, sentinelCreds: reader.sentinelCreds } : { creds: reader.creds };
   let registry: ChannelRegistryRead;
-  try { registry = await readChannelRegistry({ servers: reader.server, space: reader.space, ...auth, directGet: batchedRead(reader, channelBucket(reader.space)) }); }
+  try { registry = await readChannelRegistry({ servers: reader.server, space: reader.space, tls: reader.tls, ...auth, directGet: batchedRead(reader, channelBucket(reader.space)) }); }
   catch (error) {
     if (isPublishPermissionDenied(error)) return;
     throw error;

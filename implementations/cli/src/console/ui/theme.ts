@@ -25,6 +25,7 @@ export const STATUS: Record<PresenceStatus, { dot: string; color: string; word: 
   working: { dot: "●", color: "green", word: "working" },
   waiting: { dot: "◐", color: "yellow", word: "waiting" },
   idle: { dot: "○", color: "gray", word: "idle" },
+  asleep: { dot: "☾", color: "gray", word: "asleep" },
   offline: { dot: "⨯", color: "gray", word: "offline" },
 };
 

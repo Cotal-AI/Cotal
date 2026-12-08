@@ -132,6 +132,14 @@ check("rerunning setup uses the newly added provider", t3Run("acp-audit").includ
 check("refresh does not rewrite unrelated ACP providers", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 writeFileSync(t3, "{ not json");
 check("a file that does not parse is refused and left as it was", throws(() => t3Run("demo"))?.includes("is not valid T3 Code settings") === true && readFileSync(t3, "utf8") === "{ not json");
+for (const [cause, text] of [["invalid JSON", "{ not json"], ["non-object settings", "[]"], ["non-object providers", '{"providerInstances":false}']] as const) {
+  writeFileSync(t3, text);
+  const error = throws(() => t3Provider.refresh!.run({ cotal }));
+  check(`after ${cause}, refresh directs the operator back to the original command`, !!error && error.includes("retry the original command") &&
+    !error.includes("cotal setup") && readFileSync(t3, "utf8") === text);
+}
+writeFileSync(t3, audit);
+check("refresh succeeds after repairing the settings without another setup", t3Provider.refresh!.run({ cotal }) === "providers for acp-audit are current" && readFileSync(t3, "utf8") === audit);
 const long = "s".repeat(64);
 check("a long space name still makes a valid T3 id", /^[a-zA-Z][a-zA-Z0-9_-]*$/.test(t3InstanceId(long)) && t3InstanceId(long).length === 64 && t3InstanceId(long) !== t3InstanceId(`${long.slice(0, 63)}t`));
 rmSync(t3);
@@ -186,6 +194,20 @@ check("Zed refresh repairs missing direct and Node Cotal launchers",
   JSON.stringify(refreshedAgents["Cotal (project)"]?.args) === JSON.stringify([entry, "acp", "--space", "project"]) &&
   JSON.stringify(refreshedAgents["Cotal (demo)"]?.args) === JSON.stringify([entry, "acp", "--space=demo"]), refreshedAgents);
 check("a second Zed refresh writes nothing", zedRefresh() === "agents for project, demo are current" && readFileSync(zed, "utf8") === zedRefreshed);
+// An unrelated JSON string may contain a valid replacement character, or a byte a lossy read would replace with it.
+const { readSettings, writeSettings } = await import("../src/setup/settings-file.js");
+const valid = '{"label":"�"}';
+writeFileSync(zed, valid);
+const observed = readSettings(zed, "Zed");
+const invalid = Buffer.concat([Buffer.from('{"label":"'), Buffer.from([0xff]), Buffer.from('"}')]);
+writeFileSync(zed, invalid);
+const beforeBackups = backups(zed).length;
+check("Zed setup refuses invalid UTF-8 without rewriting or backing up the file", throws(() => zedRun("demo"))?.includes("not valid UTF-8") === true &&
+  readFileSync(zed).equals(invalid) && backups(zed).length === beforeBackups);
+check("settings changed to invalid bytes since the read are not replaced", throws(() => writeSettings(observed, [{ path: ["new"], value: true }]))?.includes("not valid UTF-8") === true && readFileSync(zed).equals(invalid));
+writeFileSync(zed, valid);
+zedRun("demo");
+check("a valid replacement character survives the settings edit", JSON.parse(readFileSync(zed, "utf8")).label === "�");
 // A settings file kept in a dotfiles folder and linked into place.
 const dotfiles = join(home, "dotfiles");
 mkdirSync(dotfiles);

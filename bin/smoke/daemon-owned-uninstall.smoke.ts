@@ -8,7 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { acquireLock } from "@cotal-ai/core";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { killAndAwaitExit, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { daemonPaths, type DaemonPaths } from "../daemon/endpoint.js";
 import { managerViaDaemon, openVerified, queryDaemon } from "../daemon/client.js";
 import { requestInstalledDaemon } from "../daemon/install.js";
@@ -92,8 +92,8 @@ async function checkRepairLock(paths: DaemonPaths, pid: number, env: NodeJS.Proc
   }
 }
 
-type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal";
-for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal"] as const satisfies readonly Mode[]) {
+type Mode = "owned" | "native-stop" | "stopped" | "foreground" | "changed-source" | "foreign-receipt" | "native-refusal" | "busy-endpoint" | "busy-once";
+for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-source", "foreign-receipt", "native-refusal", "busy-endpoint", "busy-once"] as const satisfies readonly Mode[]) {
   const root = mkdtempSync(join(tmpdir(), "dou-"));
   const home = join(root, "home"), config = join(root, "config"), rt = join(root, "rt"), native = join(root, "native");
   for (const path of [home, config, rt, native]) mkdirSync(path, { mode: 0o700 });
@@ -113,7 +113,7 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
   const pidFile = join(root, "owned-pid");
   writeFileSync(join(native, "systemctl"), `#!${process.execPath}\nimport { appendFileSync, existsSync, readFileSync } from 'node:fs';\nconst args=process.argv.slice(2).join(' ');\nif(args==='--user show-environment') { ${mode === "owned" ? `if(!existsSync(${JSON.stringify(pidFile)}))process.exit(1);` : ""} console.log(${JSON.stringify(`XDG_CONFIG_HOME=${config}`)}); }\nelse {appendFileSync(${JSON.stringify(effects)},args+'\\n');${mode === "native-refusal" ? "process.exit(1);" : ""}${mode === "native-stop" ? `if(args.includes(' stop '))process.kill(Number(readFileSync(${JSON.stringify(pidFile)},'utf8')),'SIGTERM');` : ""}}\n`, { mode: 0o700 });
   const daemonEntry = mode === "foreground" ? entry : join(repo, "bin/dist/daemon-native.js");
-  const daemon = spawn(process.execPath, [daemonEntry, "daemon", "serve"], { env, cwd: root, stdio: "ignore" });
+  const daemon = spawn(process.execPath, [daemonEntry, "daemon", "serve"], { env: smokeTelemetryEnv(env), cwd: root, stdio: "ignore" });
   try {
     let pid: number | undefined;
     for (let i = 0; ; i++) {
@@ -140,12 +140,39 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
     if (mode === "stopped") await killAndAwaitExit(daemon, "SIGTERM");
     if (mode === "changed-source") writeFileSync(unitPath, `${source}# changed\n`);
     if (mode === "foreign-receipt") writeFileSync(receiptFile, JSON.stringify({ ...receipt, unit: "foreign.service" }));
-    const command = spawn(process.execPath, [entry, "daemon", "uninstall", "--yes", "--json"], { env, cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+    const nodeArgs: string[] = [];
+    const busyTrace = join(root, "busy-connects");
+    if (mode === "busy-endpoint" || mode === "busy-once") {
+      const preload = join(root, "busy-endpoint.mjs");
+      writeFileSync(preload, `import net from 'node:net';
+import { appendFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const path = ${JSON.stringify(paths.socket)};
+const connect = net.connect;
+let failed = false;
+net.connect = (address, ...args) => {
+  if (address !== path || (${mode === "busy-once"} && failed)) return connect(address, ...args);
+  failed = true;
+  appendFileSync(${JSON.stringify(busyTrace)}, 'busy\\n');
+  const socket = new net.Socket();
+  queueMicrotask(() => socket.destroy(Object.assign(new Error('connect EAGAIN ' + path), { code: 'EAGAIN', syscall: 'connect', address: path })));
+  return socket;
+};
+syncBuiltinESMExports();\n`);
+      nodeArgs.push("--import", preload);
+    }
+    const command = spawn(process.execPath, [...nodeArgs, entry, "daemon", "uninstall", "--yes", "--json"], { env: smokeTelemetryEnv(env), cwd: root, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     command.stdout.on("data", b => output += b);
     command.stderr.on("data", b => output += b);
     const code = await new Promise<number | null>(resolve => command.once("exit", resolve));
-    if (mode === "owned" || mode === "native-stop" || mode === "stopped") {
+    if (mode === "busy-once") {
+      assert.equal(readFileSync(busyTrace, "utf8"), "busy\n");
+      console.log(`BUSY ONCE: exit=${code}, nativeSubmitted=${existsSync(effects)}`);
+      assert.equal(code, 0, "uninstall retries a single busy connection before sending shutdown");
+      assert.equal(readFileSync(effects, "utf8").split("\n").filter(line => /\bstop\b/.test(line)).length, 1, "uninstall does not replay the native stop");
+    }
+    if (mode === "owned" || mode === "native-stop" || mode === "stopped" || mode === "busy-once") {
       assert.equal(code, 0, output);
       if (mode === "owned") assert.match(readFileSync(daemonLog, "utf8"), /native ownership owned: verified/, "uninstall verifies ownership while holding the repair lock");
       let answering = false;
@@ -158,6 +185,17 @@ for (const mode of ["owned", "native-stop", "stopped", "foreground", "changed-so
     } else {
       assert.notEqual(code, 0, output);
       assert.ok(existsSync(unitPath) && existsSync(receiptFile), `${mode}: uncertain or unowned removal retains source and receipt`);
+      if (mode === "busy-endpoint") {
+        assert.equal(readFileSync(busyTrace, "utf8"), "busy\nbusy\n", "uninstall makes only one retry on a busy endpoint");
+        const { outcome, error } = JSON.parse(output);
+        assert.equal(code, 3);
+        assert.equal(outcome, "unknown");
+        assert.equal(error.code, "OPERATION_UNKNOWN");
+        assert.equal(error.message, "the local daemon endpoint is busy; uninstall was not confirmed");
+        assert.match(error.remedy, /daemon status.*daemon uninstall --yes/);
+        assert.equal(readFileSync(unitPath, "utf8"), source);
+        assert.equal(readFileSync(receiptFile, "utf8"), JSON.stringify(receipt));
+      }
       if (mode !== "native-refusal") {
         const reply = await queryDaemon({ paths });
         assert.ok(reply.ok && reply.result.pid === pid, `${mode}: same daemon remains answering`);

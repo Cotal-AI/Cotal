@@ -54,3 +54,6 @@ export function moveLegacyHermesFork(space: string, name: string): string | unde
 
 /** The seat's record of a `--resume` fork, written by plugin/cotal/resume.py. */
 export const HERMES_FORK_RECORD = "cotal-resume.json";
+
+/** A local fork reference is not a native ID and never selects a source database. */
+export const isHermesForkRef = (value: string | undefined): value is `hfr1_${string}` => value !== undefined && /^hfr1_[A-Za-z0-9_-]{24}$/.test(value);

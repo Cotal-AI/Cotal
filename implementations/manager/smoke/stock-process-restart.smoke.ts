@@ -32,6 +32,7 @@ import {
   mintMembershipObserverCreds,
   newIdentity,
   openMembersRegistry,
+  presenceBucket,
   principalKey,
   readMember,
   recordsBucket,
@@ -46,6 +47,7 @@ import { processStartToken } from "@cotal-ai/seat";
 const REPO = resolve(import.meta.dirname, "../../../");
 const TSX = join(REPO, "node_modules", ".bin", "tsx");
 const BIN = join(REPO, "bin", "cotal.ts");
+const BUILT_BIN = join(REPO, "bin", "dist", "cotal.js");
 const CORE_DIST = join(REPO, "packages", "core", "dist", "index.js");
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -311,9 +313,9 @@ function spawnDaemon(name: string, gen: number, args: string[]): { proc: ChildPr
   return { proc, output: () => output };
 }
 
-const runCli = (args: string[]) => {
-  const r = spawnSync(TSX, [BIN, ...args], {
-    cwd: root, env: daemonEnv, encoding: "utf8",
+const runCli = (args: string[], built = false) => {
+  const r = spawnSync(built ? process.execPath : TSX, [built ? BUILT_BIN : BIN, ...args], {
+    cwd: root, env: daemonEnv, encoding: "utf8", timeout: 60_000,
   });
   return { code: r.status, out: r.stdout || "", err: r.stderr || "" };
 };
@@ -411,6 +413,36 @@ try {
   const initialChildStart = childPid ? processStartToken(childPid) : undefined;
   check("PROCESS: child start identity captured", initialChildStart !== undefined, { initialChildStart });
 
+  const repeatArgs = ["spawn", "worker", "--name", "worker", "--space", space, "--server", servers, "--agent", "scripted-sdk", "--detach", "--no-events"];
+  if (childPid === undefined) throw new Error("sleep fixture needs the owned worker PID");
+  const presence = await kvm.open(presenceBucket(space));
+  const workerRow = await presence.get(workerKey);
+  if (!workerRow) throw new Error(`no presence for managed worker ${workerKey}`);
+  const row = JSON.parse(new TextDecoder().decode(workerRow.value));
+  // Park only the owned worker so its regular heartbeat cannot overwrite the test row.
+  process.kill(childPid, "SIGSTOP");
+  try {
+    const sleepRow = () => presence.put(workerKey, JSON.stringify({ ...row, status: "asleep", ts: Date.now() }));
+    await sleepRow();
+    const sleepingSpawn = runCli([...repeatArgs, "--plain"], true);
+    check("ASLEEP: built spawn reports the occupied name and no launch",
+      sleepingSpawn.code === 0 && /^Name occupied\s*$/m.test(sleepingSpawn.out) &&
+        sleepingSpawn.out.includes("worker is asleep and still holds its name; nothing new was launched."), sleepingSpawn);
+    await sleepRow();
+    const sleepingJson = runCli([...repeatArgs, "--json"], true);
+    const receipt = sleepingJson.code === 0 ? JSON.parse(sleepingJson.out) : undefined;
+    check("ASLEEP: built spawn JSON keeps the existing no-op kind and offers no attach",
+      receipt?.outcome === "no-op" && receipt.result?.kind === "already-running" && receipt.result.name === "worker" &&
+        receipt.result.attach === null, sleepingJson);
+  } finally {
+    process.kill(childPid, "SIGCONT");
+  }
+  if (!await until(() => existsSync(childOnlineFile), 5_000)) throw new Error("sleep fixture worker did not resume");
+  rmSync(childOnlineFile);
+  const asleepSlot = slotKey ? await records.get(slotKey) : null;
+  check("ASLEEP: spawn leaves the original lifecycle in the durable slot",
+    !!asleepSlot && JSON.parse(new TextDecoder().decode(asleepSlot.value)).lifecycleUid === workerUid);
+
   if (childPid) {
     try { process.kill(childPid, "SIGUSR1"); } catch {}
     await until(() => existsSync(childOfflineFile), 5_000);
@@ -419,7 +451,7 @@ try {
   check("OFFLINE: durable memberships retained while offline", await memberRow("general", workerUid!) && await memberRow("dynamic", workerUid!));
 
   // The manager still runs the child while its presence is offline, so the CLI reports a no-op.
-  const repeatSpawn = runCli(["spawn", "worker", "--name", "worker", "--space", space, "--server", servers, "--agent", "scripted-sdk", "--detach", "--no-events"]);
+  const repeatSpawn = runCli(repeatArgs);
   check("OFFLINE: hard-pinned spawn reports the existing worker without launching another",
     repeatSpawn.code === 0 && /worker is already running on .+; nothing new was launched\./.test(repeatSpawn.out),
     repeatSpawn);

@@ -28,6 +28,19 @@
 import { PermissionViolationError, type NatsConnection } from "@nats-io/nats-core";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 
+/** Only a typed publish violation proves the broker did not store the message.
+ * A subscription violation can come from the acknowledgment inbox after a successful publish.
+ * A permission-shaped string has no operation and cannot distinguish these outcomes. */
+export function isPublishPermissionDenied(e: unknown): boolean {
+  const typed =
+    e instanceof PermissionViolationError
+      ? e
+      : (e as { cause?: unknown } | null)?.cause instanceof PermissionViolationError
+        ? ((e as { cause: PermissionViolationError }).cause)
+        : undefined;
+  return typed?.operation === "publish";
+}
+
 /** What a broker refusal can mean, for every refusal message (SPEC 13.2). The broker fixes a
  *  connection's permissions when it authenticates, so a grant made later reaches only a new
  *  connection: a refusal must not tell a caller that was just granted that it holds no grant. */

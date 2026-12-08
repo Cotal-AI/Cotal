@@ -8,6 +8,9 @@ const app = (name: string, state: AgentApp["state"], extra: Partial<AgentApp> = 
 test("rows say where each application stands and offer the one next step", () => {
   assert.deepEqual(rowView(app("claude", "signed-in", { version: "2.1.3" }), undefined, "darwin"), { tone: "ready", status: "Signed in · version 2.1.3" });
   assert.deepEqual(rowView(app("pi", "installed"), undefined, "linux"), { tone: "ready", status: "Installed" });
+  assert.deepEqual(rowView(app("claude", "auth-unknown"), undefined, "linux"), {
+    tone: "warn", status: "Cotal couldn't check whether you're signed in.", action: { kind: "check-again", label: "Check again" },
+  });
   assert.deepEqual(rowView(app("codex", "signed-out", { version: "0.1" }), undefined, "win32"), { tone: "warn", status: "Installed · version 0.1, not signed in", action: { kind: "sign-in", label: "Sign in", primary: true } });
   assert.deepEqual(rowView(app("jcode", "missing"), undefined, "linux"), { tone: "missing", status: "Not installed · installs from jcode.example", action: { kind: "install", label: "Install" } });
   // Before Install, a row says what it downloads and from where, and who declared the installer when it is not Cotal.

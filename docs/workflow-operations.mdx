@@ -61,8 +61,12 @@ The manager hosts runs. `cotal run start` hands the program to the manager of th
 it in its own process, and answers with the id once the run is recorded. The terminal is free the
 moment the id prints. The run continues on the manager through every pause. On restart, the manager
 takes back eligible runs recorded as running, using the journal to continue under a new epoch.
-If the startup scan fails, the manager keeps serving requests and retries the scan in the background.
+The manager reports ready while this scan can still be in progress. Workflow start and resume
+requests return `unavailable` until the first scan and its takeovers finish. If the scan fails,
+the manager opens the workflow gate and retries the scan in the background.
 If it logs that retries are exhausted, use `cotal run resume <runId>` after the broker is reachable.
+If a stopped stack last ran without a Manager, the restart suggestion preserves that choice.
+Before retrying a hosted start, make sure the selected space has a Manager that can host runs.
 
 `resume` names a run the manager recorded and is refused while the manager is already driving it, and for
 a run recorded `completed` or `failed`, whose journal already holds its outcome. Bare
@@ -103,6 +107,13 @@ cotal run amend run-3f2a90c41b7e0d5a6c884e19b02df4a1 "/checkpoint:approve#0" --v
 cotal run check run-3f2a90c41b7e0d5a6c884e19b02df4a1 build-v2.cotal.js   # check an edited program against the journal
 ```
 
+If `run show` has an invalid Manager pin and a missing or invalid run ID, correct the pin first.
+The suggested roster lookup keeps the selected space and broker when they can be displayed safely.
+
+Both `answer` and `amend` take JSON in `--value`. Plain text needs the double quotes of a JSON string,
+for example `"yes"`. If the value is refused as invalid JSON, correct only that value and keep the
+other arguments. The CLI sends nothing on this refusal.
+
 To recover an interrupted run, resume it only after it no longer has an active driver.
 Answer a checkpoint on an active run directly with `cotal run answer`.
 
@@ -117,7 +128,8 @@ remove that option and its value and keep the other arguments. An edited program
 `fork`, never a resume. `cotal run check <runId> <program>` is that check: it
 replays the run's journal and walks the edited program over it, prints whether the migration is
 admissible, how many journal rows the walk accounted for, every orphaned step with its verdict and
-code, and exits 0 on admissible and non-zero on not. It reads only, under the same credential
+code, and exits 0 on admissible and non-zero on not. The check prints text. If the run ID starts
+with a dash, put the options first and pass the ID after `--`. It reads only, under the same credential
 `show` reads on, and the commit side is not reachable yet: the report itself says what a commit
 would file and that this invocation filed nothing. An answer is recorded under the answerer the
 manager knows from the caller's credential: a managed agent by its name, anyone else by their
@@ -133,7 +145,12 @@ retry a moment later is the whole remedy.
 `--local` drives the run in this process instead: `start`, `resume` and `answer` exit when the
 drive settles, `--by <who>` names the answerer, and `cotal run resume <runId> --local --file
 <program>` is how a run with no recorded program is continued. A local resume refuses completed or
-failed runs without running their programs again or changing their journals. On a static mesh the
+failed runs without running their programs again or changing their journals. When a local drive
+records a failure, its suggested journal read keeps the run's space and any explicit endpoint and broker.
+Local `start` and `resume` print text only. If either refuses `--json` or `--plain`, remove the
+output flag and keep the rest of the original command.
+
+On a static mesh the
 local drive mints the run's own credential from the folder's trust material, so it runs from the
 mesh's project folder. A local start also names the run's channel ceiling itself:
 `--admit-read <channels> --admit-publish <channels>`, comma-separated patterns or `none`, both
@@ -177,7 +194,7 @@ without rewriting them. Endpoint names keep their separate DNS-label grammar.
 ## Run admission [#run-admission]
 
 A hosted run is **admitted** under the caller that started it. The caller's credential is an
-issuance ([identity and auth](identity-and-auth.mdx#issued-authority)): its requests ride a
+issuance ([identity and auth](identity-authority.mdx)): its requests ride a
 versioned rail that carries the credential's generation, and the manager resolves that
 generation's recorded permission ceiling and writes it beside the run before the driver starts.
 That ceiling, the caller's own channel scope as it was issued, is what the run may read and post

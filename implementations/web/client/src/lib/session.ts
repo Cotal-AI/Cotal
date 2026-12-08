@@ -488,7 +488,7 @@ export type CallState = "running" | "pending" | "noResult" | "done" | "failed" |
 
 /** A call's state. With a marker, `failed` or `done`. Without one: `called` when the connector reports
  *  no tool status or when the call is not trailing; else `noResult` when it has no turn, or its turn
- *  ended or was superseded; else by presence: working `running`, waiting `pending`, idle or offline
+ *  ended or was superseded; else by presence: working `running`, waiting `pending`, and otherwise
  *  `noResult`. `trailing` means the call sits in its turn's last `tools` step and nothing but calls
  *  follows it. Never `failed` without the marker's isError. */
 export function callState(call: ToolCall, at: { turn?: Turn; trailing: boolean; status: Status; toolStatus: boolean }): CallState {

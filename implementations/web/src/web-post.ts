@@ -8,6 +8,8 @@ import {
   mintLifecycleUid,
   newIdentity,
   mentionsIn,
+  sleepingDmNotice,
+  type Presence,
   type SpaceAuth,
 } from "@cotal-ai/core";
 import { c } from "@cotal-ai/workspace";
@@ -86,7 +88,7 @@ export const POST_OFF_EXPIRED = "The operator credential expired. Restart cotal 
 
 /** What `POST /api/send` answers for a post that went out. `seq` is a DM's stored sequence, the
  *  broker's proof that it kept the message; a channel post has none. */
-export interface SendAnswer { ok: true; id: string; operatorId: string; seq?: number }
+export interface SendAnswer { ok: true; id: string; operatorId: string; seq?: number; warning?: string }
 
 /** `POST /api/send`: posts the body `{kind: "msg", channel, text}` to one channel, or
  *  `{kind: "dm", to, text}` to one roster member, as the operator. Separate from the handler so the
@@ -99,7 +101,7 @@ export interface SendAnswer { ok: true; id: string; operatorId: string; seq?: nu
 export async function sendAsOperator(
   post: PostCapability,
   poster: OperatorPoster | undefined,
-  onRoster: (id: string) => boolean,
+  rosterPeer: (id: string) => Presence | undefined,
   readRequest: () => Promise<unknown>,
 ): Promise<{ status: number; body: SendAnswer | { error: string } }> {
   const read = await readRequest().then(
@@ -117,7 +119,7 @@ export async function sendAsOperator(
   const { kind, channel, to, text: raw } = body as Record<string, unknown>;
   const text = typeof raw === "string" ? raw.trim() : "";
   if (!text) throw new BadRequest("text required");
-  let target: { channel: string } | { to: string };
+  let target: { channel: string } | { to: string; warning: string | undefined };
   if (kind === "msg") {
     if (typeof channel !== "string") throw new BadRequest("channel required");
     const name = canonicalChannel(channel);
@@ -125,8 +127,9 @@ export async function sendAsOperator(
     target = { channel: name };
   } else if (kind === "dm") {
     if (typeof to !== "string") throw new BadRequest("to required");
-    if (!onRoster(to)) throw new BadRequest(`no agent with id ${quoteForOperator(to)} is on the roster`);
-    target = { to };
+    const peer = rosterPeer(to);
+    if (!peer) throw new BadRequest(`no agent with id ${quoteForOperator(to)} is on the roster`);
+    target = { to, warning: sleepingDmNotice(peer.status) };
   } else throw new BadRequest('kind must be "msg" or "dm"');
 
   let sender: CotalEndpoint;
@@ -145,7 +148,7 @@ export async function sendAsOperator(
     return { status: 200, body: { ok: true, id: msg.id, operatorId: sender.card.id } };
   }
   const { msg, ack } = await sender.unicastAttributed(target.to, text).catch(refused);
-  return { status: 200, body: { ok: true, id: msg.id, operatorId: sender.card.id, seq: ack.seq } };
+  return { status: 200, body: { ok: true, id: msg.id, operatorId: sender.card.id, seq: ack.seq, ...(target.warning ? { warning: target.warning } : {}) } };
 }
 
 /** Builds the operator poster: a presence-registering endpoint with the card

@@ -10,7 +10,7 @@
  * On Windows the owner-only pipe runs the control exchange using the derived key before subscribe.
  *
  *   Python → sidecar
- *     {t:"subscribe", token}                   adapter: start receiving inbound pushes
+ *     {t:"subscribe", token, nativeTasks?, nativeCheckpoints?} adapter: start receiving inbound pushes
  *     {t:"delivered", recvKey}                 adapter: turn accepted delivery <recvKey> → ack it on the stream
  *     {t:"deferred", recvKey}                  adapter: the host would not take delivery <recvKey> →
  *                                              leave it unacked, offer it again after DEFER_MS
@@ -46,6 +46,11 @@
  *     {t:"turn", id, text, images?}            a turn in the user's own words, run in the
  *                                              adapter's operator chat (see submitTurn)
  *     {t:"interrupt"|"usage"|"commands", id}   a request the adapter answers (see ask)
+ *     {t:"model", id, model?, variant?}        the owner's set-model (plugin/cotal/model_switch.py)
+ *     {t:"native", id, kind, key?, offset?, limit?}
+ *                                              a native read (plugin/cotal/native.py)
+ *     {t:"native_act", id, action, key, title?, archived?}
+ *                                              the owner's session write (plugin/cotal/native.py)
  *     {t:"tool_result", id, ok, text?, isError?, error?}   reply to a {t:"tool"} request
  *     {t:"approval_answer", id, choice, reason?}   the owner's answer to approval <id>
  *     {t:"clarify_answer", id, response}       the reply Hermes hands the model for question <id>
@@ -72,6 +77,7 @@ import { createTurnDesk } from "./bridge-turns.js";
 import {
   CommandRefused,
   cotalToolSpecs,
+  fmtReplyExcerpt,
   parseToolArgs,
   NO_TOOL_ARGS,
   type MeshAgent,
@@ -123,6 +129,7 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
     historical: i.historical,
     text: i.text,
     replyTo: i.replyTo,
+    replyExcerpt: fmtReplyExcerpt(i),
     contextId: i.contextId,
     // The delivery daemon's notice about a role request or a mention this seat sent: the sidecar
     // labels it as the mesh's own word and gives it no chat to answer in.
@@ -131,6 +138,21 @@ function wireItem(agent: MeshAgent, i: InboxItem): Record<string, unknown> {
     // route it by its contextId (see MeshAgent.answersQuestion).
     answersQuestion: agent.answersQuestion(i),
   };
+}
+
+/** A request the adapter answers. */
+export type BridgeRequest = "interrupt" | "usage" | "commands" | "model" | "model_choices" | "native" | "native_act" | "fork_source";
+
+/** The refusal codes an adapter answer may carry. */
+const REFUSALS = new Set(["bad-request", "not-found", "failed-precondition"]);
+export type GatewayRefusal = "bad-request" | "not-found" | "failed-precondition";
+
+/** The adapter ran a request and the gateway refused it with nothing changed, for the reason `code`. */
+export class GatewayRefused extends Error {
+  override readonly name = "GatewayRefused";
+  constructor(readonly code: GatewayRefusal, message: string) {
+    super(message);
+  }
 }
 
 export interface BridgeServer {
@@ -142,12 +164,21 @@ export interface BridgeServer {
    *  refused it. A turn handed to an adapter that disconnects before it answers is not handed again,
    *  because whether the gateway started it cannot be known. */
   submitTurn(text: string, images?: readonly TurnImage[]): Promise<void>;
-  /** Ask the subscribed adapter to run a request on the gateway, resolving with its answer's data.
-   *  Rejects when no adapter is subscribed, or it fails or disconnects before it answers. */
-  ask(request: "interrupt" | "usage" | "commands"): Promise<Record<string, unknown>>;
+  /** Ask the subscribed adapter to run a request on the gateway, with `args` beside its id,
+   *  resolving with its answer's data. Rejects when no adapter is subscribed, or it fails or
+   *  disconnects before it answers. A failure whose cause the adapter names comes as a
+   *  {@link GatewayRefused}. A read may abandon its pending reply on abort; this does not cancel
+   *  work already handed to the adapter. */
+  ask(request: BridgeRequest, args?: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, unknown>>;
   /** An adapter is subscribed, the gateway has no Cotal message or turn in progress, and no turn
    *  waits for its answer. */
   idle(): boolean;
+  /** The subscribed adapter confirmed it can read native Tasks. */
+  readonly nativeTasks?: boolean;
+  /** The subscribed adapter confirmed it can read native Checkpoints. */
+  readonly nativeCheckpoints?: boolean;
+  /** Watch the subscribed adapter for a completed operator turn once Checkpoints can be read. */
+  watchCheckpoints(changed: () => void): void;
   /** Send the owner's answer to an approval or a question to the subscribed adapter. False when
    *  none is. */
   answerPrompt(answer: { t: "approval_answer"; id: string; choice: string; reason?: string } | { t: "clarify_answer"; id: string; response: string }): boolean;
@@ -244,14 +275,14 @@ function readFrames(sock: Socket, digest: Buffer | undefined, onFrame: (frame: R
   sock.on("close", () => clearTimeout(deadline));
 }
 
-function readWindowsFrames(sock: Socket, control: ControlEndpoint, subscribe: () => void, onFrame: (frame: Record<string, unknown>) => void): void {
+function readWindowsFrames(sock: Socket, control: ControlEndpoint, subscribe: (frame: Record<string, unknown>) => void, onFrame: (frame: Record<string, unknown>) => void): void {
   serverExchange(sock, { ...control, token: bridgeToken(control) }, ({ request, seal }) => {
-    let frame: { t?: unknown } | undefined;
+    let frame: Record<string, unknown> | undefined;
     try { frame = JSON.parse(request); } catch { /* A malformed request cannot subscribe. */ }
     if (frame?.t !== "subscribe") { sock.destroy(); return; }
     sock.write(seal("{}").line);
     readFrames(sock, undefined, (next) => { if (next.t !== "subscribe") onFrame(next); });
-    subscribe();
+    subscribe(frame);
   });
 }
 
@@ -266,12 +297,35 @@ function adapterEvent(frame: Record<string, unknown>, events: BridgeEvents): voi
 }
 
 /** Settle the request or turn the desk holds from the adapter's answer to it. */
-function deskFrame(frame: Record<string, unknown>, desk: ReturnType<typeof createTurnDesk>): void {
+function deskFrame(sock: Socket, frame: Record<string, unknown>, desk: ReturnType<typeof createTurnDesk>): void {
   if (frame.t === "answer") {
-    if (frame.ok === true) desk.settleRequest(frame.id, { data: (frame.data ?? {}) as Record<string, unknown> });
-    else desk.settleRequest(frame.id, { error: new Error(String(frame.error ?? "the gateway did not say why")) });
+    if (frame.ok === true) desk.settleRequest(sock, frame.id, { data: (frame.data ?? {}) as Record<string, unknown> });
+    else {
+      const message = String(frame.error ?? "the gateway did not say why");
+      const code = frame.code;
+      desk.settleRequest(sock, frame.id, { error: typeof code === "string" && REFUSALS.has(code) ? new GatewayRefused(code as GatewayRefusal, message) : new Error(message) });
+    }
   } else if (frame.t === "turn_taken") desk.settleTurn(frame.id);
   else desk.settleTurn(frame.id, new CommandRefused("failed-precondition", `the gateway did not take the turn: ${String(frame.error)}`));
+}
+
+/** Bind the bridge's shared tool surface. The frame arguments have not been validated against
+ *  the published descriptor yet. Refuse unmodelled keys here before entering its correlation.
+ *
+ *  Hermes publishes `cotal_inbox` with no arguments. Validate that narrower shape before supplying
+ *  `scope: "pull-only"`, so a caller's `peek` or `scope` cannot be accepted and silently dropped.
+ *  Pull-only traffic cannot race the connector's automatic per-turn delivery ack. */
+function bridgeTools(agent: MeshAgent, config: AgentConfig) {
+  const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes").map((s) => [s.name, s]));
+  return async (name: string, args: Record<string, unknown>, correlation: Correlation): Promise<{ text: string; isError: boolean }> => {
+    const spec = specs.get(name);
+    if (!spec) throw new Error(`unknown cotal tool: ${name}`);
+    const published = name === "cotal_inbox" ? { ...spec, schema: NO_TOOL_ARGS } : spec;
+    const caller = parseToolArgs(published, args);
+    const a = name === "cotal_inbox" ? { scope: "pull-only" } : caller;
+    const r = await agent.withCorrelation(correlation, () => spec.run(agent, config, a));
+    return { text: r.text, isError: !!r.isError };
+  };
 }
 
 /** Start the adapter bridge. Returns a handle whose `close()` stops the server. `control` is the
@@ -288,11 +342,12 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     }
   }
 
-  // The shared tool surface, indexed by name — calls are dispatched straight onto these specs.
-  const specs = new Map<string, CotalToolSpec>(cotalToolSpecs(config, "hermes").map((s) => [s.name, s]));
+  const onTool = bridgeTools(agent, config);
 
   /** The single subscribed adapter connection, and the id we're currently awaiting an ack for. */
   let adapter: Socket | undefined;
+  let adapterNativeTasks = false;
+  let adapterNativeCheckpoints = false;
   let awaitingId: string | undefined;
   /** Counts pushes, so a take that answers after a fresh `subscribe` sends nothing. */
   let pushes = 0;
@@ -332,7 +387,16 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     });
   };
 
-  const desk = createTurnDesk(() => adapter, sendFrame, () => events.onIdle?.());
+  let checkpointChanged: (() => void) | undefined, checkpointPending = false;
+  const idle = (): boolean => adapter !== undefined && busy === 0 && desk.pending() === 0;
+  const maybeIdle = (): void => {
+    if (checkpointPending && idle()) {
+      checkpointPending = false;
+      checkpointChanged?.();
+    }
+    events.onIdle?.();
+  };
+  const desk = createTurnDesk(() => adapter, sendFrame, maybeIdle);
 
   agent.on("incoming", () => pump());
   // The Stop→idle batch flush (see the hook handle): an idle gateway has nothing in flight, so a
@@ -345,40 +409,13 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     else if (target.peerId) await agent.dm(target.peerId, text);
   };
 
-  /** Run a cotal_* tool by name against the shared specs. cotal_inbox consumes only pull-only
-   *  quiet traffic, so it cannot race the connector's automatic per-turn delivery ack.
-   *
-   *  The args arrive raw off the sidecar socket — nothing above us has validated them against the
-   *  descriptor we published, so this is the only place the spec's closed object can bite. An
-   *  unmodelled key is refused by name rather than dropped: on the MCP and pi hosts the host
-   *  itself refuses one, and a key the model believes it sent (`owner`, `actor`) must not go
-   *  silently missing here just because Hermes's validation lives outside our process.
-   *
-   *  cotal_inbox is the one tool whose enforced contract is NOT the shared spec's: Hermes publishes
-   *  it with no parameters (`peek` is deliberately withheld — the pull is destructive here) and its
-   *  `scope` is ours, not the caller's. Validate against what we actually published, not against
-   *  the spec — otherwise `peek` passes the check and is then dropped by the substitution, which is
-   *  the silent-drop this seam exists to close, reopened for one tool.
-   *
-   *  The call runs under the frame's `correlation`, entered only once its args are accepted. */
-  const onTool = async (
-    name: string,
-    args: Record<string, unknown>,
-    correlation: Correlation,
-  ): Promise<{ text: string; isError: boolean }> => {
-    const spec = specs.get(name);
-    if (!spec) throw new Error(`unknown cotal tool: ${name}`);
-    const published = name === "cotal_inbox" ? { ...spec, schema: NO_TOOL_ARGS } : spec;
-    const caller = parseToolArgs(published, args);
-    const a = name === "cotal_inbox" ? { scope: "pull-only" } : caller;
-    const r = await agent.withCorrelation(correlation, () => spec.run(agent, config, a));
-    return { text: r.text, isError: !!r.isError };
-  };
-
   const handleFrame = async (sock: Socket, frame: Record<string, unknown>): Promise<void> => {
     switch (frame.t) {
       case "subscribe":
         adapter = sock;
+        adapterNativeTasks = frame.nativeTasks === true;
+        adapterNativeCheckpoints = frame.nativeCheckpoints === true;
+        checkpointPending = false;
         awaitingId = undefined;
         busy = 0;
         pushes++;
@@ -398,12 +435,13 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
       case "busy":
         if (sock !== adapter || typeof frame.count !== "number") return;
         busy = frame.count;
-        if (busy === 0) events.onIdle?.();
+        if (adapterNativeCheckpoints && frame.checkpointsChanged === true) checkpointPending = true;
+        if (busy === 0) maybeIdle();
         return;
       case "answer":
       case "turn_taken":
       case "turn_refused":
-        deskFrame(frame, desk);
+        deskFrame(sock, frame, desk);
         return;
       case "delivered":
         // Address by the receive key the sidecar echoes (NOT the wire id: an id-less message's
@@ -464,7 +502,7 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
     accepted.add(sock);
     sock.once("close", () => accepted.delete(sock));
     const onFrame = (frame: Record<string, unknown>): void => { void handleFrame(sock, frame); };
-    if (listenPipe) readWindowsFrames(sock, control, () => onFrame({ t: "subscribe" }), (frame) => { if (sock === adapter) onFrame(frame); });
+    if (listenPipe) readWindowsFrames(sock, control, onFrame, (frame) => { if (sock === adapter) onFrame(frame); });
     else readFrames(sock, digest, onFrame);
     sock.on("close", () => {
       if (sock === adapter) {
@@ -486,12 +524,13 @@ export function startBridgeServer(agent: MeshAgent, config: AgentConfig, socketP
   return {
     submitTurn: desk.submitTurn,
     ask: desk.ask,
+    get nativeTasks() { return adapter !== undefined && adapterNativeTasks; },
+    get nativeCheckpoints() { return adapter !== undefined && adapterNativeCheckpoints; },
     shutdownGateway() {
       if (adapter) sendFrame(adapter, { t: "shutdown" });
     },
-    idle() {
-      return adapter !== undefined && busy === 0 && desk.pending() === 0;
-    },
+    idle,
+    watchCheckpoints(changed) { checkpointChanged = changed; },
     answerPrompt(answer) {
       if (!adapter) return false;
       sendFrame(adapter, answer);

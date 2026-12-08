@@ -201,9 +201,15 @@ export async function whereAgentRuns(values: { space?: unknown; server?: unknown
   return { runsOn: null, custodian: kept ? found(kept) : null };
 }
 
-/** Whether presence on the mesh `values` resolve to shows a live peer named `name`. */
-export async function nameOnline(values: { space?: unknown; server?: unknown }, name: string): Promise<boolean> {
-  return (await rosterOf(targetFlags(values))).some((p) => p.card.name === name && p.status !== "offline");
+/** Whether presence shows a running or sleeping holder of this name. */
+export async function namePresence(values: { space?: unknown; server?: unknown }, name: string, lifecycleUid?: string): Promise<"online" | "asleep" | undefined> {
+  let online = false;
+  for (const p of await rosterOf(targetFlags(values))) {
+    if (p.status === "offline") continue;
+    if (p.status === "asleep" && (p.card.name === name || (lifecycleUid !== undefined && p.lifecycleUid === lifecycleUid))) return "asleep";
+    if (p.card.name === name && p.status !== "asleep") online = true;
+  }
+  return online ? "online" : undefined;
 }
 
 /** `argv` with `--on` set to `selector`, replacing a `--on` it already holds. `--on` goes before a

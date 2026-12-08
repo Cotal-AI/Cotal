@@ -8,6 +8,7 @@
 import { capabilityRole, permissionsFor as corePermissionsFor, assertDerivedOwnerToken, type IssuedBinding, type ListingBinding, type MintPrincipal, type MintOpts } from "@cotal-ai/core";
 import { VIEW_REQUIRED_SCOPE } from "./token.js";
 import type { UserTokenSession, ValidatedUserToken } from "./token.js";
+import type { ParentAdmissionEvidence } from "./managed-parent-admission.js";
 
 /** #2312: the identity plane's session decision (see `session-redemption.ts`). */
 export type SessionVerifier = (
@@ -29,6 +30,7 @@ export type EndpointCallerResolver = (t: ValidatedUserToken) => Promise<{ capabi
 export type UserCallerIssuer = (args: {
   t: ValidatedUserToken;
   connId: string;
+  grantOccurrence?: ParentAdmissionEvidence;
   mint: (issued: IssuedBinding) => Record<string, unknown>;
 }) => Promise<Record<string, unknown>>;
 
@@ -57,6 +59,7 @@ export type AclResolver = (
   /** Fresh direct-parent grant, independently of the child's persona-derived scope. An admin
    *  parent's containment bypass does not imply this grant (SPEC 13.15). */
   parentHasRun?: boolean;
+  grantOccurrence?: ParentAdmissionEvidence;
 };
 
 /**
@@ -202,7 +205,8 @@ export function calloutPermissions(
         // and the fresh direct-parent grant. The mint still uses only signed act.scope.
         return authorizeManagerCaller(t.owner, instanceId).then(() =>
           (acl.kind === "interactive" || (acl.kind === "managed-agent" && current.has("run") && acl.parentHasRun === true))
-            && issueUserCaller ? issueUserCaller({ t, connId, mint: (issued) => mint({ issued }) })
+            && issueUserCaller ? issueUserCaller({ t, connId,
+              ...(acl.grantOccurrence ? { grantOccurrence: acl.grantOccurrence } : {}), mint: (issued) => mint({ issued }) })
             : issueListing ? issueListing({ t, connId, mint: (listing) => mint(listing ? { listing } : {}) }) : mint());
       }
       return permissionsFor(

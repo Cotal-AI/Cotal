@@ -108,12 +108,14 @@ class Client:
 
     def __init__(self):
         self.replies = []
+        self.checkpoint_hints = []
 
     def refusal(self):
         return None
 
-    def busy(self, count):
-        pass
+    def busy(self, count, *, checkpoints_changed=False):
+        if checkpoints_changed:
+            self.checkpoint_hints.append(count)
 
     def reply(self, target, text, reply_to, context_id):
         self.replies.append({"target": target, "text": text})
@@ -210,10 +212,12 @@ out = {}
 for name, run in SCENARIOS.items():
     before = len(records())
     adapter._client.replies.clear()
+    adapter._client.checkpoint_hints.clear()
     asyncio.run(run())
     out[name] = {
         "records": [{k: r[k] for k in ("k", "content") if k in r} for r in records()[before:]],
         "mesh": list(adapter._client.replies),
+        "checkpointHints": list(adapter._client.checkpoint_hints),
     }
 print("RESULT " + json.dumps(out))
 os.remove(journal_path)

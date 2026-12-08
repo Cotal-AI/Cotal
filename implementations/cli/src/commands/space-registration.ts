@@ -507,6 +507,11 @@ export async function spaceCreate(name: string, rootFlag: string | undefined, ad
  *  there before. */
 export type LocalSpaceState = "created" | "prepared" | "started";
 
+/** Only an omitted root can use the command's default folder. */
+export function validateRootFlag(root: string | undefined): void {
+  if (root !== undefined && !root.trim()) throw usage("--root cannot be empty", "pass --root <dir> with the intended project folder");
+}
+
 /** A local space must have a name that `up` can start. */
 export function validateLocalSpaceName(name: string): void {
   const requested = { requested: name };

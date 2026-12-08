@@ -17,6 +17,7 @@ import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { execFile } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { availableParallelism, loadavg } from "node:os";
 import { createServer } from "node:http";
 import { connect as connectSocket, createServer as createRelay, type AddressInfo, type Socket } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
@@ -34,6 +35,7 @@ import {
 } from "../src/index.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { nativeRemoteManager } from "../../manager/smoke/_native-remote-manager.js";
+import { interruptedRunRecoveryDir, readInterruptedRunRecovery } from "../../manager/src/interrupted-run-recovery.js";
 import { bootDeliveryDaemon } from "../../manager/smoke/_boot-delivery.js";
 import { homeCotalDir, recordMesh, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import "../../runtime/src/index.js";
@@ -46,8 +48,14 @@ const home = join(fx.dir, "cli-home"); mkdirSync(home);
 process.env.COTAL_HOME = home;
 const { publicKey, privateKey } = await generateKeyPair("EdDSA");
 const jwk = { ...await exportJWK(publicKey), kid: "keyed-idp", alg: "EdDSA" };
-let runRecovery: "idp" | "connection" | "issuer" | "attempt" | "permanent" | undefined;
+let runRecovery: "idp" | "idp-unsupported" | "idp-rate" | "connection" | "issuer" | "attempt" | "hold" | "permanent" | "rate-limit" | "rate-bare" | "rate-text" | "rate-read" | "cancel-wait" | "cancel-open" | "cancel-pair" | "not-implemented" | "unsupported-read" | undefined;
+const pairRunIds = new Set<string>();
+let recoveryRunId: string | undefined;
+let recoveryRoot = "";
 const recoveryFailures: string[] = [];
+let recoveryRetryNoted = false;
+/** When this run logged its retry after an identity-provider 429. */
+let idpRateNotedAt: number | undefined;
 let permanentRefusals = 0;
 const idp = createServer(async (req, res) => {
   if (req.url === "/api/auth/token" && runRecovery === "idp") {
@@ -55,6 +63,29 @@ const idp = createServer(async (req, res) => {
     runRecovery = "connection";
     res.writeHead(500).end();
     return;
+  }
+  if (req.url === "/api/auth/token" && runRecovery === "idp-unsupported") {
+    // A token read is shared by every run still recovering. Answer 501 until this run
+    // logs its retry, so an earlier run cannot spend the one refusal.
+    if (!recoveryRetryNoted) {
+      recoveryFailures.push(`IdP HTTP 501 at ${Date.now()}`);
+      res.writeHead(501).end("plain");
+      return;
+    }
+    recoveryFailures.push(`retried at ${Date.now()}`);
+    runRecovery = undefined;
+  }
+  if (req.url === "/api/auth/token" && runRecovery === "idp-rate") {
+    // A token read is shared by every run still recovering. Answer 429 until this run logs its
+    // retry, so an earlier run cannot spend the refusal or be timed as this run's retry.
+    if (idpRateNotedAt !== undefined) {
+      recoveryFailures.push(`retried at ${Date.now()}`);
+      runRecovery = undefined;
+    } else {
+      recoveryFailures.push(`IdP HTTP 429 at ${Date.now()}`);
+      res.writeHead(429, { "retry-after": "2" }).end("plain");
+      return;
+    }
   }
   res.setHeader("content-type", "application/json");
   // A fresh short-lived proof makes each recovery attempt check the IdP, without a cache hit.
@@ -68,7 +99,6 @@ const owner = deriveOwnerForIdpSubject((await loadOwnerSecret(a.store, a.space))
 const cli = grantActor(stateDir, { owner, actor: "cli", scope: ["run", "supervise"], allowSubscribe: [], allowPublish: [] });
 const signProof = (ttl: string) => new SignJWT({}).setProtectedHeader({ alg: "EdDSA", kid: "keyed-idp" })
   .setSubject("keyed-human").setIssuer(origin).setAudience(origin).setIssuedAt().setExpirationTime(ttl).sign(privateKey);
-const idpToken = await signProof("10m");
 let service: AuthServiceHandle | undefined;
 let remote: Awaited<ReturnType<typeof nativeRemoteManager>> | undefined;
 let delivery: Awaited<ReturnType<typeof bootDeliveryDaemon>> | undefined;
@@ -97,6 +127,15 @@ const edge = createServer(async (req, res) => {
     const now = Date.now();
     const request = req.method === "POST" ? JSON.parse(body).request : undefined;
     const standing = request?.operation === "renewStandingBundle";
+    if (runRecovery === "cancel-open" && request?.kind === "manager-run-cancel" && request.stage === "commit") {
+      // The intent is unobserved for this hold. Recovery may drop the note only after a committed revocation.
+      await wait(1_000);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        v: 1, kind: "manager-run-cancel", requestId: request.requestId, runId: request.cancel.runId,
+        stage: "commit", result: { kind: "refused-before-dispatch", code: "unavailable" },
+      }));
+      return;
+    }
     if (request?.kind === "manager-run-attempt") {
       if (runRecovery === "permanent" && request.attempt?.epoch === 2) {
         permanentRefusals++;
@@ -123,6 +162,67 @@ const edge = createServer(async (req, res) => {
         res.writeHead(502, { "content-type": "text/plain" }).end("Bad Gateway");
         return;
       }
+      if (runRecovery === "hold" && request.attempt?.epoch === 2) {
+        recoveryFailures.push(`driver issuance HTTP 502 at ${Date.now()}`);
+        res.writeHead(502, { "content-type": "text/plain" }).end("Bad Gateway");
+        return;
+      }
+      if (runRecovery === "rate-read" && request.operator?.runId === recoveryRunId && request.attempt === undefined) {
+        if (recoveryFailures.length) {
+          recoveryFailures.push(`retried at ${Date.now()}`);
+          runRecovery = undefined;
+        } else {
+          recoveryFailures.push(`operator read HTTP 429 at ${Date.now()}`);
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "3" }).end(JSON.stringify({ error: "too many requests" }));
+          return;
+        }
+      }
+      if (runRecovery === "unsupported-read" && request.operator?.runId === recoveryRunId && request.attempt === undefined) {
+        recoveryFailures.push("operator read HTTP 501");
+        res.writeHead(501, { "content-type": "text/plain" }).end("plain");
+        return;
+      }
+      if (runRecovery === "cancel-wait" && request.attempt?.epoch === 2) {
+        recoveryFailures.push(`driver issuance HTTP 429 at ${Date.now()}`);
+        res.writeHead(429, { "content-type": "application/json", "retry-after": "12" }).end(JSON.stringify({ error: "too many requests" }));
+        return;
+      }
+      if (runRecovery === "cancel-open" && request.attempt?.epoch === 2) {
+        if (!recoveryFailures.length) {
+          recoveryFailures.push(`driver issuance HTTP 429 at ${Date.now()}`);
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "8" }).end(JSON.stringify({ error: "too many requests" }));
+          return;
+        }
+        recoveryFailures.push(`retried at ${Date.now()}`);
+        runRecovery = undefined;
+      }
+      if (runRecovery === "cancel-pair" && request.attempt?.epoch === 2 && pairRunIds.has(String(request.attempt.runId))) {
+        const id = String(request.attempt.runId);
+        if (!recoveryFailures.some((row) => row.startsWith(`429 ${id} `))) {
+          recoveryFailures.push(`429 ${id} at ${Date.now()}`);
+          res.writeHead(429, { "content-type": "application/json", "retry-after": "40" }).end(JSON.stringify({ error: "too many requests" }));
+          return;
+        }
+      }
+      if ((runRecovery === "rate-limit" || runRecovery === "rate-bare" || runRecovery === "rate-text") && request.attempt?.epoch === 2) {
+        if (!recoveryFailures.length) {
+          recoveryFailures.push(`driver issuance HTTP 429 at ${Date.now()}`);
+          const text = runRecovery === "rate-text";
+          res.writeHead(429, {
+            "content-type": text ? "text/plain" : "application/json",
+            ...(runRecovery === "rate-bare" ? {} : { "retry-after": "2" }),
+          }).end(text ? "too many requests" : JSON.stringify({ error: "too many requests" }));
+          return;
+        }
+        recoveryFailures.push(`retried at ${Date.now()}`);
+        runRecovery = undefined;
+      }
+      if (runRecovery === "not-implemented" && request.attempt?.epoch === 2) {
+        recoveryFailures.push("driver issuance HTTP 501");
+        res.writeHead(501, { "content-type": "application/json" })
+          .end(JSON.stringify({ error: "not implemented" }));
+        return;
+      }
     }
     const unavailable = req.url === "/manager-service-authority" && now >= outageStart && now < outageStart + outageMs;
     if (unavailable) {
@@ -142,51 +242,228 @@ const edge = createServer(async (req, res) => {
   }
 });
 
-async function recoverInterruptedRun(start: () => Promise<string>, show: (runId: string) => Promise<RunStatusView>, permanent = false) {
-  async function until<T>(description: string, observe: () => Promise<T | undefined>, ms: number): Promise<T> {
-    const end = Date.now() + ms;
-    for (;;) {
-      const result = await observe();
-      if (result !== undefined) return result;
-      assert.ok(Date.now() < end, description);
-      await wait(200);
-    }
+async function until<T>(description: string, observe: () => Promise<T | undefined>, ms: number): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const result = await observe();
+    if (result !== undefined) return result;
+    assert.ok(Date.now() < end, description);
+    await wait(200);
   }
+}
+
+// A cell added here polls run status across a broker cut. A closed connection is that poll waiting.
+// Main's recovery checks use `until`, which does not swallow the error.
+async function untilBroker<T>(description: string, observe: () => Promise<T | undefined>, ms: number): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    let result: T | undefined;
+    try {
+      result = await observe();
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      const waiting = error instanceof Error && (error.name === "ClosedConnectionError" || code === "unavailable" || code === "deadline-exceeded");
+      if (!waiting) throw error;
+    }
+    if (result !== undefined) return result;
+    assert.ok(Date.now() < end, description);
+    await wait(200);
+  }
+}
+
+async function recoverInterruptedRun(
+  start: () => Promise<string>,
+  show: (runId: string) => Promise<RunStatusView>,
+  outcome: boolean | "rate-limit" | "rate-bare" | "rate-read" | "rate-text" | "idp-rate" | "idp-unsupported" | "not-implemented" | "unsupported-read" | "cancel-wait" | "cancel-open" | "cancel-backoff" | "restart" = false,
+  bootAgain?: () => Promise<void>,
+  onWait?: (readResumed?: () => boolean) => Promise<void>,
+) {
+  recoveryFailures.length = 0;
+  recoveryRetryNoted = false;
+  idpRateNotedAt = undefined;
+  let resumedAt: number | undefined;
+  saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
   const runId = await start();
   const parked = await until("run did not park before the outage", async () => {
     const view = await show(runId);
-    return view.journal.some(row => row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending") ? view : undefined;
+    return view?.journal.some(row => row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending") ? view : undefined;
   }, 10_000);
   assert.equal(parked.status?.epoch, 1);
   const log = console.error;
   let releasePending = false;
   const recoveryLogs: string[] = [];
+  const resumedLogs: string[] = [];
   console.error = (...args: unknown[]) => {
     const line = args.map(String).join(" ");
-    releasePending ||= line.includes(`${runId}: the "released" status write did not land`);
+    releasePending ||= line.includes(runId) && (
+      line.includes(`the "released" status write did not land`)
+      || line.includes(`the "released" status was recorded after the broker became available`)
+      || line.includes("released - JournalAppendRejected"));
     if (line.includes(runId) && /retrying automatic recovery|could not resume after the broker interruption/.test(line)) recoveryLogs.push(line);
+    if (line.includes(runId) && line.includes("retrying automatic recovery") && line.includes("HTTP 501")) recoveryRetryNoted = true;
+    if (line.includes(runId) && line.includes("retrying automatic recovery") && line.includes("HTTP 429")) idpRateNotedAt ??= Date.now();
+    if (line.includes(runId) && line.includes("resumed on endpoint")) resumedAt ??= Date.now();
+    if (line.includes(runId) && line.includes("resumed on endpoint")) resumedLogs.push(line);
     log(...args);
   };
   try {
     brokerCut = true;
     for (const socket of brokerSockets) socket.destroy();
     await until("the outage did not interrupt a journal append", async () => releasePending || undefined, 90_000);
-    runRecovery = permanent ? "permanent" : "idp";
+    runRecovery = outcome === "restart" || outcome === "cancel-backoff" ? "hold"
+      : outcome === true ? "permanent"
+      : outcome === false ? "idp"
+      : outcome;
+    recoveryRunId = runId;
     brokerCut = false;
-    if (permanent) {
+    if (outcome === true) {
       await until("the permanent issuer refusal did not stop recovery", async () => recoveryLogs[0], 20_000);
       await wait(2_500);
       assert.equal(permanentRefusals, 1);
       assert.equal(recoveryLogs.length, 1);
-      assert.match(recoveryLogs[0]!, /could not resume.*revoked/);
+      assert.match(recoveryLogs[0]!, /could not resume after the broker interruption: .*the original run admission was revoked$/);
       assert.equal((await show(runId)).status?.state, "released");
       console.log("PASS a permanent issuer refusal ended automatic recovery on the first attempt");
+      return;
+    }
+    if (outcome === "not-implemented") {
+      await until("the unsupported issuance did not stop recovery", async () => recoveryLogs[0], 20_000);
+      await wait(2_500);
+      assert.equal(recoveryFailures.length, 1);
+      assert.match(recoveryLogs[0]!, /could not resume/);
+      assert.ok(!recoveryLogs[0]!.includes("Resume it"), recoveryLogs[0]);
+      await untilBroker("the run did not stay released", async () => (await show(runId))?.status?.state === "released" ? true : undefined, 15_000);
+      console.log("PASS an HTTP 501 ended automatic recovery on the first attempt");
+      return;
+    }
+    if (outcome === "cancel-wait") {
+      await until("automatic recovery did not start before the cancel", async () => recoveryLogs[0], 30_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      const limitedAt = Number(/429.*?at (\d+)/.exec(recoveryFailures[0] ?? "")?.[1]);
+      await onWait!();
+      await until("the rate-limit wait did not finish", async () => Date.now() - limitedAt >= 18_000 ? true : undefined, 22_000);
+      assert.equal(recoveryFailures.length, 1, recoveryFailures.join("\n"));
+      assert.ok(!recoveryLogs.some((line) => /could not resume|was revoked/.test(line)), recoveryLogs.join("\n"));
+      const view = await show(runId);
+      assert.notEqual(view?.status?.epoch, 2);
+      console.log("PASS a cancel during the rate-limit wait ended recovery with no new failure line");
+      return;
+    }
+    if (outcome === "cancel-open") {
+      await until("automatic recovery did not start before the uncommitted cancel", async () => recoveryLogs[0], 30_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      await onWait!(() => resumedAt !== undefined);
+      const noted = readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space));
+      assert.ok(noted.notes.some((item) => item.runId === runId), "a cancel that did not commit dropped the note");
+      const recovered = await untilBroker("the run did not stay recoverable after the uncommitted cancel", async () => {
+        const view = await show(runId);
+        return view?.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
+      }, 40_000);
+      assert.equal(recovered.status?.epoch, 2);
+      assert.ok(!recoveryLogs.some((line) => /could not resume/.test(line)), recoveryLogs.join("\n"));
+      console.log("PASS a cancel that did not commit during the rate-limit wait left the note and the run recoverable");
+      return;
+    }
+    if (outcome === "rate-limit" || outcome === "rate-bare" || outcome === "rate-read" || outcome === "rate-text") {
+      const bareMinute = outcome === "rate-bare";
+      // A status read takes a fresh operator credential. Polling it before the recovery retry
+      // would record that poll as the retry.
+      if (outcome === "rate-read") {
+        await until("the rate-limited read was not retried", async () => recoveryFailures.length >= 2 ? true : undefined, 40_000);
+      }
+      const recovered = await untilBroker("a rate-limited issuance did not recover", async () => {
+        const view = await show(runId);
+        return view?.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
+      }, bareMinute ? 180_000 : 40_000);
+      const limitedAt = Number(/429.*?at (\d+)/.exec(recoveryFailures[0] ?? "")?.[1]);
+      const retriedAt = Number(/retried at (\d+)/.exec(recoveryFailures[1] ?? "")?.[1]);
+      const gap = retriedAt - limitedAt;
+      if (outcome === "rate-limit" || outcome === "rate-text") assert.ok(gap >= 2_500, `recovery retried ${gap}ms after Retry-After: 2`);
+      else if (bareMinute) assert.ok(gap >= 50_000, `recovery retried ${gap}ms after a rate limit with no Retry-After`);
+      else assert.ok(gap >= 3_500, `recovery retried ${gap}ms after Retry-After: 3`);
+      assert.equal(recovered.status?.epoch, 2);
+      if (outcome !== "rate-read") assert.equal(recoveryLogs.length, 1);
+      console.log(`PASS one HTTP 429 ${outcome} recovered inside the same window`);
+      return;
+    }
+    if (outcome === "idp-unsupported") {
+      await until("the identity-provider server error was not retried", async () =>
+        recoveryLogs[0] && recoveryFailures.some((row) => row.startsWith("retried")) ? true : undefined, 40_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      console.log("PASS one HTTP 501 from the identity provider was retried as a server error");
+      return;
+    }
+    if (outcome === "idp-rate") {
+      // A status read takes a fresh operator credential. Polling it before the recovery retry
+      // spends the identity provider's 429, and the read comes back as main's internal refusal.
+      await until("the identity-provider rate limit was not retried", async () =>
+        recoveryFailures.some((row) => row.startsWith("retried")) ? true : undefined, 40_000);
+      const recovered = await untilBroker("an identity-provider rate limit did not recover", async () => {
+        const view = await show(runId);
+        return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
+      }, 40_000);
+      const limited = recoveryFailures.filter((row) => row.startsWith("IdP HTTP 429"));
+      // The reader retries a 429 once itself, so this run saw at least two before it logged.
+      assert.ok(limited.length >= 2, recoveryFailures.join("\n"));
+      assert.match(recoveryLogs[0] ?? "", /retrying automatic recovery.*HTTP 429/);
+      // The retry line is logged before the Retry-After wait, and the resume follows the retry.
+      const gap = (resumedAt ?? 0) - (idpRateNotedAt ?? Infinity);
+      assert.ok(gap >= 2_500, `run ${runId} resumed ${gap}ms after it logged the identity provider's HTTP 429 with Retry-After: 2`);
+      assert.equal(recovered.status?.epoch, 2);
+      console.log("PASS one identity-provider HTTP 429 recovered inside the same window");
+      return;
+    }
+    if (outcome === "cancel-backoff") {
+      await until("automatic recovery did not start before the cancel", async () => recoveryLogs[0], 30_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      await onWait!();
+      const revoked = await until("a cancel during the ordinary backoff did not report the revocation", async () =>
+        recoveryLogs.find((line) => /could not resume.*revoked/.test(line)), 25_000);
+      assert.match(revoked, /a revoked run is not resumed$/);
+      assert.ok(!revoked.includes("Resume it"), revoked);
+      const view = await show(runId);
+      assert.equal(view.status?.state, "released");
+      assert.notEqual(view.status?.epoch, 2);
+      console.log("PASS a cancel during the ordinary backoff reported the revocation");
+      return;
+    }
+    if (outcome === "unsupported-read") {
+      await until("the unsupported read did not stop recovery", async () => recoveryLogs[0], 20_000);
+      assert.match(recoveryLogs[0]!, /could not resume/);
+      assert.ok(!recoveryLogs[0]!.includes("Resume it"), recoveryLogs[0]);
+      await wait(2_500);
+      assert.equal(recoveryLogs.length, 1);
+      console.log(`PASS one HTTP 501 ${outcome} ended automatic recovery on the first attempt`);
+      return;
+    }
+    if (outcome === "restart") {
+      await until("automatic recovery did not start before the stop", async () => recoveryLogs[0], 30_000);
+      assert.match(recoveryLogs[0]!, /retrying automatic recovery/);
+      assert.equal(resumedLogs.length, 0, resumedLogs.join("\n"));
+      await remote!.manager.stop();
+      // An issuance already on the wire still has to be refused. The loop then sees the stop and leaves the note.
+      await wait(1_000);
+      const noted = readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space));
+      const row = noted.notes.find((item) => item.runId === runId);
+      if (row === undefined) throw new Error("the stop left no note of the released run");
+      assert.equal(row.epoch, parked.status?.epoch);
+      runRecovery = undefined;
+      await bootAgain!();
+      const recovered = await untilBroker("the restarted Manager did not continue the released run from its note", async () => {
+        const view = await show(runId);
+        return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === row.epoch + 1 ? view : undefined;
+      }, 40_000);
+      const left = readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space));
+      assert.ok(!left.notes.some((item) => item.runId === runId), "the note was still there after the resume");
+      assert.ok(resumedLogs.length >= 1, resumedLogs.join("\n"));
+      assert.equal(recovered.status?.epoch, row.epoch + 1);
+      console.log("PASS the same Manager continued a released run from its note after it stopped during recovery");
       return;
     }
     await until("automatic recovery did not reach driver issuance after the transient errors", async () => runRecovery === undefined || undefined, 80_000);
     const recovered = await until("the Manager did not recover its released run", async () => {
       const view = await show(runId);
-      return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
+      return view?.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
     }, 75_000);
     assert.deepEqual(recoveryFailures, ["IdP HTTP 500", "exchange connection dropped", "issuer restart HTTP 403", "driver issuance HTTP 502"]);
     assert.equal(recoveryLogs.length, 1);
@@ -198,6 +475,71 @@ async function recoverInterruptedRun(start: () => Promise<string>, show: (runId:
   } finally {
     brokerCut = false;
     runRecovery = undefined;
+    recoveryRunId = undefined;
+    console.error = log;
+  }
+}
+
+async function recoverTwoRateLimitWaits(
+  start: () => Promise<string>,
+  show: (runId: string) => Promise<RunStatusView>,
+  cancel: (runId: string) => Promise<void>,
+) {
+  recoveryFailures.length = 0;
+  pairRunIds.clear();
+  saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
+  const log = console.error;
+  const lines: string[] = [];
+  console.error = (...args: unknown[]) => {
+    lines.push(args.map(String).join(" "));
+    log(...args);
+  };
+  const released = (runId: string) => lines.some((line) => line.includes(runId) && (
+    line.includes(`the "released" status write did not land`)
+    || line.includes(`the "released" status was recorded after the broker became available`)
+    || line.includes("released - JournalAppendRejected")));
+  const notes = () => readInterruptedRunRecovery(interruptedRunRecoveryDir(recoveryRoot, a.space)).notes.map((item) => item.runId);
+  try {
+    const earlier = await start();
+    const later = await start();
+    for (const runId of [earlier, later]) {
+      const parked = await until(`run ${runId} did not park before the outage`, async () => {
+        const view = await show(runId);
+        return view?.journal.some(row => row.kind === "step" && row.step === "/sleep:before#0" && row.state === "pending") ? view : undefined;
+      }, 10_000);
+      assert.equal(parked.status?.epoch, 1);
+    }
+    pairRunIds.add(earlier);
+    pairRunIds.add(later);
+    brokerCut = true;
+    for (const socket of brokerSockets) socket.destroy();
+    await until("the outage did not interrupt both journal appends", async () =>
+      released(earlier) && released(later) ? true : undefined, 90_000);
+    runRecovery = "cancel-pair";
+    brokerCut = false;
+    await until("both runs did not enter a rate-limit wait", async () =>
+      recoveryFailures.some((row) => row.startsWith(`429 ${earlier} `)) && recoveryFailures.some((row) => row.startsWith(`429 ${later} `))
+        ? true : undefined, 40_000);
+    await wait(300);
+    assert.ok(notes().includes(earlier) && notes().includes(later), notes().join(","));
+    await cancel(earlier);
+    await until("the earlier run's note was not dropped", async () => notes().includes(earlier) ? undefined : true, 5_000);
+    assert.ok(notes().includes(later), "the later run's note was dropped with the earlier cancel");
+    assert.ok(!lines.some((line) => line.includes(earlier) && /could not resume|was revoked/.test(line)), lines.filter((line) => line.includes(earlier)).join("\n"));
+    const recovered = await untilBroker("the later run did not recover from its own rate-limit wait", async () => {
+      const view = await show(later);
+      return view.status && ["running", "completed"].includes(view.status.state) && view.status.epoch === 2 ? view : undefined;
+    }, 80_000);
+    assert.equal(recovered.status?.epoch, 2);
+    const earlierView = await show(earlier);
+    assert.equal(earlierView.status?.state, "released");
+    assert.notEqual(earlierView.status?.epoch, 2);
+    assert.ok(!lines.some((line) => line.includes(earlier) && /could not resume|was revoked/.test(line)), lines.filter((line) => line.includes(earlier)).join("\n"));
+    console.log("PASS two rate-limit waits ended on their own: the earlier cancel dropped its note, and the later run recovered");
+  } finally {
+    brokerCut = false;
+    runRecovery = undefined;
+    pairRunIds.clear();
     console.error = log;
   }
 }
@@ -208,7 +550,10 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   const entry = fileURLToPath(new URL("../../../bin/dist/cotal.js", import.meta.url));
   const cli = (args: string[]) => new Promise<{ code: number | string; text: string }>((resolve) => {
     execFile(process.execPath, [entry, ...args, "--space", a.space, "--on", instanceId], { cwd: root, timeout: 15_000 }, (error, stdout, stderr) => {
-      resolve({ code: error?.code ?? 0, text: `${stdout}${stderr}`.trim() });
+      const text = `${stdout}${stderr}`.trim();
+      // A killed read has no exit status. The probe records it as a timeout, and keeps anything it printed.
+      const timedOut = !!error && (error as { killed?: boolean }).killed === true;
+      resolve({ code: timedOut ? "timeout" : (error?.code ?? 0), text: text || (error instanceof Error ? error.message : "") });
     });
   });
   const probe = () => Promise.all(runIds.map(runId => cli(["run", "show", runId, "--json"])));
@@ -223,26 +568,49 @@ async function restartAuthority(root: string, runIds: string[], manager: Awaited
   let firstStatus: number | undefined;
   let adoption: number | undefined;
   let duringRefusal: string | undefined;
+  // A run show can use the whole 15s probe. Adoption is the assignment of the renewed
+  // supervisor credential, so that clock is not the moment the show returns.
+  const watchAdoption = (async () => {
+    while (adoption === undefined && Date.now() < restoredAt + 12_000) {
+      if (renewedSupervisor() !== supervisorCreds) adoption = Date.now() - restoredAt;
+      else await wait(200);
+    }
+  })();
   while (Date.now() < restoredAt + 12_000) {
+    // The refusal is already in hand. Another read started now cannot finish
+    // until after restoration, and that wait pushes the recovery sample past 10s.
+    if (duringRefusal && Date.now() < restoredAt) {
+      await wait(restoredAt - Date.now());
+      continue;
+    }
     const at = Date.now() - restoredAt;
-    const [results, managerStatus] = await Promise.all([probe(), at < -10_000 ? cli(["ps", "--json"]) : undefined]);
-    if (managerStatus) assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
+    // Three shows plus ps at once miss the 15s print when the machine is busy.
+    // One show records the refusal. All three are read again after restoration.
+    const ids = duringRefusal ? runIds : runIds.slice(0, 1);
+    const [results, managerStatus] = await Promise.all([
+      Promise.all(ids.map(runId => cli(["run", "show", runId, "--json"]))),
+      at < -10_000 ? cli(["ps", "--json"]) : undefined,
+    ]);
+    if (managerStatus && typeof managerStatus.code === "number") assert.equal(managerStatus.code, 0, `Manager ps must still answer: ${managerStatus.text}`);
     const allOk = results.every(result => result.code === 0);
-    if (at < -10_000 && !allOk) duringRefusal ??= results.find(result => result.code !== 0)?.text;
+    const refusal = results.find((result) => typeof result.code === "number" && result.code !== 0)
+      ?? results.find((result) => result.code === "timeout" && result.text.includes('"code":"unavailable"'));
+    if (at < 0 && refusal) duringRefusal ??= refusal.text;
     if (at >= 0 && allOk) firstStatus ??= Date.now() - restoredAt;
-    if (renewedSupervisor() !== supervisorCreds) adoption ??= Date.now() - restoredAt;
     console.log(`run show at ${at}ms from authority restoration: ${results.map(result => result.code).join(",")}${allOk ? "" : ` ${results.find(result => result.code !== 0)?.text}`}`);
     if (firstStatus !== undefined && adoption !== undefined) break;
     await wait(1_000);
   }
+  await watchAdoption;
   console.log("standing renewal HTTP results (ms from restoration):", standingRequests.map(row => [row.at - restoredAt, row.status]));
   assert.ok(standingRequests.some(row => row.status === 503), "scheduled renewal must hit the restart");
-  assert.match(duringRefusal ?? "", /"cause":\{"code":"unavailable"\}/, "the outage must return a retryable native code");
+  const load = () => `host load ${loadavg().map((value) => value.toFixed(1)).join(" ")} on ${availableParallelism()} processors`;
+  assert.match(duringRefusal ?? "", /"cause":\{"code":"unavailable"\}/, `the outage must return a retryable native code (${load()})`);
   assert.match(duringRefusal ?? "", /retry the read in a few seconds/);
   const renewed = standingRequests.find(row => row.at >= restoredAt && row.status === 200);
   assert.ok(renewed && renewed.at - restoredAt < 8_000, "standing renewal must retry within 8 seconds of restoration");
-  assert.ok(adoption !== undefined && adoption >= 0 && adoption < 10_000, `standing family adoption after authority restoration: ${adoption}ms`);
-  assert.ok(firstStatus !== undefined && firstStatus < 10_000, `run show recovery after authority restoration: ${firstStatus}ms`);
+  assert.ok(adoption !== undefined && adoption >= 0 && adoption < 10_000, `standing family adoption after authority restoration: ${adoption}ms (${load()})`);
+  assert.ok(firstStatus !== undefined && firstStatus < 10_000, `run show recovery after authority restoration: ${firstStatus}ms (${load()})`);
   console.log(`PASS Manager adopted the renewed family within ${adoption}ms and all three run-status reads recovered within ${firstStatus}ms of authority restoration`);
 }
 async function post<T>(path: string, body: unknown): Promise<T> {
@@ -259,6 +627,7 @@ try {
     space: a.space, servers: fx.servers, stateDir, store: a.store, storeIdentity: a.store.identity,
     publicFace: { port: 0, trustedProxy: false }, standingRenewableTtlSeconds: Number(process.env.F_STANDING_TTL ?? 128) });
   const root = join(fx.dir, "keyed-manager"); mkdirSync(root);
+  recoveryRoot = root;
   await new Promise<void>(resolve => edge.listen(0, "127.0.0.1", resolve));
   const edgeUrl = `http://127.0.0.1:${(edge.address() as AddressInfo).port}`;
   await new Promise<void>(resolve => brokerRelay.listen(0, "127.0.0.1", resolve));
@@ -271,17 +640,22 @@ try {
   recordMesh({ space: a.space, server: fx.servers, root, mode: "user", origin: "manual", policy: { events: "required" },
     userAuth: { provider: "cotal", remote: true, idp: { url: `${origin}/api/auth`, issuer: origin, audience: origin }, endpoints: { url: edgeUrl }, sentinelCredsPath: sentinel }, ts: new Date().toISOString() });
   saveIdpSession(homeCotalDir(), `${origin}/api/auth`, { token: "fixture-session", expiresAt: Math.floor(Date.now() / 1000) + 600, sub: "keyed-human" });
-  remote = await nativeRemoteManager({ space: a.space, servers: brokerUrl, root, exchangeUrl: service.publicUrl!, execution: "runtime", runtime: "pty",
-    call: async request => {
-      if (request.kind === "manager-run-submission") keyedHostCalls++;
-      if (request.kind === "manager-run-admission") legacyHostAdmissions++;
-      if (request.operation === "renewStandingBundle") return cotalAuthProvider.managerServiceAuthority!({ store, dir, request });
-      if (request.kind === "manager-run-attempt") return cotalAuthProvider.requestRemoteRunAttempt!({ store, dir, request });
-      return post("/manager-service-authority", { idpToken, request });
-    } });
+  const exchangeUrl = service.publicUrl!;
+  async function bootManager() {
+    return nativeRemoteManager({ space: a.space, servers: brokerUrl, root, exchangeUrl, execution: "runtime", runtime: "pty",
+      call: async request => {
+        if (request.kind === "manager-run-submission") keyedHostCalls++;
+        if (request.kind === "manager-run-admission") legacyHostAdmissions++;
+        if (request.operation === "renewStandingBundle") return cotalAuthProvider.managerServiceAuthority!({ store, dir, request });
+        if (request.kind === "manager-run-attempt") return cotalAuthProvider.requestRemoteRunAttempt!({ store, dir, request });
+        if (request.kind === "manager-run-cancel") return cotalAuthProvider.requestRemoteRunCancel!({ store, dir, request });
+        return post("/manager-service-authority", { idpToken: await signProof("10m"), request });
+      } });
+  }
+  remote = await bootManager();
   assert.equal(remote.owner, owner);
   async function dial() {
-    const exchange = await post<{ token: string }>("/exchange", { idpToken, actor: "cli", view: "manager-caller", managerInstanceId: remote!.state.instanceId });
+    const exchange = await post<{ token: string }>("/exchange", { idpToken: await signProof("10m"), actor: "cli", view: "manager-caller", managerInstanceId: remote!.state.instanceId });
     const nonce = mintLifecycleUid();
     const nc = await connect({ servers: fx.servers,
       authenticator: [credsAuthenticator(new TextEncoder().encode(a.sentinelCreds)), tokenAuthenticator(exchange.token)],
@@ -320,21 +694,83 @@ try {
     runIds.push(next.runId);
   }
   await restartAuthority(root, runIds, remote);
-  const current = await dial();
-  const start = async () => {
-    const reply = await invokeCommand(current.nc, a.space, current.selected, "run-start", {
-      source: 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });',
-    }, { deadlineMs: 15_000 });
-    assert.equal(reply.reply.ok, true);
-    return (reply.reply.data as { runId: string }).runId;
+  let current = await dial();
+  const call = async (command: string, data: Record<string, unknown>, deadlineMs: number) => {
+    const once = () => invokeCommand(current.nc, a.space, current.selected, command, data, { deadlineMs });
+    try {
+      return await once();
+    } catch (error) {
+      // A closed broker connection is this call waiting for a new one.
+      if (!(error instanceof Error && error.name === "ClosedConnectionError")) throw error;
+      try { await current.nc.close(); } catch { /* the broker already dropped it */ }
+      current = await dial();
+      return await once();
+    }
   };
-  const show = async (runId: string) => {
-    const reply = await invokeCommand(current.nc, a.space, current.selected, "run-status", { runId }, { deadlineMs: 5_000 });
-    assert.equal(reply.reply.ok, true);
+  const start = async () => {
+    const end = Date.now() + 30_000;
+    for (;;) {
+      try {
+        const reply = await call("run-start", {
+          source: 'await sleep("8s", { name: "before" }); await sleep("1s", { name: "after" });',
+        }, 15_000);
+        assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
+        return (reply.reply.data as { runId: string }).runId;
+      } catch (error) {
+        // The identity-provider 501 cell renews the serve connection out from under this call.
+        // A late or missing reply is the next start waiting for the replacement endpoint.
+        const code = (error as { code?: string }).code;
+        const waiting = error instanceof Error && (error.name === "ClosedConnectionError" || code === "unavailable" || code === "deadline-exceeded");
+        if (!waiting || Date.now() >= end) throw error;
+        await wait(1_000);
+      }
+    }
+  };
+  const show = async (runId: string): Promise<RunStatusView> => {
+    const reply = await call("run-status", { runId }, 5_000);
+    assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 400));
     return reply.reply.data as RunStatusView;
   };
-  await recoverInterruptedRun(start, show);
-  await recoverInterruptedRun(start, show, true);
+  const recoveryCells = [
+    undefined, true, "not-implemented", "rate-limit", "rate-bare", "rate-read", "rate-text",
+    "idp-rate", "unsupported-read", "idp-unsupported", "cancel-wait", "cancel-backoff", "cancel-open", "cancel-pair", "restart",
+  ] as const;
+  if (process.argv.includes("--workflow-preservation-repro")) {
+    await recoverInterruptedRun(start, show, "cancel-open", undefined, async (readResumed) => {
+      assert.ok(recoveryRunId);
+      assert.equal(remote!.manager.hostedRunId(), recoveryRunId);
+      const attempt = "workflow-review-recovery";
+      try {
+        const prepared = await remote!.manager.preparePreservation(attempt);
+        assert.equal(prepared.ok, true);
+        await wait(11_000);
+        assert.equal(readResumed?.(), false);
+        assert.equal(remote!.manager.hostedRunId(), recoveryRunId);
+        console.log("PASS a recovering workflow is visible and cannot start another drive while preservation is held");
+      } finally { remote!.manager.abortPreservation(attempt); }
+    });
+  } else {
+  for (const outcome of recoveryCells) {
+    if (outcome === "cancel-pair") {
+      await recoverTwoRateLimitWaits(start, show, async (waiting) => {
+        const reply = await call("run-cancel", { runId: waiting, reason: "stop the earlier waiting retry" }, 15_000);
+        assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 500));
+      });
+      continue;
+    }
+    await recoverInterruptedRun(start, show, outcome, outcome === "restart" ? async () => {
+      remote = await bootManager();
+      await current.nc.close();
+      current = await dial();
+    } : undefined, outcome === "cancel-wait" || outcome === "cancel-backoff" ? async () => {
+      const reply = await call("run-cancel", { runId: recoveryRunId, reason: "stop the waiting retry" }, 15_000);
+      assert.equal(reply.reply.ok, true, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 500));
+    } : outcome === "cancel-open" ? async () => {
+      const reply = await call("run-cancel", { runId: recoveryRunId, reason: "stop the waiting retry" }, 15_000);
+      assert.equal(reply.reply.ok, false, JSON.stringify(reply.reply.error ?? reply.reply).slice(0, 500));
+    } : undefined);
+  }
+  }
   console.log(JSON.stringify({ scope: "owned native signerless Manager + actual auth HTTP/encrypted callout + driver, not Cloud/webhook/deployment",
     instanceId: remote.state.instanceId, epoch: remote.epoch, submissionId: submission.submissionId, runId, keyedHostCalls, legacyHostAdmissions,
     modelSeats: 0 }));

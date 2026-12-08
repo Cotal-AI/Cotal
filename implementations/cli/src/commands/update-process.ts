@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { cmdSpawnSpec, beginGlobalUpdateChild, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
+import { cmdSpawnSpec, beginGlobalUpdateChild, defaultStartToken, processGroupMembers, processStartToken } from "@cotal-ai/workspace";
 import { withInstallUmask } from "../lib/install-umask.js";
 import { npmInvocation, npmLifecycleEnvironment, npmUpdateChildEnvironment } from "../lib/npm-invocation.js";
 import { compareSemver } from "../seed/reconcile.js";
@@ -16,11 +16,32 @@ export interface CommandResult {
   readonly stderr: string;
   readonly error?: string;
   readonly errorCode?: string;
+  readonly scrub?: (text: string) => string;
+  readonly stagingFailure?: Error;
+  readonly missingVersion?: string | null;
+  /** The caller stopped this call through its abort signal. Its status and signal are the stop's, not npm's own answer. */
+  readonly stopped?: true;
+  readonly stopUnconfirmed?: true;
 }
 
 export class RegistryUnavailable extends Error {}
 export class StagingTimeout extends Error {
-  constructor(readonly npmOutput: string) { super("Package staging reached its time limit"); }
+  constructor(npmOutput: string) {
+    super("Package staging reached its time limit");
+    stagingDiagnostic.set(this, npmOutput);
+  }
+}
+
+function stagingNpmFailure(result: CommandResult): Error {
+  const text = result.error || result.stderr.trim() || result.stdout.trim() || `npm exited ${result.status}`;
+  const error = new Error(`target staging failed: ${result.scrub?.(text) ?? text}`);
+  stagingDiagnostic.set(error, `target staging failed: ${text}`);
+  return error;
+}
+
+const stagingDiagnostic = new WeakMap<Error, string>();
+export function rawStagingDiagnostic(error: unknown): string {
+  return error instanceof Error ? stagingDiagnostic.get(error) ?? message(error) : message(error);
 }
 
 export function parseNpmVersion(output: string): string {
@@ -116,6 +137,24 @@ function shellPreservesNonIdentifiers(shell: string): boolean {
   const preserves = !probe.error && probe.signal === null && probe.stdout === "1";
   shellPreservesCache.set(key, preserves);
   return preserves;
+}
+
+/** Keep native progress line-oriented in both the updater and its child processes. */
+export async function withPlainUpdateOutput<T>(plain: boolean, env: NodeJS.ProcessEnv, run: () => Promise<T>): Promise<T> {
+  if (!plain) return run();
+  const output = { FORCE_COLOR: "0", npm_config_color: "false", npm_config_progress: "false" };
+  const previous = [...new Set([process.env, env])].map(env => [env, Object.entries(output).map(([key, value]) => {
+    const saved = env[key];
+    env[key] = value;
+    return [key, saved] as const;
+  })] as const);
+  try { return await run(); }
+  finally {
+    for (const [env, entries] of previous) for (const [key, value] of entries) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+  }
 }
 
 export async function withPosixGateScratch<T>(scratchDir: string | undefined, run: () => Promise<T>): Promise<T> {
@@ -258,58 +297,238 @@ export function releaseChildGate(
   permit.end(permitted ? "run\n" : undefined);
 }
 
-export async function runNpmAsync(args: string[], archiveCache?: string): Promise<CommandResult> {
+const STOP_GRACE_MS = 2000;
+const STOP_REAP_MS = 1000;
+const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const SIGNAL_EXIT_CODE: Record<(typeof FORWARDED_SIGNALS)[number], number> = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+
+class ArchiveStopUnconfirmed extends Error {
+  constructor() { super("npm process group could not be confirmed stopped"); }
+}
+
+interface ArchiveGroupReader {
+  members(pgid: number): number[];
+  start(pid: number): string | undefined;
+}
+
+function archiveGroupCustody(child: ChildProcess, pgid: number, reader: ArchiveGroupReader) {
+  const known = new Map<number, string>();
+  let exited = false;
+  child.once("exit", () => { exited = true; known.delete(pgid); });
+  const leaderStart = reader.start(pgid);
+  if (leaderStart === undefined) throw new ArchiveStopUnconfirmed();
+  const inspect = () => {
+    const members = reader.members(pgid);
+    const leaderOwned = !exited && child.exitCode === null && child.signalCode === null &&
+      reader.start(pgid) === leaderStart;
+    let owned = false;
+    for (const pid of members) {
+      const token = reader.start(pid);
+      if (token === undefined) continue;
+      if (leaderOwned) known.set(pid, token);
+      if (known.get(pid) === token) owned = true;
+    }
+    if (!exited && !leaderOwned) throw new ArchiveStopUnconfirmed();
+    return { members, owned };
+  };
+  inspect();
+  return inspect;
+}
+
+function stopDetachedGroup(
+  child: ChildProcess,
+  pgid: number,
+  label: string,
+  initial: NodeJS.Signals,
+  rejectClose: (error: unknown) => void,
+  inspect?: ReturnType<typeof archiveGroupCustody>,
+): Promise<void> {
+  const members = () => {
+    if (!inspect) return processGroupMembers(pgid);
+    let state: ReturnType<typeof inspect>;
+    try { state = inspect(); } catch { throw new ArchiveStopUnconfirmed(); }
+    if (state.members.length && !state.owned) throw new ArchiveStopUnconfirmed();
+    return state.members;
+  };
+  const signalGroup = (signal: NodeJS.Signals) => {
+    if (inspect && !members().length) return;
+    try { process.kill(-pgid, signal); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  };
+  const stopping = (async () => {
+    signalGroup(initial);
+    const graceDeadline = performance.now() + STOP_GRACE_MS;
+    while (performance.now() < graceDeadline) {
+      if (!members().length) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    if (!members().length) return;
+    signalGroup("SIGKILL");
+    const deadline = performance.now() + STOP_REAP_MS;
+    while (members().length) {
+      if (performance.now() >= deadline) throw inspect ? new ArchiveStopUnconfirmed() : new Error(`could not stop ${label} npm process group ${pgid}`);
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  })();
+  void stopping.catch(error => {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    child.unref();
+    rejectClose(error);
+  });
+  return stopping;
+}
+
+function finishInterrupt(interrupted: (typeof FORWARDED_SIGNALS)[number], removeSignals?: () => void): Promise<void> | void {
+  removeSignals?.();
+  if (process.listenerCount(interrupted) === 0) {
+    process.kill(process.pid, interrupted);
+    setTimeout(() => process.exit(SIGNAL_EXIT_CODE[interrupted]), 100).unref();
+    return new Promise(() => {});
+  }
+  process.kill(process.pid, interrupted);
+}
+
+/** Run npm and wait for it. `stop` ends the call from outside: where the call has its own process group (POSIX, with a cache) the whole group
+ *  is stopped, SIGTERM then SIGKILL, and the call returns only once the group is gone; elsewhere only the child process is stopped. A stopped
+ *  call returns with `stopped` set, and an aborted signal given up front starts nothing. */
+export async function runNpmAsync(args: string[], cache?: string, stopOnSignal = false, stop?: AbortSignal, groupReader: ArchiveGroupReader = { members: processGroupMembers, start: defaultStartToken }): Promise<CommandResult> {
+  let interrupted: (typeof FORWARDED_SIGNALS)[number] | undefined;
+  let removeSignals: (() => void) | undefined;
+  let removeStop: (() => void) | undefined;
+  let stoppedByCaller = false;
+  let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
-    const npm = npmInvocation(process.env, args);
+    if (stop?.aborted) return { status: null, stdout: "", stderr: "", stopped: true };
+    const prefix = args.indexOf("--prefix");
+    npm = npmInvocation(process.env, args, args[0] === "install" && prefix >= 0 ? args[prefix + 1] : undefined);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
-    const gated = archiveCache !== undefined && (process.platform === "linux" || process.platform === "darwin");
+    const gated = cache !== undefined && (process.platform === "linux" || process.platform === "darwin");
     const launch = gated ? npmChildGate("cotal-release-check", file, spawnArgs, npm.env) : undefined;
     const child = spawn(launch ? launch.file : file, launch ? launch.args : spawnArgs, {
       cwd: npm.cwd, env: launch ? launch.env : npm.env, windowsVerbatimArguments, windowsHide: true,
-      ...(launch ? { detached: true, stdio: launch.envPayload ? ["ignore", "pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] } : {}),
+      ...(launch ? { detached: true, stdio: launch.envPayload ? ["ignore", "pipe", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] }
+        : args[0] === "install" ? { stdio: ["ignore", "pipe", "pipe"] } : {}),
     });
     let stdout = "", stderr = "", error: string | undefined;
-    child.stdout?.on("data", (chunk: Buffer | string) => { stdout += chunk.toString(); });
-    child.stderr?.on("data", (chunk: Buffer | string) => { stderr += chunk.toString(); });
+    let stopping: Promise<void> | undefined;
+    let inspect: ReturnType<typeof archiveGroupCustody> | undefined;
+    let rejectClose!: (cause: unknown) => void;
+    const close = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolveClose, reject) => {
+      rejectClose = reject;
+      child.once("close", (status, signal) => resolveClose({ status, signal }));
+    });
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     child.once("error", cause => { error = cause.message; });
     if (launch) {
       let permitted = false;
       if (child.pid !== undefined) {
         try {
-          writeFileSync(join(archiveCache!, `.worker-${child.pid}`), "", { mode: 0o600 });
+          writeFileSync(join(cache!, `.worker-${child.pid}`), "", { mode: 0o600, flag: "wx" });
           permitted = true;
-        } catch (cause) { error = message(cause); }
+          if (stop && child.pid > 1) inspect = archiveGroupCustody(child, child.pid, groupReader);
+          if (stopOnSignal) {
+            const pgid = child.pid;
+            const handlers = FORWARDED_SIGNALS.map(signal => {
+              const handler = () => {
+                interrupted ??= signal;
+                stopping ??= stopDetachedGroup(child, pgid, "dependency-check", signal, rejectClose);
+              };
+              process.on(signal, handler);
+              return [signal, handler] as const;
+            });
+            removeSignals = () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
+          }
+        } catch (cause) {
+          if (stop) { permitted = false; error = "npm process group identity could not be read"; }
+          else error = message(cause);
+        }
       }
-      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, launch.groupCleanup);
+      releaseChildGate(child, permitted, launch.envPayload, cause => { error = message(cause); }, !stop && launch.groupCleanup);
     }
-    const [status, signal] = await new Promise<[number | null, NodeJS.Signals | null]>(resolveClose =>
-      child.once("close", (code, sig) => resolveClose([code, sig])),
-    );
-    return { status, signal, stdout, stderr, ...(error ? { error } : {}) };
+    if (stop) {
+      const stopChild = (): void => {
+        stoppedByCaller = true;
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        if (launch && child.pid !== undefined && child.pid > 1 && inspect) stopping ??= stopDetachedGroup(child, child.pid, "release-check", "SIGTERM", rejectClose, inspect);
+        else if (launch) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.unref();
+          rejectClose(new ArchiveStopUnconfirmed());
+        }
+        else child.kill();
+      };
+      if (stop.aborted) stopChild();
+      else {
+        stop.addEventListener("abort", stopChild, { once: true });
+        removeStop = () => stop.removeEventListener("abort", stopChild);
+        child.once("exit", () => {
+          removeStop?.();
+          if (!stopping && inspect) {
+            try {
+              if (inspect().members.length) throw new ArchiveStopUnconfirmed();
+            } catch {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+              rejectClose(new ArchiveStopUnconfirmed());
+            }
+          }
+        });
+      }
+    }
+    const result = await close;
+    if (stopping) await stopping;
+    if (interrupted) {
+      npm.config?.dispose();
+      await finishInterrupt(interrupted, removeSignals);
+      removeSignals = undefined;
+    }
+    return {
+      ...result, signal: result.signal ?? interrupted ?? null, stdout, stderr,
+      ...(error ? { error } : {}), ...(npm.config && { scrub: npm.config.scrub }), ...(stoppedByCaller ? { stopped: true as const } : {}),
+    };
   } catch (error) {
-    return { status: null, stdout: "", stderr: "", error: message(error) };
+    if (interrupted) {
+      npm?.config?.dispose();
+      await finishInterrupt(interrupted, removeSignals);
+      removeSignals = undefined;
+    }
+    const unconfirmed = stoppedByCaller || error instanceof ArchiveStopUnconfirmed;
+    return { status: null, stdout: "", stderr: "", error: unconfirmed ? "npm process group could not be confirmed stopped" : message(error), scrub: npm?.config?.scrub, ...(stoppedByCaller ? { stopped: true as const } : {}), ...(unconfirmed ? { stopUnconfirmed: true as const } : {}) };
+  } finally {
+    removeStop?.();
+    removeSignals?.();
+    npm?.config?.dispose();
   }
 }
 
 export function runNpm(args: string[], inherit = false): CommandResult {
+  let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
-    const npm = npmInvocation(process.env, args);
+    npm = npmInvocation(process.env, args);
     const { file, args: spawnArgs, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env);
     const result = spawnSync(file, spawnArgs, {
       cwd: npm.cwd, env: npm.env, windowsVerbatimArguments,
-      ...(inherit ? { stdio: "inherit" as const } : { encoding: "utf8" as const }), windowsHide: true,
+      ...(inherit && !npm.config ? { stdio: "inherit" as const } : { encoding: "utf8" as const }), windowsHide: true,
     });
+    const scrub = npm.config?.scrub;
+    const stdout = String(result.stdout ?? ""), stderr = String(result.stderr ?? "");
+    if (inherit && scrub) { process.stdout.write(scrub(stdout)); process.stderr.write(scrub(stderr)); }
     return {
       status: result.status,
       signal: result.signal,
-      stdout: `${result.stdout ?? ""}`,
-      stderr: `${result.stderr ?? ""}`,
+      stdout: inherit ? "" : stdout,
+      stderr: inherit ? "" : stderr,
       error: result.error?.message,
       errorCode: (result.error as NodeJS.ErrnoException | undefined)?.code,
+      ...(scrub && { scrub }),
     };
   } catch (e) {
-    return { status: null, stdout: "", stderr: "", error: message(e), errorCode: (e as NodeJS.ErrnoException)?.code };
-  }
+    return { status: null, stdout: "", stderr: "", error: message(e), errorCode: (e as NodeJS.ErrnoException)?.code, scrub: npm?.config?.scrub };
+  } finally { npm?.config?.dispose(); }
 }
 
 export function runProcess(file: string, args: string[], env: NodeJS.ProcessEnv, inherit = false): CommandResult {
@@ -326,9 +545,9 @@ export function runProcess(file: string, args: string[], env: NodeJS.ProcessEnv,
 export async function runGlobalProcess(
   ...args: Parameters<typeof runGlobalChild>
 ): Promise<CommandResult> {
-  const [root, operation, file, argv, env, inherit = false, verbatim = false] = args;
+  const [root, operation, file, argv, env, inherit = false, verbatim = false, staging] = args;
   if (process.platform === "win32" && operation === "install")
-    return runWindowsInstall(root, file, argv, env, inherit, verbatim);
+    return runWindowsInstall(root, file, argv, env, inherit, verbatim, staging);
   if (process.platform === "linux") {
     try { pinPosixGateIfNeeded(env); }
     catch (e) { return { status: null, stdout: "", stderr: "", error: message(e) }; }
@@ -350,6 +569,7 @@ async function runGlobalChild(
   const mutation = beginGlobalUpdateChild(root, operation, gated);
   let cache: string | undefined;
   let lifecycle: ReturnType<typeof npmLifecycleEnvironment>;
+  let npm: ReturnType<typeof npmInvocation> | undefined;
   let published = false;
   let preservePending = false;
   const watchers: FSWatcher[] = [];
@@ -358,11 +578,11 @@ async function runGlobalChild(
   let stopping: Promise<void> | undefined;
   try {
     if (operation === "reconcile") env = npmUpdateChildEnvironment(env);
-    const pipeConsole = process.platform === "win32" && inherit;
-    const npm = operation === "install" && file === "npm" ? npmInvocation(env, args) : undefined;
-    if (npm) ({ file, args, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env));
     const reconcileCache = gated && operation === "reconcile";
     cache = mkdtempSync(join(tmpdir(), reconcileCache ? "cotal-update-reconcile-" : "cotal-update-npm-"));
+    npm = operation === "install" && file === "npm" ? npmInvocation(env, args, staging ?? cache) : undefined;
+    const pipeConsole = process.platform === "win32" && inherit && !npm?.config;
+    if (npm) ({ file, args, windowsVerbatimArguments } = cmdSpawnSpec(npm.file, npm.args, npm.env));
     if (npm) lifecycle = npmLifecycleEnvironment(npm, cache);
     const childEnv = { ...(lifecycle?.env ?? npm?.env ?? env), npm_config_cache: cache, npm_config_logs_max: "0", npm_config_update_notifier: "false" };
     const launch = gated ? npmChildGate("cotal-update", file, args, childEnv, "/bin/sh", operation === "reconcile" ? "reconcile" : "npm") : undefined;
@@ -386,6 +606,7 @@ async function runGlobalChild(
         watchers.push(watcher);
       }
     }
+    const inheritOutput = inherit && !npm?.config;
     const child = withInstallUmask(() => spawn(launch ? launch.file : file, launch ? launch.args : args, {
       // Corepack searches ancestors for a package manager. Keep only npm at the filesystem root.
       ...(operation === "install" ? { cwd: parse(homedir()).root } : {}),
@@ -395,13 +616,13 @@ async function runGlobalChild(
       detached: true,
       windowsHide: true,
       windowsVerbatimArguments,
-      stdio: launch?.envPayload ? [...Array<"inherit" | "pipe">(3).fill(inherit ? "inherit" : "pipe"), "pipe", "pipe"] : updateChildStdio(gated, inherit, pipeConsole),
+      stdio: updateChildStdio(gated, inheritOutput, pipeConsole, launch?.envPayload !== undefined),
     }));
     let error = "";
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", (chunk: Buffer | string) => { if (pipeConsole) process.stdout.write(chunk); else stdout += chunk.toString(); });
-    child.stderr?.on("data", (chunk: Buffer | string) => { if (pipeConsole) process.stderr.write(chunk); else stderr += chunk.toString(); });
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => { if (pipeConsole) process.stdout.write(chunk); else stdout += chunk; });
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => { if (pipeConsole) process.stderr.write(chunk); else stderr += chunk; });
     child.once("error", (e) => { error = e.message; });
     if (child.pid !== undefined) {
       try {
@@ -425,40 +646,20 @@ async function runGlobalChild(
     });
     if (staging !== undefined && child.pid !== undefined) {
       const pgid = child.pid;
-      const signalGroup = (signal: NodeJS.Signals) => {
-        try { process.kill(-pgid, signal); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-      };
-      const grace = 2000;
-      const reap = 1000;
       const stop = () => {
         if (stopping) return;
         clearTimeout(elapsed);
         clearTimeout(idle);
-        stopping = (async () => {
-          signalGroup("SIGTERM");
-          await new Promise(resolve => setTimeout(resolve, grace));
-          if (processGroupMembers(pgid).length) signalGroup("SIGKILL");
-          const deadline = performance.now() + reap;
-          while (processGroupMembers(pgid).length) {
-            if (performance.now() >= deadline) throw new Error(`could not stop staging npm process group ${pgid}`);
-            await new Promise(resolve => setTimeout(resolve, 25));
-          }
-        })();
-        void stopping.catch(error => {
-          child.stdin?.destroy();
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          child.unref();
-          rejectClose(error);
-        });
+        stopping = stopDetachedGroup(child, pgid, "staging", "SIGTERM", rejectClose);
       };
       // Leave room for TERM and KILL within the five-minute staging budget. Idle time
       // covers three 15-second fetch attempts plus their one- and two-second backoffs.
-      elapsed = setTimeout(stop, 300_000 - grace - reap);
+      elapsed = setTimeout(stop, 300_000 - STOP_GRACE_MS - STOP_REAP_MS);
       idle = setTimeout(stop, 50_000);
     }
     const closed = await close;
+    const scrub = npm?.config?.scrub;
+    if (inherit && scrub) { process.stdout.write(scrub(stdout)); process.stderr.write(scrub(stderr)); stdout = stderr = ""; }
     clearTimeout(elapsed);
     clearTimeout(idle);
     if (stopping) {
@@ -473,30 +674,34 @@ async function runGlobalChild(
         ? `${operation} child terminated by ${closed.signal}`
         : `Windows npm intermediary exited ${closed.status}; descendant completion is unproved`,
     );
-    return { status: error ? null : closed.status, signal: closed.signal, stdout, stderr, ...(error ? { error } : {}) };
+    const result = { status: error ? null : closed.status, signal: closed.signal, stdout, stderr, ...(error ? { error } : {}), ...(scrub && { scrub }) };
+    return staging && scrub && result.status !== 0 ? { ...result, stagingFailure: stagingNpmFailure(result) } : result;
   } catch (e) {
     if (e instanceof StagingTimeout) throw e;
-    return { status: null, stdout: "", stderr: "", error: message(e) };
+    return { status: null, stdout: "", stderr: "", error: npm?.config?.scrub(message(e)) ?? message(e) };
   } finally {
     for (const watcher of watchers) watcher.close();
     clearTimeout(elapsed);
     clearTimeout(idle);
     if (!published && !preservePending) mutation.clear();
     lifecycle?.dispose();
+    npm?.config?.dispose();
     if (cache) rmSync(cache, { recursive: true, force: true, maxRetries: 3 });
   }
 }
 
-function updateChildStdio(gated: boolean, inherit: boolean, pipeConsole: boolean): import("node:child_process").StdioOptions | undefined {
-  if (gated) return [...Array<"inherit" | "pipe">(3).fill(inherit ? "inherit" : "pipe"), "pipe"];
+function updateChildStdio(gated: boolean, inherit: boolean, pipeConsole: boolean, hasEnvPayload: boolean): import("node:child_process").StdioOptions | undefined {
+  if (gated) return [...Array<"inherit" | "pipe">(3).fill(inherit ? "inherit" : "pipe"), "pipe", ...(hasEnvPayload ? ["pipe" as const] : [])];
   return pipeConsole ? ["ignore", "pipe", "pipe"] : inherit ? "inherit" : undefined;
 }
 
-async function runWindowsInstall(root: string, file: string, args: string[], env: NodeJS.ProcessEnv, inherit: boolean, verbatim: boolean): Promise<CommandResult> {
-  const npm = file === "npm" ? npmInvocation(env, args) : undefined;
-  if (npm) ({ file, args, windowsVerbatimArguments: verbatim } = cmdSpawnSpec(npm.file, npm.args, npm.env));
+async function runWindowsInstall(root: string, file: string, args: string[], env: NodeJS.ProcessEnv, inherit: boolean, verbatim: boolean, staging?: string): Promise<CommandResult> {
   const cache = mkdtempSync(join(tmpdir(), "cotal-update-npm-"));
+  let npm: ReturnType<typeof npmInvocation> | undefined;
   try {
+    npm = file === "npm" ? npmInvocation(env, args, staging ?? cache) : undefined;
+    const target = npm?.config ? args.find(arg => arg.startsWith("cotal-ai@"))?.slice("cotal-ai@".length) : undefined;
+    if (npm) ({ file, args, windowsVerbatimArguments: verbatim } = cmdSpawnSpec(npm.file, npm.args, npm.env));
     const mutation = beginGlobalUpdateChild(root, "install");
     let published = false;
     let error: string | undefined;
@@ -513,7 +718,7 @@ async function runWindowsInstall(root: string, file: string, args: string[], env
         published = true;
         try {
           mutation.markLive(worker.pid);
-          worker.send!({ file, args, cwd: parse(homedir()).root, log: join(cache, "install.log"), verbatim });
+          worker.send!({ file, args, cwd: parse(homedir()).root, log: join(cache, "install.log"), verbatim, config: npm?.config?.file, target });
         } catch (cause) { error = message(cause); worker.disconnect?.(); }
       }
       const exit = await closed;
@@ -525,21 +730,23 @@ async function runWindowsInstall(root: string, file: string, args: string[], env
       if (inherit && result.stdout) process.stdout.write(result.stdout);
       return inherit ? { ...result, stdout: "" } : result;
     } finally { if (!published) mutation.clear(); }
-  } catch (cause) { return { status: null, stdout: "", stderr: "", error: message(cause) }; }
-  finally { rmSync(cache, { recursive: true, force: true, maxRetries: 3 }); }
+  } catch (cause) { return { status: null, stdout: "", stderr: "", error: npm?.config?.scrub(message(cause)) ?? message(cause) }; }
+  finally { npm?.config?.dispose(); rmSync(cache, { recursive: true, force: true, maxRetries: 3 }); }
 }
 
 /** npm --json supplies the code, but its summary is the only field naming the missing spec. */
 export function latestNotAvailable(result: CommandResult, version: string): boolean {
   if (result.status === 0 || result.status === null || result.error) return false;
+  if (result.missingVersion !== undefined) return result.missingVersion === version;
   try {
     const error = (JSON.parse(result.stdout) as { error?: { code?: unknown; summary?: unknown } }).error;
     return error?.code === "ETARGET" && error.summary === `No matching version found for cotal-ai@${version}.`;
   } catch { return false; }
 }
 
-export function failure(result: CommandResult): string {
-  return [result.signal && `process terminated by ${result.signal}`, result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n") || `process exited ${result.status}`;
+export function failure(result: CommandResult, raw = false): string {
+  const text = [result.signal && `process terminated by ${result.signal}`, result.error, result.stderr.trim(), result.stdout.trim()].filter(Boolean).join("\n") || `process exited ${result.status}`;
+  return raw ? text : result.scrub?.(text) ?? text;
 }
 
 export function message(value: unknown): string {

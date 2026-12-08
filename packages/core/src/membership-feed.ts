@@ -50,6 +50,7 @@ import {
 import { openMembersRegistry } from "./members.js";
 import { KvReadView } from "./kv-read-view.js";
 import { credsClaims, credsFingerprint, credsRenewalDelayMs, idFromCreds } from "./identity.js";
+import { standaloneConnectOpts } from "./standalone-connect.js";
 import { withDeadline } from "./deadline.js";
 import { isStreamNotFound } from "./jetstream-missing.js";
 import type { ChannelMembership, MembershipRecord } from "./types.js";
@@ -64,6 +65,8 @@ export function durableCovers(durable: readonly string[], channel: string, famil
 
 export interface MembershipFeedOpts {
   servers: string;
+  /** Whether the feed and its credential renewal probes must require TLS. */
+  tls: boolean;
   space: string;
   /** DATA account public key — the CONNZ request + CONNECT/DISCONNECT event subjects pin this account. */
   accountId: string;
@@ -151,9 +154,9 @@ const MEMBERSHIP_CREDS_RETRY_MS = 60_000;
  *  proof-of-record for conn B. `reconnect:false` + `maxReconnectAttempts:0` so a refused cred
  *  REJECTS fast instead of entering a retry loop; a genuine accept returns true. Presents exactly
  *  the candidate, so the proof is unambiguous. */
-async function brokerAcceptsCreds(servers: string, creds: string, timeoutMs: number): Promise<boolean> {
+async function brokerAcceptsCreds(servers: string, creds: string, timeoutMs: number, transport: ReturnType<typeof standaloneConnectOpts>): Promise<boolean> {
   try {
-    const probe = await dialerFor(servers)({ servers, timeout: timeoutMs, reconnect: false, maxReconnectAttempts: 0, authenticator: credsAuthenticator(enc(creds)) });
+    const probe = await dialerFor(servers)({ servers, ...transport, timeout: timeoutMs, reconnect: false, maxReconnectAttempts: 0, authenticator: credsAuthenticator(enc(creds)) });
     await probe.close();
     return true;
   } catch {
@@ -206,6 +209,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   const maxWaitMs = opts.maxWaitMs ?? 1_500;
   const pageLimit = opts.pageLimit ?? 1024;
   const { space, accountId } = opts;
+  const transport = standaloneConnectOpts({ tls: opts.tls });
 
   // ---- conn A (observer) credential: the last BROKER-PROVEN cache, renewed like conn B's ----
   const obsIsSource = typeof opts.observerCreds === "function";
@@ -237,6 +241,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   };
   const connectObs = () => dialerFor(opts.servers)({
     servers: opts.servers,
+    ...transport,
     authenticator: (nonce?: string) => { refuseExpiredObsCreds(); return credsAuthenticator(enc(currentObsCreds))(nonce); },
     name: "cotal-membership-observer",
     inboxPrefix: MEMBERSHIP_INBOX_PREFIX, // scoped reply inboxes — the cred only allows `<prefix>.>`
@@ -288,6 +293,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
   // advance `currentRwCreds` only AFTER a disposable preflight proves the broker accepts the candidate.
   const connectRw = () => dialerFor(opts.servers)({
     servers: opts.servers,
+    ...transport,
     authenticator: (nonce?: string) => { refuseExpiredRwCreds(); return credsAuthenticator(enc(currentRwCreds))(nonce); },
     name: "cotal-membership-rw",
     // The rw cred's sub.allow is `_INBOX_<id>.>`, so the connection's inbox prefix MUST match it — else
@@ -382,7 +388,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
     // differing only in their seed block are the same generation too.
     if (credsFingerprint(candidate) === credsFingerprint(currentRwCreds) && delay <= 0)
       throw new Error("reloadRwCreds: the rw source still holds the previous generation past its renewal point (the renewal owner has not re-signed it - run `cotal doctor auth --fix` or restart the manager); nothing adopted");
-    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, a.deadline - Date.now())))))
+    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, a.deadline - Date.now())), transport)))
       throw new Error("reloadRwCreds: the broker did not accept the re-signed rw credential; nothing adopted");
     if (Date.now() > a.deadline)
       throw new Error("reloadRwCreds: the proof exceeded the daemon deadline; nothing adopted"); // fence a late commit
@@ -474,7 +480,7 @@ async function startFeed(opts: MembershipFeedOpts, opened: NatsConnection[]): Pr
     const delay = credsRenewalDelayMs(candidate);
     if (credsFingerprint(candidate) === credsFingerprint(currentObsCreds) && delay <= 0)
       throw new Error("observer creds refresh: the source still holds the previous generation past its renewal point (the signer owner has not re-minted it); nothing adopted");
-    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, deadline - Date.now())))))
+    if (!(await brokerAcceptsCreds(opts.servers, candidate, Math.max(500, Math.min(MEMBERSHIP_PREFLIGHT_MS, deadline - Date.now())), transport)))
       throw new Error("observer creds refresh: the broker did not accept the candidate; nothing adopted");
     if (Date.now() > deadline) throw new Error("observer creds refresh: the proof exceeded the deadline; nothing adopted");
     if (rwStopped) throw new Error("observer creds refresh: the feed stopped during the proof; nothing adopted");

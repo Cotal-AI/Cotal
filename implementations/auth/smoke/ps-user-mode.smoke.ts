@@ -23,7 +23,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { betterAuth } from "better-auth";
 import { memoryAdapter } from "better-auth/adapters/memory";
 import { jwt } from "better-auth/plugins/jwt";
@@ -125,10 +127,10 @@ function managerIdentityPath(dir: string, instanceId: string): string | undefine
   return undefined;
 }
 
-function cotal(args: string[], timeoutMs = 120_000): Promise<Run> {
+function cotal(args: string[], timeoutMs = 120_000, extra: NodeJS.ProcessEnv = {}): Promise<Run> {
   return new Promise((res) => {
     const options = {
-      cwd: root, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1" }, stdio: [...(["ignore", "pipe", "pipe"] as const)],
+      cwd: root, env: { ...process.env, COTAL_HOME: home, XDG_CONFIG_HOME: configDir, COTAL_SKIP_CONNECTOR_SEED: "1", ...extra }, stdio: [...(["ignore", "pipe", "pipe"] as const)],
     };
     assertSmokeSandboxDown(sandbox, args, options);
     const child = spawn(TSX, [BIN, ...args], options);
@@ -494,6 +496,48 @@ try {
     check("the later checks receive the admin grant again after the spawn-only status cell", restore.status === 0, restore.out.slice(-500));
   }
 
+  console.log("3a send) channel registry timeout during sender setup");
+  const channelTimeoutText = `channel registry timeout fixture ${Date.now()}`;
+  {
+    const fault = pathToFileURL(join(import.meta.dirname, "transient-channel-read-fault.mjs")).href;
+    const sender = `${userInfo().username.trim()}@${hostname().trim()}`;
+    const envelope = (r: Run) => JSON.parse(r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "{}") as {
+      outcome?: string; target?: { space?: string }; error?: { code?: string; message?: string };
+      result?: { stored?: boolean; sequence?: number; delivery?: null } | null;
+    };
+    const missingPeer = ["send", "--to", "absent-send-fixture", "fixture message", "--space", SPACE, "--json"];
+    const healthy = await cotal(missingPeer, 20_000);
+    mustHaveRun(healthy, "the healthy missing-recipient control");
+    check("healthy direct send refuses an absent authorized recipient", healthy.status === 2 && envelope(healthy).error?.code === "TARGET_NOT_FOUND");
+    for (const [name, args] of [["direct", missingPeer], ["role", ["send", "--role", "default", "fixture role message", "--space", SPACE, "--json"]]] as const) {
+      const trace = join(scratch, `send-${name}-channel-read-trace`);
+      const sent = await cotal([...args], 30_000, {
+        NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: sender,
+      });
+      mustHaveRun(sent, `the ${name} send with a channel fault`);
+      const events = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+      const { error, result } = envelope(sent);
+      const observed = { exit: sent.status, code: error?.code, libraryTimeout: error?.message === "timeout",
+        presenceRead: events.includes("presence read"), channelAttempt: events.includes("channel batch dropped") };
+      const expected = name === "direct" ? sent.status === 2 && error?.code === "TARGET_NOT_FOUND"
+        : sent.status === 0 && result?.stored === true && typeof result.sequence === "number" && result.delivery === null;
+      check(`${name} send resolves from presence without reading the channel registry`, expected && observed.presenceRead && !observed.channelAttempt, observed);
+    }
+    const trace = join(scratch, "send-channel-timeout-trace");
+    const failed = await cotal(["send", "-c", "general", channelTimeoutText, "--space", SPACE, "--json"], 30_000, {
+      NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: sender,
+    });
+    mustHaveRun(failed, "channel send with a lost registry batch");
+    const refusal = envelope(failed);
+    const readOnce = existsSync(trace) && readFileSync(trace, "utf8").trim() === "presence read\nchannel batch dropped";
+    check("channel send refuses a startup read timeout without a storage receipt",
+      readOnce && failed.status === 2 && refusal.outcome === "refused" && refusal.target?.space === SPACE && refusal.result === null &&
+      refusal.error?.code === "TARGET_UNAVAILABLE" &&
+      refusal.error.message === "the broker connection opened, but the presence or channel registry read timed out",
+      { exit: failed.status, code: refusal.error?.code, outcome: refusal.outcome, readOnce, noReceipt: refusal.result === null,
+        libraryTimeout: refusal.error?.message === "timeout" });
+  }
+
   console.log("3a history) native user-auth reads through its channel grant");
   const historyText = `native history ${Date.now()}`;
   const sentHistory = await cotal(["send", "-c", "general", historyText, "--space", SPACE], 20_000);
@@ -502,6 +546,8 @@ try {
   const historyEnvelope = (() => { try { return JSON.parse(nativeHistory.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "") as { result: { kind: string; items: { channel: string | null; text: string; seq: number | null }[] } | null }; } catch { return undefined; } })();
   check("native user-auth history reads the sent channel message with no stream sequence",
     nativeHistory.status === 0 && historyEnvelope?.result?.kind === "history" && historyEnvelope.result.items.some((row) => row.channel === "general" && row.text === historyText && row.seq === null), nativeHistory.out.slice(-1200));
+  check("channel history contains no message from the timed-out sender",
+    nativeHistory.status === 0 && historyEnvelope?.result?.kind === "history" && !historyEnvelope.result.items.some((row) => row.text === channelTimeoutText));
   const readHistoryError = (r: Run): string | undefined => { try { return (JSON.parse(r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"')) ?? "") as { error?: { code: string } }).error?.code; } catch { return undefined; } };
   const nativeDms = await cotal(["history", "--dms", "--json", "--space", SPACE], 20_000);
   check("native user-auth history refuses DMs without an audit credential",
@@ -604,7 +650,7 @@ try {
   }
 
   console.log("3b) empty registry discovers the user-mode space, then ps/status resolve it");
-  const { findMesh, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
+  const { findMesh, getCurrent, loadMeshes, removeMesh, removeMeshes, recordMesh, setCurrent, canonicalRoot, targetFromEntry, workspaceSecretStore } = await import("@cotal-ai/workspace");
   const { loadCalloutAuth } = await import("../src/index.js");
   const original = findMesh(SPACE);
   if (!original?.userAuth) throw new Error("fixture has no user-auth registry entry to advertise");
@@ -614,7 +660,7 @@ try {
   };
   const callout = await loadCalloutAuth(workspaceSecretStore(root), SPACE);
   if (!callout) throw new Error("fixture has no callout sentinel credential");
-  let catalogFails = false;
+  let catalogFailure: 401 | 503 | undefined;
   let catalogRequests = 0;
   let includeJoining = false;
   let includeListed = false;
@@ -636,7 +682,7 @@ try {
     }
     if (url.pathname === "/catalog") {
       catalogRequests++;
-      if (catalogFails) return void res.writeHead(503).end();
+      if (catalogFailure) return void res.writeHead(catalogFailure).end();
       res.writeHead(200, { "content-type": "application/json", etag: '"ps-catalog-v1"' });
       const registration = (space: string) => ({
         space,
@@ -792,7 +838,28 @@ try {
   check("meshes refreshes discovery despite a manual current and local root",
     discoveredMeshes.status === 0 && catalogRequests === beforeMeshesRefresh + 1 && discoveredMeshes.out.includes("listed") && findMesh("listed")?.origin === "catalog",
     { out: discoveredMeshes.out.slice(-600), catalogRequests, beforeMeshesRefresh });
-  catalogFails = true;
+  setCurrent("workflow_new");
+  includeWorkflow = false;
+  await wait(5_100);
+  const namedAfterWithdrawal = await cotal(["ps", "--space", SPACE, "--json"], 20_000);
+  mustHaveRun(namedAfterWithdrawal, "the explicitly named roster after the old default leaves the catalog");
+  const removedOther = findMesh("workflow_new") === undefined && getCurrent() === undefined;
+  const reportedClearing = namedAfterWithdrawal.out.includes("no default mesh is selected");
+  check("an unrelated catalog withdrawal does not refuse an explicitly named roster",
+    namedAfterWithdrawal.status === 0 && namedAfterWithdrawal.out.includes('"outcome":"ok"') &&
+    namedAfterWithdrawal.out.includes(`"space":"${SPACE}"`) && removedOther && reportedClearing,
+    { exit: namedAfterWithdrawal.status, targetNotFound: namedAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"'), removedOther, reportedClearing });
+
+  setCurrent("supervise_new");
+  includeSupervise = false;
+  await wait(5_100);
+  const bareAfterWithdrawal = await cotal(["ps", "--json"], 20_000);
+  mustHaveRun(bareAfterWithdrawal, "the unqualified roster after its default leaves the catalog");
+  check("an unqualified roster refuses when its catalog default disappears",
+    bareAfterWithdrawal.status === 2 && bareAfterWithdrawal.out.includes('"code":"TARGET_NOT_FOUND"') &&
+    bareAfterWithdrawal.out.includes("no default mesh is selected") && findMesh("supervise_new") === undefined && getCurrent() === undefined);
+  setCurrent("manual-current");
+  catalogFailure = 503;
   await wait(5_100);
   const beforeLocalRm = catalogRequests;
   const localRm = await cotal(["meshes", "rm", "ghost"], 20_000);
@@ -805,6 +872,56 @@ try {
   const expiredJson = await cotal(["ps", "--json", "--space", SPACE], 20_000);
   check("under --json that refusal is one DEPENDENCY_UNAVAILABLE envelope",
     expiredJson.status === 2 && /"code":"DEPENDENCY_UNAVAILABLE"/.test(expiredJson.out) && /"outcome":"refused"/.test(expiredJson.out), expiredJson.out.slice(-400));
+  const catalogError = (r: Run) => {
+    const json = r.out.split("\n").find((line) => line.startsWith('{"schemaVersion"'));
+    return json === undefined ? undefined : (JSON.parse(json) as { error?: { code?: string; message?: string; remedy?: string } }).error;
+  };
+  const unavailable = catalogError(expiredJson);
+  const scopedSync = unavailable?.remedy?.includes(`cotal sync --idp ${base}`) === true;
+  check("target catalog HTTP 503 gives scoped sync recovery", expiredJson.status === 2 && unavailable?.code === "DEPENDENCY_UNAVAILABLE" &&
+    unavailable.message?.includes("HTTP 503") === true && scopedSync && !unavailable.remedy?.includes("sign in"),
+    { code: unavailable?.code, http503: unavailable?.message?.includes("HTTP 503"), hasRemedy: unavailable?.remedy !== undefined, scopedSync });
+  {
+    const discovered = findMesh(SPACE), otherCatalog = findMesh("joining"), otherLocal = findMesh("manual-current");
+    if (discovered?.origin !== "catalog" || otherCatalog?.origin !== "catalog" || !otherLocal)
+      throw new Error("the broker-only catalog test needs the fixture's discovered and manual registrations");
+    // The catalog advertises several fixture slugs on one live broker. During these checks only
+    // one may name that address: the real resolver must refuse a bare address shared by several spaces.
+    const saved = loadMeshes().filter((entry) => entry.server === original.server);
+    removeMeshes(saved.map((entry) => entry.space));
+    try {
+      const otherAddress = "nats://127.0.0.1:1";
+      recordMesh({ ...otherCatalog, server: otherAddress });
+      recordMesh(original);
+      setCurrent(otherCatalog.space);
+      const direct = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(direct, "the roster at the explicitly named non-catalog broker");
+      check("a catalog outage does not block a roster at a different explicit broker",
+        direct.status === 0 && direct.out.includes('"outcome":"ok"') && direct.out.includes(`"space":"${SPACE}"`),
+        { exit: direct.status, code: catalogError(direct)?.code, catalogRefusal: catalogError(direct)?.message?.includes("space catalog") });
+
+      recordMesh(discovered);
+      recordMesh({ ...otherLocal, server: otherAddress });
+      setCurrent(otherLocal.space);
+      const required = await cotal(["ps", "--json", "--server", original.server], 20_000);
+      mustHaveRun(required, "the roster at the explicitly named catalog broker");
+      const error = catalogError(required);
+      check("a catalog target still requires its catalog when selected by broker address",
+        required.status === 2 && error?.code === "DEPENDENCY_UNAVAILABLE" && error.message?.includes("HTTP 503") === true,
+        { exit: required.status, code: error?.code, catalogRefusal: error?.message?.includes("space catalog") });
+    } finally {
+      for (const entry of saved) recordMesh(entry);
+      setCurrent(otherLocal.space);
+    }
+  }
+  catalogFailure = 401;
+  const rejected = await cotal(["ps", "--json", "--space", SPACE], 20_000);
+  mustHaveRun(rejected, "the rejected target catalog read");
+  const rejectedError = catalogError(rejected);
+  check("target catalog HTTP 401 gives authentication recovery", rejected.status === 2 && rejectedError?.code === "AUTH_REQUIRED" &&
+    rejectedError.message?.includes("rejected the cached session") === true && rejectedError.remedy?.includes("sign in again") === true,
+    { code: rejectedError?.code, rejectedSession: rejectedError?.message?.includes("rejected the cached session"), hasRemedy: rejectedError?.remedy !== undefined });
+  catalogFailure = undefined;
 
   console.log("4) kill manager — ps says no manager answered, never a bare empty list");
   // 3b leaves this space as a discovered entry whose catalog now fails, and ps refuses that target
@@ -826,6 +943,37 @@ try {
   check("dead manager: ps says no manager answered and lists presence, exit 0, never a bare empty list",
     psDead.status === 0 && /No manager answered/.test(psDead.out) && !/No managed agents/.test(psDead.out), { status: psDead.status, out: psDead.out.slice(-400) });
   check("dead manager: its Next is the stack's own bare cotal up", /^\s+cotal up\s/m.test(psDead.out), psDead.out.slice(-400));
+
+  const trace = join(scratch, "ps-channel-read-trace");
+  const fault = pathToFileURL(join(import.meta.dirname, "transient-channel-read-fault.mjs")).href;
+  const psPresence = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: trace, SMOKE_CHANNEL_READ_ENDPOINT: "ps",
+  });
+  mustHaveRun(psPresence, "the dead-manager presence read with a channel fault");
+  const line = psPresence.out.split("\n").find((text) => text.startsWith('{"schemaVersion"'));
+  const presence = line === undefined ? undefined : JSON.parse(line) as {
+    completeness?: string; result?: { kind?: string }; error?: { code?: string; message?: string };
+  };
+  const events = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+  const observed = { exit: psPresence.status, presenceRead: events.includes("presence read"), channelAttempt: events.includes("channel batch dropped"),
+    code: presence?.error?.code, libraryTimeout: presence?.error?.message === "timeout" };
+  check("dead manager: ps completes from presence without reading the channel registry",
+    psPresence.status === 0 && presence?.result?.kind === "presence" && presence.completeness === "complete" && observed.presenceRead && !observed.channelAttempt, observed);
+
+  const failedTrace = join(scratch, "ps-presence-timeout-trace");
+  const timedOut = await cotal(["ps", "--space", SPACE, "--json"], 30_000, {
+    NODE_OPTIONS: `--import=${fault}`, SMOKE_CHANNEL_READ_TRACE: failedTrace, SMOKE_CHANNEL_READ_ENDPOINT: "ps", SMOKE_PRESENCE_READ_DROP: "1",
+  });
+  mustHaveRun(timedOut, "the dead-manager presence read with a lost presence batch");
+  const refusal = JSON.parse(timedOut.out.split("\n").find(text => text.startsWith('{"schemaVersion"')) ?? "{}") as {
+    outcome?: string; result?: unknown; target?: { space?: string }; error?: { code?: string; message?: string };
+  };
+  const dropped = existsSync(failedTrace) ? readFileSync(failedTrace, "utf8").trim() : "";
+  check("dead manager: ps names a timed-out presence read without returning an empty roster",
+    dropped === "presence batch dropped" && timedOut.status === 2 && refusal.outcome === "refused" && refusal.result === null &&
+      refusal.target?.space === SPACE && refusal.error?.code === "TARGET_UNAVAILABLE" &&
+      refusal.error.message === "the broker connection opened, but the presence read timed out",
+    { exit: timedOut.status, droppedOnce: dropped === "presence batch dropped", code: refusal.error?.code, message: refusal.error?.message });
 
   console.log(`\nPS USER MODE ${fail === 0 ? "OK ✅" : "FAILED ❌"}  (${pass} passed, ${fail} failed)`);
 } catch (e) {
