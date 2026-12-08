@@ -37,15 +37,21 @@ const refusalCases = Object.entries(REFUSAL_CODES).map(([code, action]) => ({
   // screen is the installed-but-stopped service, which the stub serves through serviceStopped.
   state: code === "NOT_RUNNING" ? { installed: true, serviceStopped: true } : code === "SETUP_RUNNING"
     ? { installed: true, platform: "win32", statusRefusal: { code, message: "Cotal is being updated. This window updates when it finishes." } }
+    : code === "ANOTHER_INSTALLATION"
+    ? { installed: true, signedIn: true, connected: true, appManagement: "other-copy", serviceOwner: { kind: "cli" } }
     : { installed: true, offline: true, offlineCode: code },
   expect: async page => {
+    if (code === "ANOTHER_INSTALLATION") {
+      await page.locator("#connection-title").filter({ hasText: /^Another copy of Cotal runs the background service$/ }).waitFor();
+    }
     const text = await visibleText(page);
     assert.ok(text.title.trim(), `${code}: the screen has a title`);
     const actions = await enabledActions(page);
     if (code === "SETUP_RUNNING") {
       assert.equal(text.title, "Cotal is being updated");
       assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), [], `${code}: setup finishes without a button`);
-    } else if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);
+    } else if (code === "ANOTHER_INSTALLATION") assert.deepEqual(actions, ["Repair"], `${code}: the one action`);
+    else if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);
     else if (DECIDED_LABEL[code]) assert.deepEqual(actions, [DECIDED_LABEL[code]], `${code}: the one action`);
     else assert.equal(actions.length, 1, `${code}: exactly one enabled action, got ${JSON.stringify(actions)}`);
     noTerminalOrAddress(code, text);
