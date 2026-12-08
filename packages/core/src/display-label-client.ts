@@ -56,7 +56,7 @@ export async function purgeDisplayLabelsOnAuth(nc: NatsConnection, opts: {
   let invoked = false;
   try {
     if (!opts.labelDiscoveryBearer)
-      throw new EpEnvelopeError("failed-precondition", "A display label purge needs the signed-in session to find the auth service.");
+      throw new EpEnvelopeError("failed-precondition", "A display label purge needs the signed-in session to find the auth service. Pass it as `labelDiscoveryBearer`.");
     const discovery = await connectOperation(opts.servers, { ...opts, bearer: opts.labelDiscoveryBearer }, { reconnect: false });
     let issued;
     let service;

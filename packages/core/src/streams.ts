@@ -1127,7 +1127,7 @@ async function requireNoLabelStore(jsm: JetStreamManager, space: string): Promis
       throw new ChannelLabelStoreRefused("cannot-check", "This credential cannot check the display label store. Mint a new channel-purger credential.", error);
     throw new ChannelLabelStoreUnavailable(error);
   });
-  if (exists) throw new ChannelLabelStoreRefused("store-exists", "This space has a display label store, so the purge must be run with the space's signing material.");
+  if (exists) throw new ChannelLabelStoreRefused("store-exists", "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material.");
   return "absent";
 }
 
@@ -1152,7 +1152,7 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
-  /** The signed-in session that discovers whether the Auth service can issue a purge caller. */
+  /** The signed-in session that discovers whether the Auth service can issue a purge caller. Required on a user-auth space. */
   labelDiscoveryBearer?: string;
   /** Separate direct label-store credential minted from the static space's local trust. */
   staticLabelCreds?: string;

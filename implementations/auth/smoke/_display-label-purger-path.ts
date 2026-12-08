@@ -33,7 +33,7 @@ export async function checkPurgerPath(f: { server: string; space: string; dataAc
     const after = await observe();
     check("a bearer purge without the signed-in session refuses by name before anything is removed", refusal instanceof ChannelLabelPurgeError &&
       refusal.outcome === "not-executed" && refusal.code === "failed-precondition" &&
-      refusal.message === "A display label purge needs the signed-in session to find the auth service. Nothing was removed." &&
+      refusal.message === "A display label purge needs the signed-in session to find the auth service. Pass it as `labelDiscoveryBearer`. Nothing was removed." &&
       before.posts === 1 && before.row?.version === 1 && before.row.labels.join() === "triage" && before.cardSeq !== undefined && !before.cardDeleted &&
       JSON.stringify(after) === JSON.stringify(before), { refusal, before, after });
     const done = await clearChannel({ ...target, labelDiscoveryBearer: f.discoveryBearer });

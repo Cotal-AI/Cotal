@@ -83,7 +83,7 @@ try {
     });
   };
   const cannotCheck = "This credential cannot check the display label store. Mint a new channel-purger credential. Nothing was removed.";
-  const storeExists = "This space has a display label store, so the purge must be run with the space's signing material. Nothing was removed.";
+  const storeExists = "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material. Nothing was removed.";
 
   await seed();
   const old = await purge(await purger(auth, false));
