@@ -89,6 +89,8 @@ function githubLatest(step, { missing, state = 'uploaded', size = 12, latest = '
 case "$1:$2" in
   release:view) test "$3" = "$TAG" && printf '%s\\n' "$RELEASE" ;;
   api:graphql) printf '%s' "$LATEST" ;;
+  run:list) printf '%s\\n' 4242 ;;
+  api:repos/*/actions/runs/4242/jobs*) printf '%s\\n' 'completed success' ;;
   release:edit)
     test "$3" = "$TAG" && test "$4" = --latest && printf '%s\\n' "$3" > promoted ;;
   *) exit 2 ;;
@@ -96,7 +98,7 @@ esac
 `, { mode: 0o700 });
   const result = spawnSync('/bin/bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', step.run], {
     cwd: dir, encoding: 'utf8', timeout: 10_000,
-    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, TAG: `v${version}`, GH_REPO: 'fixture/repository',
+    env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, TAG: `v${version}`, GH_REPO: 'fixture/repository', COMMIT: 'f'.repeat(40),
       LATEST: latest, RELEASE: JSON.stringify(release) },
   });
   if (result.error) throw result.error;

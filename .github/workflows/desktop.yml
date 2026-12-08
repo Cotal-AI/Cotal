@@ -1111,7 +1111,9 @@ jobs:
       group: desktop-release-latest
       cancel-in-progress: false
       queue: max
+    # actions: read is for the read of the Changesets run's jobs below, as the release job holds it for its own read of this run's jobs.
     permissions:
+      actions: read
       contents: write
     steps:
       - name: Mark the complete release as GitHub Latest
@@ -1119,6 +1121,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           release=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
@@ -1136,6 +1139,47 @@ jobs:
               exit 1
             fi
           done
+          # The version tag is made when npm publish ends, so this run can finish before the registry install check of the
+          # same commit has. A release is promoted only when that check, the verify-install job of the Changesets run for
+          # this commit, has succeeded. A check that is still running is waited for, up to ten reads thirty seconds apart.
+          # Success is the only way on. Here the release is public and has all seven files, so any other outcome leaves a
+          # complete release off GitHub Latest, and this job ends red so that someone sees it: the install check of the
+          # commit failed or was cancelled after the cut step published the release, it was skipped (a tag pushed by hand
+          # has no such check), or it could not be read, found or finished.
+          state=""
+          why=""
+          for attempt in {1..10}; do
+            state=""
+            why=""
+            if run=$(gh run list --workflow changesets.yml --event push --branch main --commit "$COMMIT" --limit 1 --json databaseId --jq '.[0].databaseId // empty'); then
+              if [ -z "$run" ]; then
+                why="no Changesets run was found for the commit"
+              elif state=$(gh api "repos/$GH_REPO/actions/runs/$run/jobs?filter=latest" --paginate \
+                  -q '.jobs[] | select(.name == "verify-install") | "\(.status) \(.conclusion // "-")"' | tail -n 1); then
+                [ -n "$state" ] || why="the run has no verify-install job"
+              else
+                state=""
+                why="the jobs of the run could not be read"
+              fi
+            else
+              why="the run list could not be read"
+            fi
+            case "$state" in
+              completed*) break ;;
+              "") ;;
+              *) why="verify-install was still running ($state)" ;;
+            esac
+            if (( attempt < 10 )); then sleep 30; fi
+          done
+          case "$state" in
+            "completed success") ;;
+            completed*)
+              echo "::error::Release $TAG is public and has all seven installers, and was left off GitHub Latest because the install check for its commit did not succeed (verify-install: $state). GitHub Latest is unchanged." >&2
+              exit 1 ;;
+            *)
+              echo "::error::Release $TAG is not promoted: the Changesets run for $COMMIT has no verify-install job that succeeded ($why after ten reads). GitHub Latest is unchanged." >&2
+              exit 1 ;;
+          esac
           # Installer runs for different versions can finish out of order. Only advance Latest.
           latest=$(gh api graphql -f owner="${GH_REPO%%/*}" -f repo="${GH_REPO#*/}" \
             -f query='query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { latestRelease { tagName } } }' \
