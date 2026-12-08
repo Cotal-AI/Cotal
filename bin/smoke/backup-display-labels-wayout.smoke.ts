@@ -132,10 +132,10 @@ async function earlierReleaseFixture(rows = 0, drift: Partial<StreamConfig> = { 
 
 /** (iv) An earlier release's drifted label state whose journal also binds a listener: the proof is the one the
  *  restore wrote, with its owner rewritten as `owner` says. The listener itself is stopped by the pid its own proof names. */
-async function boundOwnerFixture(owner: (proofOwner: Record<string, unknown>) => Record<string, unknown>): Promise<Fixture> {
+async function boundOwnerFixture(owner: (proofOwner: Record<string, unknown>) => Record<string, unknown>, sealedEmpty = false): Promise<Fixture> {
   const artifact = absentArtifact();
   const drifted = join(root, "label-stream-drifted.saved");
-  await unsealedStream(drifted, { max_msg_size: 200 });
+  if (!sealedEmpty) await unsealedStream(drifted, { max_msg_size: 200 });
   const bound = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
   assert.equal(bound.status, 86, output(bound));
   const intent = readMaintenanceJournal(root);
@@ -148,8 +148,10 @@ async function boundOwnerFixture(owner: (proofOwner: Record<string, unknown>) =>
     await new Promise((done) => setTimeout(done, 100));
   }
   const dir = labelDirOf(intent);
-  rmSync(dir, { recursive: true, force: true });
-  cpSync(drifted, dir, { recursive: true });
+  if (!sealedEmpty) {
+    rmSync(dir, { recursive: true, force: true });
+    cpSync(drifted, dir, { recursive: true });
+  }
   asEarlierRelease();
   const edited = JSON.parse(readFileSync(journalPath, "utf8")) as { listenerProof: { processOwner: Record<string, unknown> } };
   edited.listenerProof.processOwner = owner(edited.listenerProof.processOwner);
@@ -193,6 +195,34 @@ async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
     assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
     pass(`recover --yes with ${kind === "alive" ? "a live" : "an ambiguous"} listener owner refuses as up does, starts no broker and removes nothing`);
   } finally { holder?.kill(); }
+}
+
+/** An earlier release's commit intent whose stopped target holds the sealed empty canonical label stream, with a bound
+ *  listener proof whose owner process is alive: `backup recover --yes` refuses as `up` does and starts no broker. */
+async function ownerAliveSealedEmpty(): Promise<void> {
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
+  try {
+    assert.ok(holder.pid, "the owner process runs");
+    const fixture = await boundOwnerFixture((proofOwner) => ({ ...proofOwner, pid: holder.pid }), true);
+    assert.equal(await broker(async () => true).catch(() => false), false, "nothing listens at the recorded address");
+    const label = labelDirOf(fixture.journal);
+    const meta = readFileSync(join(label, "meta.inf"), "utf8");
+    assert.match(meta, /"sealed":\s*true/, "the target's label stream is sealed");
+    assert.equal(readdirSync(join(label, "obs")).length, 0, "and holds no consumer");
+    const streamBefore = treeHash(label);
+    const before = storage(fixture.journal);
+    const { preload, trace } = spawnTrace();
+    const result = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, preload);
+    console.log(`$ cotal backup recover <attempt> --yes\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    assert.equal(result.status, 2, output(result));
+    const text = output(result).replace(/\s+/g, " ");
+    assert.match(text, new RegExp(`restore attempt ${fixture.attemptId}: its listener is running; \`(?:pnpm )?cotal up\` adopts it; nothing was removed`));
+    assert.equal(existsSync(label), true, "the stream's folder is still there");
+    assert.equal(treeHash(label), streamBefore, "the stream's folder is identical by hash");
+    assert.equal(spawns(trace), 0, "no broker was started");
+    assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+    pass("recover --yes over the sealed empty label stream with a live listener owner refuses as up does, starts no broker and removes nothing");
+  } finally { holder.kill(); }
 }
 
 /** A preload that makes the `nth` reply carrying the label stream's config and state unreadable on the CLI's own
@@ -305,13 +335,14 @@ function activeFixture(): Fixture {
   return { attemptId: journal.restore.attemptId, artifact, journal };
 }
 
-function treeHash(path: string, skip?: string): string {
+function treeHash(path: string, skip?: string, seen?: { entries: number }): string {
   const hash = createHash("sha256");
   const walk = (dir: string, rel: string): void => {
     for (const entry of readdirSync(dir).sort()) {
       const full = join(dir, entry), here = `${rel}/${entry}`;
       if (full === skip) continue;
       const stat = lstatSync(full);
+      if (seen) seen.entries++;
       hash.update(`${here}\0${stat.isDirectory() ? "d" : stat.isSymbolicLink() ? "l" : "f"}\0`);
       if (stat.isDirectory()) walk(full, here);
       else if (stat.isFile()) hash.update(readFileSync(full));
@@ -326,6 +357,16 @@ function storage(journal: Restoring, skip?: string): { journal: string; target: 
   const previous = journal.restore.previousSource?.identity.path;
   assert.ok(previous, "the attempt records its previous store");
   return { journal: createHash("sha256").update(readFileSync(journalPath)).digest("hex"), target: treeHash(journal.restore.targetPath, skip), previous: treeHash(previous) };
+}
+
+/** Everything a preview could write: the whole root (journal, lock files, the attempts folder, the store and the restore
+ *  target) and the home, with the restore target and the previous store each on its own, and how many entries were walked. */
+function everything(journal: Restoring): { hashes: Record<string, string>; entries: number } {
+  const previous = journal.restore.previousSource?.identity.path;
+  assert.ok(previous, "the attempt records its previous store");
+  const seen = { entries: 0 };
+  const hashes = { root: treeHash(root, undefined, seen), home: treeHash(home, undefined, seen), target: treeHash(journal.restore.targetPath, undefined, seen), previous: treeHash(previous, undefined, seen) };
+  return { hashes, entries: seen.entries };
 }
 
 /** Every command a refusal names, as the backticked `cotal ...` spans of what it printed. */
@@ -459,29 +500,46 @@ async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   const { preload, trace } = spawnTrace();
   const fixture = sealed ? await stateFixture("earlier-sealed-empty") : await earlierReleaseFixture();
   const before = storage(fixture.journal);
+  const maintenance = join(root, ".cotal", "maintenance");
+  const untouched = everything(fixture.journal);
+  const control = join(maintenance, "attempts", "hash-control.tmp");
+  assert.equal(existsSync(join(maintenance, "attempts")), true, "the attempts folder exists before the preview");
+  writeFileSync(control, "x");
+  const touched = everything(fixture.journal);
+  rmSync(control);
+  assert.notEqual(touched.hashes.root, untouched.hashes.root, "a file written in the attempts folder changes the root hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "and removing it restores the hash");
   const held = acquireMaintenanceLock(root);
+  const lockedBefore = everything(fixture.journal);
+  assert.notEqual(lockedBefore.hashes.root, untouched.hashes.root, "the lock file the test holds is inside the root hash");
   let result: Run;
-  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); }
+  let lockedAfter: ReturnType<typeof everything>;
+  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); lockedAfter = everything(fixture.journal); }
   finally { releaseMaintenanceLock(held); }
   assert.equal(result.status, 0, `a dry run answers while another process holds the maintenance lock\n${output(result)}`);
   assert.ok(output(result).replace(/\s+/g, " ").includes(`If the target is stopped, apply opens it privately and removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses, removes nothing, and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`), output(result));
   assert.doesNotMatch(output(result), /\brows?\b/i, "a dry run prints no row count");
   assert.equal(spawns(trace), 0, "the dry run started no broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by hash");
-  console.log(`dry run (${sealed ? "sealed empty" : "drifted"}): exit 0 while this process held the lock, ${spawns(trace)} nats-server starts`);
+  assert.deepEqual(lockedAfter, lockedBefore, "while the lock was held, the root, the home, the target and the previous store are identical by hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "once the lock is released, nothing but the lock file differs from before the preview");
+  assert.ok(untouched.entries > 50, `the hashes walked ${untouched.entries} entries`);
+  console.log(`dry run: ${untouched.entries} entries hashed in root, home, target and previous store, identical before and after`);
+  console.log(`dry run (${sealed ? "sealed empty" : "drifted"}): exit 0 while this process held the lock, ${spawns(trace)} private broker starts`);
   pass(`--dry-run in the ${sealed ? "sealed empty" : "drifted"} earlier-release state takes no lock, starts no broker and changes no storage`);
 }
 
+/** Counts what the CLI process really starts: the private broker is launched by a watchdog process spawned with
+ *  the broker's config under the maintenance attempts folder as an argument; that child spawns nats-server. */
 function spawnTrace(): { preload: string; trace: string } {
   const preload = join(root, "spawn-trace.cjs"), trace = join(root, "spawn-trace.log");
   writeFileSync(preload, `
     const fs = require('node:fs');
     const cp = require('node:child_process');
-    const { basename } = require('node:path');
     const spawn = cp.spawn;
-    cp.spawn = function(file, ...rest) {
-      if (/^nats-server(?:\\.exe)?$/.test(basename(String(file)))) fs.appendFileSync(${JSON.stringify(trace)}, 'nats-server\\n');
-      return spawn.call(this, file, ...rest);
+    cp.spawn = function(file, args, ...rest) {
+      if (Array.isArray(args) && args.some((arg) => /maintenance[\\\\/]attempts[\\\\/].*[.]conf$/.test(String(arg)))) fs.appendFileSync(${JSON.stringify(trace)}, 'private broker started\\n');
+      return spawn.call(this, file, args, ...rest);
     };
     require('node:module').syncBuiltinESMExports();
   `);
@@ -494,7 +552,8 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   const label = labelDirOf(fixture.journal);
   const before = storage(fixture.journal, label);
   const labelBefore = treeHash(label);
-  const done = invoke(["backup", "recover", fixture.attemptId, "--yes"]);
+  const { preload, trace } = spawnTrace();
+  const done = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, preload);
   console.log(`$ cotal backup recover <attempt> --yes\n  exit ${done.status}\n${output(done).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
   assert.equal(done.status, 0, output(done));
   const text = output(done);
@@ -503,6 +562,8 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   assert.match(text, /Removed stream:\s+KV_cotal_display_labels_label_wayout/);
   assert.equal(existsSync(label), false, "the stream's folder is gone");
   assert.notEqual(treeHash(label), labelBefore);
+  console.log(`removing step: ${spawns(trace)} broker starts counted`);
+  assert.ok(spawns(trace) >= 1, `the step that opens the target and removes the stream was counted as starting a broker (counted ${spawns(trace)})`);
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring, label), before, "journal bytes, every other part of the target and the previous store are identical by hash");
   const json = invoke(["backup", "recover", fixture.attemptId, "--yes", "--json"]);
   const again = scrub(json.stdout, fixture);
@@ -619,6 +680,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--error-answer-only": [errorAnswer, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
+  "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
 };
 
 try {
