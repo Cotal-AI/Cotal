@@ -228,15 +228,20 @@ const STATUS_OUTPUT_SCHEMA = {
            *  client must never read an absent fact as true. */
           eventPlane: { type: "boolean" },
           /** Whether a session this connector launches here serves its harness's tool permissions on
-           *  the agent endpoint: the connector declares it and the mesh is user-auth. A launch
-           *  capability, not a promise that a given session's endpoint opens. */
+           *  the agent endpoint: the connector declares it. A launch capability, not a promise that a
+           *  given session's endpoint opens. */
           prompts: { type: "boolean" },
+          /** Why its sessions serve none: present exactly when `prompts` is false. */
+          promptsReason: { type: "string", minLength: 1 },
           /** Whether this connector takes `askPermissions` and `reasoningEvents` on `spawn`. A
            *  launch that asks for one the row reports false is refused before provisioning. */
           askPermissions: { type: "boolean" },
           reasoningEvents: { type: "boolean" },
           reason: { type: "string" },
         },
+        if: { properties: { prompts: { const: false } } },
+        then: { required: ["promptsReason"] },
+        else: { not: { required: ["promptsReason"] } },
       },
     },
     /** Caller-scoped native seat policy as observed now, not a stop reservation or cleanup receipt. */
@@ -376,6 +381,8 @@ export interface ManagerConnectorStatus {
   binaries: Record<string, string>;
   eventPlane: boolean;
   prompts: boolean;
+  /** Present exactly when `prompts` is false. */
+  promptsReason?: string;
   askPermissions: boolean;
   reasoningEvents: boolean;
   reason?: string;
@@ -1155,9 +1162,12 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = every `status.connectors` row whose `prompts` is false carries `promptsReason`, why its
+ *  sessions serve none. The status output schema is closed, so a revision-62 contract rejects it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

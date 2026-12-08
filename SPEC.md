@@ -1299,6 +1299,9 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
+Revision 63 requires `promptsReason` on every `status.connectors` row whose `prompts` is false and
+refuses it on a row whose `prompts` is true (§13.7). The closed status schema of revision 62 rejects
+the field.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -4380,7 +4383,11 @@ also carries required `prompts: boolean`. True means the connector declares that
 launches serves its harness's prompts on the `agent` endpoint (§13.22). A session serves that
 endpoint on every mesh mode (§13.21), so the row is the same on each. The fact MUST be present on rows built from declared extension inventory, and a missing
 declaration MUST be read as false. It is a launch capability: it does not say that a given session's
-endpoint will open. A reader learns that from the session's presence (§6) and from a call.
+endpoint will open. A reader learns that from the session's presence (§6) and from a call. A row
+whose `prompts` is false MUST also carry `promptsReason`, a non-empty sentence saying why its sessions
+serve none, and a row whose `prompts` is true MUST NOT. A connector MAY declare that reason, and a
+cached inventory row carries it. When the connector gives none, the reason states that it declares no
+prompts. A client shows it where it would offer the choice of how the agent asks.
 
 **Manager opt-in launch fields.** The reference manager's `spawn` input takes two optional booleans.
 `askPermissions` launches the harness in its mode that asks before it uses a tool, so its permission
@@ -9281,6 +9288,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-08 | **The Manager says why a connector serves no prompts (§13.7), additive.** The Manager cluster advances to revision 63. Every `status.connectors` row whose `prompts` is false carries `promptsReason`, a non-empty sentence a client shows where it would offer the choice of how the agent asks, and a row whose `prompts` is true carries none. A connector declares the reason beside its `prompts` declaration, and the installed extension inventory caches it. A connector that gives none, and an inventory cached before the field existed, read as declaring no prompts, and the reason says so. The closed status schema of revision 62 rejects the field. No subject changes. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |

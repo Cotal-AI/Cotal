@@ -65,6 +65,9 @@ export interface CachedConnector {
    *  endpoint. Absent in a manifest written before this was cached, which reads as false: no launch
    *  menu offers prompts on a guess. */
   readonly prompts?: boolean;
+  /** Why the connector's sessions serve no prompts, when it says. Absent when it serves them, says
+   *  nothing, or was cached before this was. */
+  readonly promptsReason?: string;
   /** Whether the connector honors `askPermissions` and `reasoningEvents` at launch. Absent in a
    *  manifest written before these were cached, which reads as false. */
   readonly askPermissions?: boolean;
@@ -305,6 +308,7 @@ export function cacheConnector(connector: Connector): CachedConnector {
     requires: [...(connector.requires ?? [])],
     eventPlane: connector.eventChannel !== undefined,
     prompts: connector.prompts === true,
+    ...(typeof connector.prompts === "object" ? { promptsReason: connector.prompts.reason } : {}),
     askPermissions: connector.supportsAskPermissions === true,
     reasoningEvents: connector.supportsReasoningEvents === true,
     setup: connector.setup ? { kind: connector.setup.kind, name: connector.setup.name } : null,

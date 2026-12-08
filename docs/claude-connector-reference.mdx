@@ -788,8 +788,8 @@ closes while Claude still waits gives the hook no decision, and Claude's dialog 
 `SessionEnd` and the connector stopping close every prompt.
 
 On Windows the seat serves no tool permissions yet. The hook answers each one with no decision before
-it reads the control endpoint, the connector warns once at start, and the connector does not declare
-`prompts` to the Manager. The agent endpoint itself is still served for the agent's commands, so the
+it reads the control endpoint, the connector warns once at start, and the Manager reports `prompts` false
+with that as its `promptsReason`. The agent endpoint itself is still served for the agent's commands, so the
 seat's presence still carries `prompts`, with `open` at 0.
 
 ## Agent commands [#agent-commands]

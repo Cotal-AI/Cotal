@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## Why a connector serves no prompts
+
+The Manager cluster advances to revision 63. Every `status.connectors` row whose `prompts` is false
+now carries `promptsReason`, and the closed status schema of revision 62 rejects the field, so update
+Managers and their callers together.
+
 ## Ended terminal sessions on user-auth spaces
 
 A user-auth terminal connection closes when the full auth service or a callout replica confirms

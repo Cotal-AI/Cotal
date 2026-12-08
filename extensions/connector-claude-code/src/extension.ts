@@ -116,7 +116,9 @@ export const claudeConnector: Connector & { seatModes: typeof claudeSeatModes } 
   // A launched session serves Claude's tool permissions on the agent endpoint (prompts.ts), except on
   // Windows, where the hook answers each one itself until serving there is built (hook.ts).
   // askPermissions launches in the mode that asks, so it is declared only where the prompts are served.
-  ...(process.platform === "win32" ? {} : { prompts: true as const, supportsAskPermissions: true }),
+  ...(process.platform === "win32"
+    ? { prompts: { reason: "On Windows a Claude Code seat does not serve its tool permission requests yet, so they stay in Claude Code's own dialog." } }
+    : { prompts: true as const, supportsAskPermissions: true }),
   supportsReasoningEvents: true, // thinking summaries on, and the mapper's reasoning option
   // The seat's command mod runs every listed entry as a `command` (commands.ts). Windows seats run
   // none yet (command-feed.ts).

@@ -72,6 +72,9 @@ export const jcodeConnector: Connector = {
   supportsModelVariant: true,
   supportsToolListAnnounce: true, // MCP McpServer.registerTool; SDK fires tools/list_changed
   supportsPrompt: true, // Jcode serves a first turn from an initial message — see buildLaunch
+  // The bridge does not advertise the Harness API's `permissions` capability, and the host's turns
+  // auto-approve should it ever ask (host-turns.ts).
+  prompts: { reason: "Jcode's Harness API raises no tool permission requests, so a Jcode seat runs its tools without asking." },
   // `--resume` forks the named session from the operator's Jcode home into the seat's private home
   // before its instance starts (session-fork.ts). The seat owns the copy; the source is only read.
   supportsResume: true,

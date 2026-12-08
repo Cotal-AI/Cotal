@@ -58,14 +58,14 @@ export class ConnectorInventory {
     if (this.settings.execution === "none") { this.connectorStatuses = []; return; }
     await this.readApplicationPath();
     const rows: ManagerConnectorStatus[] = [];
-    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
+    let declared: Array<{ name: string; requires: readonly string[]; eventPlane: boolean; prompts?: boolean; promptsReason?: string; askPermissions?: boolean; reasoningEvents?: boolean; pkg?: string }>;
     if (this.settings.installedExtensions) {
       try {
         declared = loadExtensionsManifest().extensions.flatMap((ext) => extensionConnectors(ext).map((connector) => ({ ...connector, pkg: ext.pkg })));
       } catch (error) {
         const reason = rejectionText(error);
         this.bootNotes.push(`! manager boot: connector inventory unavailable - ${reason}`);
-        this.connectorStatuses = [{ agent: "(inventory)", state: "unavailable", binaries: {}, eventPlane: false, prompts: false, askPermissions: false, reasoningEvents: false, reason }];
+        this.connectorStatuses = [{ agent: "(inventory)", state: "unavailable", binaries: {}, eventPlane: false, ...promptFacts("(inventory)", false, reason), askPermissions: false, reasoningEvents: false, reason }];
         this.bootNotes.push("! manager: no agent application is available here, so a spawn without --on goes to another manager in this space");
         return;
       }
@@ -75,6 +75,7 @@ export class ConnectorInventory {
         requires: connector.requires ?? [],
         eventPlane: connector.eventChannel !== undefined,
         prompts: connector.prompts === true,
+        ...(typeof connector.prompts === "object" ? { promptsReason: connector.prompts.reason } : {}),
         askPermissions: connector.supportsAskPermissions === true,
         reasoningEvents: connector.supportsReasoningEvents === true,
       }));
@@ -82,10 +83,10 @@ export class ConnectorInventory {
     this.connectorRequirements = new Map(declared.map(({ name, requires, pkg }) => [name, {
       requires, needsClaudeWake: !!this.settings.machineSetupCommand && name === "claude" && pkg === OFFICIAL_CONNECTORS.claude,
     }]));
-    for (const { name, requires, eventPlane, prompts = false, askPermissions = false, reasoningEvents = false } of declared) {
+    for (const { name, requires, eventPlane, prompts = false, promptsReason, askPermissions = false, reasoningEvents = false } of declared) {
       const { binaries, reason: missing, selectedCodex } = this.resolveApplication(name, requires, undefined, this.applicationEnv());
       const reason = missing ?? (this.connectorRequirements.get(name)?.needsClaudeWake ? await this.prepareClaudeWake(binaries) : undefined);
-      const facts = { binaries, eventPlane, prompts, askPermissions, reasoningEvents };
+      const facts = { binaries, eventPlane, ...promptFacts(name, prompts, promptsReason), askPermissions, reasoningEvents };
       if (reason) {
         rows.push({ agent: name, state: "unavailable", ...facts, reason });
         this.bootNotes.push(`! manager boot: connector ${name} unavailable - ${reason}`);
@@ -222,6 +223,12 @@ export class ConnectorInventory {
     if (wasEnabled !== this.parts.seatLaunch.classSpawnEnabled()) this.parts.servePlane.syncClassSpawn();
     return pending;
   }
+}
+
+/** A row's prompt facts. A connector whose sessions serve no prompts gives its reason, or the row
+ *  says that it declares none. */
+function promptFacts(agent: string, prompts: boolean, reason: string | undefined): Pick<ManagerConnectorStatus, "prompts" | "promptsReason"> {
+  return prompts ? { prompts } : { prompts, promptsReason: reason?.trim() || `${agent} seats serve no tool permission prompts` };
 }
 
 /** The connector rows a status read serves, copied so a reader cannot change the inventory. A row's

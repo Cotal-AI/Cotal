@@ -67,6 +67,9 @@ Declare only the features your connector implements:
 - Set `supportsAskPermissions` when the connector can launch the application in its mode that asks before it uses a tool.
   The launch then carries `askPermissions: true`, and the session reads `config.askPermissions` from its launch material.
   Serve the application's prompts on the agent endpoint and declare `prompts` as well, so a client can answer them.
+- Set `prompts: true` when the connector serves the application's tool permission prompts on the agent endpoint.
+  When it serves none, set `prompts: { reason }` to one sentence saying why, such as the application asking nothing before it uses a tool.
+  The Manager reports it as `status.connectors[].promptsReason`, and a client shows it where it would offer the choice of how the agent asks.
 - Set `supportsReasoningEvents` when the connector's event mapper can publish the model's reasoning as `REASONING_*` events.
   The session reads `config.reasoningEvents` and publishes reasoning only when it is true.
 - Set `interruptKey` to the bytes of the key that stops the application's live turn, such as `"\x1b"` for Escape.
