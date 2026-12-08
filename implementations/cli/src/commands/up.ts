@@ -1749,7 +1749,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
       // ceiling, the store) from the record as it stands at write time, not from `held`.
       recordOurMesh({ space: held.space, server, root, mode: held.mode, ...(userAuth ? { userAuth } : {}), ...(values.host ? { attachHost: values.host } : {}), ...(maxSessions !== undefined ? { maxSessions } : {}), ...(serve ? { serve } : {}), ts: new Date().toISOString() }, "refresh");
       if (noManager && held.mode !== "open") recordOperationWarning(await noManagerCredentialWarning(root, held.space));
-      seedPersonaAfterUp(root, false, held.mode === "user");
+      seedPersonaAfterUp(root);
       // The same Next a launch ends with: this mesh runs, so the steps are the ones that use and
       // stop it. A manager the refresh found or healed is what makes `spawn` one of them.
       const managerRecord = managerRecordState(held.space);

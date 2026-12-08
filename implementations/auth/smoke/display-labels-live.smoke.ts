@@ -299,7 +299,7 @@ async function checkPurgeAfterPlainRemoval() {
   const purge = await cli("channel", "remove", name, "--purge", "--yes", "--json");
   const reply = JSON.parse(purge.out.trim());
   suite.check("purge clears labels kept after metadata-only removal", purge.code === 0 &&
-    reply.result?.displayLabels === "checked" && reply.result?.purged === 0 && reply.result?.removed === false, purge);
+    reply.result?.displayLabels === "cleared" && reply.result?.purged === 0 && reply.result?.removed === false, purge);
   const absent = await cli("tags", "list", name, "--json");
   suite.check("cleanup alone does not surface a channel", absent.code === 2 && absent.out.includes("TARGET_NOT_FOUND"), absent);
   const recreated = await cli("channel", "set", name, "--desc", "Recreated after cleanup", "--plain");
@@ -351,7 +351,7 @@ async function checkPartialPurge(caller: EpCaller) {
         const retry = await cli("channel", "remove", name, "--purge", "--yes", "--json");
         const recovered = JSON.parse(retry.out.trim());
         suite.check("retry finishes label cleanup after history and metadata were removed", retry.code === 0 &&
-          recovered.result?.displayLabels === "checked" && recovered.result?.purged === 0 && recovered.result?.removed === false, retry);
+          recovered.result?.displayLabels === "cleared" && recovered.result?.purged === 0 && recovered.result?.removed === false, retry);
         const recreated = await cli("channel", "set", name, "--desc", "Recreated after retry", "--plain");
         assert.equal(recreated.code, 0, recreated.out);
         const list = await cli("tags", "list", name, "--json");
@@ -424,7 +424,7 @@ try {
   if (stop.code === 0 || stop.code === 4) rmSync(temp, { recursive: true, force: true });
   else suite.check("fixture shutdown confirmed", false, stop);
 }
-const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 189;
+const expected = backupCase === "paired" ? 26 : backupCase === "owed" ? 17 : backupCase ? 4 : 197;
 const count = suite.passed() + suite.failed();
 if (count !== expected) suite.check(`cell count: ran ${count}, expected ${expected}`, false);
 suite.finish();

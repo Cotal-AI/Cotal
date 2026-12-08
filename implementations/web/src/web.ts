@@ -37,6 +37,7 @@ import {
   readWebSession,
   staticLabelPurgerCreds,
   removePidPair,
+  userSignInAuth,
   userViewAuth,
   userViewAuthOrExit,
   WEB_PIDFILE,
@@ -834,8 +835,8 @@ export async function web(args: ParsedArgs, lifecycle?: WebServiceLifecycle): Pr
         // User mode mints a one-shot channel-purger VIEW per delete — the ledger is re-checked at
         // this click, and a mid-session revoke becomes this handler's 400, never a dead dashboard.
         const result = user
-          ? await userViewAuth(conn, "channel-purger").then((p: UserViewAuth) =>
-              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: conn.bearer }),
+          ? await userViewAuth(conn, "channel-purger").then(async (p: UserViewAuth) =>
+              clearChannel({ ...target, bearer: p.bearer, sentinelCreds: p.sentinelCreds, labelDiscoveryBearer: await userSignInAuth(conn).source() }),
             )
           : await clearChannel({ ...target, creds: purgeCreds, staticLabelCreds });
         return json(res, { ok: true, ...result });

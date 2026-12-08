@@ -504,6 +504,7 @@ Manager-place question and lists the live Managers with their `--on` selectors.
 A new `cotal actor grant --full` with no `--scope` now grants `spawn,run,role:default`.
 The added `run` scope allows workflow runs where supported and covers the shipped default persona.
 With display labels, the same default also includes `tags`, so it is `spawn,run,tags,role:default`.
+The shipped default persona does not gain `tags`: a started agent gets nothing from it in this release, and an older row without `tags` still starts the default persona.
 Explicit scopes, including an empty scope, still override this default.
 
 Existing actor rows keep their scope during upgrade. To add workflow permission to an existing

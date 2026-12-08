@@ -79,7 +79,7 @@ Socket.prototype.write = function (chunk, ...rest) {
       afterRefusal?.version === 1 && !await cardKept(b), { refused, afterRefusal });
     const rerun = await purge(b);
     const last = await row(b);
-    f.check("the same purge run again finishes after a refused final clearing", rerun.code === 0 && rerun.out.includes("Display labels: checked.") &&
+    f.check("the same purge run again finishes after a refused final clearing", rerun.code === 0 && rerun.out.includes("Display labels: cleared.") &&
       last?.version === 2 && last.labels.length === 0 && last.generation === 2, { rerun, last });
     await seed(c);
     const original = f.writer.request;

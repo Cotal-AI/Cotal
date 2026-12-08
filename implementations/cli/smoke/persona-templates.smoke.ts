@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
-import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, USER_DEFAULT_AGENT, defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
+import { DEFAULT_AGENT, LEGACY_DEFAULT_AGENT, defaultPersonaFix, reconcileDefaultAgent } from "../src/lib/default-persona.js";
 
 let pass = 0;
 let fail = 0;
@@ -107,15 +107,6 @@ try {
   );
 
   const spawnOnlyPath = join(fixtureRoot, "spawn-only.md");
-  const userPath = join(fixtureRoot, "user.md");
-  writeFileSync(userPath, DEFAULT_AGENT, { flag: "wx" });
-  ok("user defaults acquire tags; open and static defaults do not",
-    !DEFAULT_AGENT.includes("run, tags") && reconcileDefaultAgent(userPath, true) === "migrated" &&
-    readFileSync(userPath, "utf8") === USER_DEFAULT_AGENT && USER_DEFAULT_AGENT.includes("capabilities: [spawn, run, tags]"));
-  const editedUser = `${DEFAULT_AGENT}\n# local edit\n`;
-  writeFileSync(userPath, editedUser);
-  ok("the user default migration preserves an edited template",
-    reconcileDefaultAgent(userPath, true) === "unchanged" && readFileSync(userPath, "utf8") === editedUser);
   const spawnOnly = DEFAULT_AGENT.replace("capabilities: [spawn, run]", "capabilities: [spawn]");
   writeFileSync(spawnOnlyPath, spawnOnly, { flag: "wx" });
   ok(
