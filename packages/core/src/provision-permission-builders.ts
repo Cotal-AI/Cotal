@@ -457,7 +457,7 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
         "$JS.API.INFO",
         `$KV.${channelBucket(space)}.>`, // delete the channel's registry key
         `$JS.API.STREAM.INFO.${CHKV}`, // kvm.open existence check
-        `$JS.API.STREAM.INFO.${displayLabelStream(space)}`, // whether a label store exists; no label content
+        ...(listing ? [] : [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`]), // credentials-file purger: whether a label store exists; no label content
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages

@@ -288,11 +288,15 @@ console.log("F. a user-view channel-purger holds exactly the accepted-row read, 
   const purgeRows = epRequestGrantRows(SPACE, { endpoint: "auth", command: DISPLAY_LABEL_PURGE }, issued);
   const expected = {
     pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`,
-      `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`, `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`,
+      `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`,
       `$JS.API.STREAM.PURGE.CHAT_${SPACE}`, acceptedReadGrant(SPACE, listing.acceptedToken), ...purgeRows],
     sub: [`_INBOX_${pr.connId}.>`, epCallerReplyFilter(SPACE, issued)],
   };
   c("the user-view purger's exact request rows are the accepted-row read and one label-purge row on its own generation", purgeRows.length === 1 && purgeRows[0]!.includes(`.auth.label-purge.`) && purgeRows[0]!.includes(listing.generation), purgeRows);
+  const plain = permissionsFor("channel-purger", SPACE, pr, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c("the credentials-file purger (no listing) holds the one INFO row on the label stream and no listing rows", JSON.stringify({ pub: plain.pub.allow, sub: plain.sub.allow }) === JSON.stringify({
+    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`, `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`,
+      `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`, `$JS.API.STREAM.PURGE.CHAT_${SPACE}`], sub: [`_INBOX_${pr.connId}.>`] }), plain);
   c("the user-view purger's exact rows (the list below is the whole credential)", JSON.stringify({ pub: perm.pub.allow, sub: perm.sub.allow }) === JSON.stringify(expected), { got: { pub: perm.pub.allow, sub: perm.sub.allow }, expected });
 }
 

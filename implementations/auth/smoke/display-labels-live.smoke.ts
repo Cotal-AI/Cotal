@@ -181,12 +181,12 @@ async function checkPurgerNamespace(person: Person, caller: EpCaller, withdraw: 
     const stream = `KV_${bucket}`;
     const rowSubject = `$KV.${bucket}.channel.${channel}`;
     const invalid = await Promise.all([
-      nc.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 2000 }).then(() => true, () => false),
+      nc.request(`$JS.API.STREAM.INFO.${stream}`, undefined, { timeout: 2000 }).then(() => false, isPublishPermissionDenied),
       nc.request(`$JS.API.STREAM.MSG.GET.${stream}`, new TextEncoder().encode(JSON.stringify({ last_by_subj: rowSubject })), { timeout: 2000 })
         .then(() => false, isPublishPermissionDenied),
       jetstream(nc).publish(rowSubject, new Uint8Array(), { expect: { lastSubjectSequence: 0 } }).then(() => false, isPublishPermissionDenied),
     ]);
-    suite.check("the real channel-purger can read label stream INFO", invalid[0] === true, invalid);
+    suite.check("the real channel-purger cannot read label stream INFO", invalid[0] === true, invalid);
     for (const [index, verb] of ["MSG.GET", "KV publish"].entries())
       suite.check(`the real channel-purger cannot use label ${verb}`, invalid[index + 1] === true, invalid);
     const keys = (await loadServiceKeys(store, space))!;
