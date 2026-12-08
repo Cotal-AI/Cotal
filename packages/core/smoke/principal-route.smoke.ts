@@ -483,6 +483,9 @@ check("no row is minted twice when the spawn or admin set holds it too",
 check("only a person's own manager view with spawn carries harness-sessions on its instance",
   readRows(person, "harness-sessions").length === 1 && readRows(view("interactive", []), "harness-sessions").length === 0
     && readRows(view("managed-agent"), "harness-sessions").length === 0 && readRows(view(undefined, ["spawn", "admin"]), "harness-sessions").length === 0);
+check("only a person's own manager view with spawn carries list-files and read-file on its instance",
+  ["list-files", "read-file"].every((cmd) => readRows(person, cmd).length === 1 && readRows(view("interactive", []), cmd).length === 0
+    && readRows(view("managed-agent"), cmd).length === 0 && readRows(view(undefined, ["spawn", "admin"]), cmd).length === 0));
 throws("a static manager-caller mint carries no ledger kind", () => view("interactive", ["spawn"], null), "static mint");
 
 // ── a person reads the event channels of the agents under their own owner (SPEC 13.21) ──

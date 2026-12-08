@@ -6,6 +6,7 @@ import { agentFilePath, assertLifecycleToken, assertValidChannel, DEFAULT_SERVER
 import { loadTrustCheckedPersona, manifestExtensionNames, manifestPersonaLaunchOptionsRefusal, PersonaSourceError, resolveAgentType } from "@cotal-ai/workspace";
 import type { KV } from "@nats-io/kv";
 import { inlinePersonaDir } from "./launch.js";
+import { FileReads } from "./file-reads.js";
 import { HarnessSessions, isSessionHandle, seatModeRefusal } from "./harness-sessions.js";
 import { listDirectory } from "./list-dir.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -271,6 +272,8 @@ export class SeatLaunch {
   private readonly seatStart: SeatStart;
   /** The `harness-sessions` read and the handles a spawn's `resume` resolves. */
   readonly harnessSessions: HarnessSessions;
+  /** `list-files` and `read-file` over the folders this Manager started seats in. */
+  readonly fileReads: FileReads;
 
   constructor(private readonly config: Readonly<ManagerConfig>, private readonly deps: SeatLaunchDeps, private readonly parts: Pick<ManagerParts, "brokerTransport" | "connectorInventory" | "harnessResolution" | "namesCapacity" | "personaCatalog" | "servePlane">, private readonly state: ManagerStartState) {
     this.harnessSessions = new HarnessSessions(parts, {
@@ -286,6 +289,12 @@ export class SeatLaunch {
           seat.handedOff || seat.terminalizing || seat.suppressCleanup || seat.restart?.recovering || seat.handle.status() !== "running") return undefined;
         return seat.control;
       },
+    });
+    this.fileReads = new FileReads({
+      owner: () => config.remoteAuthority?.owner,
+      runtime: () => deps.requiredRuntime(),
+      launched: (folder) => deps.seatCustody().launchFolders.has(folder),
+      maxPayload: () => parts.servePlane.serviceServe?.nc.info?.max_payload,
     });
     this.seatStart = new SeatStart(config, deps, parts, {
       sessionChoice: (...args) => this.sessionChoice(...args),

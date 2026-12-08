@@ -1205,7 +1205,7 @@ credential diverge (§2): the principal keys subjects/durables/presence; the con
 
 | Profile | Application publish | Read surface | Notes |
 | --- | --- | --- | --- |
-| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions` on that instance (§13.22); no other view carries it. |
+| `agent` | own `chat.<owner>.<actor>.<ch>` for each `allowPublish` channel (post ACL, default-deny), `inst.*.*.<owner>.<actor>`, `svc.*.<owner>.<actor>`; endpoint request forms per minted capability (`ep.one`/`ep.all`/`ep.inst` with the capability's authz-mode/target pattern, caller triple `<owner>.<actor>.<uid>` pinned; `describe` by default; `epj` submissions for journaled capabilities; §13.9); own presence key | own `_INBOX_<connId>.>` + own endpoint reply rail (`ep.reply.*.*.*.<owner>.<actor>.<uid>.*`, exact arity); channel live tail via native `sub.allow` subscriptions to `chat.*.*.<channel>` per `allowSubscribe` (wildcards preserved); `STREAM.INFO` (stream-level state only, no body read) on `CHAT` and the world-readable KVs, plus `TASK` when the credential carries a `role`; presence and channel-registry KV watches, including create/info of their client-managed ordered consumers on those two streams only, and no `CONSUMER.DELETE` on either; CHAT history via single-filter `chathist_<owner>-<actor>-<uid>` creates, one per `allowSubscribe` channel (ACL-bounded); a credential minted from an interactive ledger row also subscribes `chat.<owner>.*.events.<owner>.*` and holds one `chathist_` create with that filter (§13.21); own lifecycle-scoped `dm_…`/`svc_…` bind-only; durable backstop via own bind-only lifecycle-scoped `dlv_…` DELIVER consumer, **no** grant on the mixed pre-auth fan-out stream; granted record-key/event-topic read subtrees per capability | read bounded by `allowSubscribe`; no watch-consumer delete: the broker removes a watch's ordered consumer at its inactive threshold, and a client treats a refused delete of its own watch consumer as that outcome (Appendix B); durable copies re-authorized (current ACL + membership + lifecycle) by the trusted reader before the `dlv` handoff; no Direct Get; DM/TASK/DLV create denied. The `manager-caller` view narrows this endpoint control set to `ep.inst.manager.<managerInstanceId>.<command>` only, plus the exact instance `describe`, contract reads, own reply/progress rows, and own inbox. It carries no agent messaging, delivery, class, or scatter rows. When the actor holds `spawn`, the view also carries `status`, `models`, `resolve-cwd`, `list-dir`, `harness-commands` and `ps` on that instance. The first five are the reads a launch there needs. `ps` lists the caller's own agents, because the manager bounds it to the caller's owner unless the caller holds `admin`. When the actor holds `admin`, the view also carries the operator instrument set on that instance, which includes these reads and `slots`. No other scope adds any of them, and no view gains `slots` from `spawn`. A view minted from an interactive ledger row carries `inspect` and `ps` on that instance whatever its scope, and owner-mode `despawn`, `attach`, `input` and `interrupt`, the target owner pinned to the caller's own (§13.21). When that row's scope holds `spawn`, the view also carries `harness-sessions`, `list-files` and `read-file` on that instance (§13.22); no other view carries them. |
 | `observer` | none | chat, CHAT history, presence, channel registry | DMs invisible |
 | `admin` | none | whole space live tap plus DM history | plaintext god-view, opt-in |
 | `transfer-writer` | one carried transcript's chunk and meta subjects in one manager instance's transfer bucket (§8) | a last-message Direct Get on those two subjects | one-shot per CLI call, minted after the transcript is hashed; no consumer and no other object |
@@ -1299,6 +1299,8 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
+Revision 63 adds the `list-files` and `read-file` reads, defined with the agent's commands (§13.22,
+files in launch folders). Every revision 62 command keeps its schemas, digests and capability.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -7939,6 +7941,70 @@ checks the same at preflight and again just before each seat launches, against t
 runtime as they are then. A spawn that names no seat mode keeps the connector's default. The connector
 consumes the value and never passes it to the harness as an argument.
 
+**Files in launch folders.** The owner reads the files an agent wrote through the Manager that
+launched it. The Manager commands `list-files` and `read-file` are untargeted ephemeral reads with
+capability `manager.files.read`. They are minted and answered as `harness-sessions` is: only into a
+`manager-caller` view issued from an `interactive` ledger row whose scope holds `spawn`, pinned to
+that view's one instance, and answered only when the caller's owner is the owner the Manager is
+registered for. A Manager registered for no single owner, a runtime that starts seats outside its
+host and NONE answer `unimplemented`, `not-executed`.
+
+A launch folder is the canonical directory a seat of this Manager instance started in. A Manager
+that serves these reads MUST record the folder before the seat's process starts, and MUST refuse the
+launch when it cannot. It keeps the record across seat stops and Manager restarts, for at least the
+512 folders it used most recently. A record another instance wrote is not this instance's.
+
+Both inputs take `cwd`, an absolute path of at most 1024 characters, and `path`, at most 1024
+characters relative to it. The Manager resolves `cwd` and `cwd` joined with `path` through every
+symlink. It MUST refuse:
+
+- `outside-folder`, `permission-denied`: `cwd` does not resolve to a launch folder, `path` is
+  absolute or has a `..` segment, or the resolved target is not the folder or inside it;
+- `denied`, `permission-denied`: a segment of the resolved target, compared without case, is
+  `.cotal`, `.ssh`, `.gnupg` or `.aws`, or the host refuses access;
+- `not-found`, `not-found`: nothing resolves there, `list-files` names something other than a
+  directory, or `read-file` names something other than a regular file;
+- `binary`, `failed-precondition`: the bytes a page would carry are not UTF-8, or hold a C0 or C1
+  control character other than tab, LF and CR;
+- `too-large`, `failed-precondition`: the file is larger than 16 MiB.
+
+Each refusal is `not-executed` and carries the detail `{ kind: "ai.cotal.manager.file-refused",
+reason }`. Any other host failure is `unavailable`, `not-executed`. No reply names a path the caller
+did not send; the filesystem's own diagnostics stay in the Manager's host log. A `.env` file is not
+refused.
+
+`list-files` takes the closed input
+`{ cwd: string, path?: string, includeHidden?: boolean, limit?: integer, cursor?: string }`. `path`
+defaults to `.`, `limit` is 1 to 1000, default 200, and `cursor` is 1 to 1400 base64url characters.
+Its closed output is:
+
+```ts
+{
+  path: string;  // as the caller sent it, or "."
+  entries: { name: string; kind: "file" | "directory" | "symlink" | "other"; size: integer; modifiedAt: string }[];  // at most 1000
+  truncated: boolean;
+  nextCursor?: string;
+}
+```
+
+Entries are the directory's names in ascending UTF-16 code unit order, after `cursor`'s name when it
+is given. A name that starts with `.` is left out unless `includeHidden` is `true`. `kind` and
+`modifiedAt`, an RFC 3339 UTC time with milliseconds, describe the entry itself without following a
+symlink. `size` is the byte length of a regular file and `0` for any other kind. The Manager ends a
+page at `limit`, or before the entries' JSON would pass 256 KiB or a quarter of the serving
+connection's `max_payload`, whichever is less. A page that ends before the last name is `truncated`
+and carries `nextCursor`, which encodes the last name it covered.
+
+`read-file` takes the closed input `{ cwd: string, path: string, offset?: integer, length?: integer }`.
+`offset` is a byte offset, default 0, and `length` is 4 to 262144. Its closed output is
+`{ path: string, size: integer, offset: integer, text: string, truncated: boolean }`. A page reads
+at most `length`, 256 KiB, and a quarter of the serving connection's `max_payload`, whichever is
+least. A page that would end inside a character before the end of the file ends before that
+character, so the next page starts at `offset` plus the UTF-8 length of `text`. `truncated` is true
+while bytes follow the page. An `offset` past `size`, or one inside a character, is `bad-request`,
+`not-executed`. An `offset` equal to `size` answers empty `text`. The reads change nothing on the
+host.
+
 **Reader rules.**
 
 - A reader MUST drop a value that does not match the closed schemas, and a prompt with two options
@@ -9281,6 +9347,7 @@ Normative revisions of this document, newest first. Dated snapshots per §11; th
 
 | Date | Revision |
 | --- | --- |
+| 2026-12-08 | **The owner reads files in the folders its Manager launched agents in (§9, §13.22), additive.** The Manager cluster advances to revision 63 with `list-files` and `read-file`, capability `manager.files.read`, minted and answered as `harness-sessions` is. A Manager records each canonical folder it starts a seat in, keeps at least its 512 most recently used across seat stops and restarts, and reads only inside them. A target outside the folder after symlinks resolve, or inside a `.cotal`, `.ssh`, `.gnupg` or `.aws` directory, is refused, and so are binary text and files over 16 MiB, each with an `ai.cotal.manager.file-refused` reason. A page is UTF-8 text of at most 256 KiB and a quarter of the connection's `max_payload`. Earlier commands and their digests are unchanged. |
 | 2026-12-01 | **Saved-session handles bind the native store, and replies keep native details on the host (§13.22), clarification.** A connector's `sessions.list` names the store it read and each record's revision. A handle binds both, and `spawn` refuses one whose store or revision changed. A request claims a handle before the Manager reads the store again and checks claim and expiry after, so two requests at once launch one seat. Connector rejection text, its `supported: false` reason, titles that show native details and filesystem diagnostics stay off the wire. A cursor is checked before its `cwd`, and a full table refuses `resource-exhausted` instead of dropping a live handle or cursor. A preserved-Manager resume rechecks the seat mode before each launch. Only a connector that implements `Connector.sessions` lists sessions. Revision 59's schemas and digests are unchanged. |
 | 2026-12-01 | **The owner lists a harness's saved sessions before launch (§13.6, §13.21, §13.22, Appendix B), additive.** The Manager cluster advances to revision 59 with `harness-sessions`, capability `manager.sessions.read`, minted only into an interactive ledger row's `manager-caller` view that holds `spawn` and answered only for the owner the Manager is registered for. It lists a directory's saved sessions under opaque `ncs1_` handles, newest first, at most 32 a page with a cursor, and the connector's `launchOptions["seat-mode"]` values. A `spawn` whose `resume` names a handle resolves it before anything is provisioned, for the same caller, connector and directory, within 120 s, and refuses a stale, foreign or retaken handle without falling back. A `spawn` naming a seat mode the connector does not list, or a non-default one on a runtime other than the local `pty` child, is refused before provisioning. Earlier commands and their digests are unchanged; a plain `resume` still names a session id and forks. |
 | 2026-11-30 | **A setting that widens is writable only to what its launch names (§13.22), additive.** `set-option` on an approval policy, a sandbox or another setting that widens what the harness may do without asking takes only the values the launch's `fixedOptions` names; any other setting and any other value stays `locked` and is refused `failed-precondition`. The map rides the launch material file only, the Manager writes it fresh from its launch record on every relaunch, a delegated runtime refuses it, and a launch whose own start value lies outside its set is refused. No public launch field names the map yet. A harness client the seat does not control can still widen: the seat detects it afterwards, writes the allowed value back and interrupts a turn outside the set, and the harness's managed requirements remain the boundary. No cluster revision or digest changes. |

@@ -26,7 +26,7 @@ The output schemas below describe successful command results, not the protocol e
 
 ## manager
 
-Cluster `ai.cotal.manager`, revision 62. 48 commands.
+Cluster `ai.cotal.manager`, revision 63. 50 commands.
 
 | Command                                                   | Capability              | Class     | Target modes |
 | --------------------------------------------------------- | ----------------------- | --------- | ------------ |
@@ -41,6 +41,8 @@ Cluster `ai.cotal.manager`, revision 62. 48 commands.
 | [`resolve-agent`](#manager-resolve-agent)                 | `manager.spawn`         | ephemeral | untargeted   |
 | [`harness-commands`](#manager-harness-commands)           | `manager.spawn`         | ephemeral | untargeted   |
 | [`harness-sessions`](#manager-harness-sessions)           | `manager.sessions.read` | ephemeral | untargeted   |
+| [`list-files`](#manager-list-files)                       | `manager.files.read`    | ephemeral | untargeted   |
+| [`read-file`](#manager-read-file)                         | `manager.files.read`    | ephemeral | untargeted   |
 | [`spawn`](#manager-spawn)                                 | `manager.spawn`         | ephemeral | untargeted   |
 | [`despawn`](#manager-despawn)                             | `manager.lifecycle`     | ephemeral | owner, any   |
 | [`attach`](#manager-attach)                               | `manager.lifecycle`     | ephemeral | owner, any   |
@@ -1764,6 +1766,209 @@ Output schema:
     "nextCursor": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]{24,96}$"
+    }
+  }
+}
+```
+
+### manager list-files
+
+Registered declaration:
+
+```json
+{
+  "name": "list-files",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.files.read",
+  "inputDigest": "sha256:022c09782e0f5f4a3cae0762f3b31ada7743f1160feb8f733fda01effddfc5f6",
+  "outputDigest": "sha256:e9fe7229306912465b5ca46a96e06b354711b39371bc7fd5b33be8c923a6ba22"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cwd"
+  ],
+  "properties": {
+    "cwd": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "includeHidden": {
+      "type": "boolean"
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "cursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,1400}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path",
+    "entries",
+    "truncated"
+  ],
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "entries": {
+      "type": "array",
+      "maxItems": 1000,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "kind",
+          "size",
+          "modifiedAt"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "kind": {
+            "enum": [
+              "file",
+              "directory",
+              "symlink",
+              "other"
+            ]
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "modifiedAt": {
+            "type": "string",
+            "minLength": 20,
+            "maxLength": 32
+          }
+        }
+      }
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "nextCursor": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,1400}$"
+    }
+  }
+}
+```
+
+### manager read-file
+
+Registered declaration:
+
+```json
+{
+  "name": "read-file",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "manager.files.read",
+  "inputDigest": "sha256:05e763c0e8707cc28f18d75e851ab4bc221a564f3fea8b7f4b1f9aa546884b6e",
+  "outputDigest": "sha256:d3e334385ddb993fb916e614a7c68907007eb84fdfebb542778a610d61290371"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cwd",
+    "path"
+  ],
+  "properties": {
+    "cwd": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "length": {
+      "type": "integer",
+      "minimum": 4,
+      "maximum": 262144
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "path",
+    "size",
+    "offset",
+    "text",
+    "truncated"
+  ],
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "size": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "text": {
+      "type": "string"
+    },
+    "truncated": {
+      "type": "boolean"
     }
   }
 }

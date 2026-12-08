@@ -1,6 +1,6 @@
 import * as core from "../../../packages/core/dist/index.js";
 import * as auth from "../../auth/dist/index.js";
-// Manager revision 62 through a real broker, the shipped auth service, the delivery daemon and two
+// Manager revision 63 through a real broker, the shipped auth service, the delivery daemon and two
 // registered Managers with the pty runtime. A fixture connector keeps two saved sessions in a store
 // under the suite's own directory and launches a real user-auth child for a fork.
 //
@@ -251,8 +251,8 @@ try {
   };
   const launcher = await open("launcher"), second = await open("second"), runner = await open("runner");
   const described = launcher.service.commands.get("harness-sessions");
-  cell("describe: the pinned Manager serves harness-sessions at revision 62 under manager.sessions.read",
-    managerClusterDocument().revision === 62 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
+  cell("describe: the pinned Manager serves harness-sessions at revision 63 under manager.sessions.read",
+    managerClusterDocument().revision === 63 && described?.capability === "manager.sessions.read" && described?.targeted === false, described);
 
   const livePin = { actor: "unmanaged", uid: mintLifecycleUid(), runtimeId: "fixture-process" };
   const beforeLive = lists;
@@ -501,7 +501,7 @@ try {
   }).map(([name]) => name);
   const added = [...current.keys()].filter(name => !Object.hasOwn(r58.commands, name)).sort();
   cell("old clients: only the preservation input and status output change, and new commands are additive",
-    drifted.length === 0 && added.join(",") === "harness-sessions,set-limits", { drifted, added });
+    drifted.length === 0 && added.join(",") === "harness-sessions,list-files,read-file,set-limits", { drifted, added });
   const legacy = await call(launcher, "spawn", { name: "plainer", config: "plainer", cwd: project, events: false, resume: "legacy-native-id" }, 60000);
   cell("old clients: a plain resume still reaches the connector without handle provenance", legacy.kind === "answered" && launches.at(-1)?.resume === "legacy-native-id" && launches.at(-1)?.resumeFromHandle === undefined && launches.at(-1)?.resumeSource === undefined, { legacy, last: launches.at(-1) });
   const legacySeat = await call(launcher, "inspect", { name: "plainer" });

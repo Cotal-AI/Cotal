@@ -62,10 +62,11 @@ const SPAWN_VIEW_READS = Object.freeze(["status", "models", "resolve-cwd", "list
  * both to the caller's owner unless the caller holds admin. */
 const PERSON_VIEW_READS = Object.freeze(["inspect", "ps"] as const);
 
-/** The saved-session read a person's own manager view carries when it also holds `spawn` (Manager
- * revision 59). Only an interactive ledger row mints it: a managed seat, a static mint and the
- * operator instruments never hold it, and the Manager answers it only for the owner it runs for. */
-const PERSON_SESSION_READS = Object.freeze(["harness-sessions"] as const);
+/** The owner-only reads a person's own manager view carries when it also holds `spawn`: saved
+ * sessions (Manager revision 59) and the files in folders the Manager launched seats in (revision 63).
+ * Only an interactive ledger row mints them: a managed seat, a static mint and the operator
+ * instruments never hold them, and the Manager answers them only for the owner it runs for. */
+const PERSON_SPAWN_READS = Object.freeze(["harness-sessions", "list-files", "read-file"] as const);
 
 /** The person's caller of their agents' `agent` endpoints on a static space (SPEC 13.21): its inbox,
  *  the `owner` row for each command the agent cluster admits with that word, and the reply read. It
@@ -106,7 +107,7 @@ export function managerCallerPermissions(space: string, pr: MintPrincipal, opts:
       ? [...personSeatCapabilities(pr.owner), ...PERSON_VIEW_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))]
       : []),
     ...(opts.ledgerKind === "interactive" && caps.includes("spawn")
-      ? PERSON_SESSION_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
+      ? PERSON_SPAWN_READS.map((command) => ({ endpoint: BASELINE_LIFECYCLE_ENDPOINT, command }))
       : []),
   ];
   const caller = issuedCallerFor({ owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid) }, opts);

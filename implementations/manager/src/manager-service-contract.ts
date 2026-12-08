@@ -28,6 +28,7 @@
  *   manager.read     status / ps / inspect / models / list-personas / show-persona
  *   manager.spawn    spawn / resolve-cwd / resolve-agent / list-dir / harness-commands   (privileged-grade creation)
  *   manager.sessions.read harness-sessions                  (owner-only: a person's interactive view)
+ *   manager.files.read list-files / read-file              (owner-only: a person's interactive view)
  *   manager.lifecycle despawn / attach / input             (owner-mode terminal/interactive)
  *   manager.self     stop                                  (self-mode halt; baseline)
  *   manager.persona  definePersona / removePersona         (privileged-grade; ownership-checked)
@@ -41,6 +42,7 @@ import { MANAGER_SET_LIMITS_COMMAND } from "@cotal-ai/core";
 import { MAX_MANAGER_MAX_AGENTS } from "@cotal-ai/workspace/manager-seat-limit";
 import type { ManagerVitals } from "./vitals.js";
 import { HARNESS_SESSIONS_INPUT_SCHEMA, HARNESS_SESSIONS_OUTPUT_SCHEMA } from "./harness-sessions-contract.js";
+import { LIST_FILES_INPUT_SCHEMA, LIST_FILES_OUTPUT_SCHEMA, READ_FILE_INPUT_SCHEMA, READ_FILE_OUTPUT_SCHEMA } from "./file-reads-contract.js";
 import {
   RUN_START_INPUT_SCHEMA,
   RUN_RESUME_INPUT_SCHEMA,
@@ -877,6 +879,8 @@ const ROWS: CommandRow[] = [
   { name: "resolve-agent", capability: "manager.spawn", input: RESOLVE_AGENT_INPUT_SCHEMA, output: RESOLVE_AGENT_OUTPUT_SCHEMA, targeted: false, handler: "resolveAgent" },
   { name: "harness-commands", capability: "manager.spawn", input: HARNESS_COMMANDS_INPUT_SCHEMA, output: HARNESS_COMMANDS_OUTPUT_SCHEMA, targeted: false, handler: "harnessCommands" },
   { name: "harness-sessions", capability: "manager.sessions.read", input: HARNESS_SESSIONS_INPUT_SCHEMA, output: HARNESS_SESSIONS_OUTPUT_SCHEMA, targeted: false, handler: "harnessSessions" },
+  { name: "list-files", capability: "manager.files.read", input: LIST_FILES_INPUT_SCHEMA, output: LIST_FILES_OUTPUT_SCHEMA, targeted: false, handler: "listFiles" },
+  { name: "read-file", capability: "manager.files.read", input: READ_FILE_INPUT_SCHEMA, output: READ_FILE_OUTPUT_SCHEMA, targeted: false, handler: "readFile" },
   { name: "spawn", capability: "manager.spawn", input: SPAWN_INPUT_SCHEMA, output: SPAWN_OUTPUT_SCHEMA, targeted: false, handler: "spawn" },
   // `owner` = the caller's own domain (the spawn capability's standing mint); `any` = the operator
   // instrument's cross-agent reach (rev 3): the any-mode subject row
@@ -1155,9 +1159,13 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  61 = `set-limits` records and applies the running Manager's new-spawn ceiling.
  *
- *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat. */
+ *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
+ *
+ *  63 = `list-files` and `read-file` read the folders this Manager started a seat in, for the person
+ *  it runs for. New served commands cannot fold into 62. Every earlier command keeps its schemas and
+ *  digests. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 62, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */
@@ -1217,6 +1225,8 @@ interface ManagerServiceHandlers {
   models(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessCommands(ctx: EpServeContext): unknown | Promise<unknown>;
   harnessSessions(ctx: EpServeContext): unknown | Promise<unknown>;
+  listFiles(ctx: EpServeContext): unknown | Promise<unknown>;
+  readFile(ctx: EpServeContext): unknown | Promise<unknown>;
   listDir(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveCwd(ctx: EpServeContext): unknown | Promise<unknown>;
   resolveAgent(ctx: EpServeContext): unknown | Promise<unknown>;

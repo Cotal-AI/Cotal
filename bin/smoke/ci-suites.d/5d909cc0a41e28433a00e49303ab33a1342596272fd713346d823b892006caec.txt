@@ -1,0 +1,2 @@
+# The owner lists and reads files in the folders its Manager launched agents in; every refusal names only what the caller sent.
+smoke:manager-file-reads

@@ -249,6 +249,50 @@ provisioned. It also refuses any value but the default on a runtime that does no
 the local `pty` child. A spawn that names no seat mode keeps the connector's default. A preserved
 Manager's resume checks each seat's mode at preflight and again just before that seat launches.
 
+## Files in launch folders [#file-reads]
+
+The Manager's `list-files` and `read-file` commands read the folders it started a seat in, so a person
+can open a file their agent wrote. A folder stays readable after its seat stops and after the
+Manager restarts. The Manager keeps its 512 most recently used launch folders in
+`.cotal/launch-folders/<space>.json` under its workspace root.
+
+```sh
+cotal invoke manager list-files --on <instance> --args '{"cwd":"/abs/project"}'
+cotal invoke manager read-file --on <instance> --args '{"cwd":"/abs/project","path":"docs/plan.md"}'
+```
+
+The views that hold [`harness-sessions`](#harness-sessions) hold these two as well. The Manager
+answers them only for the owner it runs for. A Manager that runs for no single owner, a delegated
+runtime and an execution-free Manager answer `unimplemented`.
+
+`cwd` names a launch folder, and `path` is relative to it, without `..`. Symlinks resolve before any
+check. A target outside the folder is refused, and so is one with a `.cotal`, `.ssh`, `.gnupg` or
+`.aws` directory anywhere on its resolved path. A `.env` file is readable. A refusal is `not-executed`,
+names only the `cwd` and `path` the caller sent, and carries the detail
+`ai.cotal.manager.file-refused` with one of these reasons:
+
+| Reason           | Code                  | Meaning                                                                       |
+| ---------------- | --------------------- | ----------------------------------------------------------------------------- |
+| `outside-folder` | `permission-denied`   | `cwd` is not a launch folder, or `path` is absolute, has `..` or leaves it   |
+| `denied`         | `permission-denied`   | the resolved path is inside a denied directory, or the host refuses access   |
+| `not-found`      | `not-found`           | nothing is there, or `read-file` names something other than a file           |
+| `binary`         | `failed-precondition` | the page is not UTF-8, or holds a control character other than tab, LF or CR |
+| `too-large`      | `failed-precondition` | the file is larger than 16 MiB                                                |
+
+`list-files` takes `cwd` and the optional `path` (default `.`), `includeHidden`, `limit` (1 to 1000,
+default 200) and `cursor`. It answers `{ path, entries, truncated, nextCursor? }`, with entries in
+name order as `{ name, kind, size, modifiedAt }`. `kind` is `file`, `directory`, `symlink` or
+`other`. A symlink is listed without being followed, and `size` is 0 for anything but a file. Names
+that start with a dot are left out unless `includeHidden` is true. A longer list carries
+`nextCursor`. Pass it back for the entries after it.
+
+`read-file` takes `cwd`, `path` and the optional `offset` (bytes, default 0) and `length` (4 to
+262144 bytes). It answers `{ path, size, offset, text, truncated }`. A page carries at most 256 KiB,
+or a quarter of the connection's `max_payload` when that is smaller. A page that would end inside a
+character stops before it, so the next `offset` is `offset` plus the UTF-8 length of `text`.
+`truncated` stays true until the page reaches the end of the file. An `offset` past the end or
+inside a character is `bad-request`.
+
 ## Spawn input resolution [#agent-selection-and-spawn-inputs]
 
 The manager's `resolve-agent` command is minted beside `spawn` in the spawn capability and the
@@ -306,8 +350,8 @@ included. A `run`-only or no-scope agent view gets none of them. A
 person's own view, minted from their sign-in, calls `inspect` and `ps` there whatever its scope,
 with owner-mode `despawn`, `attach`, `input` and `interrupt`
 ([your own agents](identity-user-auth.mdx#delegation)). When that person's grant holds `spawn`, their
-own view also calls [`harness-sessions`](#harness-sessions) there. No managed agent, static or
-operator view holds it. A user
+own view also calls [`harness-sessions`](#harness-sessions), [`list-files` and
+`read-file`](#file-reads) there. No managed agent, static or operator view holds them. A user
 mesh's co-located manager answers every owner's view, so its `status` counts and its `ps` lists only
 the caller's own seats, unless the caller holds `admin`. An absent,
 ambiguous or unauthorized selection refuses before the command is sent. An ambiguous one lists the

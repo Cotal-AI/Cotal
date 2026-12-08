@@ -428,6 +428,8 @@ export class CommandDispatch {
       resolveCwd: (ctx) => this.serveGated(ctx, () => this.parts.seatLaunch.resolveSpawnCwd(args(ctx).cwd)),
       harnessCommands: (ctx) => this.serveGated(ctx, () => listHarnessCommands(args(ctx), this.parts, this.config.workspaceRoot)),
       harnessSessions: (ctx) => this.serveGated(ctx, () => this.serveHarnessSessions(ctx)),
+      listFiles: (ctx) => this.serveGated(ctx, () => this.servedFileReads().list(args(ctx), ctx.subject.caller)),
+      readFile: (ctx) => this.serveGated(ctx, () => this.servedFileReads().read(args(ctx), ctx.subject.caller)),
       resolveAgent: (ctx) => this.serveGated(ctx, async () => {
         if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal());
         const persona = await this.spawnPersona(args(ctx) as Pick<StartAgentOpts, "name" | "config" | "agent" | "defaultAgent">, callerOf(ctx), ctx.subject.caller);
@@ -579,6 +581,12 @@ export class CommandDispatch {
   private serveHarnessSessions(ctx: EpServeContext): ReturnType<ManagerParts["seatLaunch"]["harnessSessions"]["list"]> {
     if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
     return this.parts.seatLaunch.harnessSessions.list((ctx.request.args ?? {}) as Record<string, unknown>, ctx.subject.caller);
+  }
+
+  /** `list-files` and `read-file`, for the caller the broker authenticated. NONE serves no host. */
+  private servedFileReads(): ManagerParts["seatLaunch"]["fileReads"] {
+    if (this.config.execution === "none") throw new EpEnvelopeError("unimplemented", this.executionRefusal(), undefined, "not-executed");
+    return this.parts.seatLaunch.fileReads;
   }
 
   /** Self-despawn (P2b): stop the managed agent whose id == the authenticated caller. The
