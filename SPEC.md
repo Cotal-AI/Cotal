@@ -8544,9 +8544,8 @@ A conformant driver (v0.5) MUST:
 
 ### 14.8 Run admission
 
-A hosted run performs channel effects on a caller's behalf. What it may do in channels is the
-**admitted ceiling**: the caller's issued permission ceiling (§13.15) as resolved at admission,
-recorded once per run, and never widened afterwards.
+A hosted run performs channel effects on a caller's behalf. Its admitted ceiling is recorded once
+at admission and never widened afterwards.
 
 **The record.** Before the driver is launched and before a successful start reply, the hosting
 endpoint writes `admission.v1.<endpoint>.<runId>` in `cotal_admission_<space>`, create-only,
@@ -8555,8 +8554,10 @@ under a one-shot `run-admitter` credential pinned to that one run:
 The store is write-once per key at the broker (§13.12: one message per subject under `discard:
 new`, no rollup header, no message delete, no purge), so the admitter's own key row can neither
 replace the admission nor remove it once written, and a marker, once written, stays.
-`caller` is the admitting request's broker-authenticated caller, generation included; `ceiling`
-is the resolved evidence's `permissions`, verbatim; `provenance` is
+`caller` is the admitting request's broker-authenticated caller, generation included. The ceiling
+is the resolved evidence's permissions, verbatim, except that a user-auth manager-caller admission
+takes its channel read rows from the starter's matching actor ledger grant at admission. Without
+that row it grants no channel reads. `provenance` is
 `{ kind: "issued", ref, resolvedRevision }` for a hosted admission or
 `{ kind: "operator", by, reason }` for a local one (below). A run-start arriving on the legacy
 rail is refused as §13.15 says. On an open mesh, which issues no authority, the endpoint hosts no
