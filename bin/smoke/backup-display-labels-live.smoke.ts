@@ -585,6 +585,7 @@ const FOCUSED_MODES: readonly (readonly [readonly string[], number, string?])[] 
   [["--orphan-record-cleared-only"], 9, RECOVERY_SMOKE],
   [["--state-without-cut-only"], 2, RECOVERY_SMOKE],
   [["--orphan-record-json-only"], 1, RECOVERY_SMOKE],
+  [["--orphan-record-edges-only"], 2, RECOVERY_SMOKE],
   [["--only-copy-wording-only"], 1, WORDING],
   [["--only-copy-wording-only", "--identical"], 1, WORDING],
   [["--discard-wording-only"], 1, WORDING],
@@ -766,9 +767,9 @@ try {
     await trustDrift();
     assert.equal(cells, 58);
     runFocusedModes();
-    assert.equal(FOCUSED_MODES.length, 100);
-    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 160);
-    assert.equal(counted(), 58 + 160);
+    assert.equal(FOCUSED_MODES.length, 101);
+    assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 162);
+    assert.equal(counted(), 58 + 162);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {

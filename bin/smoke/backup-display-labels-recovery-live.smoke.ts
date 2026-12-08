@@ -794,11 +794,11 @@ const notice = (text: string) => text.split("\n").filter((entry) => entry.includ
 
 /** `up` over an old empty record with a `.conf` and an empty `.log` of the same start beside it, for the
  *  journal state the root is in. Returns what differs from a start that cleared the record. */
-async function clearedStart(what: string): Promise<string[]> {
+async function clearedStart(what: string, logBeside = true): Promise<string[]> {
   const found: string[] = [];
   const record = leave("restore-orphan.pids", "", true);
   const conf = leave("restore-orphan.conf", "{}\n", false);
-  const log = leave("restore-orphan.log", "", false);
+  const log = logBeside ? leave("restore-orphan.log", "", false) : join(attemptsDir, "restore-orphan.log");
   let result = invoke(["up", "--detach"]);
   for (let time = 1; time <= 3; time++) {
     console.log(`  · ${what}: up ${time}: exit ${result.status}: ${output(result).trim().split("\n").join(" | ")}`);
@@ -810,7 +810,7 @@ async function clearedStart(what: string): Promise<string[]> {
   if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the line on stderr is ${JSON.stringify(line)}`);
   if (notice(result.stdout).length) found.push(`${what}: the line is on stdout`);
   if (existsSync(record)) found.push(`${what}: the record is still there`);
-  if (readFileSync(conf, "utf8") !== "{}\n" || !existsSync(log) || statSync(log).size !== 0) found.push(`${what}: the files beside the record were changed`);
+  if (readFileSync(conf, "utf8") !== "{}\n" || (logBeside ? !existsSync(log) || statSync(log).size !== 0 : existsSync(log))) found.push(`${what}: the files beside the record were changed`);
   if (readMaintenanceJournal(root)?.state !== "active") found.push(`${what}: the journal is ${readMaintenanceJournal(root)?.state}`);
   if (!(await isReachable(server))) found.push(`${what}: no listener is reachable`);
   for (const path of [record, conf, log]) rmSync(path, { force: true });
@@ -924,6 +924,34 @@ async function orphanRecordCleared(): Promise<void> {
   pass("a private broker that started has written its log, so an empty log is what a start that died before any broker leaves");
 }
 
+/** The two shapes of the broker record check that the other cells do not reach: an old empty record with no log file at all
+ *  is cleared like one with an empty log, and one such record beside a record that names a live process is not cleared
+ *  (the check clears only when every blocking record is a leftover) and is refused with the hand step until the live one is gone. */
+async function orphanRecordEdges(): Promise<void> {
+  must("backup", "restore", absentArtifact());
+  must("down", "--yes");
+  const absentLog = await clearedStart("active restore, stopped, no log file", false);
+  assert.deepEqual(absentLog, []);
+  pass("an old empty record with no log file beside it is removed by the next up, with one line on stderr naming it, the files beside it untouched, and the restore starts");
+
+  must("down", "--yes");
+  const leftover = leave("restore-leftover.pids", "", true);
+  leave("restore-leftover.conf", "{}\n", false);
+  leave("restore-leftover.log", "", false);
+  const live = leave("restore-live.pids", JSON.stringify({ broker: process.pid, watchdog: process.pid }), true);
+  const exit = refusedKeeping("leftover beside a live record", "restore-leftover.pids", (record) => brokerRecordSentence(record, HAND_STEP));
+  console.log(`  · leftover beside a live record: exit ${exit}`);
+  assert.equal(readFileSync(live, "utf8"), JSON.stringify({ broker: process.pid, watchdog: process.pid }), "the live record is as it was");
+  assert.deepEqual(readdirSync(attemptsDir).sort(), ["restore-leftover.conf", "restore-leftover.log", "restore-leftover.pids", "restore-live.pids"], "nothing was removed or added");
+  assert.equal(await isReachable(server), false, "no listener was started");
+  rmSync(live);
+  const cleared = invoke(["up", "--detach"]);
+  assert.equal(cleared.status, 0, output(cleared));
+  assert.equal(existsSync(leftover), false, "with the live record gone the same leftover is cleared");
+  assert.equal(notice(cleared.stderr).length, 1);
+  pass("an old empty record beside a record that names a live process is refused with the hand step and kept, and is cleared once the live one is gone");
+}
+
 /** An active journal that records a label state and no cut is a half-written or edited record, not an earlier release's. */
 async function stateWithoutCut(): Promise<void> {
   must("backup", "restore", absentArtifact());
@@ -1010,6 +1038,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--orphan-record-cleared-only": [orphanRecordCleared, 9],
   "--state-without-cut-only": [stateWithoutCut, 2],
   "--orphan-record-json-only": [orphanRecordJson, 1],
+  "--orphan-record-edges-only": [orphanRecordEdges, 2],
   "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 
