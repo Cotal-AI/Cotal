@@ -1,5 +1,17 @@
 # @cotal-ai/auth
 
+## 0.199.6
+
+### Patch Changes
+
+- 2c7b014: The sign-in exchange no longer follows redirects. When the auth service or the pinned exchange answers with a redirect, sign-in stops and names the address it was sent to, and nothing is sent there. Every other answer is handled as before.
+- 2c7b014: Signing in, refreshing a sign-in proof and retiring an actor's lifecycle no longer follow redirects from the provider or the auth service. A redirect from the provider's token or device routes stops the request and names the status and the address it was given, and so does one from the retirement request, which reports its outcome as unknown. Every other answer is handled as before.
+- Updated dependencies [5af2e10]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/lang@0.199.6
+
 ## 0.199.5
 
 ### Patch Changes

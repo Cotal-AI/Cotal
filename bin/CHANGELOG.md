@@ -1,5 +1,28 @@
 # cotal-ai
 
+## 0.199.6
+
+### Patch Changes
+
+- 5af2e10: `cotal ext seed` at an unchanged version answers without loading the manager, delivery, workflow, auth, daemon, mcp, docs and renderer surfaces it does not use. Every other `ext` command, and a seed that has work to do, still loads the whole surface first, so `ext add` keeps refusing a name a built-in already holds.
+- 68841a9: The desktop app's Home no longer says "Can't connect to your spaces" while a space is only starting. When some spaces are connected and others are not, it says how many it can't connect to.
+- 39582fb: On Linux, an update waits for the background service to answer if it is restarting, instead of immediately reporting an unknown outcome.
+- Updated dependencies [5af2e10]
+- Updated dependencies [2c7b014]
+- Updated dependencies [2c7b014]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/cli@0.199.6
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/auth@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/delivery@0.199.6
+  - @cotal-ai/manager@0.199.6
+  - @cotal-ai/runtime@0.199.6
+  - @cotal-ai/connector-core@0.199.6
+  - @cotal-ai/registry@0.199.6
+  - @cotal-ai/owner-session@0.199.6
+  - @cotal-ai/seat@0.199.6
+
 ## 0.199.5
 
 ### Patch Changes
