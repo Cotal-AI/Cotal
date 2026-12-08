@@ -2158,6 +2158,23 @@ test("the row can retry an unconfirmed machine registration close with the same 
   } finally { a.dom.window.close(); }
 });
 
+test("a launch-ready space row that asks for Repair is not drawn as connected", async () => {
+  const account = { mode: "account", hostSupport: "supported", spaces: [{ space: "team", desired: true, observed: "connected" }] };
+  // The Manager answers and the row has no saved refusal, so the window marks the space launch-ready; the registration is lost.
+  const status = { state: "ready", version: "test", account, serviceIdentityRepair: [{ space: "team" }],
+    managers: [{ space: "team", state: "answering", instanceId: "instance", connectors: [{ state: "available" }] }] };
+  const a = await app({ installed: true, account, serviceControl: request => request.op === "status" ? status : undefined });
+  try {
+    const row = a.doc.querySelector('#connected-spaces [data-space="team"]')!;
+    assert.ok(row, "the launch-ready space is listed");
+    assert.equal(row.querySelector("small")?.textContent, "This computer's registration in this space was lost. Repair registers it again.");
+    assert.deepEqual([...row.querySelectorAll("button")].map(button => button.textContent), ["Repair", "Remove"]);
+    const dot = row.querySelector(".dot")!;
+    assert.equal(dot.classList.contains("connected"), false, "a row that asks for Repair is not drawn with the connected dot");
+    assert.equal(dot.classList.contains("error"), true, "it uses the tone a row with a problem it can fix already has");
+  } finally { a.dom.window.close(); }
+});
+
 const runningService = { availability: "running", version: "0.192.0", kind: "app", own: true, identityKnown: true, agents: [], lines: [] };
 const reviewer = { id: "agent:team:reviewer-1", label: "reviewer in My team", kind: "agent" };
 

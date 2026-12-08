@@ -1086,7 +1086,7 @@ function spaceRow(space: string, state: string, using: boolean): HTMLLIElement {
   const accountRow: ComputerSpace | undefined = incompleteRemovalRows.has(space) ? { space, desired: false, observed: "local-state-error" } : computerRows.get(space);
   const detail = document.createElement("small"); detail.className = "space-state";
   const dot = document.createElement("span"); dot.setAttribute("aria-hidden", "true");
-  dot.className = `dot ${spaceConnectionRefused(accountRow) ? "error" : state === "launch-ready" ? "connected" : ""}`;
+  dot.className = `dot ${spaceConnectionRefused(accountRow) || (state === "launch-ready" && accountRow?.serviceIdentityNeedsRepair) ? "error" : state === "launch-ready" ? "connected" : ""}`;
   // A lost connection's reason is plain words; a Manager refusal's reason stays off the row (rule 0).
   const reason = accountRow && (accountRow.observed === "offline" || accountRow.observed === "unreachable") ? managerReasons.get(space) : undefined;
   const failedApproval = accountRow && !accountRow.removal && !accountRow.removalNeedsRepair && !accountRow.withdrawalNeeded && !accountRow.hostingNeedsRepair && !accountRow.serviceIdentityNeedsRepair && closedApproval(accountRow) && approvalFailures.has(space) ? approvalFailure(accountRow, approvalFailures.get(space)!) : undefined;
