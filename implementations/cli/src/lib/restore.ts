@@ -286,7 +286,12 @@ function blockingBrokerRecords(root: string): BrokerRecord[] {
 
 /** Refuses a start while a record shows that a maintenance broker of this root may still hold the store. A
  *  record that only an interrupted start can have left is removed, and only under `lock`, which every
- *  creator of such a record holds from creating it until its watchdog is spawned. */
+ *  creator of such a record holds from creating it until its watchdog is spawned, except the previous-store
+ *  inspection broker (`inspectPreviousStore`), which starts with no lock held. That is safe because
+ *  that broker can exist only while the journal is restore-ready: `cotal up` refuses a restore-ready journal
+ *  right after reading it, `backup recover` takes no label step on it, and the callers of this check need a
+ *  commit-intent, degraded or active journal, which only `writeRestoreCommitIntent` moves it on to, after
+ *  the inspection and under the lock. */
 export function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): void {
   if (attemptProcessesGone(root)) return;
   let blocking = blockingBrokerRecords(root);
