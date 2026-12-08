@@ -8215,7 +8215,7 @@ The channel-purger credential has no label-store permission. The credentials-fil
 for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
 audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
 label set before any removal; an empty or absent set can proceed without a label write. The success
-reply member `result` is `cleared` or `restored-empty`. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
+reply member `result` is `cleared`, `restored-empty` or `lost`. `lost` is answered, as not executed with no label write, when the broker reports lost messages in the label stream and the channel's own row is absent or holds no labels; the caller then removes history and registry and reports the labels as not cleared. When the label store holds no row for the name and the Auth service finds no card and no retained history for it, the purge is answered `not-found`, as not executed, and the service writes nothing and creates no store. A space without Auth runs a read-only preflight of
 the native store before any deletion, then purges the history, deletes the registry entry and clears the labels once; it follows
 the same restored rules. The preflight refuses, as not executed, every case it can know in advance, including a label row whose
 version cannot advance. A clear that fails after the deletions is reported as partial. One clear is enough there because a static

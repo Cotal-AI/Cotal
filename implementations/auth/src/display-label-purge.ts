@@ -42,7 +42,7 @@ export function labelPurgeHandler(deps: DisplayLabelAuthorityDeps, nc: NatsConne
     await authorize("not-executed");
     let failure: unknown;
     let outcome: Outcome = "executed";
-    let result: "cleared" | "restored-empty" = "cleared";
+    let result: "cleared" | "restored-empty" | "lost" = "cleared";
     try {
       assertLabelsOn(deps);
       const state = await preflightDisplayLabelPurge(nc, deps.space, channel);
@@ -50,9 +50,9 @@ export function labelPurgeHandler(deps: DisplayLabelAuthorityDeps, nc: NatsConne
         .then(kv => readDisplayLabels({ kv }, deps.space, channel)).catch(() => { throw labelReadFailure(); });
       if (typeof row !== "string" && (row?.revision ?? 0) === 0 && !await channelExists(deps.records, deps.space, channel).catch(() => { throw labelReadFailure(); }))
         throw labelChannelNotFound();
-      if (state === "restored-empty") {
+      if (state === "restored-empty" || state === "lost") {
         outcome = "not-executed";
-        result = "restored-empty";
+        result = state;
       } else {
         await authorize("not-executed");
         const store = await openDisplayLabelBucket(nc, deps.space, true).catch(() => { throw labelReadFailure(); });

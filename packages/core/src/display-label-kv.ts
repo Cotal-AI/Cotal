@@ -33,7 +33,7 @@ function validateLabelInfo(space: string, name: string, config: StreamConfig, al
   validateCanonicalBackupStreamConfig(space, name, { ...config }, { allowRestoredDisplayLabels });
 }
 
-export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
+async function readDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore; lost: boolean } | undefined> {
   const name = displayLabelStream(space);
   // Only the INFO request that asks for deleted details carries the broker's loss record.
   const info = await jsm.streams.info(name, { deleted_details: true }).catch(error => {
@@ -41,15 +41,21 @@ export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: st
     return undefined;
   });
   if (!info) return undefined;
-  if (info.state.lost !== undefined) throw new Error("display labels: the broker reports lost messages in the label stream");
+  const lost = info.state.lost !== undefined;
   const { config } = info;
   validateLabelInfo(space, name, config, true);
   const cut = restoredDisplayLabelCut({ ...config });
-  if (cut === undefined) return { config };
+  if (cut === undefined) return { config, lost };
   const restore: DisplayLabelRestore = config.description === DISPLAY_LABEL_RESTORE_EMPTY
     ? { restored: true, readOnly: true, history: "empty", cut: null }
     : { restored: true, readOnly: true, history: "snapshot", cut };
-  return { config, restore };
+  return { config, restore, lost };
+}
+
+export async function inspectDisplayLabelStream(jsm: JetStreamManager, space: string): Promise<{ config: StreamConfig; restore?: DisplayLabelRestore } | undefined> {
+  const state = await readDisplayLabelStream(jsm, space);
+  if (state?.lost) throw new Error("display labels: the broker reports lost messages in the label stream");
+  return state && { config: state.config, ...(state.restore && { restore: state.restore }) };
 }
 
 export async function openDisplayLabelBucket(nc: NatsConnection, space: string, create: boolean): Promise<Store> {
@@ -105,7 +111,7 @@ export async function writeDisplayLabels(store: Store, record: DisplayLabelRecor
 
 export async function preflightDisplayLabelPurge(nc: NatsConnection, space: string, channel: string) {
   const readFailure = () => new EpEnvelopeError("unavailable", DISPLAY_LABEL_STATE_UNREADABLE, undefined, "not-executed");
-  const state = await jetstreamManager(nc).then(jsm => inspectDisplayLabelStream(jsm, space)).catch(() => { throw readFailure(); });
+  const state = await jetstreamManager(nc).then(jsm => readDisplayLabelStream(jsm, space)).catch(() => { throw readFailure(); });
   if (!state) return "absent";
   const row = await (async () => {
     const kv = await new Kvm(nc).open(displayLabelBucket(space), { allow_direct: false });
@@ -115,6 +121,7 @@ export async function preflightDisplayLabelPurge(nc: NatsConnection, space: stri
     if (state.restore) throw readFailure();
     throw new EpEnvelopeError("failed-precondition", `The display label record for #${channel} could not be read.`, undefined, "not-executed");
   }
+  if (state.lost && row.labels.length === 0) return "lost";
   if (!state.restore) {
     if (row.version === Number.MAX_SAFE_INTEGER)
       throw new EpEnvelopeError("failed-precondition", `The display label version for #${channel} cannot advance.`, undefined, "not-executed");

@@ -59,7 +59,7 @@ export const displayLabelRows = freezeSchema([...singleRows, {
   output: closed({ channels: { type: "array", items: closed(labelList), maxItems: DISPLAY_LABEL_BATCH_LIMIT } }, restoreMember),
 } as const, {
   name: DISPLAY_LABEL_PURGE, handler: DISPLAY_LABEL_PURGE, capability: DISPLAY_LABEL_PURGE_SCOPE, targeted: false,
-  input: closed({ channel }), output: closed({ channel, result: { enum: ["cleared", "restored-empty"] } }),
+  input: closed({ channel }), output: closed({ channel, result: { enum: ["cleared", "restored-empty", "lost"] } }),
 } as const] as const);
 
 export type DisplayLabelCommand = typeof displayLabelRows[number]["name"];

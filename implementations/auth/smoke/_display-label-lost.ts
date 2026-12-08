@@ -20,6 +20,7 @@ const unreadable = { code: "unavailable", message: "The display label state coul
 const readOnly = { code: "failed-precondition", message: "Display labels are read-only in this restored space.",
   details: [{ kind: "ai.cotal.tags.channel-label-restored-read-only" }], outcome: "not-executed" };
 const healthy = "purge.healthy", lossy = "purge.lossy";
+const notCleared = "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.";
 
 /** A restored space whose label stream the broker reports as having lost messages: the live store loses a
  *  middle block of the stream's rows while the mesh is stopped. */
@@ -58,6 +59,7 @@ export async function checkLostLabels(opts: Options) {
     await command("channel", "set", name, "--desc", "Kept across the restore", "--space", space);
     await command("send", "--channel", name, "retained before the restore", "--space", space);
   }
+  await command("send", "--channel", channel, "retained with a saved label", "--space", space);
   await withClient([fill], async nc => {
     const body = Buffer.alloc(15_000, 120);
     for (let row = 0; row < 1_300; row++) await jetstream(nc).publish(fill, body);
@@ -110,14 +112,33 @@ export async function checkLostLabels(opts: Options) {
 
   const before = await observe(lossy);
   const bad = await answers(lossy, "after-loss");
+  const unwritten = await observe(lossy);
   const badPurge = await cli("channel", "remove", lossy, "--purge", "--yes", "--space", space, "--plain");
   const after = await observe(lossy);
+  const { retained: _before, card: _card, ...beforeStore } = before;
+  const { retained: _unwritten, card: _unwrittenCard, ...unwrittenStore } = unwritten;
+  const { retained: _after, card: _afterCard, ...afterStore } = after;
   console.log("Lossy restored store:", JSON.stringify({ bad, badPurge: { code: badPurge.code, out: badPurge.out.trim() }, before, after }));
+  console.log(["Lossy restored store, the three answers as printed:",
+    `  label-list: ${JSON.stringify(bad.list)}`,
+    `  label-purge: ${JSON.stringify(bad.purge)}`,
+    `  channel remove --purge: exit ${badPurge.code}\n${badPurge.out.trim()}`].join("\n"));
   check("a label list on the lossy restored store is refused as unreadable", !bad.list.ok && bad.list.data === undefined && isDeepStrictEqual(bad.list.error, unreadable), bad.list);
   check("a label edit on the lossy restored store is refused as unreadable", !bad.edit.ok && bad.edit.data === undefined && isDeepStrictEqual(bad.edit.error, unreadable), bad.edit);
-  check("a label-purge on the lossy restored store is refused as unreadable, never restored-empty", !bad.purge.ok && bad.purge.data === undefined &&
-    isDeepStrictEqual(bad.purge.error, { code: unreadable.code, message: unreadable.message, outcome: unreadable.outcome }), bad.purge);
-  check("the production purger on the lossy restored store removes nothing: history, card and the label stream's state are as they were", badPurge.code !== 0 &&
-    badPurge.out.includes("The display label state could not be read. Nothing was removed.") && before.retained === 1 && !!before.card && isDeepStrictEqual(after, before),
+  check("a label-purge on the lossy restored store for a channel with no label row answers lost, as the only reply member, and writes nothing", bad.purge.ok &&
+    isDeepStrictEqual(bad.purge.data, { channel: lossy, result: "lost" }) && isDeepStrictEqual(unwrittenStore, beforeStore), { purge: bad.purge, before, unwritten });
+  check("the production purger on the lossy restored store removes history and the card, says the labels were not cleared and writes no label", badPurge.code === 4 &&
+    badPurge.out.includes(notCleared) && before.retained === 1 && !!before.card && after.retained === undefined && !after.card && isDeepStrictEqual(afterStore, beforeStore),
     { badPurge, before, after });
+
+  const savedBefore = await observe(channel);
+  const savedDirect = await opts.direct("label-purge", { channel });
+  const savedPurge = await cli("channel", "remove", channel, "--purge", "--yes", "--space", space, "--plain");
+  const savedAfter = await observe(channel);
+  console.log("Lossy restored store, the channel with a saved label:", JSON.stringify({ savedDirect, savedPurge: { code: savedPurge.code, out: savedPurge.out.trim() }, savedBefore, savedAfter }));
+  check("a label-purge on the lossy restored store for a channel whose own row holds a saved label is refused as read-only, as on a healthy restored store", !savedDirect.ok &&
+    savedDirect.data === undefined && isDeepStrictEqual(savedDirect.error, { code: readOnly.code, message: readOnly.message, outcome: readOnly.outcome }), savedDirect);
+  check("the production purger on the lossy restored store refuses a channel whose own row holds a saved label and changes nothing", savedPurge.code === 2 &&
+    savedPurge.out.includes("Display labels are read-only in this restored space. Nothing was removed.") && savedBefore.retained === 1 && !!savedBefore.card &&
+    isDeepStrictEqual(savedAfter, savedBefore), { savedPurge, savedBefore, savedAfter });
 }
