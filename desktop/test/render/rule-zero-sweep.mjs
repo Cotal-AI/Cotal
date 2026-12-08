@@ -35,12 +35,17 @@ const refusalCases = Object.entries(REFUSAL_CODES).map(([code, action]) => ({
   name: `rule0-code-${code}`,
   // A bare NOT_RUNNING means nothing is set up yet, and the welcome steps show by design; its error
   // screen is the installed-but-stopped service, which the stub serves through serviceStopped.
-  state: code === "NOT_RUNNING" ? { installed: true, serviceStopped: true } : { installed: true, offline: true, offlineCode: code },
+  state: code === "NOT_RUNNING" ? { installed: true, serviceStopped: true } : code === "SETUP_RUNNING"
+    ? { installed: true, platform: "win32", statusRefusal: { code, message: "Cotal is being updated. This window updates when it finishes." } }
+    : { installed: true, offline: true, offlineCode: code },
   expect: async page => {
     const text = await visibleText(page);
     assert.ok(text.title.trim(), `${code}: the screen has a title`);
     const actions = await enabledActions(page);
-    if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);
+    if (code === "SETUP_RUNNING") {
+      assert.equal(text.title, "Cotal is being updated");
+      assert.deepEqual(await page.locator(".connection-card button:visible").allTextContents(), [], `${code}: setup finishes without a button`);
+    } else if (action === "none") assert.deepEqual(actions, [], `${code}: no button is offered`);
     else if (DECIDED_LABEL[code]) assert.deepEqual(actions, [DECIDED_LABEL[code]], `${code}: the one action`);
     else assert.equal(actions.length, 1, `${code}: exactly one enabled action, got ${JSON.stringify(actions)}`);
     noTerminalOrAddress(code, text);
