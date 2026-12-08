@@ -1209,7 +1209,7 @@ export async function clearChannel(opts: {
           "History and any saved channel metadata were removed. The final display label clearing was not confirmed.", labelReadback(opts.space, opts.channel));
       });
     if (labels === "restored-empty") return { channel: opts.channel, purged, removed, displayLabels: labels };
-    if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: existingOnly ? "checked" : "cleared" };
+    if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: labels };
     if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };
     const displayLabels = await (async () => {
       const store = await openDisplayLabelBucket(labelConn, opts.space, false);

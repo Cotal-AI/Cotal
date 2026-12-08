@@ -14,6 +14,7 @@ import { authCalloutKey, saveAuthServiceInfo } from "../src/store.js";
 import { startHostedAuthFixture } from "./_hosted-auth-fixture.js";
 import { checkDisplayLabelBatch, checkManagedLabelReads } from "./_display-label-batch.js";
 import { checkPurgeCallers } from "./_display-label-callers.js";
+import { checkPurgeWord } from "./_display-label-word.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
 import { checkPurgeAuditAndChecks } from "./_display-label-purge-checks.js";
 import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
