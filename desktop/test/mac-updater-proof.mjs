@@ -343,7 +343,10 @@ try {
     await sampleWindow;
     record('target window samples', windowSamples);
   }
-  assert.ok(windowSamples.every(item => item.sidebar !== 'Repair needed'), 'The target window must never show Repair needed during handover');
+  const words = windowSamples.map(item => item.sidebar);
+  const firstConnected = words.indexOf('Connected');
+  assert.ok(words.every(word => ['Updating', 'Starting', 'Connected'].includes(word)) && words.at(-1) === 'Connected' && firstConnected !== -1 && words.slice(firstConnected).every(word => word === 'Connected'),
+    `The target window may show only Updating, Starting, then Connected during handover: ${JSON.stringify(windowSamples)}`);
   await seat.stop(manager.instanceId); seat = undefined;
   manager = await until('target service and ready Manager', async () => {
     const reply = await call('daemon', 'status');
