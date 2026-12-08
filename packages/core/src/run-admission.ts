@@ -75,8 +75,8 @@ export interface RunAdmission {
   readonly instanceId: string;
   /** The caller the run was admitted for: the issued triple, or the operator's principal. */
   readonly caller: EpCaller;
-  /** The channel ceiling the run's effects are checked against: the caller's issued publish and
-   *  subscribe ceilings, verbatim. Explicit `none` is deny-all. */
+  /** The channel ceiling the run's effects are checked against. A user-auth manager-caller's read
+   *  rows are derived at admission; its publish ceiling is still issued evidence. `none` is deny-all. */
   readonly ceiling: IssuedSubjectPermissions;
   readonly provenance: RunAdmissionProvenance;
   readonly admittedAt: number;

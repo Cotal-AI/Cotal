@@ -16,7 +16,7 @@
  */
 import { capabilityRole, permissionsFor } from "./provision.js";
 import { issuedPermitsPattern, mintAcceptedToken, type IssuedEvidence, type IssuedSubjectAllow, type IssuedSubjectPermissions } from "./issued-authority.js";
-import { presenceKeySubject, resolveReadAcl } from "./subjects.js";
+import { assertLifecycleToken, presenceKeySubject, resolveReadAcl } from "./subjects.js";
 import { isIssuedCaller, type EpCaller, type IssuedCaller } from "./endpoint-subjects.js";
 import type { EpCapability } from "./endpoint-grants.js";
 import { personaEndpointPartName } from "./persona-endpoints.js";
@@ -125,7 +125,9 @@ export function grantOverreach(
  * channels in a direction is `none`. Throws on a malformed channel or a coordinate the mint refuses.
  */
 export function channelCeiling(space: string, caller: EpCaller, read: readonly string[], publish: readonly string[], pluginChannelsEnabled = false): IssuedSubjectPermissions {
-  const pr = { owner: caller.owner, actor: caller.actor, connId: caller.actor, lifecycleUid: caller.uid };
+  // Both projections use the same nonce; their inbox and reader rows cancel.
+  const uid = assertLifecycleToken(caller.uid);
+  const pr = { owner: caller.owner, actor: caller.actor, connId: uid, lifecycleUid: uid };
   const rows = (extra: MintExtra) => permissionsFor("agent", space, pr, { lifecycleUid: caller.uid, pluginChannelsEnabled, ...extra }) as ProjectedRows;
   const empty = rows({});
   const named = rows({ allowSubscribe: [...read], allowPublish: [...publish] });
