@@ -3767,6 +3767,21 @@ export const scenarios = [
     assert.equal(await page.locator("#connection-title").textContent(), "Can't connect to your spaces");
     assert.equal(await page.locator("#sidebar-status-dot").getAttribute("data-tone"), "problem");
   } },
+  // A launch-ready row (its Manager answers, no saved refusal) whose registration was lost asks for Repair. It must not be drawn in the connected green.
+  { name: "repair-row-connected", state: { installed: true, signedIn: true, connected: true, readyAccountSpaces: true, account: { mode: "account", hostSupport: "supported", spaces: [{ space: "acme-team", desired: true, observed: "connected" }] }, statusFields: { serviceIdentityRepair: [{ space: "acme-team" }] } }, expect: async page => {
+    const row = page.locator('[data-testid="connected-space-row"]');
+    await row.first().waitFor();
+    assert.equal(await row.first().locator("small").last().textContent(), "This computer's registration in this space was lost. Repair registers it again.");
+    assert.deepEqual(await row.first().locator("button").allTextContents(), ["Repair", "Remove"]);
+    const tone = await row.first().evaluate(el => {
+      const probe = document.createElement("span"); probe.style.color = "var(--green)"; document.body.append(probe);
+      const green = getComputedStyle(probe).color; probe.remove();
+      return { green, text: getComputedStyle(el.querySelector(".space-state")).color, dot: getComputedStyle(el.querySelector(".dot")).backgroundColor, dotClass: el.querySelector(".dot").className };
+    });
+    assert.notEqual(tone.text, tone.green, "the sentence that asks for Repair is not in the connected green");
+    assert.notEqual(tone.dot, tone.green, "the dot of a row that asks for Repair is not the connected green");
+    assert.doesNotMatch(tone.dotClass, /\bconnected\b/);
+  } },
   { name: "windows-deferred-space-restart", state: { platform: "win32", installed: true, signedIn: true, account: { mode: "account", hostSupport: "supported", spaces: [
     { space: "acme-team", desired: true, observed: "refused", lastRefusal: "The installed release takes effect the next time the background service starts.", windowsActivationDeferred: true },
   ] } }, expect: async page => {
