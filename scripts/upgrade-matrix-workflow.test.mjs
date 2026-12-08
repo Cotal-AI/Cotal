@@ -1030,3 +1030,23 @@ test('the census grades the ACL rollback cell on its own rows and not on the dri
   for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
   assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
 });
+
+test('the aged cell reads its target desktop digest in its own step and the product step never holds the token', () => {
+  const steps = workflow.jobs['release-cells'].steps;
+  const read = steps.findIndex(step => step.name === 'Read published desktop release digest');
+  const run = steps.findIndex(step => step.name === 'Run one real product upgrade coordinate');
+  assert(read >= 0 && read < run, 'the digest read comes before the cell runs');
+  assert.equal(steps[read].if, "matrix.scenario == 'aged-state' && needs.select.outputs.phase == 'published'");
+  assert.equal(steps[read].env.GH_TOKEN, '${{ github.token }}');
+  assert(steps[read].run.includes('set -euo pipefail'));
+  assert(!/\$\{?GH_TOKEN|github\.token/.test(steps[read].run), 'the token is read by gh from its environment, not placed on a command line');
+  assert.deepEqual(Object.keys(steps[run].env).sort(), ['AGED_DESKTOP_DIGEST', 'CELL', 'PHASE']);
+  assert.equal(steps[run].env.AGED_DESKTOP_DIGEST, '${{ steps.desktop-digest.outputs.sha256 }}');
+  assert(!/GH_TOKEN|github\.token|secrets\./.test(JSON.stringify(steps[run])));
+  assert(steps[run].run.includes("if (cell.scenario === 'aged-state' && process.env.PHASE === 'published') {"));
+  assert(steps[run].run.includes("assert.match(process.env.AGED_DESKTOP_DIGEST ?? '', /^[a-f0-9]{64}$/, 'the digest step must hand over a sha256 digest');"));
+  assert(steps[run].run.includes("args.push(`--desktop-${cell.targetVersion}-digest`, process.env.AGED_DESKTOP_DIGEST);"));
+  assert.equal(steps[run].run.split('-digest`').length, 2, 'only the aged published cell hands over a digest');
+  assert(steps[read].run.includes('[[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {'), 'an empty or malformed digest fails in the step itself');
+  assert(!JSON.stringify(workflow.permissions ?? {}).includes('write'));
+});
