@@ -299,7 +299,8 @@ function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreReco
   const unreadable = blocking.find((record) => record.shape !== "names");
   if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
   if (unreadable?.shape === "special") throw new Error(`${stream}: the entry at ${unreadable.path} is not a regular file, so it cannot be shown that no maintenance broker holds ${store}; nothing was started; this release has no command that clears it`);
-  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; ${unreadable.shape === "young" ? "this release has no command that clears it" : "remove that file once no broker of this root runs"}`);
+  if (unreadable?.shape === "young") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty; it was written less than ${INTERRUPTED_START_AGE_MS / 1000} seconds ago, so a start may still be under way; run \`${displayCmd()} up\` again in half a minute; nothing was started`);
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; remove that file once no broker of this root runs`);
   throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run \`${displayCmd()} up\` again; nothing was started`);
 }
 

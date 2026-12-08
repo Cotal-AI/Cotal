@@ -614,13 +614,17 @@ async function orphanHandshake(): Promise<void> {
   assert.ok(intent.state === "commit-intent");
   const labelDir = labelDirOf(intent);
   const orphan = join(attemptsDir, "restore-orphan.pids");
-  const unreadable = (ending: string) => new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${intent.restore.target.path.replaceAll(".", "\\.")}; nothing was started; ${ending}`);
-  for (const [what, content, ending] of [["empty", "", "this release has no command that clears it"], ["unparsable", "{\"broker\":", "remove that file once no broker of this root runs"]] as const) {
+  const store = intent.restore.target.path.replaceAll(".", "\\.");
+  const sentences = {
+    empty: new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty; it was written less than 30 seconds ago, so a start may still be under way; run \`.*up\` again in half a minute; nothing was started(?!;)`),
+    unparsable: new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; remove that file once no broker of this root runs`),
+  };
+  for (const [what, content] of [["empty", ""], ["unparsable", "{\"broker\":"]] as const) {
     writeFileSync(orphan, content);
     for (let time = 1; time <= 3; time++) {
       const refused = invoke(["up"]);
       assert.notEqual(refused.status, 0, `${what} ${time}: ${output(refused)}`);
-      assert.match(output(refused), unreadable(ending), `${what} ${time}: the sentence says what is true for this record`);
+      assert.match(output(refused), sentences[what], `${what} ${time}: the sentence says what is true for this record`);
       assert.doesNotMatch(output(refused), /its watchdog stops it within seconds/, `${what} ${time}`);
       assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(intent));
     }
@@ -657,7 +661,8 @@ const leave = (file: string, content: string, aged: boolean): string => {
 const escaped = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const brokerRecordSentence = (record: string, ending: string) =>
   new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty, unreadable or names no process, so it cannot be shown that none holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; ${ending}`);
-const YOUNG_ENDING = "this release has no command that clears it";
+const youngSentence = (record: string) =>
+  new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty; it was written less than 30 seconds ago, so a start may still be under way; run \`.*up\` again in half a minute; nothing was started(?!;)`);
 const HAND_STEP = "remove that file once no broker of this root runs";
 
 /** `up` over an old empty record with a `.conf` and an empty `.log` of the same start beside it, for the
@@ -739,9 +744,9 @@ async function orphanRecordCleared(): Promise<void> {
 
   must("down", "--yes");
   const young = leave("restore-young.pids", "", false);
-  const exitOfARecordRefusal = refusedKeeping("young empty", "restore-young.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  const exitOfARecordRefusal = refusedKeeping("young empty", "restore-young.pids", youngSentence);
   rmSync(young);
-  pass("a young empty record keeps the existing sentence and stays");
+  pass("a young empty record is refused with the true next step, not the claim that nothing clears it, and stays");
 
   await refusedUnreadableFolder(exitOfARecordRefusal);
   pass("an attempts folder that cannot be read is named as such, never offered for removal, and nothing is started");
