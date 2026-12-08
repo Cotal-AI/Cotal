@@ -1,11 +1,11 @@
 ---
-"@cotal-ai/auth": patch
-"@cotal-ai/cli": patch
-"@cotal-ai/core": patch
-"@cotal-ai/manager": patch
-"@cotal-ai/web": patch
-"@cotal-ai/workspace": patch
-"cotal-ai": patch
+"@cotal-ai/auth": minor
+"@cotal-ai/cli": minor
+"@cotal-ai/core": minor
+"@cotal-ai/manager": minor
+"@cotal-ai/web": minor
+"@cotal-ai/workspace": minor
+"cotal-ai": minor
 ---
 
 Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
@@ -16,3 +16,4 @@ Channel purge checks the signed-in caller's purge right and clears labels before
 A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
 While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
 An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
+`cotal actor grant --full` now includes `tags` for people.

@@ -379,7 +379,7 @@ EVP empty, as they do the other message streams.
 New artifacts use `cotal-space-backup/v4`. Older releases cannot read backups written by this
 release. Restore still accepts `v3`, `v2` without EVP, and `v1` without EVP or workflow stores.
 An interrupted restore from an earlier release is finished by plain `cotal up` on this version and ends with display label history starting empty, which loses nothing because an earlier release could not back up or restore a space that had labels.
-While `cotal up` serves the live listener of such a restore, display labels are off for that space: reads, edits and a purge that would clear labels are refused by name and write nothing, and one `cotal down` and `cotal up` makes the labels available read-only.
+While `cotal up` serves the live listener of such a restore, display labels are off for that space: reads, edits and a purge that would clear labels are refused by name and write nothing, and one `cotal down` and `cotal up` makes the labels available read-only. A hosted composition that starts the auth service with its own state directory reads that mark from its state directory, so it never sees a mark that a `cotal up` wrote elsewhere. A hosted box has no `up` adoption.
 Resuming an interrupted restore that
 recorded a seal checks the sealed label stream again in the stopped target before any listener starts,
 and refuses by name if it is missing or not sealed. A restore that was already retired is not checked
@@ -426,7 +426,7 @@ selection, because its history cannot be read in full.
 In a space that runs without authentication, the receipt adds: "This space runs without authentication: any client can replace the display label store."
 
 A restored label is the value in the restored space, and cannot create a channel or grant access.
-Until display labels ship, a channel purge leaves the sealed store's rows in place.
+A channel purge in a restored space refuses when the channel has saved labels, and removes nothing, because the sealed store's rows cannot change. A channel with no saved labels purges as usual.
 A full backup from before a channel purge can still contain the labels and channel as they were at
 its cut.
 A full backup includes the checkpoint of an open-space DM inbox that is still present after its

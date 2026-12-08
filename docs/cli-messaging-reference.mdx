@@ -646,7 +646,7 @@ purge has nothing to delete. The saved entry is still removed, and the receipt s
 were purged. In `--json`, `result.removed` says whether a saved entry was removed and
 `result.displayLabels` reports `kept`, `cleared`, `checked`, `not-present` or `restored-empty`.
 On a user-auth mesh, the Auth service clears the labels before the command removes history and
-metadata, and clears them again once both are gone. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
+metadata, and clears them again once both are gone, unless the channel was absent at discovery and nothing was purged or removed. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
 `cotal tags list` command. A later history or metadata failure, or a final clear that is refused, reports a partial outcome (exit 4); an unconfirmed final clear exits 3,
 and repeating the purge can finish the removal. A restored space refuses a purge of a channel with
 saved labels before removing anything. A channel without saved labels can be purged without writing
