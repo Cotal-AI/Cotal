@@ -31,8 +31,8 @@
 import {
   permissionsFor, epsSubject, CREDENTIAL_LIFETIMES,
   acceptedReadGrant, epCallerReplyFilter, epRequestGrantRows, mintGeneration, DISPLAY_LABEL_PURGE,
-  artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames,
-  type Profile,
+  artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames, createSpaceAuth, credsClaims, mintCreds, newIdentity,
+  type MintOpts, type Profile,
 } from "@cotal-ai/core";
 import {
   PROFILE_MINTS, SWEEP_ENDPOINT, SWEEP_EPOCH, SWEEP_FOREIGN, SWEEP_MINE, SWEEP_PRINCIPAL, SWEEP_SPACE, SWEEP_UID,
@@ -219,10 +219,18 @@ console.log("F. a user-view channel-purger holds exactly the accepted-row read, 
     sub: [`_INBOX_${pr.connId}.>`, epCallerReplyFilter(SPACE, issued)],
   };
   c("the user-view purger's exact request rows are the accepted-row read and one label-purge row on its own generation", purgeRows.length === 1 && purgeRows[0]!.includes(`.auth.label-purge.`) && purgeRows[0]!.includes(listing.generation), purgeRows);
-  const plain = permissionsFor("channel-purger", SPACE, pr, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
-  c("the credentials-file purger (no listing) holds the one INFO row on the label stream and no listing rows", JSON.stringify({ pub: plain.pub.allow, sub: plain.sub.allow }) === JSON.stringify({
-    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`, `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`,
+  const labelStream = `KV_cotal_display_labels_${SPACE}`;
+  const labelRows = (p: { pub: { allow: string[] }; sub: { allow: string[] } }) => [...p.pub.allow, ...p.sub.allow].filter((r) => r.includes(labelStream) || r.includes("display_labels"));
+  const unbound = permissionsFor("channel-purger", SPACE, pr, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c("the user-view purger minted without a listing holds no row on the label stream at all", labelRows(unbound).length === 0 && unbound.pub.allow.length === 6 && unbound.sub.allow.length === 1, { unbound, labelRows: labelRows(unbound) });
+  const plain = permissionsFor("channel-purger", SPACE, pr, { credentialsFile: true, pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c("the credentials-file purger holds the one INFO row on the label stream, no other row on it and no listing rows", labelRows(plain).length === 1 && JSON.stringify({ pub: plain.pub.allow, sub: plain.sub.allow }) === JSON.stringify({
+    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`, `$JS.API.STREAM.INFO.${labelStream}`,
       `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`, `$JS.API.STREAM.PURGE.CHAT_${SPACE}`], sub: [`_INBOX_${pr.connId}.>`] }), plain);
+  const spaceAuth = await createSpaceAuth(SPACE);
+  const mintedPub = async (opts: MintOpts) => (credsClaims(await mintCreds(spaceAuth, newIdentity(), "channel-purger", opts)).nats?.pub?.allow ?? []);
+  c("a channel-purger credentials file minted with the explicit argument holds exactly the credentials-file purger's request rows", JSON.stringify(await mintedPub({ credentialsFile: true })) === JSON.stringify(plain.pub.allow), await mintedPub({ credentialsFile: true }));
+  c("a channel-purger minted without the argument holds no row on the label stream", (await mintedPub({})).filter((r) => r.includes(labelStream)).length === 0, await mintedPub({}));
   c("the user-view purger's exact rows (the list below is the whole credential)", JSON.stringify({ pub: perm.pub.allow, sub: perm.sub.allow }) === JSON.stringify(expected), { got: { pub: perm.pub.allow, sub: perm.sub.allow }, expected });
 }
 

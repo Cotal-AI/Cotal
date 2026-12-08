@@ -79,7 +79,7 @@ export const PROFILE_MINTS: Record<Profile, () => ProfileMint[]> = {
   "space-quiescence-reader": via("space-quiescence-reader"),
   probe: via("probe"),
   "channel-writer": via("channel-writer"),
-  "channel-purger": via("channel-purger"),
+  "channel-purger": via("channel-purger", { credentialsFile: true }),
   "static-label-purger": via("static-label-purger"),
   teardown: via("teardown"),
   "membership-store-recreate": via("membership-store-recreate"),

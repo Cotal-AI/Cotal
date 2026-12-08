@@ -379,7 +379,7 @@ function profilePermissions(profile: Profile, space: string, pr: MintPrincipal, 
   if (profile === "operator") return operatorPermissions(space, pr); // human-CLI client (send/dm/ask)
   if (profile === "probe") return probePermissions(pr, opts.pluginChannelsEnabled); // connect-only liveness/auth preflight
   if (profile === "channel-writer") return channelWriterPermissions(space, pr); // channel-registry writes
-  if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing);
+  if (profile === "channel-purger") return channelPurgerPermissions(space, pr, opts.listing, opts.credentialsFile);
   if (profile === "static-label-purger") return staticLabelPurgePermissions(space, pr);
   if (profile === "teardown") return teardownPermissions(space, pr, opts.transferStreams ?? []); // space-wide STREAM.DELETE holder
   if (profile === "membership-store-recreate") return membershipStoreRecreatePermissions(space, pr);

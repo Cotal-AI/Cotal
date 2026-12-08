@@ -448,7 +448,7 @@ export function channelWriterPermissions(space: string, pr: MintPrincipal): Reco
 }
 
 /** CHANNEL-PURGER: filtered history purge, registry deletion and one Auth command on a user view. */
-export function channelPurgerPermissions(space: string, pr: MintPrincipal, listing?: ListingBinding): Record<string, unknown> {
+export function channelPurgerPermissions(space: string, pr: MintPrincipal, listing?: ListingBinding, credentialsFile?: true): Record<string, unknown> {
   const CHKV = `KV_${channelBucket(space)}`;
   const caller = listing && { owner: pr.owner, actor: pr.actor, uid: assertLifecycleToken(pr.lifecycleUid ?? ""), generation: listing.generation };
   return {
@@ -457,7 +457,7 @@ export function channelPurgerPermissions(space: string, pr: MintPrincipal, listi
         "$JS.API.INFO",
         `$KV.${channelBucket(space)}.>`, // delete the channel's registry key
         `$JS.API.STREAM.INFO.${CHKV}`, // kvm.open existence check
-        ...(listing ? [] : [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`]), // credentials-file purger: whether a label store exists; no label content
+        ...(credentialsFile ? [`$JS.API.STREAM.INFO.${displayLabelStream(space)}`] : []), // credentials-file purger: whether a label store exists; no label content
         `$JS.API.STREAM.MSG.GET.${CHKV}`, // read-before-delete
         `$JS.API.DIRECT.GET.${CHKV}.>`,
         `$JS.API.STREAM.PURGE.${chatStream(space)}`, // drop the channel's chat messages

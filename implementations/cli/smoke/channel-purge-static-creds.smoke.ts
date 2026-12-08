@@ -37,9 +37,9 @@ async function handCreds(auth: SpaceAuth, perms: object): Promise<string> {
 }
 
 async function purger(auth: SpaceAuth, withLabelInfo: boolean): Promise<string> {
-  if (withLabelInfo) return mintCreds(auth, newIdentity(), "channel-purger");
+  if (withLabelInfo) return mintCreds(auth, newIdentity(), "channel-purger", { credentialsFile: true });
   const id = newIdentity();
-  const perms = permissionsFor("channel-purger", space, { owner: DEV_OWNER, actor: id.id, connId: id.id }, {}) as { pub: { allow: string[] } };
+  const perms = permissionsFor("channel-purger", space, { owner: DEV_OWNER, actor: id.id, connId: id.id }, { credentialsFile: true }) as { pub: { allow: string[] } };
   perms.pub.allow = perms.pub.allow.filter(row => row !== `$JS.API.STREAM.INFO.${labelStream}`);
   const jwt = await encodeUser("channel-purger", fromPublic(id.id), fromPublic(auth.account.pub), perms, { signer: fromSeed(enc(auth.account.signingSeed!)) });
   return new TextDecoder().decode(fmtCreds(jwt, fromSeed(enc(id.seed))));
@@ -106,7 +106,7 @@ try {
   suite.check("a space with a display label store refuses the purge by name and removes nothing", refused.code === 2 && refused.out.includes(storeExists) &&
     before.store !== undefined && JSON.stringify(afterRefused) === JSON.stringify(before) && afterRefused.retained === 1 && afterRefused.saved, { refused, before, afterRefused });
 
-  const creds = await mintCreds(auth, newIdentity(), "channel-purger");
+  const creds = await mintCreds(auth, newIdentity(), "channel-purger", { credentialsFile: true });
   const nc = await connect(creds);
   try {
     const bucket = displayLabelBucket(space);
@@ -223,7 +223,7 @@ try {
   await seed();
   const labelledOther = await label();
   const beforeOther = await state();
-  const strangerFile = await purge(await mintCreds(composeSpaceAuth(auth, otherAccount), newIdentity(), "channel-purger"));
+  const strangerFile = await purge(await mintCreds(composeSpaceAuth(auth, otherAccount), newIdentity(), "channel-purger", { credentialsFile: true }));
   const afterOther = await state();
   suite.check("with the signing material here, a credentials file from another account is not given that material: the file cannot check the store, the purge refuses by name and the labels and history stay as they were", strangerFile.code === 2 && strangerFile.out.includes(cannotCheck) &&
     JSON.stringify(await row()) === JSON.stringify(labelledOther) && labelledOther?.labels.length === 1 && JSON.stringify(afterOther) === JSON.stringify(beforeOther) &&

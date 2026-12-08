@@ -599,6 +599,9 @@ export interface MintOpts {
    *  for every row and gains exactly {@link listingGrantRows}. `agent` and `manager-caller` only,
    *  and never beside {@link MintOpts.issued}, whose own generation carries the listing. */
   listing?: ListingBinding;
+  /** `channel-purger` only: the credential is written to a credentials file, so it also holds the one
+   *  `STREAM.INFO` row on the display label stream. A missing listing never grants it. */
+  credentialsFile?: true;
   /** Adds display-label callers to a generation issued by the ordinary user-auth callout. */
   displayLabels?: true;
   /** Adds only the purge command to an ordinary user-auth listing generation. */

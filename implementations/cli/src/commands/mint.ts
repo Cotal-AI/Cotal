@@ -218,7 +218,7 @@ export async function mint(args: ParsedArgs): Promise<void> {
     // With no lifetime flag the credential gets the default lifetime; only --no-expiry leaves it unbounded.
     const defaultLifetime = values["expires-in"] === undefined && values["expires-at"] === undefined && !values["no-expiry"];
     const options = { allowSubscribe, allowPublish, role, lifecycleUid, expiresInSeconds: values["expires-in"] !== undefined ? Number(values["expires-in"]) : defaultLifetime ? DEFAULT_LIFETIME_SECONDS : undefined, expiresAt: values["expires-at"] === undefined ? undefined : Number(values["expires-at"]) };
-    const creds = await mintCreds(auth, identity, profile, options);
+    const creds = await mintCreds(auth, identity, profile, profile === "channel-purger" ? { ...options, credentialsFile: true } : options);
     const claims = credsClaims(creds);
     const checkProvisionedExpiry = () => {
       if (values.provision && claims.exp !== undefined && Date.now() >= claims.exp * 1000)
