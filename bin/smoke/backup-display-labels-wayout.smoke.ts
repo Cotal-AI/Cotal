@@ -196,9 +196,10 @@ async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
 }
 
 /** A preload that makes the `nth` reply carrying the label stream's config and state unreadable on the CLI's own
- *  broker connection: the first is the listing of the stream, the second is the persisted-seal read. */
-function unreadableSealReply(nth = 2): string {
-  const path = join(root, `seal-reply-fault-${nth}.cjs`);
+ *  broker connection, or with `answer` as its body: the first is the listing of the stream, the second is the
+ *  persisted-seal read. */
+function unreadableSealReply(nth = 2, answer?: string): string {
+  const path = join(root, `seal-reply-fault-${nth}${answer ? "-answer" : ""}.cjs`);
   writeFileSync(path, `
     const net = require('node:net');
     const emit = net.Socket.prototype.emit;
@@ -207,8 +208,8 @@ function unreadableSealReply(nth = 2): string {
       if (event === 'data' && Buffer.isBuffer(chunk) && chunk.includes(${JSON.stringify(`"name":"${name}"`)}) && chunk.includes('"state"')) {
         const frame = /^MSG (\\S+) (\\S+) (?:(\\S+) )?(\\d+)\\r\\n/.exec(chunk.toString('latin1'));
         if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length && ++seen === ${nth}) {
-          process.stderr.write('label reply rewritten: malformed\\n');
-          const payload = '{"config":';
+          process.stderr.write('label reply rewritten: ${answer ? "answer" : "malformed"}\\n');
+          const payload = ${JSON.stringify(answer ?? '{"config":')};
           const head = frame[0].replace(/\\d+\\r\\n$/, String(payload.length) + '\\r\\n');
           return emit.call(this, event, Buffer.from(head + payload + '\\r\\n', 'latin1'), ...rest);
         }
@@ -235,6 +236,38 @@ async function unreadableSealIsNotDrift(): Promise<void> {
   assert.ok(text.includes("the label stream could not be read: Unexpected end of JSON input; nothing was removed"), `the removal step ends its sentence with what it did not do\n${text}`);
   assert.doesNotMatch(text, /nothing was started/, "a command that starts nothing does not say so");
   pass("a persisted-seal read that fails is refused and removes nothing");
+}
+
+const BROKER_ERROR = { code: 503, err_code: 10008, description: "JetStream system temporarily unavailable" };
+const DEAD_END = "this release has no command that clears it";
+
+/** The broker answers the persisted-seal read of the label stream with a JSON error (the reply is rewritten; what
+ *  nats-server answers for a damaged stream was not traced): `cotal up` and the removal step each print the broker's
+ *  code and description, end with what they did not do and the dead end, send nobody to check processes, and leave
+ *  the sealed empty stream and every file as they were. */
+async function errorAnswer(): Promise<void> {
+  const fixture = await stateFixture("earlier-sealed-empty");
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const answer = JSON.stringify({ type: "io.nats.jetstream.api.v1.stream_info_response", error: BROKER_ERROR });
+  const cases = [[["up", "--detach"], "started", 2], [["backup", "recover", fixture.attemptId, "--yes"], "removed", 2]] as const;
+  for (const [args, ending, nth] of cases) {
+    for (const form of args[0] === "up" ? [[]] as const : [[], ["--json"]] as const) {
+      const result = invoke([...args, ...form], {}, unreadableSealReply(nth, answer));
+      console.log(`$ cotal ${args[0] === "up" ? "up --detach" : "backup recover <attempt> --yes"} ${form.join(" ")}\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+      assert.match(output(result), /label reply rewritten: answer/, "the fault reached the persisted-seal read");
+      assert.notEqual(result.status, 0, output(result));
+      const text = output(result).replace(/\s+/g, " ");
+      assert.ok(text.includes(`${name}: the broker answered the read of the label stream with an error: ${BROKER_ERROR.description} (code ${BROKER_ERROR.code}, error code ${BROKER_ERROR.err_code})`), `the reason carries the broker's code and description\n${text}`);
+      assert.ok(text.includes(`; nothing was ${ending}; ${DEAD_END}`), `the sentence ends with nothing was ${ending} and the dead end\n${text}`);
+      assert.doesNotMatch(text, /check the stopped target|root's processes/, "no remedy sends a person to check processes");
+      assert.equal(existsSync(label), true, "the stream's folder is still there");
+      assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+      assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+    }
+  }
+  pass("a broker that answers the label stream read with an error is named with its code and description by up and by the removal step, with the dead end, and nothing changes");
 }
 
 /** The first read of the label stream fails on the private broker: `cotal up` and the removal step each name the
@@ -583,6 +616,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--unsealed-only": [unsealedEmptyIsLeftAlone, 1],
   "--seal-read-only": [unreadableSealIsNotDrift, 1],
   "--first-read-only": [firstReadFails, 1],
+  "--error-answer-only": [errorAnswer, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
 };

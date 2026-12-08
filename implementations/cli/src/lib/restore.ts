@@ -100,7 +100,7 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { hasDisplayLabelFiles, labelFilesListed } from "./display-label-store.js";
+import { BrokerAnsweredError, hasDisplayLabelFiles, labelFilesListed } from "./display-label-store.js";
 import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels, DriftedDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
@@ -215,7 +215,10 @@ export async function onTargetBroker(root: string, journal: RecoverableRestoreRe
   catch (error) { throw named("the maintenance broker did not start", error); }
   let failure: unknown;
   try { await work(broker, labelFiles); }
-  catch (error) { failure = (error as Error).message?.startsWith(`${stream}:`) ? error : named("the label stream could not be read", error); }
+  catch (error) {
+    if (error instanceof BrokerAnsweredError) failure = error.closing(ending);
+    else failure = (error as Error).message?.startsWith(`${stream}:`) ? error : named("the label stream could not be read", error);
+  }
   try { await broker.stop(); } catch (error) { failure ??= named("the maintenance broker did not stop", error); }
   if (failure) throw failure;
 }

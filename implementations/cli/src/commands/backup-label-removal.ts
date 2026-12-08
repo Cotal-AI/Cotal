@@ -5,7 +5,7 @@ import {
   CommandFailure, ConfirmationRequired, assertSingleSpaceBroker, authDir, isCommandFailure, oneLine, readMaintenanceJournal,
   releaseMaintenanceLock, writeResult, type CommitIntentRecord, type MaintenanceLock, type Presentation, type Report,
 } from "@cotal-ai/workspace";
-import { isEarlierReleaseIntent, labelFilesListed } from "../lib/display-label-store.js";
+import { BrokerAnsweredError, isEarlierReleaseIntent, labelFilesListed } from "../lib/display-label-store.js";
 import { ListenerRunning, removeLabelStreamOfStoppedTarget } from "../lib/label-stream-removal.js";
 import { displayCmd } from "../lib/self-exec.js";
 import { acquireStackOperationLock } from "../lib/stack-journal.js";
@@ -60,7 +60,11 @@ async function removeUnderLock(root: string, recorded: CommitIntentRecord, attem
       if (presentation !== "json") process.stderr.write(`Removing ${stream}: ${rows} ${rows === 1 ? "row" : "rows"}\n`);
     });
   } catch (error) {
-    fatal = isCommandFailure(error) ? error : new CommandFailure(removing ? "unknown" : "refused", removing ? "OPERATION_UNKNOWN" : "LIFECYCLE_BLOCKED", removing ? "the label stream removal did not confirm completion; it was not retried" : (error as Error).message, { target, remedy: removing ? "run `cotal backup recover " + attemptId + " --dry-run` to see whether the stream is still there" : error instanceof ListenerRunning ? `run \`${displayCmd()} up\`` : "check the stopped target and the root's processes, then run the command again" });
+    const remedy = removing ? "run `cotal backup recover " + attemptId + " --dry-run` to see whether the stream is still there"
+      : error instanceof ListenerRunning ? `run \`${displayCmd()} up\``
+      : error instanceof BrokerAnsweredError ? undefined
+      : "check the stopped target and the root's processes, then run the command again";
+    fatal = isCommandFailure(error) ? error : new CommandFailure(removing ? "unknown" : "refused", removing ? "OPERATION_UNKNOWN" : "LIFECYCLE_BLOCKED", removing ? "the label stream removal did not confirm completion; it was not retried" : (error as Error).message, { target, remedy });
   } finally {
     if (lock) {
       try { releaseMaintenanceLock(lock); }
