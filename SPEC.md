@@ -8211,7 +8211,7 @@ unchanged. A channel can hold up to 64 labels; a write over the byte bound is re
 label limit. Display label records do not expire. A channel removed without purge and created
 again under the same name shows its labels. On a user-auth space, the Auth service checks the
 signed-in caller's live `admin` purge right, clears labels before history or registry removal and clears them again after both, except that `cotal channel remove --purge` skips the second clearing when the channel was absent at discovery and the purge purged and removed nothing. The web dashboard and the console do no discovery, so they always clear twice.
-The channel-purger credential has no label-store permission. The credentials-file purger of a static space holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
+The channel-purger credential the Auth service mints has no label-store permission. A channel-purger credential minted from the space's signing material holds one `STREAM.INFO` row on the label stream and no row access. The purge writes a fence, including
 for a writable empty set, so an earlier admitted edit cannot restore labels after the purge. The
 audit records the purge and the proved endpoint caller. A restore refuses the purge of a non-empty
 label set before any removal; an empty or absent set can proceed without a label write. The success
