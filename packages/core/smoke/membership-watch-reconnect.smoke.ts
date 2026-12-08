@@ -829,6 +829,7 @@ try {
     const arm = subs.armMembershipWatch.bind(subs);
     const armedAt: number[] = [];
     subs.armMembershipWatch = (...args) => { armedAt.push(Date.now()); return arm(...args); };
+    const receivedBefore = rows.some((c) => c.type === "member");
     const intent = [...(ep as unknown as { conn: { membershipFeedWatches: Set<{ iter?: { reset: () => void } }> } }).conn.membershipFeedWatches][0];
     control.on = true;
     const resetAt = Date.now();
@@ -843,7 +844,7 @@ try {
     await putMember(space, key);
     const seen = await until(() => sawPut(rows, key), 20_000);
     subs.armMembershipWatch = arm;
-    check("bound: the library kept failing to recreate and the check replaced the watch after holding off for 25 to 45 s", replacedInTime && replacedAfter !== undefined && replacedAfter >= 25_000 && replacedAfter <= 45_000, { replacedInTime, replacedAfter, refused: control.refused });
+    check("bound: the watch had received a message, so the library never gives up; its recreates kept failing and the check replaced the watch after holding off for 25 to 45 s", receivedBefore && replacedInTime && replacedAfter !== undefined && replacedAfter >= 25_000 && replacedAfter <= 45_000, { replacedInTime, replacedAfter, refused: control.refused });
     check("bound: the replaced watch delivers a later change and the broker holds one consumer", seen && (await consumersOf(space)).length === 1, { seen, consumers: await consumersOf(space) });
     await handle.stop().catch(() => {});
     await ep.stop();

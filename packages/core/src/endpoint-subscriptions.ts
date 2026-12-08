@@ -43,9 +43,11 @@ function membershipChange(e: KvEntry, update: boolean): MembershipChange {
   return { type: "member", id: e.key, operation, revision: e.revision, update, member };
 }
 /** How long a reconnect check leaves a watch to the client library while the library is recreating its consumer. The library
- *  retries a failed create after 0, 250, 250, 500, 500, 3000 and then 5000 ms, each jittered by 0.5 to 1.5 times, so ten
- *  failed creates take about 30 s (21 to 44 s) and a recreate that works does so within the first few. A watch still being
- *  recreated after 30 s has had ten failures, which is not a recreate in flight but one that is not going to finish. */
+ *  retries a failed create after 0, 250, 250, 500, 500, 3000 and then 5000 ms, each jittered by 0.5 to 1.5 times, and each
+ *  create waits at most the 5 s API timeout. A healthy recreate is one create, so even a slow one that takes the whole 5 s
+ *  finishes well inside 30 s. A recreate that needs four timed-out creates first is done within 27 s even with every delay at
+ *  its longest. Ten creates that the broker refuses at once take about 30 s (21 to 44 s). A watch still being recreated after
+ *  30 s is not a recreate in flight but one that is not going to finish. */
 export const MEMBERSHIP_RECREATE_GRACE_MS = 30_000;
 
 /** The kind of a failure: the name, code and operation of the innermost error in its cause chain and the first six words of
