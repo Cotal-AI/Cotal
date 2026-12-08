@@ -200,10 +200,10 @@ async function startTargetBroker(root: string, journal: RecoverableRestoreRecord
 
 /** Runs `work` on a private broker over the stopped target. Whether the label stream's files are on disk
  *  is read before the broker opens and handed to `work`. The first failure is the one reported, and
- *  every failure names the label stream. */
-export async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
+ *  every failure names the label stream and ends with what the caller's command did not do (`ending`). */
+export async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, ending: "started" | "removed", work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
   const stream = displayLabelStream(journal.space);
-  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was started`, { cause: error });
+  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was ${ending}`, { cause: error });
   let broker: IsolatedBroker;
   let labelFiles: boolean;
   let auth: Awaited<ReturnType<typeof getSpaceAuth>> | undefined;
@@ -223,7 +223,7 @@ export async function onTargetBroker(root: string, journal: RecoverableRestoreRe
 const LABEL_STORAGE_MISSING = "the restored display label storage is missing from this root's store, and this release has no command that repairs it. The other restored data and the backup archive are untouched";
 
 async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
-  await onTargetBroker(root, journal, async (broker, labelFiles) => {
+  await onTargetBroker(root, journal, "started", async (broker, labelFiles) => {
     try { await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state); }
     catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${(error as Error).message}${journal.state === "active" && !labelFiles ? `; ${LABEL_STORAGE_MISSING}` : ""}; nothing was started`, { cause: error }); }
   });
@@ -311,7 +311,7 @@ export function assertNoMaintenanceBroker(root: string, journal: RecoverableRest
  *  listener opens, its label stream is sealed empty (or accepted when that is exactly what a crash left),
  *  reopened cold and recorded in the journal; main's recovery then continues. */
 async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<void> {
-  try { await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
+  try { await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
   catch (error) {
     if (!(error instanceof DriftedDisplayLabels) || journal.state !== "commit-intent") throw error;
     throw new Error(`${error.message}; it holds ${error.rows} ${error.rows === 1 ? "row" : "rows"}; remove it with ${codeSpan(`${displayCmd()} backup recover ${journal.restore.attemptId} --yes`)}`, { cause: error });
@@ -361,7 +361,7 @@ export async function assertActiveRestoreLabels(root: string, journal: RestoreAc
   }
   assertNoMaintenanceBroker(root, journal, lock);
   if (!owed) return recordedSealCheck(root, journal);
-  await onTargetBroker(root, journal, (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
+  await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles));
   await coldLabelSealCheck(root, journal, null, undefined);
   recordOwedLabelSealDone(lock, { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path });
 }

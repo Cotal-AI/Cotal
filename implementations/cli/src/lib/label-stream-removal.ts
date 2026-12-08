@@ -16,6 +16,6 @@ export async function removeLabelStreamOfStoppedTarget(root: string, journal: Co
     throw new Error(`restore attempt ${prepared.attemptId}: its listener is running; ${codeSpan(`${displayCmd()} up`)} adopts it; nothing was removed`);
   assertNoMaintenanceBroker(root, journal, lock);
   let removed: { stream: string; rows: number } | undefined;
-  await onTargetBroker(root, journal, async (broker, labelFiles) => { removed = await removeDriftedDisplayLabels(broker, journal.space, labelFiles, announce); });
+  await onTargetBroker(root, journal, "removed", async (broker, labelFiles) => { removed = await removeDriftedDisplayLabels(broker, journal.space, labelFiles, announce); });
   return removed;
 }

@@ -185,10 +185,10 @@ async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
   } finally { holder?.kill(); }
 }
 
-/** A preload that makes the second reply carrying the label stream's config and state unreadable on the CLI's own
+/** A preload that makes the `nth` reply carrying the label stream's config and state unreadable on the CLI's own
  *  broker connection: the first is the listing of the stream, the second is the persisted-seal read. */
-function unreadableSealReply(): string {
-  const path = join(root, "seal-reply-fault.cjs");
+function unreadableSealReply(nth = 2): string {
+  const path = join(root, `seal-reply-fault-${nth}.cjs`);
   writeFileSync(path, `
     const net = require('node:net');
     const emit = net.Socket.prototype.emit;
@@ -196,7 +196,7 @@ function unreadableSealReply(): string {
     net.Socket.prototype.emit = function (event, chunk, ...rest) {
       if (event === 'data' && Buffer.isBuffer(chunk) && chunk.includes(${JSON.stringify(`"name":"${name}"`)}) && chunk.includes('"state"')) {
         const frame = /^MSG (\\S+) (\\S+) (?:(\\S+) )?(\\d+)\\r\\n/.exec(chunk.toString('latin1'));
-        if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length && ++seen === 2) {
+        if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length && ++seen === ${nth}) {
           process.stderr.write('label reply rewritten: malformed\\n');
           const payload = '{"config":';
           const head = frame[0].replace(/\\d+\\r\\n$/, String(payload.length) + '\\r\\n');
@@ -221,7 +221,34 @@ async function unreadableSealIsNotDrift(): Promise<void> {
   assert.doesNotMatch(output(result), /Removing |Display label stream removed/, "nothing was announced or removed");
   assert.equal(existsSync(label), true, "the stream's folder is still there");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes("the label stream could not be read: Unexpected end of JSON input; nothing was removed"), `the removal step ends its sentence with what it did not do\n${text}`);
+  assert.doesNotMatch(text, /nothing was started/, "a command that starts nothing does not say so");
   pass("a persisted-seal read that fails is refused and removes nothing");
+}
+
+/** The first read of the label stream fails on the private broker: `cotal up` and the removal step each name the
+ *  stream and end with what that command did not do, and neither leaves a trace in the folder or the journal. */
+async function firstReadFails(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const preload = unreadableSealReply(1);
+  const sentence = (what: string) => `${name}: could not establish read-only restore storage: the label stream could not be read: Unexpected end of JSON input; nothing was ${what}`;
+  for (const [args, ending] of [[["up", "--detach"], "started"], [["backup", "recover", fixture.attemptId, "--yes"], "removed"]] as const) {
+    const result = invoke([...args], {}, preload);
+    console.log(`$ cotal ${args[0] === "up" ? "up --detach" : "backup recover <attempt> --yes"}\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    assert.match(output(result), /label reply rewritten: malformed/, "the fault reached the first read");
+    assert.notEqual(result.status, 0, output(result));
+    const text = output(result).replace(/\s+/g, " ");
+    assert.ok(text.includes(sentence(ending)), `${args[0]} ends its sentence with nothing was ${ending}\n${text}`);
+    assert.equal(text.includes(sentence(ending === "started" ? "removed" : "started")), false, `${args[0]} says the other ending`);
+    assert.equal(existsSync(label), true, "the stream's folder is still there");
+    assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+    assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  }
+  pass("a first read of the label stream that fails is named by up as nothing started and by the removal step as nothing removed");
 }
 
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
@@ -545,6 +572,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--unreadable-listing-only": [unreadableListingKeepsRefusal, 1],
   "--unsealed-only": [unsealedEmptyIsLeftAlone, 1],
   "--seal-read-only": [unreadableSealIsNotDrift, 1],
+  "--first-read-only": [firstReadFails, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
 };
