@@ -26,7 +26,6 @@ const healthy = "purge.healthy", lossy = "purge.lossy";
 export async function checkLostLabels(opts: Options) {
   const { space, channel, check, cli, caller } = opts;
   const stream = displayLabelStream(space), chat = chatStream(space), bucket = channelBucket(space);
-  const rowSubject = `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}${channel}`;
   const fill = `$KV.${displayLabelBucket(space)}.${DISPLAY_LABEL_KEY_PREFIX}bulk.fill`;
   const command = async (...args: string[]) => {
     const result = await cli(...args);
