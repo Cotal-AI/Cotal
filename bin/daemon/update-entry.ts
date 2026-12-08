@@ -138,6 +138,22 @@ async function reconcileDaemonStatus(paths: DaemonPaths, expected = false, deadl
   }
 }
 
+/** Give an observed Linux daemon time to answer after a restart without starting its unit. */
+async function postUpdateLinuxDaemonStatus(paths: DaemonPaths): Promise<Extract<Awaited<ReturnType<typeof queryDaemon>>, { ok: true }> | undefined> {
+  const deadline = performance.now() + 120_000;
+  while (performance.now() < deadline) {
+    // The endpoint connection and its reply each have a timeout.
+    const timeoutMs = Math.max(1, Math.min(20_000, Math.floor((deadline - performance.now()) / 2)));
+    try {
+      const current = await queryDaemon({ paths, timeoutMs });
+      if (current.ok) return current;
+    } catch (error) {
+      if (!(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) && !isDaemonStatusInterrupted(error)) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(250, deadline - performance.now()))));
+  }
+}
+
 async function collectConnectorSets(flags: Record<string, unknown>, verifiedVersion?: string): Promise<void> {
   let collected = false;
   try {
@@ -1014,8 +1030,9 @@ const composed: Command = { ...command, async run(args) {
     return;
   }
   const paths = daemonPaths();
-  const current = standaloneReconcile ? await reconcileDaemonStatus(paths, true) : await queryDaemon({ paths });
-  if (!current.ok) throw new Error("the installed daemon did not answer after update");
+  const current = standaloneReconcile ? await reconcileDaemonStatus(paths, true)
+    : process.platform === "linux" && args.values.self === true ? await postUpdateLinuxDaemonStatus(paths) : await queryDaemon({ paths });
+  if (!current?.ok) throw new Error("the installed daemon did not answer after update");
   if (!existsSync(unitReceiptFile(paths))) {
     console.log(`machine daemon: PID ${current.result.pid} runs Cotal ${current.result.version}; no recorded user service, left running`);
     return;
