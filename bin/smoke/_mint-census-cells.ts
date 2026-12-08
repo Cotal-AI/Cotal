@@ -13,7 +13,7 @@ import { USER_TOKEN_VIEWS } from "@cotal-ai/auth";
 import { credsClaims, mintCreds, mintPublicUserJwt, newIdentity, permissionsFor, type SpaceAuth } from "@cotal-ai/core";
 import { DAEMON_ENDPOINT_BOOTSTRAPS, REMINTABLE_DAEMON_CREDS } from "@cotal-ai/workspace";
 import {
-  BIN_EXCLUDED, binScripts, binSources, collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, namesIn, nonLiteralSites, objectsWithKeys, paramType,
+  BIN_EXCLUDED, argumentsAt, binScripts, binSources, collectCalls, configVocabulary, constInitializer, functionText, listDiff, literalBranches, loginSites, loginsWithKey, namesIn, nonLiteralSites, objectsWithKeys, paramType,
   parseText, propertyReads, receivers, scopedSites, shippedSources, siteLabel, usesOf, type Parsed, type Site,
 } from "./_mint-source-census.js";
 
@@ -112,6 +112,20 @@ const BROKER_STARTS: readonly string[] = [
   "implementations/cli/src/lib/restore.ts :: prepareRestore",
   "implementations/cli/src/lib/restore.ts :: startTargetBroker",
   "implementations/cli/src/lib/rolled-back-runs.ts :: inspectPreviousStore",
+];
+
+/** The one shipped login that may remove a stream: the label stream removal of `backup recover`, on the attempt's own loopback broker. */
+const REMOVAL_LOGIN: readonly string[] = [
+  'implementations/cli/src/lib/restore-streams.ts :: { profile: "infrastructure", streams: [], removeStreams: [name] }',
+];
+/** The one shipped call that hands the removal argument on to the permission builder: the dispatcher of addLogin. */
+const REMOVAL_PERMISSIONS: readonly string[] = [
+  "implementations/cli/src/lib/isolated-broker.ts :: operation.removeStreams",
+];
+/** The chain that reaches that login: the removal step is called from the backup command's recover step alone. */
+const REMOVAL_CHAIN: readonly string[] = [
+  "implementations/cli/src/lib/label-stream-removal.ts :: removeLabelStreamOfStoppedTarget",
+  "implementations/cli/src/commands/backup-label-removal.ts :: removeUnderLock",
 ];
 
 interface Calls { mint: Site[]; publicJwt: Site[]; perms: Site[]; connect: Site[]; all: Site[] }
@@ -324,6 +338,14 @@ function scopedRowCells(cell: CellFn, sources: readonly Parsed[]): void {
   const config = functionText(iso, "authenticatedConfig") ?? "";
   cell("the only configuration that holds a restore or backup login is authenticatedConfig of the isolated broker, written for a listener on 127.0.0.1 that startIsolatedBroker starts",
     loopback !== undefined && loopback.getText() === '"127.0.0.1"' && /host:\s*LOOPBACK/.test(config) && config.includes("logins.map") && starts.length === BROKER_STARTS.length, { loopback: loopback?.getText() });
+  const removals = loginsWithKey(sources, "removeStreams"), builders = argumentsAt(sources, "infrastructureMaintenancePermissions", 3);
+  const second = parseText("implementations/cli/src/lib/new.ts", 'async function f(broker) { await broker.addLogin({ profile: "infrastructure", streams: [], removeStreams: [name] }); infrastructureMaintenancePermissions(id, [], [], [name]); }');
+  const secondLogin = listDiff(loginsWithKey([second], "removeStreams"), REMOVAL_LOGIN).added, secondBuilder = listDiff(argumentsAt([second], "infrastructureMaintenancePermissions", 3), REMOVAL_PERMISSIONS).added;
+  const chain = usesOf(sources, ["removeDriftedDisplayLabels", "removeLabelStreamOfStoppedTarget"]).filter((u) => u.kind === "call").map((u) => `${u.file} :: ${u.inside.replace("function ", "")}`);
+  cell("exactly one shipped addLogin passes removeStreams and exactly one call hands a fourth argument to infrastructureMaintenancePermissions, and the removal step has the one caller that backup recover reaches, all pinned by file and argument text; a second of either is reported (control)",
+    listDiff(removals, REMOVAL_LOGIN).added.length + listDiff(removals, REMOVAL_LOGIN).removed.length + listDiff(builders, REMOVAL_PERMISSIONS).added.length + listDiff(builders, REMOVAL_PERMISSIONS).removed.length === 0 &&
+      removals.length === 1 && builders.length === 1 && secondLogin.length === 1 && secondBuilder.length === 1 &&
+      listDiff(chain, REMOVAL_CHAIN).added.length + listDiff(chain, REMOVAL_CHAIN).removed.length === 0, { removals, builders, chain, secondLogin, secondBuilder });
   writerCells(cell, sources);
 }
 

@@ -256,14 +256,16 @@ async function mainCodes(flag: string): Promise<void> {
 }
 
 /** A restore that brought no label history back over a store whose label stream was inspected and holds rows:
- *  the journal records that the rows are there, so every sentence says the store holds the only copy. */
+ *  the journal records that the stream was written to, so every sentence says that and that it may hold the only copy. */
 async function knownHolds(registry: boolean): Promise<void> {
   const restored = await restoreOver(registry ? "identical" : "rows", registry ? ["--only", "registry"] : [], "--json");
-  const known = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
+  const known = /(?:has|removes) a display label stream that was written to and may hold the only copy of its display label history|the previous store's display label stream, which was written to and may hold the only copy of its display label history/;
+  const overstated = /(?:holds|removes) the only copy of (?:the )?display label history|display label history, of which the previous store holds the only copy/;
   const failures: string[] = [];
   const say = (place: string, output: string) => {
     console.log(`  · ${place}: ${output.replace(/\s+/g, " ").slice(0, 900)}`);
-    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || !known.test(output.replace(/\s+/g, " "))) failures.push(place);
+    const flat = output.replace(/\s+/g, " ");
+    if (/may (?:hold|remove|have held) the only copy of any display label history/.test(output) || overstated.test(flat) || !known.test(flat)) failures.push(place);
   };
   const receipt = warningsOf(restored.output).find(({ target }) => target?.previousStore === restored.store);
   assert.ok(receipt, restored.output);
@@ -276,6 +278,8 @@ async function knownHolds(registry: boolean): Promise<void> {
   const clean = invoke(["clean", "restore-fallback", "--attempt", restored.attempt, "--force"]);
   assert.notEqual(clean.status, 0, text(clean));
   say("clean restore-fallback refusal", text(clean));
+  if (!registry) for (const [place, result] of [["cleanup refusal", refused], ["clean restore-fallback refusal", clean]] as const)
+    assert.ok(text(result).replace(/\s+/g, " ").includes("did not restore display labels and the previous store's display label stream was written to"), `${place} says what was seen, not that it holds rows:\n${text(result)}`);
   say("status next step", text(invoke(["status", "--space", space])));
   const discarded = invoke(["backup", "cleanup-fallback", restored.attempt, "--yes", "--discard-history", "--json"]);
   assert.equal(discarded.status, 0, text(discarded));
@@ -284,7 +288,7 @@ async function knownHolds(registry: boolean): Promise<void> {
   if (done.result.historyDiscarded !== true) failures.push("historyDiscarded is not true");
   if ((done.warnings ?? []).length) failures.push(`warnings ${JSON.stringify((done.warnings ?? []).map(({ code }) => code))}`);
   assert.deepEqual(failures, [], "these say may, or leave out what the journal records");
-  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the store holds the only copy in every sentence`);
+  pass(`a ${registry ? "registry" : "full"} restore that brought no labels back over inspected rows says the label stream was written to and may hold the only copy in every sentence`);
   stop();
 }
 
@@ -444,6 +448,7 @@ type Printed = { status: number | null; stdout: string; stderr: string };
 const LABEL_CLEANUP_REFUSED: Printed = { status: 2, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"attemptId\":\"<id>\"},\"outcome\":\"refused\",\"completeness\":\"not-checked\",\"result\":null,\"warnings\":[],\"error\":{\"code\":\"LIFECYCLE_BLOCKED\",\"message\":\"the local root has no safely readable single-space maintenance record; no recovery or cleanup was attempted\"}}\n", stderr: "" };
 const LABEL_CLEAN_REFUSED: Printed = { status: 1, stdout: "", stderr: "✗ unsupported maintenance journal version\n" };
 const ORDINARY_REFUSED: Printed = { status: 1, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"revision\":<rev>},\"outcome\":\"refused\",\"completeness\":\"not-checked\",\"result\":null,\"warnings\":[],\"error\":{\"code\":\"USAGE_INVALID\",\"message\":\"this restore was registry-only, so the previous store at <root>/.cotal/.cotal-restore-fallback-<id> holds the only copy of the chat and DM history and workflow runs it left out, and cleanup deletes it only with --discard-history; nothing was deleted\",\"remedy\":\"keep that store, or delete it and the chat and DM history and workflow runs it holds with `cotal backup cleanup-fallback <id> --yes --discard-history`\"}}\n", stderr: "" };
+const V4_INSPECT_REFUSED: Printed = { status: 1, stdout: "{\"schemaVersion\":1,\"command\":\"backup inspect\",\"target\":{\"directory\":\"<root>/absent-1\",\"file\":\"manifest.json\",\"fault\":\"manifest-invalid\"},\"outcome\":\"refused\",\"completeness\":\"not-checked\",\"result\":null,\"warnings\":[],\"error\":{\"code\":\"SCHEMA_INVALID\",\"message\":\"backup artifact manifest.json is not a valid cotal-space-backup manifest: it names an unsupported format; no file content or other manifest value was printed\",\"remedy\":\"this copy cannot be restored as it is: verify another copy of the same artifact, or create a new backup from a stopped preserved cut; this command did not restore, start a broker or write a staging directory\"}}\n", stderr: "" };
 const NO_REASON_CLEANED: Printed = { status: 0, stdout: "{\"schemaVersion\":1,\"command\":\"backup cleanup-fallback\",\"target\":{\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"revision\":<rev>},\"outcome\":\"ok\",\"completeness\":\"complete\",\"result\":{\"kind\":\"backup-fallback-cleaned\",\"operation\":\"cleanup-fallback\",\"root\":\"<root>\",\"space\":\"label_backup\",\"attemptId\":\"<id>\",\"state\":\"completed-restore-journal-retired\",\"preservedSource\":\"<root>/.cotal/nats\",\"activeTarget\":\"<root>/.cotal/nats\",\"restoreMethod\":\"same-path\",\"historyDiscarded\":false,\"originalRevision\":<rev>,\"processSignals\":false},\"warnings\":[]}\n", stderr: "" };
 function printed(result: ReturnType<typeof invoke>): Printed {
   const fixed = (output: string) => output.replaceAll(root, "<root>").replace(/restore-[0-9a-f]{8}-[0-9a-f-]{27}/g, "<id>").replace(/([rR]evision":)\d+/g, "$1<rev>");
@@ -505,6 +510,17 @@ async function downgrade(): Promise<void> {
     pass(`a journal with no reason keeps version 1 and ${version} cleans it as before`);
     stop();
   }
+
+  const manifestPath = join(absent, "manifest.json");
+  const manifestBytes = readFileSync(manifestPath, "utf8");
+  assert.equal((JSON.parse(manifestBytes) as { format: string }).format, "cotal-space-backup/v4", "this release wrote a format v4 artifact");
+  const own = invoke(["backup", "inspect", absent, "--json"]);
+  assert.equal(own.status, 0, `this release reads its own artifact: ${text(own)}`);
+  for (const [version, binary] of released) {
+    asserted(version, "backup inspect of a v4 artifact", invoke(["backup", "inspect", absent, "--json"], undefined, binary), V4_INSPECT_REFUSED);
+    assert.equal(readFileSync(manifestPath, "utf8"), manifestBytes, `${version} changed the manifest`);
+    pass(`${version} refuses a format v4 backup in the words the upgrade note quotes, and leaves the artifact as it was`);
+  }
 }
 
 try {
@@ -514,7 +530,7 @@ try {
   else if (mode("--discard-wording-only")) { await discardWording(mode("--registry")); assert.equal(cells, 1); }
   else if (mode("--earlier-cleanup-only")) { await earlierReleaseCleanup(); assert.equal(cells, 2); }
   else if (mode("--seal-journal-only")) { await sealedJournalReplaced(mode("--revision") ? "revision" : "attempt"); assert.equal(cells, 1); }
-  else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 3 * RELEASES.length); }
+  else if (mode("--downgrade-only")) { await downgrade(); assert.equal(cells, 4 * RELEASES.length); }
   else if (mode("--receipt-reader-only")) { await receiptReader(mode("--dropped-stream") ? "dropped-stream" : mode("--state-on-empty") ? "state-on-empty" : "noncanonical"); assert.equal(cells, 1); }
   else if (mode("--words-lists-only")) { await wordsAndLists(mode("--earlier-release") ? "earlier-release" : "invalid-cut"); assert.equal(cells, 1); }
   else if (Object.keys(MAIN_CODES).some(mode) && mode("--main-codes-only")) { await mainCodes(Object.keys(MAIN_CODES).find(mode)!); assert.equal(cells, 1); }

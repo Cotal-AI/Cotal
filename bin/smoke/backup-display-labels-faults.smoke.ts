@@ -317,7 +317,7 @@ async function deleteThroughRelay(fault: { kill?: string; beforeNames?: { nth: n
     });
     const fixture = await tearFixture("label_teardown_probe", ["INFO"]);
     const present = await jetstreamManager(fixture).then((probe) => probe.streams.info(tearLabel)).then(() => true, () => false).finally(() => fixture.close());
-    return { result, listings, infos, deletes, present, error: (JSON.parse(result.stdout || "{}") as { error?: { code?: string; message?: string } }).error };
+    return { result, listings, infos, deletes, present, error: (JSON.parse(result.stdout || "{}") as { error?: { code?: string; message?: string; remedy?: string } }).error };
   } finally {
     try { recordMesh(entry); } finally {
       for (const socket of sockets) socket.destroy();
@@ -357,6 +357,7 @@ async function teardownNamesTheLabelStream(): Promise<void> {
 }
 
 const OLD_REFRESH = "the native streams or presence identities changed since the reviewed impact; no delete request was submitted";
+const REFRESH_REMEDY = "inspect the new impact with space delete <name> --dry-run before confirming again";
 const OLD_INFO = "a stream changed since the fresh impact read; no delete request was submitted";
 const LABEL_CHANGED = new RegExp(`^the display label stream .${tearLabel}. (appeared|disappeared) since the impact read; no delete request was submitted$`);
 const transferBucketName = `cotal_xfer_${tearSpace}_x1`;
@@ -375,12 +376,12 @@ async function teardownLateChangesNameTheLabelStream(): Promise<void> {
   const dropLabel = async () => { await manager.streams.delete(tearLabel); };
   const addTransfer = async () => { await manager.streams.add({ name: transferName, subjects: [`$O.${transferBucketName}.C.>`, `$O.${transferBucketName}.M.>`] } as StreamConfig); };
   const dropTransfer = async () => { await manager.streams.delete(transferName); };
-  const check = async (title: string, fault: Parameters<typeof deleteThroughRelay>[0], expected: { words: string | null; gained?: string; lost?: string }) => {
+  const check = async (title: string, fault: Parameters<typeof deleteThroughRelay>[0], expected: { words: string | null; gained?: string; lost?: string; remedy?: string }) => {
     const before = await names();
     const run = await deleteThroughRelay(fault, ["--yes"]);
     const after = await names();
     const message = run.error?.message ?? "";
-    console.log(`  ${title}: ${run.result.status} ${run.error?.code} ${message}; ${after.length} streams`);
+    console.log(`  ${title}: ${run.result.status} ${run.error?.code} ${message}; remedy ${JSON.stringify(run.error?.remedy)}; ${after.length} streams`);
     assert.ok(fault.beforeNames ? run.listings >= fault.beforeNames.nth : run.infos >= fault.beforeInfo!.nth, `${title}: the change landed at the chosen request`);
     assert.equal(run.error?.code, "CONFLICT", title);
     assert.equal(run.deletes, 0, `${title}: no delete request was sent`);
@@ -388,12 +389,13 @@ async function teardownLateChangesNameTheLabelStream(): Promise<void> {
     assert.ok(after.length >= 14, `${title}: the space's streams are present (${after.length})`);
     if (expected.words === null) assert.match(message, LABEL_CHANGED, `${title}: the refusal names the label stream`);
     else assert.equal(message, expected.words, `${title}: another stream's change keeps its words`);
+    if (expected.remedy !== undefined) assert.equal(run.error?.remedy, expected.remedy, `${title}: the remedy`);
     pass(title);
   };
   try {
-    await check("a label stream that appears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: addLabel } }, { words: null, gained: tearLabel });
-    await check("a label stream that disappears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: dropLabel } }, { words: null, lost: tearLabel });
-    await check("another stream that appears between the reviewed read and the refresh keeps the refresh's words", { beforeNames: { nth: 2, run: addTransfer } }, { words: OLD_REFRESH, gained: transferName });
+    await check("a label stream that appears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: addLabel } }, { words: null, gained: tearLabel, remedy: REFRESH_REMEDY });
+    await check("a label stream that disappears between the reviewed read and the refresh is refused by its name", { beforeNames: { nth: 2, run: dropLabel } }, { words: null, lost: tearLabel, remedy: REFRESH_REMEDY });
+    await check("another stream that appears between the reviewed read and the refresh keeps the refresh's words", { beforeNames: { nth: 2, run: addTransfer } }, { words: OLD_REFRESH, gained: transferName, remedy: REFRESH_REMEDY });
     await addLabel();
     await check("a label stream that disappears between the listing and its info is refused by its name", { beforeInfo: { stream: tearLabel, nth: 3, run: dropLabel } }, { words: null, lost: tearLabel });
     await check("another stream that disappears between the listing and its info keeps the info check's words", { beforeInfo: { stream: transferName, nth: 3, run: dropTransfer } }, { words: OLD_INFO, lost: transferName });

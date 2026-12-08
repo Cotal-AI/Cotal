@@ -33,6 +33,7 @@ import { pickFreePort } from "../../packages/core/smoke/_free-port.js";
 import { openSigned } from "../../packages/core/smoke/_snapshot-ack.js";
 import { PROFILE_MINTS, SWEEP_PRINCIPAL, SWEEP_SPACE } from "../../packages/core/smoke/_profile-permissions.js";
 import { mintCensusCells } from "./_mint-census-cells.js";
+import { removalLoginCells } from "./_removal-login-cells.js";
 
 /** The profiles the shared table covers. A profile added to the lifetime table fails the second cell until it is in the table. */
 const EXPECTED_PROFILES = 51;
@@ -41,7 +42,7 @@ const EXPECTED_MINTS = 58;
 /** The one login that writes label rows without an Auth service in front of it (`staticLabelPurgerCreds`). */
 const STATIC_PURGER = "static-label-purger";
 const NON_PROFILE_KINDS = ["membership-observer", "account-census", "connection-evictor"];
-const EXPECTED_CELLS = 30;
+const EXPECTED_CELLS = 34;
 
 const space = SWEEP_SPACE;
 const L = displayLabelStream(space);
@@ -255,6 +256,9 @@ try {
 
   console.log("C2. where a restore or backup scoped login can come from: the shipped source and the shipped doors");
   await mintCensusCells(cell, auth, L);
+
+  console.log("C3. the removal login of `backup recover` on this broker: INFO and DELETE on its one stream, every other request refused by the broker");
+  await removalLoginCells(cell, servers, auth, { subjects: SUBJECTS, stream: L, bucket: B });
 
   console.log("D. an open space has no fence and is outside the census");
   const openDir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));

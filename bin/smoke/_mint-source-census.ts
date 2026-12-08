@@ -260,6 +260,28 @@ export function loginSites(sources: readonly Parsed[]): { added: string[]; initi
   return { added, initial };
 }
 
+/** Each `addLogin(...)` whose object argument has this key, as `file :: argument text`. */
+export function loginsWithKey(sources: readonly Parsed[], key: string): string[] {
+  const out: string[] = [];
+  for (const p of sources)
+    each(p.sf, (n) => {
+      if (!ts.isCallExpression(n) || calleeName(n.expression) !== "addLogin" || !n.arguments[0]) return;
+      const arg = bare(n.arguments[0]);
+      if (ts.isObjectLiteralExpression(arg) && arg.properties.some((prop) => prop.name !== undefined && propName(prop.name, p.sf) === key)) out.push(`${p.file} :: ${squash(arg, p.sf)}`);
+    });
+  return out;
+}
+
+/** The argument at `index` of each call of `callee`, as `file :: argument text`. */
+export function argumentsAt(sources: readonly Parsed[], callee: string, index: number): string[] {
+  const out: string[] = [];
+  for (const p of sources)
+    each(p.sf, (n) => {
+      if (ts.isCallExpression(n) && calleeName(n.expression) === callee && n.arguments[index]) out.push(`${p.file} :: ${squash(n.arguments[index]!, p.sf)}`);
+    });
+  return out;
+}
+
 /** The source text of the function declaration of this name in the file. */
 export function functionText(p: Parsed, name: string): string | undefined {
   let text: string | undefined;

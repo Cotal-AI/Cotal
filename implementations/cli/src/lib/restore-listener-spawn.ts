@@ -1,7 +1,9 @@
 import { join } from "node:path";
+import { isReachable } from "@cotal-ai/core";
 import {
   NATS_PIDFILE,
   acquireMaintenanceLock,
+  localProcessOwnerStatus,
   parsePid,
   processesNaming,
   readMaintenanceJournal,
@@ -13,6 +15,7 @@ import {
   type MaintenanceLock,
   type PinVerdict,
 } from "@cotal-ai/workspace";
+import type { PreparedRestore } from "./restore.js";
 import { displayCmd } from "./self-exec.js";
 
 /**
@@ -123,6 +126,27 @@ export function assertNoUnboundRestoreListener(prepared: { root: string; attempt
   }
   if (naming.kind === "pids" && naming.pids.length)
     throw new Error(`restore attempt ${prepared.attemptId} re-entry has no bound listener proof, and process ${naming.pids.join(", ")} started for it still runs; stop it, then run \`${displayCmd()} up\` again; preserving recovery state`);
+}
+
+/**
+ * The checks `cotal up` makes before it opens the store of an interrupted restore, in its order and words,
+ * for every caller that opens it. "adopt" is the one answer in which `up` opens no store: the bound
+ * listener's owner is alive and `up` proves and adopts it. Any other refusal throws.
+ */
+export async function assertRestoreStoreOpenable(prepared: PreparedRestore): Promise<"adopt" | "open"> {
+  if (prepared.reentry) {
+    if (!prepared.listenerProof)
+      throw new Error(`restore attempt ${prepared.attemptId} re-entry has no bound listener proof; preserving recovery state`);
+    const ownerStatus = localProcessOwnerStatus(prepared.listenerProof.processOwner);
+    if (ownerStatus === "alive") return "adopt";
+    if (ownerStatus === "unknown")
+      throw new Error(`restore attempt ${prepared.attemptId} listener ownership is ambiguous; refusing replacement`);
+    if (prepared.managerCommit)
+      throw new Error(`restore attempt ${prepared.attemptId} is manager-committed but its bound listener is dead; preserving the commit token and retained suppression`);
+  } else assertNoUnboundRestoreListener(prepared);
+  if (await isReachable(prepared.server))
+    throw new Error(`restore attempt ${prepared.attemptId} refuses the occupied foreign listener at ${prepared.server}`);
+  return "open";
 }
 
 function unpublishedRefusal(attemptId: string, serverName: string, why: string): string {

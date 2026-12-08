@@ -18,14 +18,29 @@ export function hasDisplayLabelFiles(store: string, account: string, stream: str
   return true;
 }
 
+/** The broker answered and what it holds fails a check: not a failed connect, read or timeout. */
+export class DisplayLabelVerdict extends Error {}
+
+/** The broker answered the read of the label stream with a JSON error, or without a state. It is not a verdict:
+ *  nothing is deleted. `code` and `description` are the broker's own; `closing` is the same refusal ended as a
+ *  command that does not clear it ends one. */
+export class BrokerAnsweredError extends Error {
+  constructor(message: string, readonly code?: number, readonly errCode?: number, readonly description?: string, options?: ErrorOptions) { super(message, options); }
+  closing(ending: "started" | "removed"): BrokerAnsweredError {
+    return new BrokerAnsweredError(`${this.message}; nothing was ${ending}; this release has no command that clears it`, this.code, this.errCode, this.description, { cause: this });
+  }
+}
+
 /** Refuse a label stream whose broker reports lost messages. Only the INFO request that asks for deleted
  *  details carries the loss record; the plain one does not. */
 export async function assertNoLostLabels(nc: NatsConnection, space: string, timeout: number): Promise<void> {
   const name = displayLabelStream(space);
   const reply = await nc.request(`$JS.API.STREAM.INFO.${name}`, JSON.stringify({ deleted_details: true }), { timeout });
-  const info = JSON.parse(reply.string()) as { state?: { lost?: { msgs?: unknown[] | null } }; error?: { description?: string } };
-  if (info.error || !info.state) throw new Error(`${name}: broker did not return the stream state: ${info.error?.description ?? "no state"}`);
-  if (info.state.lost !== undefined) throw new Error(`${name}: the broker reports lost messages in the label stream, so its history cannot be read in full`);
+  const info = JSON.parse(reply.string()) as { state?: { lost?: { msgs?: unknown[] | null } }; error?: { code?: number; err_code?: number; description?: string } };
+  const failure = info.error;
+  if (failure) throw new BrokerAnsweredError(`${name}: the broker answered the read of the label stream with an error: ${failure.description} (code ${failure.code}, error code ${failure.err_code})`, failure.code, failure.err_code, failure.description);
+  if (!info.state) throw new BrokerAnsweredError(`${name}: the broker answered the read of the label stream without a state`);
+  if (info.state.lost !== undefined) throw new DisplayLabelVerdict(`${name}: the broker reports lost messages in the label stream, so its history cannot be read in full`);
 }
 
 /** Prove that the retained rows are all under concrete channel keys. */

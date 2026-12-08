@@ -1,10 +1,10 @@
 /** A way out of a refused display label recovery: the two states in which `cotal up` refuses over the label
  *  storage of a restore and no other command used to get an operator out. REAL broker, REAL CLI. */
 import assert from "node:assert/strict";
-import { spawnSync, type SpawnSyncReturns } from "node:child_process";
-import { cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { displayLabelStreamConfig } from "@cotal-ai/core";
 import { acquireMaintenanceLock, readMaintenanceJournal, releaseMaintenanceLock } from "@cotal-ai/workspace";
@@ -117,10 +117,10 @@ type Restoring = Extract<Journal, { restore: unknown }>;
 type Fixture = { attemptId: string; artifact: string; journal: Restoring };
 
 /** (i) An interrupted restore of an earlier release whose target holds an unsealed label stream that drifted. */
-async function earlierReleaseFixture(rows = 0): Promise<Fixture> {
+async function earlierReleaseFixture(rows = 0, drift: Partial<StreamConfig> = { max_msg_size: 200 }): Promise<Fixture> {
   const artifact = absentArtifact();
   const drifted = join(root, "label-stream-drifted.saved");
-  await unsealedStream(drifted, { max_msg_size: 200 }, rows);
+  await unsealedStream(drifted, drift, rows);
   const intent = interruptAtCommitIntent(artifact);
   const dir = labelDirOf(intent);
   rmSync(dir, { recursive: true, force: true });
@@ -128,6 +128,200 @@ async function earlierReleaseFixture(rows = 0): Promise<Fixture> {
   const journal = asEarlierRelease();
   assert.ok(journal.state === "commit-intent");
   return { attemptId: journal.restore.attemptId, artifact, journal };
+}
+
+/** (iv) An earlier release's drifted label state whose journal also binds a listener: the proof is the one the
+ *  restore wrote, with its owner rewritten as `owner` says. The listener itself is stopped by the pid its own proof names. */
+async function boundOwnerFixture(owner: (proofOwner: Record<string, unknown>) => Record<string, unknown>, sealedEmpty = false): Promise<Fixture> {
+  const artifact = absentArtifact();
+  const drifted = join(root, "label-stream-drifted.saved");
+  if (!sealedEmpty) await unsealedStream(drifted, { max_msg_size: 200 });
+  const bound = invoke(["up", "--restore", artifact, "--detach"], { COTAL_SMOKE_EXIT_AFTER_RESTORE_LISTENER_BIND: "1" });
+  assert.equal(bound.status, 86, output(bound));
+  const intent = readMaintenanceJournal(root);
+  assert.ok(intent?.state === "commit-intent" && intent.listenerProof, "the interrupted restore bound its listener");
+  const listener = intent.listenerProof.processOwner.pid;
+  process.kill(listener, "SIGTERM");
+  for (let waited = 0; ; waited += 100) {
+    try { process.kill(listener, 0); } catch { break; }
+    assert.ok(waited < 10_000, "the bound listener stopped");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  const dir = labelDirOf(intent);
+  if (!sealedEmpty) {
+    rmSync(dir, { recursive: true, force: true });
+    cpSync(drifted, dir, { recursive: true });
+  }
+  asEarlierRelease();
+  const edited = JSON.parse(readFileSync(journalPath, "utf8")) as { listenerProof: { processOwner: Record<string, unknown> } };
+  edited.listenerProof.processOwner = owner(edited.listenerProof.processOwner);
+  writeFileSync(journalPath, JSON.stringify(edited));
+  const journal = readMaintenanceJournal(root);
+  assert.ok(journal?.state === "commit-intent" && journal.listenerProof && journal.launch.displayLabelCut === undefined);
+  return { attemptId: journal.restore.attemptId, artifact, journal };
+}
+
+/** `backup recover --yes` on that state opens no store: it answers as `cotal up` does, and removes nothing. */
+async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
+  const holder = kind === "alive" ? spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" }) : undefined;
+  try {
+    assert.ok(kind === "unknown" || holder?.pid, "the owner process runs");
+    const fixture = await boundOwnerFixture((proofOwner) => kind === "alive" ? { ...proofOwner, pid: holder!.pid } : { ...proofOwner, host: `${hostname()}-elsewhere` });
+    assert.equal(await broker(async () => true).catch(() => false), false, "nothing listens at the recorded address");
+    const label = labelDirOf(fixture.journal);
+    const before = storage(fixture.journal);
+    const { preload, trace } = spawnTrace();
+    const result = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, preload);
+    console.log(`$ cotal backup recover <attempt> --yes\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    assert.notEqual(result.status, 0, output(result));
+    const text = output(result).replace(/\s+/g, " ");
+    if (kind === "alive") assert.match(text, new RegExp(`restore attempt ${fixture.attemptId}: its listener is running; \`(?:pnpm )?cotal up\` adopts it; nothing was removed`));
+    else assert.ok(text.includes(`restore attempt ${fixture.attemptId} listener ownership is ambiguous; refusing replacement`), text);
+    const json = invoke(["backup", "recover", fixture.attemptId, "--yes", "--json"], {}, preload);
+    assert.notEqual(json.status, 0, output(json));
+    assert.match(output(json), /LIFECYCLE_BLOCKED/);
+    console.log(`$ cotal backup recover <attempt> --yes --json\n  exit ${json.status}\n${output(json).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    const general = "check the stopped target and the root's processes, then run the command again";
+    if (kind === "alive") {
+      assert.match(text, /Next run `(?:pnpm )?cotal up`(?: |$)/, "the remedy of the adopt refusal is cotal up");
+      assert.match(output(json), /"remedy": ?"run `(?:pnpm )?cotal up`"/, "and so is the remedy in the JSON");
+      assert.equal(`${text} ${output(json)}`.includes(general), false, "the general remedy contradicts the sentence before it");
+    } else {
+      assert.ok(text.includes(general), "an ownership that cannot be told keeps the general remedy");
+      assert.ok(output(json).includes(general), "also in the JSON");
+    }
+    assert.equal(existsSync(label), true, "the stream's folder is still there");
+    assert.equal(spawns(trace), 0, "no broker was started");
+    assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+    pass(`recover --yes with ${kind === "alive" ? "a live" : "an ambiguous"} listener owner refuses as up does, starts no broker and removes nothing`);
+  } finally { holder?.kill(); }
+}
+
+/** An earlier release's commit intent whose stopped target holds the sealed empty canonical label stream, with a bound
+ *  listener proof whose owner process is alive: `backup recover --yes` refuses as `up` does and starts no broker. */
+async function ownerAliveSealedEmpty(): Promise<void> {
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 600000)"], { stdio: "ignore" });
+  try {
+    assert.ok(holder.pid, "the owner process runs");
+    const fixture = await boundOwnerFixture((proofOwner) => ({ ...proofOwner, pid: holder.pid }), true);
+    assert.equal(await broker(async () => true).catch(() => false), false, "nothing listens at the recorded address");
+    const label = labelDirOf(fixture.journal);
+    const meta = readFileSync(join(label, "meta.inf"), "utf8");
+    assert.match(meta, /"sealed":\s*true/, "the target's label stream is sealed");
+    assert.equal(readdirSync(join(label, "obs")).length, 0, "and holds no consumer");
+    const streamBefore = treeHash(label);
+    const before = storage(fixture.journal);
+    const { preload, trace } = spawnTrace();
+    const result = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, preload);
+    console.log(`$ cotal backup recover <attempt> --yes\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    assert.equal(result.status, 2, output(result));
+    const text = output(result).replace(/\s+/g, " ");
+    assert.match(text, new RegExp(`restore attempt ${fixture.attemptId}: its listener is running; \`(?:pnpm )?cotal up\` adopts it; nothing was removed`));
+    assert.equal(existsSync(label), true, "the stream's folder is still there");
+    assert.equal(treeHash(label), streamBefore, "the stream's folder is identical by hash");
+    assert.equal(spawns(trace), 0, "no broker was started");
+    assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+    pass("recover --yes over the sealed empty label stream with a live listener owner refuses as up does, starts no broker and removes nothing");
+  } finally { holder.kill(); }
+}
+
+/** A preload that makes the `nth` reply carrying the label stream's config and state unreadable on the CLI's own
+ *  broker connection, or with `answer` as its body: the first is the listing of the stream, the second is the
+ *  persisted-seal read. */
+function unreadableSealReply(nth = 2, answer?: string): string {
+  const path = join(root, `seal-reply-fault-${nth}${answer ? "-answer" : ""}.cjs`);
+  writeFileSync(path, `
+    const net = require('node:net');
+    const emit = net.Socket.prototype.emit;
+    let seen = 0;
+    net.Socket.prototype.emit = function (event, chunk, ...rest) {
+      if (event === 'data' && Buffer.isBuffer(chunk) && chunk.includes(${JSON.stringify(`"name":"${name}"`)}) && chunk.includes('"state"')) {
+        const frame = /^MSG (\\S+) (\\S+) (?:(\\S+) )?(\\d+)\\r\\n/.exec(chunk.toString('latin1'));
+        if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length && ++seen === ${nth}) {
+          process.stderr.write('label reply rewritten: ${answer ? "answer" : "malformed"}\\n');
+          const payload = ${JSON.stringify(answer ?? '{"config":')};
+          const head = frame[0].replace(/\\d+\\r\\n$/, String(payload.length) + '\\r\\n');
+          return emit.call(this, event, Buffer.from(head + payload + '\\r\\n', 'latin1'), ...rest);
+        }
+      }
+      return emit.call(this, event, chunk, ...rest);
+    };
+  `);
+  return path;
+}
+
+/** The sealed empty stream whose persisted-seal read fails is not drift: the step refuses and removes nothing. */
+async function unreadableSealIsNotDrift(): Promise<void> {
+  const fixture = await stateFixture("earlier-sealed-empty");
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const result = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, unreadableSealReply());
+  console.log(`$ cotal backup recover <attempt> --yes\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.match(output(result), /label reply rewritten: malformed/, "the fault reached the persisted-seal read");
+  assert.notEqual(result.status, 0, output(result));
+  assert.doesNotMatch(output(result), /Removing |Display label stream removed/, "nothing was announced or removed");
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  const text = output(result).replace(/\s+/g, " ");
+  assert.ok(text.includes("the label stream could not be read: Unexpected end of JSON input; nothing was removed"), `the removal step ends its sentence with what it did not do\n${text}`);
+  assert.doesNotMatch(text, /nothing was started/, "a command that starts nothing does not say so");
+  pass("a persisted-seal read that fails is refused and removes nothing");
+}
+
+const BROKER_ERROR = { code: 503, err_code: 10008, description: "JetStream system temporarily unavailable" };
+const DEAD_END = "this release has no command that clears it";
+
+/** The broker answers the persisted-seal read of the label stream with a JSON error (the reply is rewritten; what
+ *  nats-server answers for a damaged stream was not traced): `cotal up` and the removal step each print the broker's
+ *  code and description, end with what they did not do and the dead end, send nobody to check processes, and leave
+ *  the sealed empty stream and every file as they were. */
+async function errorAnswer(): Promise<void> {
+  const fixture = await stateFixture("earlier-sealed-empty");
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const answer = JSON.stringify({ type: "io.nats.jetstream.api.v1.stream_info_response", error: BROKER_ERROR });
+  const cases = [[["up", "--detach"], "started", 2], [["backup", "recover", fixture.attemptId, "--yes"], "removed", 2]] as const;
+  for (const [args, ending, nth] of cases) {
+    for (const form of args[0] === "up" ? [[]] as const : [[], ["--json"]] as const) {
+      const result = invoke([...args, ...form], {}, unreadableSealReply(nth, answer));
+      console.log(`$ cotal ${args[0] === "up" ? "up --detach" : "backup recover <attempt> --yes"} ${form.join(" ")}\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+      assert.match(output(result), /label reply rewritten: answer/, "the fault reached the persisted-seal read");
+      assert.notEqual(result.status, 0, output(result));
+      const text = output(result).replace(/\s+/g, " ");
+      assert.ok(text.includes(`${name}: the broker answered the read of the label stream with an error: ${BROKER_ERROR.description} (code ${BROKER_ERROR.code}, error code ${BROKER_ERROR.err_code})`), `the reason carries the broker's code and description\n${text}`);
+      assert.ok(text.includes(`; nothing was ${ending}; ${DEAD_END}`), `the sentence ends with nothing was ${ending} and the dead end\n${text}`);
+      assert.doesNotMatch(text, /check the stopped target|root's processes/, "no remedy sends a person to check processes");
+      assert.equal(existsSync(label), true, "the stream's folder is still there");
+      assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+      assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+    }
+  }
+  pass("a broker that answers the label stream read with an error is named with its code and description by up and by the removal step, with the dead end, and nothing changes");
+}
+
+/** The first read of the label stream fails on the private broker: `cotal up` and the removal step each name the
+ *  stream and end with what that command did not do, and neither leaves a trace in the folder or the journal. */
+async function firstReadFails(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const labelBefore = treeHash(label);
+  const preload = unreadableSealReply(1);
+  const sentence = (what: string) => `${name}: could not establish read-only restore storage: the label stream could not be read: Unexpected end of JSON input; nothing was ${what}`;
+  for (const [args, ending] of [[["up", "--detach"], "started"], [["backup", "recover", fixture.attemptId, "--yes"], "removed"]] as const) {
+    const result = invoke([...args], {}, preload);
+    console.log(`$ cotal ${args[0] === "up" ? "up --detach" : "backup recover <attempt> --yes"}\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+    assert.match(output(result), /label reply rewritten: malformed/, "the fault reached the first read");
+    assert.notEqual(result.status, 0, output(result));
+    const text = output(result).replace(/\s+/g, " ");
+    assert.ok(text.includes(sentence(ending)), `${args[0]} ends its sentence with nothing was ${ending}\n${text}`);
+    assert.equal(text.includes(sentence(ending === "started" ? "removed" : "started")), false, `${args[0]} says the other ending`);
+    assert.equal(existsSync(label), true, "the stream's folder is still there");
+    assert.equal(treeHash(label), labelBefore, "the stream's folder is byte-identical");
+    assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  }
+  pass("a first read of the label stream that fails is named by up as nothing started and by the removal step as nothing removed");
 }
 
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
@@ -141,13 +335,14 @@ function activeFixture(): Fixture {
   return { attemptId: journal.restore.attemptId, artifact, journal };
 }
 
-function treeHash(path: string, skip?: string): string {
+function treeHash(path: string, skip?: string, seen?: { entries: number }): string {
   const hash = createHash("sha256");
   const walk = (dir: string, rel: string): void => {
     for (const entry of readdirSync(dir).sort()) {
       const full = join(dir, entry), here = `${rel}/${entry}`;
       if (full === skip) continue;
       const stat = lstatSync(full);
+      if (seen) seen.entries++;
       hash.update(`${here}\0${stat.isDirectory() ? "d" : stat.isSymbolicLink() ? "l" : "f"}\0`);
       if (stat.isDirectory()) walk(full, here);
       else if (stat.isFile()) hash.update(readFileSync(full));
@@ -162,6 +357,16 @@ function storage(journal: Restoring, skip?: string): { journal: string; target: 
   const previous = journal.restore.previousSource?.identity.path;
   assert.ok(previous, "the attempt records its previous store");
   return { journal: createHash("sha256").update(readFileSync(journalPath)).digest("hex"), target: treeHash(journal.restore.targetPath, skip), previous: treeHash(previous) };
+}
+
+/** Everything a preview could write: the whole root (journal, lock files, the attempts folder, the store and the restore
+ *  target) and the home, with the restore target and the previous store each on its own, and how many entries were walked. */
+function everything(journal: Restoring): { hashes: Record<string, string>; entries: number } {
+  const previous = journal.restore.previousSource?.identity.path;
+  assert.ok(previous, "the attempt records its previous store");
+  const seen = { entries: 0 };
+  const hashes = { root: treeHash(root, undefined, seen), home: treeHash(home, undefined, seen), target: treeHash(journal.restore.targetPath, undefined, seen), previous: treeHash(previous, undefined, seen) };
+  return { hashes, entries: seen.entries };
 }
 
 /** Every command a refusal names, as the backticked `cotal ...` spans of what it printed. */
@@ -255,8 +460,9 @@ async function refusedEarlierRelease(): Promise<void> {
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by the refusals");
   const commands = [...new Set(refusals.flatMap((refusal) => named(output(refusal))))];
   console.log(`COLLECTED ${commands.length}: ${commands.map((command) => `\`${command}\``).join(", ")}`);
-  assert.deepEqual(commands, [RECOVER_STEP(attemptId)], "the commands the refusals name");
-  const ran = commands.map((command) => transcript(command.split(" ").slice(1)));
+  assert.deepEqual([...commands].sort(), [RECOVER_STEP(attemptId), "cotal up"].sort(), "the commands the refusals name");
+  for (const refusal of others.filter((other) => /Next/.test(output(other)))) assert.match(output(refusal).replace(/\s+/g, " "), /remove the target's display label stream, unless it is an empty one that `(?:pnpm )?cotal up` accepts, with `(?:pnpm )?cotal backup recover \S+ --yes`; preview it first with --dry-run\. Bare (?:pnpm )?cotal up then continues attempt/, "the next step names what the removal leaves alone");
+  const ran = [RECOVER_STEP(attemptId)].map((command) => transcript(command.split(" ").slice(1)));
   assert.deepEqual(ran.filter((result) => result.status !== 0), [], "a command a refusal names refuses too");
   pass("every command a refusal names in the earlier release's drifted label state runs without refusing");
 }
@@ -287,34 +493,53 @@ async function deadEndActive(): Promise<void> {
   pass("backup cleanup-fallback, run on purpose in that state, behaves as before");
 }
 
+const LEAVES_ALONE = "an empty display label stream that `cotal up` accepts (sealed, or left unsealed and empty by a crash)";
+
 /** What a dry run must not touch, with the answer it gave. */
 async function dryRunOpensNothing(sealed: boolean): Promise<void> {
   const { preload, trace } = spawnTrace();
   const fixture = sealed ? await stateFixture("earlier-sealed-empty") : await earlierReleaseFixture();
   const before = storage(fixture.journal);
+  const maintenance = join(root, ".cotal", "maintenance");
+  const untouched = everything(fixture.journal);
+  const control = join(maintenance, "attempts", "hash-control.tmp");
+  assert.equal(existsSync(join(maintenance, "attempts")), true, "the attempts folder exists before the preview");
+  writeFileSync(control, "x");
+  const touched = everything(fixture.journal);
+  rmSync(control);
+  assert.notEqual(touched.hashes.root, untouched.hashes.root, "a file written in the attempts folder changes the root hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "and removing it restores the hash");
   const held = acquireMaintenanceLock(root);
+  const lockedBefore = everything(fixture.journal);
+  assert.notEqual(lockedBefore.hashes.root, untouched.hashes.root, "the lock file the test holds is inside the root hash");
   let result: Run;
-  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); }
+  let lockedAfter: ReturnType<typeof everything>;
+  try { result = invoke(["backup", "recover", fixture.attemptId, "--dry-run"], {}, preload); lockedAfter = everything(fixture.journal); }
   finally { releaseMaintenanceLock(held); }
   assert.equal(result.status, 0, `a dry run answers while another process holds the maintenance lock\n${output(result)}`);
-  assert.match(output(result).replace(/\s+/g, " "), new RegExp(`removes ${name} only if it is not the sealed empty display label stream\\. Nothing was changed`));
+  assert.ok(output(result).replace(/\s+/g, " ").includes(`If the target is stopped, apply opens it privately and removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses, removes nothing, and the next step is \`cotal up\`. Nothing was changed: preview took no maintenance lock, started no broker and made no filesystem change.`), output(result));
   assert.doesNotMatch(output(result), /\brows?\b/i, "a dry run prints no row count");
   assert.equal(spawns(trace), 0, "the dry run started no broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are unchanged by hash");
-  console.log(`dry run (${sealed ? "sealed empty" : "drifted"}): exit 0 while this process held the lock, ${spawns(trace)} nats-server starts`);
+  assert.deepEqual(lockedAfter, lockedBefore, "while the lock was held, the root, the home, the target and the previous store are identical by hash");
+  assert.deepEqual(everything(fixture.journal), untouched, "once the lock is released, nothing but the lock file differs from before the preview");
+  assert.ok(untouched.entries > 50, `the hashes walked ${untouched.entries} entries`);
+  console.log(`dry run: ${untouched.entries} entries hashed in root, home, target and previous store, identical before and after`);
+  console.log(`dry run (${sealed ? "sealed empty" : "drifted"}): exit 0 while this process held the lock, ${spawns(trace)} private broker starts`);
   pass(`--dry-run in the ${sealed ? "sealed empty" : "drifted"} earlier-release state takes no lock, starts no broker and changes no storage`);
 }
 
+/** Counts what the CLI process really starts: the private broker is launched by a watchdog process spawned with
+ *  the broker's config under the maintenance attempts folder as an argument; that child spawns nats-server. */
 function spawnTrace(): { preload: string; trace: string } {
   const preload = join(root, "spawn-trace.cjs"), trace = join(root, "spawn-trace.log");
   writeFileSync(preload, `
     const fs = require('node:fs');
     const cp = require('node:child_process');
-    const { basename } = require('node:path');
     const spawn = cp.spawn;
-    cp.spawn = function(file, ...rest) {
-      if (/^nats-server(?:\\.exe)?$/.test(basename(String(file)))) fs.appendFileSync(${JSON.stringify(trace)}, 'nats-server\\n');
-      return spawn.call(this, file, ...rest);
+    cp.spawn = function(file, args, ...rest) {
+      if (Array.isArray(args) && args.some((arg) => /maintenance[\\\\/]attempts[\\\\/].*[.]conf$/.test(String(arg)))) fs.appendFileSync(${JSON.stringify(trace)}, 'private broker started\\n');
+      return spawn.call(this, file, args, ...rest);
     };
     require('node:module').syncBuiltinESMExports();
   `);
@@ -327,7 +552,8 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   const label = labelDirOf(fixture.journal);
   const before = storage(fixture.journal, label);
   const labelBefore = treeHash(label);
-  const done = invoke(["backup", "recover", fixture.attemptId, "--yes"]);
+  const { preload, trace } = spawnTrace();
+  const done = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, preload);
   console.log(`$ cotal backup recover <attempt> --yes\n  exit ${done.status}\n${output(done).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
   assert.equal(done.status, 0, output(done));
   const text = output(done);
@@ -336,6 +562,8 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   assert.match(text, /Removed stream:\s+KV_cotal_display_labels_label_wayout/);
   assert.equal(existsSync(label), false, "the stream's folder is gone");
   assert.notEqual(treeHash(label), labelBefore);
+  console.log(`removing step: ${spawns(trace)} broker starts counted`);
+  assert.equal(spawns(trace), 1, "the step that opens the target and removes the stream starts exactly one private broker");
   assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring, label), before, "journal bytes, every other part of the target and the previous store are identical by hash");
   const json = invoke(["backup", "recover", fixture.attemptId, "--yes", "--json"]);
   const again = scrub(json.stdout, fixture);
@@ -352,6 +580,51 @@ async function removesOnlyTheStream(rows: number): Promise<void> {
   assert.ok(journal?.state === "active" && journal.launch.displayLabelCut === null && journal.launch.displayLabelState === null, "the journal records the seal as the earlier-release recovery does");
   assert.equal(journal.restore.attemptId, fixture.attemptId, "the attempt identity is the one recorded before");
   pass(`recover --yes removes the drifted stream (${rows} rows) and only it, then plain up seals it empty and records the seal`);
+}
+
+/** An earlier release's commit intent whose target holds the unsealed empty canonical stream a crash left: the step
+ *  previews, refuses with the answer the sealed empty stream gets, removes nothing, and `up` seals and continues. */
+async function unsealedEmptyIsLeftAlone(): Promise<void> {
+  const fixture = await earlierReleaseFixture(0, {});
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const base = BASE_RECOVER["earlier-sealed-empty"]!;
+  const dry = invoke(["backup", "recover", fixture.attemptId, "--dry-run"]);
+  assert.equal(dry.status, 0, output(dry));
+  assert.ok(output(dry).replace(/\s+/g, " ").includes(`removes ${name} only if it is not ${LEAVES_ALONE}. For such a stream it refuses`), output(dry));
+  for (const form of [["--yes"], ["--yes", "--json"]]) {
+    const result = invoke(["backup", "recover", fixture.attemptId, ...form]);
+    assert.deepEqual({ status: result.status, stdout: scrub(result.stdout, fixture), stderr: scrub(result.stderr, fixture) }, base[form.join(" ")], `unsealed empty ${form.join(" ")} answers as the sealed empty stream does`);
+  }
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal, target and previous store are identical by hash");
+  must("up", "--detach");
+  await broker(async (manager) => {
+    const { config, state } = await manager.streams.info(name);
+    assert.equal(config.sealed, true);
+    assert.equal(state.messages, 0);
+  });
+  assert.equal(readMaintenanceJournal(root)?.state, "active");
+  pass("an unsealed empty label stream is previewed, left alone with the usual refusal, and sealed by plain up");
+}
+
+/** A refusal's next step is text: with the target's `jetstream` folder unreadable it is the forward-only sentence, and
+ *  the refusal still prints. The folder is unreadable by mode, or replaced by a regular file when this process may read anything. */
+async function unreadableListingKeepsRefusal(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const folder = join(fixture.journal.restore.targetPath, "jetstream");
+  const aside = `${folder}.aside`;
+  const asRoot = process.getuid?.() === 0;
+  if (asRoot) { renameSync(folder, aside); writeFileSync(folder, ""); } else chmodSync(folder, 0o000);
+  let result: Run;
+  try { result = invoke(["backup", "restore", fixture.artifact]); }
+  finally { if (asRoot) { rmSync(folder); renameSync(aside, folder); } else chmodSync(folder, 0o755); }
+  console.log(`$ cotal backup restore <artifact>\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.notEqual(result.status, 0, output(result));
+  assert.doesNotMatch(output(result), /EACCES|ENOTDIR|permission denied|not a directory/i, "no raw filesystem error replaces the refusal");
+  assert.match(output(result), /Request refused/);
+  assert.ok(output(result).replace(/\s+/g, " ").includes("recover forward with bare `cotal up`") || output(result).replace(/\s+/g, " ").includes("recover forward with bare `pnpm cotal up`"), output(result));
+  pass("a refusal whose target folder cannot be listed still prints, with the forward-only next step");
 }
 
 async function sameAsBase(state: State): Promise<void> {
@@ -385,6 +658,39 @@ function permissionsUnchanged(): void {
   pass("the permissions of every existing call form are those of the base, and the removal login holds STREAM.INFO and STREAM.DELETE on one stream");
 }
 
+/** An earlier release's commit intent whose target holds a file where the `jetstream` folder belongs: the
+ *  strict read of its label files fails, and every form of the command refuses by name and changes nothing. */
+async function unlistableStore(): Promise<void> {
+  const fixture = await earlierReleaseFixture();
+  const { attemptId } = fixture;
+  const target = fixture.journal.restore.targetPath;
+  rmSync(join(target, "jetstream"), { recursive: true });
+  writeFileSync(join(target, "jetstream"), "not a folder\n");
+  const before = treeHash(root);
+  const forms = [["--dry-run"], ["--dry-run", "--json"], ["--yes"], ["--yes", "--json"]] as const;
+  let checked = 0;
+  for (const form of forms) {
+    const result = transcript(["backup", "recover", attemptId, ...form]);
+    const json = (form as readonly string[]).includes("--json");
+    assert.equal(result.status, 2, `${form.join(" ")}: a refusal, not a raw error\n${output(result)}`);
+    assert.doesNotMatch(output(result), /\n\s+at |ENOTDIR.*\n.*\n.*at /, `${form.join(" ")}: no stack trace`);
+    const sentence = new RegExp(`${name}: the display label files of the stopped target ${target.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&")} could not be listed: .+; nothing was removed`);
+    if (json) {
+      const document = JSON.parse(result.stdout);
+      assert.equal(document.outcome, "refused", form.join(" "));
+      assert.equal(document.error.code, "LIFECYCLE_BLOCKED", form.join(" "));
+      assert.match(document.error.message, sentence, form.join(" "));
+    } else {
+      assert.match(output(result).replace(/\s+/g, " "), sentence, form.join(" "));
+      assert.match(output(result), /Code:\s+LIFECYCLE_BLOCKED/, form.join(" "));
+    }
+    assert.equal(treeHash(root), before, `${form.join(" ")}: the root's tree is identical`);
+    checked++;
+  }
+  assert.equal(checked, 4, "four forms were checked");
+  pass("backup recover over a target whose jetstream folder is a file refuses with LIFECYCLE_BLOCKED, the stream's name and 'nothing was removed', in all four forms, and changes nothing");
+}
+
 const BASE_PERMISSIONS = '{"one":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"update":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.CREATE.b","$JS.API.STREAM.INFO.b","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"dup":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.a","$JS.API.STREAM.INFO.a","$JS.API.STREAM.UPDATE.a"]},"sub":{"allow":["_INBOX_C1.>"]}},"emptyUpdate":{"pub":{"allow":["$JS.API.INFO","$JS.API.STREAM.NAMES","$JS.API.STREAM.CREATE.x","$JS.API.STREAM.INFO.x"]},"sub":{"allow":["_INBOX_C1.>"]}}}';
 
 const stateArg = (): State => {
@@ -400,6 +706,15 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--removes-only": [() => removesOnlyTheStream(process.argv.includes("--rows") ? 3 : 0), 1],
   "--same-as-base-only": [() => sameAsBase(stateArg()), 1],
   "--permissions-only": [permissionsUnchanged, 1],
+  "--unreadable-listing-only": [unreadableListingKeepsRefusal, 1],
+  "--unsealed-only": [unsealedEmptyIsLeftAlone, 1],
+  "--seal-read-only": [unreadableSealIsNotDrift, 1],
+  "--first-read-only": [firstReadFails, 1],
+  "--error-answer-only": [errorAnswer, 1],
+  "--owner-alive-only": [() => ownerRefusal("alive"), 1],
+  "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
+  "--owner-alive-sealed-only": [ownerAliveSealedEmpty, 1],
+  "--unlistable-only": [unlistableStore, 1],
 };
 
 try {
