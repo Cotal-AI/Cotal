@@ -185,6 +185,45 @@ async function ownerRefusal(kind: "alive" | "unknown"): Promise<void> {
   } finally { holder?.kill(); }
 }
 
+/** A preload that makes the second reply carrying the label stream's config and state unreadable on the CLI's own
+ *  broker connection: the first is the listing of the stream, the second is the persisted-seal read. */
+function unreadableSealReply(): string {
+  const path = join(root, "seal-reply-fault.cjs");
+  writeFileSync(path, `
+    const net = require('node:net');
+    const emit = net.Socket.prototype.emit;
+    let seen = 0;
+    net.Socket.prototype.emit = function (event, chunk, ...rest) {
+      if (event === 'data' && Buffer.isBuffer(chunk) && chunk.includes(${JSON.stringify(`"name":"${name}"`)}) && chunk.includes('"state"')) {
+        const frame = /^MSG (\\S+) (\\S+) (?:(\\S+) )?(\\d+)\\r\\n/.exec(chunk.toString('latin1'));
+        if (frame && frame[0].length + Number(frame[4]) + 2 === chunk.length && ++seen === 2) {
+          process.stderr.write('label reply rewritten: malformed\\n');
+          const payload = '{"config":';
+          const head = frame[0].replace(/\\d+\\r\\n$/, String(payload.length) + '\\r\\n');
+          return emit.call(this, event, Buffer.from(head + payload + '\\r\\n', 'latin1'), ...rest);
+        }
+      }
+      return emit.call(this, event, chunk, ...rest);
+    };
+  `);
+  return path;
+}
+
+/** The sealed empty stream whose persisted-seal read fails is not drift: the step refuses and removes nothing. */
+async function unreadableSealIsNotDrift(): Promise<void> {
+  const fixture = await stateFixture("earlier-sealed-empty");
+  const label = labelDirOf(fixture.journal);
+  const before = storage(fixture.journal);
+  const result = invoke(["backup", "recover", fixture.attemptId, "--yes"], {}, unreadableSealReply());
+  console.log(`$ cotal backup recover <attempt> --yes\n  exit ${result.status}\n${output(result).trimEnd().split("\n").map((line) => `  | ${line}`).join("\n")}`);
+  assert.match(output(result), /label reply rewritten: malformed/, "the fault reached the persisted-seal read");
+  assert.notEqual(result.status, 0, output(result));
+  assert.doesNotMatch(output(result), /Removing |Display label stream removed/, "nothing was announced or removed");
+  assert.equal(existsSync(label), true, "the stream's folder is still there");
+  assert.deepEqual(storage(readMaintenanceJournal(root) as Restoring), before, "journal bytes, target and previous store are identical by hash");
+  pass("a persisted-seal read that fails is refused and removes nothing");
+}
+
 /** (ii) An active restore of this release whose label stream directory is gone from the target. */
 function activeFixture(): Fixture {
   const artifact = absentArtifact();
@@ -455,6 +494,7 @@ const MODES: Record<string, [() => Promise<void> | void, number]> = {
   "--removes-only": [() => removesOnlyTheStream(process.argv.includes("--rows") ? 3 : 0), 1],
   "--same-as-base-only": [() => sameAsBase(stateArg()), 1],
   "--permissions-only": [permissionsUnchanged, 1],
+  "--seal-read-only": [unreadableSealIsNotDrift, 1],
   "--owner-alive-only": [() => ownerRefusal("alive"), 1],
   "--owner-unknown-only": [() => ownerRefusal("unknown"), 1],
 };
