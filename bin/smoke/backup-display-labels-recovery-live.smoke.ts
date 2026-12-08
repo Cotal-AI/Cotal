@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { displayLabelStreamConfig, isReachable, isStreamNotFound } from "@cotal-ai/core";
@@ -740,13 +740,17 @@ async function orphanHandshake(): Promise<void> {
   assert.ok(intent.state === "commit-intent");
   const labelDir = labelDirOf(intent);
   const orphan = join(attemptsDir, "restore-orphan.pids");
-  const unreadable = (ending: string) => new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${intent.restore.target.path.replaceAll(".", "\\.")}; nothing was started; ${ending}`);
-  for (const [what, content, ending] of [["empty", "", "this release has no command that clears it"], ["unparsable", "{\"broker\":", "remove that file once no broker of this root runs"]] as const) {
+  const store = intent.restore.target.path.replaceAll(".", "\\.");
+  const sentences = {
+    empty: new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty; it was written less than 30 seconds ago, so a start may still be under way; run \`.*up\` again in half a minute; nothing was started(?!;)`),
+    unparsable: new RegExp(`${name}: the record of a maintenance broker at ${orphan.replaceAll(".", "\\.")} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was started; remove that file once no broker of this root runs`),
+  };
+  for (const [what, content] of [["empty", ""], ["unparsable", "{\"broker\":"]] as const) {
     writeFileSync(orphan, content);
     for (let time = 1; time <= 3; time++) {
       const refused = invoke(["up"]);
       assert.notEqual(refused.status, 0, `${what} ${time}: ${output(refused)}`);
-      assert.match(output(refused), unreadable(ending), `${what} ${time}: the sentence says what is true for this record`);
+      assert.match(output(refused), sentences[what], `${what} ${time}: the sentence says what is true for this record`);
       assert.doesNotMatch(output(refused), /its watchdog stops it within seconds/, `${what} ${time}`);
       assert.deepEqual(launchOf(readMaintenanceJournal(root)), launchOf(intent));
     }
@@ -783,7 +787,8 @@ const leave = (file: string, content: string, aged: boolean): string => {
 const escaped = (text: string) => text.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const brokerRecordSentence = (record: string, ending: string) =>
   new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty, unreadable or names no process, so it cannot be shown that none holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; ${ending}`);
-const YOUNG_ENDING = "this release has no command that clears it";
+const youngSentence = (record: string) =>
+  new RegExp(`${name}: the record of a maintenance broker at ${escaped(record)} is empty; it was written less than 30 seconds ago, so a start may still be under way; run \`.*up\` again in half a minute; nothing was started(?!;)`);
 const HAND_STEP = "remove that file once no broker of this root runs";
 
 /** `up` over an old empty record with a `.conf` and an empty `.log` of the same start beside it, for the
@@ -800,8 +805,10 @@ async function clearedStart(what: string): Promise<string[]> {
     result = invoke(["up", "--detach"]);
   }
   if (result.status !== 0) found.push(`${what}: up exited ${result.status}`);
-  const line = output(result).split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
-  if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the printed line is ${JSON.stringify(line)}`);
+  const notice = (text: string) => text.split("\n").filter((entry) => entry.includes("the leftover record of an interrupted start"));
+  const line = notice(result.stderr);
+  if (line.length !== 1 || !line[0]!.includes(`removed the leftover record of an interrupted start: ${record}`)) found.push(`${what}: the line on stderr is ${JSON.stringify(line)}`);
+  if (notice(result.stdout).length) found.push(`${what}: the line is on stdout`);
   if (existsSync(record)) found.push(`${what}: the record is still there`);
   if (readFileSync(conf, "utf8") !== "{}\n" || !existsSync(log) || statSync(log).size !== 0) found.push(`${what}: the files beside the record were changed`);
   if (readMaintenanceJournal(root)?.state !== "active") found.push(`${what}: the journal is ${readMaintenanceJournal(root)?.state}`);
@@ -811,9 +818,9 @@ async function clearedStart(what: string): Promise<string[]> {
 }
 
 /** `up` with the record named by `file` there: it refuses with `sentence`, writes nothing and leaves the record as it was. */
-function refusedKeeping(what: string, file: string, sentence: (record: string) => RegExp): void {
+function refusedKeeping(what: string, file: string, sentence: (record: string) => RegExp): number | null {
   const record = join(attemptsDir, file);
-  const before = { launch: launchOf(readMaintenanceJournal(root)), stat: lstatSync(record), content: lstatSync(record).isSymbolicLink() ? undefined : readFileSync(record, "utf8") };
+  const before = { launch: launchOf(readMaintenanceJournal(root)), stat: lstatSync(record), content: lstatSync(record).isFile() ? readFileSync(record, "utf8") : undefined };
   const refused = invoke(["up", "--detach"]);
   assert.notEqual(refused.status, 0, `${what}: ${output(refused)}`);
   assert.match(output(refused), sentence(record), what);
@@ -823,6 +830,29 @@ function refusedKeeping(what: string, file: string, sentence: (record: string) =
   assert.equal(after.isSymbolicLink(), before.stat.isSymbolicLink(), what);
   if (before.content !== undefined) assert.equal(readFileSync(record, "utf8"), before.content, what);
   assert.deepEqual(launchOf(readMaintenanceJournal(root)), before.launch, what);
+  return refused.status;
+}
+
+/** `up` with the attempts folder itself unreadable: the refusal names the folder as unreadable, never tells
+ *  anyone to remove it, and the folder is as it was once its mode is back. */
+async function refusedUnreadableFolder(exitOfARecordRefusal: number | null): Promise<void> {
+  assert.notEqual(process.getuid?.(), 0, "mode 000 blocks a reader that is not root");
+  const kept = leave("restore-kept.conf", "{}\n", false);
+  const listing = readdirSync(attemptsDir);
+  assert.deepEqual(listing, ["restore-kept.conf"]);
+  const launch = launchOf(readMaintenanceJournal(root));
+  chmodSync(attemptsDir, 0o000);
+  let refused: ReturnType<typeof invoke>;
+  try { refused = invoke(["up", "--detach"]); } finally { chmodSync(attemptsDir, 0o700); }
+  console.log(`  · unreadable attempts folder: exit ${refused.status}: ${output(refused).trim().split("\n").join(" | ")}`);
+  assert.equal(refused.status, exitOfARecordRefusal);
+  assert.ok(output(refused).includes(`${name}: the folder ${attemptsDir} could not be read, so it cannot be shown that no maintenance broker holds ${targetOf(readMaintenanceJournal(root))}; nothing was started; this release has no command that clears it`), output(refused));
+  assert.doesNotMatch(output(refused), /remove that file/);
+  assert.deepEqual(readdirSync(attemptsDir), listing);
+  assert.equal(readFileSync(kept, "utf8"), "{}\n");
+  assert.deepEqual(launchOf(readMaintenanceJournal(root)), launch);
+  assert.equal(await isReachable(server), false, "no listener was started");
+  rmSync(kept);
 }
 
 /** A record the crash of a start can leave, empty and old, clears at the next `up`; every other shape refuses and stays. */
@@ -836,15 +866,18 @@ async function orphanRecordCleared(): Promise<void> {
   interruptAtCommitIntent(absent);
   const interrupted = await clearedStart("interrupted restore at commit intent");
   assert.deepEqual(activeStopped, []);
-  pass("an old empty record is removed by the next up of an active restore, with one line naming it, and the restore starts");
+  pass("an old empty record is removed by the next up of an active restore, with one line on stderr naming it, and the restore starts");
   assert.deepEqual(interrupted, []);
-  pass("an old empty record is removed by the next up of an interrupted restore, with one line naming it, and the restore starts");
+  pass("an old empty record is removed by the next up of an interrupted restore, with one line on stderr naming it, and the restore starts");
 
   must("down", "--yes");
   const young = leave("restore-young.pids", "", false);
-  refusedKeeping("young empty", "restore-young.pids", (record) => brokerRecordSentence(record, YOUNG_ENDING));
+  const exitOfARecordRefusal = refusedKeeping("young empty", "restore-young.pids", youngSentence);
   rmSync(young);
-  pass("a young empty record keeps the existing sentence and stays");
+  pass("a young empty record is refused with the true next step, not the claim that nothing clears it, and stays");
+
+  await refusedUnreadableFolder(exitOfARecordRefusal);
+  pass("an attempts folder that cannot be read is named as such, never offered for removal, and nothing is started");
 
   const live = leave("restore-live.pids", JSON.stringify({ broker: process.pid, watchdog: process.pid }), true);
   refusedKeeping("names a live process", "restore-live.pids", () => new RegExp(`${name}: a maintenance broker this root started may still hold .*; its watchdog stops it within seconds, then run .*up.* again; nothing was started`));
@@ -856,14 +889,19 @@ async function orphanRecordCleared(): Promise<void> {
   rmSync(unparsable);
   pass("a record that is not empty and cannot be read is refused with the hand step and stays");
 
+  const notRegular = (record: string) => new RegExp(`${name}: the entry at ${escaped(record)} is not a regular file, so it cannot be shown that no maintenance broker holds ${escaped(targetOf(readMaintenanceJournal(root)))}; nothing was started; this release has no command that clears it`);
   const aim = leave("restore-link-target", "", true);
   const link = join(attemptsDir, "restore-link.pids");
   symlinkSync(aim, link);
-  refusedKeeping("symbolic link", "restore-link.pids", (record) => brokerRecordSentence(record, HAND_STEP));
+  refusedKeeping("symbolic link", "restore-link.pids", notRegular);
   assert.equal(lstatSync(aim).size, 0);
   rmSync(link);
   rmSync(aim);
-  pass("a symbolic link named like a record is never removed");
+  const folder = join(attemptsDir, "restore-folder.pids");
+  mkdirSync(folder);
+  refusedKeeping("folder", "restore-folder.pids", notRegular);
+  rmSync(folder, { recursive: true });
+  pass("a symbolic link or a folder named like a record is never removed and is refused without a remove instruction");
 
   const evidenced = leave("restore-evidenced.pids", "", true);
   const evidence = leave("restore-evidenced.log", "[1] Starting nats-server\n", false);
@@ -902,7 +940,7 @@ const MODES: Record<string, [() => Promise<void>, number]> = {
   "--active-running-only": [activeRunning, 2],
   "--owed-then-recovered-only": [owedThenRecovered, 1],
   "--orphan-handshake-only": [orphanHandshake, 2],
-  "--orphan-record-cleared-only": [orphanRecordCleared, 8],
+  "--orphan-record-cleared-only": [orphanRecordCleared, 9],
   "--owed-cleanup-early-only": [owedCleanupEarlyAll, 1],
 };
 
