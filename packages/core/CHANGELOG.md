@@ -1,5 +1,12 @@
 # @cotal-ai/core
 
+## 0.199.5
+
+### Patch Changes
+
+- dd49032: A membership watch now delivers again within a few seconds of a broker restart. The endpoint re-arms its membership watches when the transport reconnects, so it no longer waits for the JetStream client to miss two idle heartbeats and recreate its ordered consumer. A reconnect check that finds the watch's consumer on the broker, on the same stream, changes nothing; a watch whose consumer is being recreated by the client library is left to the library for up to 30 seconds, and is replaced after that or when the library gives up. A replacement replays every current key with `update: false` and ends with a `replayed` change, as a new watch does. One loop per watch does the re-arming. A re-arm that fails keeps the watch's current consumer and is retried until it succeeds or the watch or endpoint stops, a reconnect during the pause between attempts starts the next attempt at once, and a delete of a retired consumer that fails never stops an arm. A failure is reported through the `warning` event once for a run of failures, and again when its kind changes. A re-arm that keeps being refused, because the watcher's grant was revoked or the membership store is gone for good, is retried for the life of the endpoint: the caller is not told that the watch ended. A consumer that a profile without the delete grant cannot delete is left to the broker's inactive threshold. Two behaviours differ from before: a rebuild whose re-arm fails no longer fails when the endpoint has no `error` listener, and the watch's consumer and retired-consumer requests are sent without the account-information request that the client otherwise sends first (`$JS.API.INFO`), so a credential without that grant can use them. Nothing on the wire changes.
+- c6c41ed: Setting up a space that already exists now sends 45 JetStream requests instead of 67. `setupSpaceStreams` no longer repeats the account check before every bucket it opens, and the stream and bucket checks reuse the read they already made instead of reading the same config again. Every check and every reconcile still runs, and a space that is drifted or partly missing ends in the state it ended in before.
+
 ## 0.199.4
 
 No changes in this release.
