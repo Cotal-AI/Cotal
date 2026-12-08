@@ -214,7 +214,8 @@ export async function onTargetBroker(root: string, journal: RecoverableRestoreRe
   try { broker = await startTargetBroker(root, journal, auth); }
   catch (error) { throw named("the maintenance broker did not start", error); }
   let failure: unknown;
-  try { await work(broker, labelFiles); } catch (error) { failure = error; }
+  try { await work(broker, labelFiles); }
+  catch (error) { failure = (error as Error).message?.startsWith(`${stream}:`) ? error : named("the label stream could not be read", error); }
   try { await broker.stop(); } catch (error) { failure ??= named("the maintenance broker did not stop", error); }
   if (failure) throw failure;
 }
