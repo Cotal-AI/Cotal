@@ -21,7 +21,7 @@ import { pathToFileURL } from "node:url";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
 import {
-  DEV_OWNER, createSpaceAuth, endpointRegistrationBarrier, epAuthBucket, epgateKey, evictDeniedPrincipals, isReachable,
+  DEV_OWNER, createSpaceAuth, credsClaims, endpointRegistrationBarrier, epAuthBucket, epgateKey, evictDeniedPrincipals, isReachable,
   loadEndpointRepairCursor, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity,
   parseEndpointGate, principalKey, provisionEndpointGateOpen, recordsBucket, saveEndpointRepairCursor, serveIssuanceGateKv, serverConfig,
   setupSpaceStreams, standaloneConnectOpts, MEMBERSHIP_INBOX_PREFIX,
@@ -49,7 +49,8 @@ const baseTransport = (await import(pathToFileURL(baseRequire.resolve("@nats-io/
 };
 /** A connection and bucket from the base checkout's own modules. */
 const baseBucket = async (creds: string, bucket: string): Promise<KV> => {
-  const nc = await baseTransport.connect({ servers: SERVERS, authenticator: baseTransport.credsAuthenticator(enc(creds)), maxReconnectAttempts: 0 });
+  // The reply inbox the product's own connect uses for these credentials: `_INBOX_<the credential's key>`.
+  const nc = await baseTransport.connect({ servers: SERVERS, authenticator: baseTransport.credsAuthenticator(enc(creds)), inboxPrefix: `_INBOX_${credsClaims(creds).sub}`, maxReconnectAttempts: 0 });
   baseConns.push(nc);
   return new baseKvm.Kvm(nc).open(bucket);
 };

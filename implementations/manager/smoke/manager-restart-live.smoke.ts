@@ -43,7 +43,7 @@ process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, DEV_OWNER, accountRevocations, credsClaims, mintMembershipObserverCreds, standaloneConnectOpts,
-  epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow, addAccountRevocations,
+  epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow, addAccountRevocations, reconcileSpaceMemoryBuckets,
   bindGoal, createGoal, commitGoalResult, readGoalResult, goalRefOf,
 } = await import("@cotal-ai/core");
 const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment, readAppliedClaim, replaceSpaceAccountAuth,
@@ -282,6 +282,8 @@ try {
     kids.push(next);
     releaseBroker = teardownOnSignal(next, dir);
     for (let i = 0; i < 60 && !(await isReachable(SERVERS)); i++) await wait(200);
+    // The Memory-backed presence and membership buckets are lost with the broker run; `cotal up` recreates them the same way.
+    await reconcileSpaceMemoryBuckets({ servers: SERVERS, space: SPACE, creds: await mintCreds(auth, newIdentity(), "provisioner") });
     delivery = await bootDeliveryDaemon({ space: SPACE, servers: SERVERS, auth, reloadStoreIdentity: store.identity, onEvict: () => { evictCalls++; } });
   };
   const currentRun = async () => {
@@ -327,8 +329,6 @@ try {
   const ahead = Math.floor(Date.now() / 1000) + 600;
   const observerCreds = (await store.get(membershipObserverCredsKey(SPACE, { injected: false, root: workspaceRoot })))!;
   const target = { space: SPACE, servers: SERVERS, store, observerCreds, log: () => {} };
-  await mgr?.stop();
-  mgr = undefined;
   await revokeUserKeysAtBroker(target, [{ key: serveKey, at: ahead, raise: true }]);
   const gateBefore = await readManagerGate(iid1);
   const refused = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
