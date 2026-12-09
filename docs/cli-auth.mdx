@@ -77,7 +77,7 @@ cotal auth redeem <private-handle-file> [--space <s>]
 | `grant <actor>` | Store an actor grant for an identity provider subject. A scoped grant needs all three of `--scope`, `--allow-subscribe` and `--allow-publish`. `--full` instead takes the wide default for every flag you leave off: all channels and the scope `spawn,run,role:default`. |
 | `revoke <actor>` | Retire and revoke an interactive actor grant. |
 | `mint <name>` | Issue a static credential for a fixed profile (`agent`, `observer`, `admin`) or an endpoint caller (`--endpoint <class>`). Write to a `0600` file with `--out`. |
-| `revoke-credential <key\|file>` | Revoke a static credential on a stopped local stack. The broker refuses it on the next `cotal up`. |
+| `revoke-credential <key\|file>` | Revoke a static credential on a stopped local stack. The broker refuses it on the next `cotal up`. It writes only the space's account record, and waits for any revocation the delivery daemon is making in the same space. |
 | `signer --out <file>` | Export existing account signing material to a private `0600` file. |
 | `handle inspect <file>` | Read offline claims from a handle file. Add `--space <s>` to check against the space's static signer and revocation records. |
 | `redeem <file>` | Reserved for capability handle redemption. The command currently refuses with `UNSUPPORTED`. |

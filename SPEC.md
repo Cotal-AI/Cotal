@@ -2045,6 +2045,36 @@ restart from empty progress on any mismatch, and MUST reopen only after every cu
 verifies. Cleanup occurs after reopen; a cursor that
 cannot be deleted cannot authorize a later freeze because that freeze has a different gate revision.
 
+**Broker-enforced revocation of a superseded serve family.** A ledger revoke denies new issuance;
+it does not stop the broker accepting a static JWT already issued. A composition MAY inject a
+broker revocation step into the endpoint barrier and reconciler; when it does:
+- Each serve JWT is minted on a fresh user key, and its `epcred` row records the key as
+  `credentialKey` together with the JWT's `iat`. The two are present together or not at all.
+- After the ledger revoke and before any eviction, the step adds every superseded key to the
+  space account's `revocations` with `at = max(now, row.exp)`. NATS refuses every JWT on the key
+  with `iat <= at`, and no JWT on a superseded key is minted again, so the entry cannot refuse a
+  successor. The barrier returns from the step only after the broker answered the update.
+- A row without `credentialKey` (written before keys were recorded) contributes the key bound to
+  that exact row by retained evidence (a credential whose digest is the row's `credentialId`). A
+  key is never derived from `holderPrincipal`. A row expired more than 60 s ago is skipped; any
+  other unbound row refuses, the gate stays frozen, and the refusal names when the last such row
+  expires.
+- Eviction and its verification key on the user key (CONNZ `authorized_user`), not the
+  principal, because a successor shares the principal. The repair cursor then also binds the
+  sorted superseded key set (`userKeys`) and records `revokedKeys`, `verifiedKeys` and any
+  `recoveredCredentialId`; these fields are absent when no step is injected.
+- The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
+  both take the space's claim lock and write only the space's account record. It publishes to
+  one proven standalone server (§13.13) and refuses otherwise. One update is in flight per
+  account. Before a push is sent, a durable note records it unconfirmed with the broker run's
+  `server_id`; only "jwt updated" clears the note. While the note names the current run, every
+  later publication refuses; a new run of the same broker clears it.
+- Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
+  configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
+  the configuration last rendered and re-admits keys revoked since, until the next `up`.
+- A caller that injects no step keeps the ledger revoke plus principal-keyed verified eviction
+  above.
+
 A standalone user-authorized service gate adds `authorityFamily: "service"` and a required
 `serviceAuthority` value. Its closed fields are `v: 1`, `assignmentDigest`, native
 `lifecycleUid`, `state: pending-root | approved | revoked`, `rootCredentialId`, `rootExpiresAt`,
