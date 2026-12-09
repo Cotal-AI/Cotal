@@ -172,7 +172,7 @@ try {
   c("it lists the race with both branches and the arm of the choice the run did not take",
     written === JSON.stringify([{ "race:first": [{ quick: ["sleep:quick"] }, { slow: ["sleep:slow"] }] }, { 'choice:first.index === "slow"': [{ then: ["sleep:never"] }] }]), written);
   c("every step the run journalled is a step the outline lists",
-    asked.journal.length > 0 && asked.journal.every((row) => row.kind !== "step" || written.includes(`"${row.effect}:${row.name}"`)), asked.journal.map((row) => row.step));
+    asked.journal.length > 0 && asked.journal.every((row) => row.kind !== "step" || written.includes(`"${row.effect}:${row.name}"`)), asked.journal.map((row) => (row.kind === "step" ? row.step : row.kind)));
   c("the rest of the view is the view without it", JSON.stringify((({ outline: _o, ...rest }) => rest)(asked)) === JSON.stringify(plain));
   const askedPage = await status(stepsRun, { outline: true, journal: { offset: 0 } });
   c("a journal page that asks carries it beside journalTotal",
