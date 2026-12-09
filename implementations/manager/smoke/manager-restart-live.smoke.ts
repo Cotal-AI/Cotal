@@ -43,10 +43,10 @@ process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, DEV_OWNER, accountRevocations, credsClaims, mintMembershipObserverCreds, standaloneConnectOpts,
-  epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow,
+  epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow, addAccountRevocations,
   bindGoal, createGoal, commitGoalResult, readGoalResult, goalRefOf,
 } = await import("@cotal-ai/core");
-const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment,
+const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment, readAppliedClaim, replaceSpaceAccountAuth,
   recordSingleUseKey, singleUseKeyKey, REVOCATION_PRUNE_MARGIN_SEC } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
 const { MANAGER_ENDPOINT } = await import("../src/manager-service-contract.js");
@@ -249,13 +249,84 @@ try {
   check("cell 7b: two more takeovers add no entries to the account claim",
     Object.keys(accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)).length === entriesBefore, entriesBefore);
 
+  // Cell 2c(b): an operator's saved entry on the serve key, slightly later than the stored one and not pushed. A seeded
+  // start's own takeover pushes the saved claim carrying it, records it, and mints the serve credential past it.
+  const serveKey = keys[0]!;
+  const saveEntry = async (at: number) => {
+    const saved = (await getSpaceAuth(store, SPACE))!;
+    await replaceSpaceAccountAuth(store, { space: SPACE, account: { ...saved.account, jwt: await addAccountRevocations(saved.operator.seed, saved.account.jwt, [{ key: serveKey, at, raise: true }]) } });
+  };
+  const serveCredsOf = (m: unknown) => (m as MgrPriv).servePlane.serviceServe!.creds!;
+  await mgr.stop();
+  mgr = undefined;
+  const operatorAt = Math.floor(Date.now() / 1000) + 2;
+  await saveEntry(operatorAt);
+  mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  await mgr.start();
+  const appliedB = accountRevocations((await readAppliedClaim(store, SPACE))!.accountJwt)[serveKey]!;
+  check("cell 2c(b): a seeded start's takeover pushes the saved operator entry, records it, and mints the serve credential past it",
+    appliedB >= operatorAt && credsClaims(serveCredsOf(mgr)).iat! > appliedB && (await tryConnect(serveCredsOf(mgr))) === "accepted",
+    { operatorAt, appliedB, iat: credsClaims(serveCredsOf(mgr)).iat });
+
+  // Cell 2c(c): the broker restarts and nothing is pushed since, so the applied record names the old server.
+  const restartBroker = async () => {
+    await delivery?.stop();
+    delivery = undefined;
+    const old = kids.pop()!;
+    if (old.exitCode === null && old.signalCode === null) { old.kill("SIGTERM"); await new Promise((r) => old.once("exit", r)); }
+    releaseBroker?.();
+    // The new run loads the saved claim, as `cotal up` renders it.
+    writeFileSync(join(dir, "server.conf"), serverConfig(auth, [(await getSpaceAuth(store, SPACE))!], { transport: { kind: "plaintext" }, port: PORT, storeDir: join(dir, "js") }));
+    const next = spawn("nats-server", ["-c", join(dir, "server.conf")], { stdio: "ignore" });
+    kids.push(next);
+    releaseBroker = teardownOnSignal(next, dir);
+    for (let i = 0; i < 60 && !(await isReachable(SERVERS)); i++) await wait(200);
+    delivery = await bootDeliveryDaemon({ space: SPACE, servers: SERVERS, auth, reloadStoreIdentity: store.identity, onEvict: () => { evictCalls++; } });
+  };
+  const currentRun = async () => {
+    const c = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "delivery"), tls: false }) });
+    try { return c.info!.server_id; } finally { await c.close(); }
+  };
+  await mgr.stop();
+  mgr = undefined;
+  await restartBroker();
+  const recordedRun = (await readAppliedClaim(store, SPACE))!.serverId;
+  const nearAt = Math.floor(Date.now() / 1000) + 1;
+  await saveEntry(nearAt);
+  mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  await mgr.start();
+  check("cell 2c(c): after a broker restart with no push since, a saved entry about a second ahead is waited past and the start completes",
+    recordedRun !== (await currentRun()) && credsClaims(serveCredsOf(mgr)).iat! > nearAt && (await tryConnect(serveCredsOf(mgr))) === "accepted",
+    { recordedRun, nearAt, iat: credsClaims(serveCredsOf(mgr)).iat });
+
+  // A saved entry 10 minutes ahead, saved before the broker restarted (so the new run enforces it), with no push since:
+  // the start's step skips it and logs why, nothing is published, and the start does not wait for it.
+  await mgr.stop();
+  mgr = undefined;
+  await saveEntry(Math.floor(Date.now() / 1000) + 600);
+  await restartBroker();
+  const recordBefore = (await readAppliedClaim(store, SPACE))!;
+  const logged: string[] = [];
+  const consoleError = console.error;
+  console.error = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+  const startedAt = Date.now();
+  const far = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  const farOutcome = await far.start().then(() => "started", (e: Error) => e.message);
+  const farMs = Date.now() - startedAt;
+  await far.stop().catch(() => {});
+  console.error = consoleError;
+  const recordAfter = (await readAppliedClaim(store, SPACE))!;
+  check("cell 2c(c): a saved entry 10 minutes ahead is not waited on: the step skips it and logs why, and publishes nothing",
+    farMs < 120_000 && logged.some((l) => /may not have applied \(broker restarted since the last applied claim\)/.test(l))
+      && recordAfter.pushKey === recordBefore.pushKey && !logged.some((l) => /manager startup: waiting/.test(l)),
+    { farMs, farOutcome, skip: logged.filter((l) => /may not have applied|waiting/.test(l)) });
+
   // Cell 2h: the running server applied a cutoff 10 minutes ahead on the serve key. The start refuses before the
   // freeze, naming when it can run, and changes nothing.
-  const serveKey = keys[0]!;
   const ahead = Math.floor(Date.now() / 1000) + 600;
   const observerCreds = (await store.get(membershipObserverCredsKey(SPACE, { injected: false, root: workspaceRoot })))!;
   const target = { space: SPACE, servers: SERVERS, store, observerCreds, log: () => {} };
-  await mgr.stop();
+  await mgr?.stop();
   mgr = undefined;
   await revokeUserKeysAtBroker(target, [{ key: serveKey, at: ahead, raise: true }]);
   const gateBefore = await readManagerGate(iid1);
