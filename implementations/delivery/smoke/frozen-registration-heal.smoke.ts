@@ -42,7 +42,7 @@ import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACTS_ENDPOINT, DEV_OWNER, KEYED_CURSOR_WITHOUT_STEP, RECORD_KINDS, REGISTRATION_OP_HEADER, REPAIR_FENCE_HEADER, accountRevocations, claimFrozenRegistration,
   credsClaims, endpointRegistrationBarrier, epAuthBucket, idFromCreds, mintCreds, mintLifecycleUid, newIdentity, observeAccountLivenessWithCreds, opMark,
-  principalKey, provisionEndpointGateOpen, reconcileEndpointGate, recordSpecKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest,
+  completeFrozenRegistrationFromSpec, principalKey, provisionEndpointGateOpen, reconcileEndpointGate, recordSpecKey, epgateKey, recordsBucket, saveEndpointRepairCursor, specIntentDigest,
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, HealNotYetEligible, PostReopenFailure, bootstrapDaemonEndpoint, brokerRevocationForDaemonEndpoint, daemonEndpointKey,
@@ -214,7 +214,9 @@ async function attributedFreeze(s: Stack, ttl = TTL) {
   const current = await recordsKv.get(specKey);
   const value = current?.operation === "PUT" ? JSON.parse(new TextDecoder().decode(current.value)) as unknown : { endpoint: ARTIFACTS_ENDPOINT, owner: DEV_OWNER, clusterDigests: [], protocol: { v: 1 } };
   const barrier = endpointRegistrationBarrier(kv, s.space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: iid, opId, attribution: { executor, intent: { specDigest: specIntentDigest(value) } } });
-  const freezeToken = (await barrier.freeze((await barrier.observe())!.revision))!;
+  const observed = await barrier.observe();
+  const freezeToken = observed?.state === "open" ? await barrier.freeze(observed.revision) : null;
+  if (freezeToken === null) throw new Error(`the test freeze needs an open gate, and the gate is ${observed?.state ?? "absent"}`);
   return { kv, recordsKv, iid, opId, executor, creds, specKey, value, freezeToken, barrier };
 }
 
@@ -248,8 +250,9 @@ async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
 
 /** Cells 4b, 4g, 4c, 4l, 4f and 4e: the fence and the outcome. */
 async function fenceOutcomes(s: Stack): Promise<void> {
-  const stream = await s.recordsStream();
+  // A fresh stream handle per read: the harness re-dials its executor connection when the instance id moves.
   const leaderHeader = async (key: string, name: string) => {
+    const stream = await s.recordsStream();
     const m = await stream.jsm.streams.getMessage(`KV_${stream.bucket}`, { last_by_subj: `$KV.${stream.bucket}.${key}` });
     return { value: m?.header?.get(name) || undefined, seq: m?.seq ?? 0 };
   };
@@ -264,6 +267,15 @@ async function fenceOutcomes(s: Stack): Promise<void> {
     } finally { await nc.close(); }
   };
   const gateOf = async () => (await s.gate())!;
+  // A refusing case leaves the gate frozen under its op and the repair's claim, so the next case could not
+  // freeze it. The test holds that op's barrier and reopens at the gate's current revision, with the
+  // registration revision at the spec's, as an operator's out-of-band repair would; no product path here.
+  const reopenForNextCase = async (c: Awaited<ReturnType<typeof attributedFreeze>>) => {
+    const g = await gateOf();
+    const specRev = (await c.recordsKv.get(c.specKey))?.revision ?? g.row.registrationRevision;
+    const ok = await c.barrier.reopen(g.revision, { generation: g.row.generation + 1, processEpoch: g.row.processEpoch, registrationRevision: specRev, nameAuthorityRevision: g.row.nameAuthorityRevision });
+    if (!ok) throw new Error("the test could not reopen the gate a refusing case left frozen");
+  };
 
   // 4b: no commit. The repair fences the spec at the same value and aborts at the fenced revision.
   let f = await attributedFreeze(s);
@@ -293,8 +305,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
     await wait((f.executor.exp + 62) * 1000 - Date.now());
     r = await repair(s);
     check(`4l: an advanced spec with ${label}: the repair refuses and the gate stays frozen`, /did not write it/.test(r) && (await gateOf()).row.state === "frozen", r);
-    await s.restartDaemon();
-    await bootstrapDaemonEndpoint(s.target(`4l-${label}`), spec()).catch(() => undefined);
+    await reopenForNextCase(f);
   }
 
   // 4f: an advanced spec with another value, signed by the op, still refuses.
@@ -303,18 +314,24 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   r = await repair(s);
   check("4f: an advanced spec whose value is not the frozen intent refuses; gate frozen", /not the frozen intent/.test(r) && (await gateOf()).row.state === "frozen", r);
-  await s.restartDaemon();
-  await bootstrapDaemonEndpoint(s.target("4f"), spec()).catch(() => undefined);
+  await reopenForNextCase(f);
 
-  // 4e: a fence that committed, then a crash before the reopen: every completer finds it and none completes.
+  // 4e: a repair that fenced and then crashed before its reopen: the next repair finds this freeze's own
+  // fence and aborts at its revision, never completing; the resuming registration completes nothing either.
   f = await attributedFreeze(s);
-  await writeSpec(f, f.value, [REPAIR_FENCE_HEADER, opMark(f.opId, f.freezeToken)]);
-  const resumed = await refusal(Promise.resolve(f.barrier.reopen(f.freezeToken, { generation: 99, processEpoch: 99, registrationRevision: 99, nameAuthorityRevision: 0 })).then((ok: boolean) => { if (!ok) throw new Error("reopen lost"); }));
+  const gateBefore = await gateOf();
+  const fencedRev = await writeSpec(f, f.value, [REPAIR_FENCE_HEADER, opMark(f.opId, f.freezeToken)]);
+  const resumedSees = await completeFrozenRegistrationFromSpec(f.recordsKv, {
+    endpoint: ARTIFACTS_ENDPOINT, instanceId: f.iid, barrier: f.barrier, freezeToken: f.freezeToken,
+    gate: { generation: gateBefore.row.generation, processEpoch: gateBefore.row.processEpoch, registrationRevision: gateBefore.row.registrationRevision, nameAuthorityRevision: gateBefore.row.nameAuthorityRevision },
+    op: { opId: f.opId, opToken: f.freezeToken, specDigest: specIntentDigest(f.value) }, stream: await s.recordsStream(),
+  });
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   r = await repair(s);
   after = await gateOf();
-  check("4e: a fence left by a crashed repair is recognised: the next repair aborts at the fenced revision and never completes",
-    r === "ok" && after.row.processEpoch !== 99 && after.row.state === "open", { r, resumed, after: after.row });
+  check("4e: a fence left by a crashed repair is recognised by the resuming completer and the next repair, which aborts at the fenced revision",
+    !resumedSees.completed && resumedSees.fenced?.outcome === "fenced" && r === "ok" && after.row.state === "open"
+      && after.row.registrationRevision === fencedRev && after.row.processEpoch === gateBefore.row.processEpoch, { r, resumedSees, after: after.row, fencedRev });
 
   // 4g: absent spec, as a first registration that froze before its spec write leaves it: the persisted
   // instance id moves to one with an open gate and no spec, and the attributed freeze is written there.
