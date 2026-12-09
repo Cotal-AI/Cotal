@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import {
   authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext,
-  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, parseEndpointGate, reconcileEndpointGate,
+  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
   writeServiceStatus, jwtFromCreds,
@@ -43,7 +43,8 @@ export interface DaemonEndpointTarget {
   tls?: boolean;
   /** The persisted instance id: the same id on every start, so a restart is a takeover. */
   instanceId: string;
-  /** The persisted serve identity: the same nkey on every start, so the gate's principal holds. */
+  /** The persisted serve identity: the gate's principal on every start. Its public key is the principal's
+   *  actor; each serve credential is signed on a fresh key of its own under that principal. */
   serveIdentity: Identity;
   log: (line: string) => void;
 }
@@ -123,7 +124,9 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     const grant = await authorizeServeGrant(recordsKv, {
       space: t.space, endpoint, instanceId: t.instanceId, epoch: processEpoch, holder: { owner: DEV_OWNER }, authority, readClusterArtifact, readProcessEpoch,
     });
-    const creds = await mintCreds(t.auth, t.serveIdentity, "endpoint-serve", { serveIssuance: fence, endpointServe: grant });
+    // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
+    // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
+    const creds = await mintCreds(t.auth, newIdentity(), "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
 }
