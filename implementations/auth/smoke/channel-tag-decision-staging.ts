@@ -471,15 +471,16 @@ type Handoff = { f: Fixture; original: Creator; basis: Awaited<ReturnType<typeof
 // Retire calls and installed controls are counted on the stand-in; the store and the retained log are read from the broker.
 async function earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided }: Handoff) {
   const retires = () => trace.filter(([step]) => step === "retire").length;
+  const acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
   const owners = async () => {
     const cut = { snapshot: { head: (await f.read()).head } } as unknown as DecisionCut;
-    return controls.map((control) => paths.inspect(cut, control).owner);
+    return acquired.map((control) => paths.inspect(cut, control).owner);
   };
   assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") },
     `an earlier terminal found at revalidation is handed off; retire calls on the stand-in: ${retires()}`);
   assert.equal(retires(), 0, "count of retire calls on the stand-in: this invocation appended nothing, so it cleans nothing");
-  assert.equal(trace.filter(([step]) => step === "acquire").length, controls.length);
-  assert.deepEqual(await owners(), controls.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
+  assert.equal(acquired.length, controls.length);
+  assert.deepEqual(await owners(), acquired.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
   assert.deepEqual(f.relinquished, [original.attempt]);
   assert.deepEqual(f.abandoned, [{ key: original.key, attempt: original.attempt, basis: before.position + 1 }], "one ticket for this key, attempt and basis");
   assert.deepEqual(await f.read(), decided, "read from the broker: the store holds only the outside edit");
@@ -497,7 +498,7 @@ async function earlierTerminal({ f, original, basis, before, trace, paths, contr
   assert.equal(outcome, "reconciled", "observed: recovery's answer for the emitted ticket");
   assert.deepEqual(added, [["intents"], ...controls.map((intent) => ["inspect", intent]), ...controls.map((intent) => ["retire", intent, operation])],
     "observed: stand-in calls recovery made, in order");
-  assert.deepEqual(left, controls.map(() => "absent"), "observed: stand-in controls still installed after recovery");
+  assert.deepEqual(left, acquired.map(() => "absent"), "observed: stand-in controls still installed after recovery");
   assert.deepEqual(await f.read(), decided, "observed: read from the broker after recovery");
 }
 
