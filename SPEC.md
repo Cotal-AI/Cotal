@@ -2192,6 +2192,11 @@ entry carrying that header is never read as the operation's commit. The repair t
 `generation + 1`, with `processEpoch` unchanged and `registrationRevision` set to the fenced revision
 (unchanged for a delete marker). The registered surface is the one before the freeze, at a later
 revision of the same value.
+**Signer holders and executor-grant holders are not fenced.** These checks hold against every party
+that does not hold the space's account signer or an endpoint executor grant. A party that holds
+either is the issuing authority: it can mint an executor credential under any actor, write the
+gate, spec, cursor or ledger rows, and push an account claim directly, so no check on those records
+excludes it.
 A `retired` gate RETAINS the
 terminalizing operation's intent as audit, and an idempotent terminal retry succeeds only
 for that SAME operation. **Successor coordinates are per-kind and derivable, never loose
