@@ -208,8 +208,12 @@ export async function readRequestLog(bound: LogBinding): Promise<RequestLogHisto
   return history;
 }
 
+/**
+ * `admitted`, when given, is read inside the authority's callback after its cut and before the witness's `begin` and the publish, with no `await` between;
+ * when it is false nothing is dispatched and the witness gets no new intent. Nothing holds it true until the broker accepts the record.
+ */
 export async function appendRequestLog(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead, event: Exclude<RequestLogEvent, { kind: "external" }>,
-  nonce = randomUUID(), row?: RequestLogCut["row"], checked?: RequestLogCut["checked"],
+  nonce = randomUUID(), row?: RequestLogCut["row"], checked?: RequestLogCut["checked"], admitted?: () => boolean,
 ): Promise<ChannelTagAppendResult> {
   const previous = history.points.at(-1), id = `${bound.placement.incarnation}:${nonce}`;
   const body = Buffer.from(JSON.stringify(head)), header = headerFor(bound, id, event, previous), encodedHeader = header.toString();
@@ -224,6 +228,7 @@ export async function appendRequestLog(bound: LogBinding, history: RequestLogHis
   const kind = event.kind === "terminal" && history.rows.get(event.ref)?.recovery ? "abort" : event.kind;
   const result = await bound.proofs.authority.accept({ kind, epoch: bound.epoch, at: head.now,
     floor: liveFloor(head) ?? head.floor, row, checked }, async (): Promise<ChannelTagAppendResult> => {
+    if (admitted && !admitted()) return "unavailable";
     if (!bound.proofs.witness.begin(previous ?? null, point)) return "unknown";
     let ack;
     try { ack = await bound.manager.jetstream().publish(bound.subject, body, { headers: header, retries: 1 }); }

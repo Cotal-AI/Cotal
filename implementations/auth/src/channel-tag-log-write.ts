@@ -84,7 +84,8 @@ async function recoverRow(bound: LogBinding, history: RequestLogHistory, key: st
   const current = history.snapshot!.head, state = history.rows.get(row.attempt);
   if (!state?.recovery || !current.registrations[key]?.terminal) return undefined;
   if (!state.cleanup) {
-    await appendRequestLog(bound, history, current, { kind: "cleanup", epoch: bound.epoch, ref: row.attempt }, undefined, row);
+    await appendRequestLog(bound, history, current, { kind: "cleanup", epoch: bound.epoch, ref: row.attempt }, undefined, row, undefined,
+      () => proved(history.snapshot!));
     history = await readRequestLog(bound);
   }
   return history.rows.get(row.attempt)?.cleanup ? history : undefined;
