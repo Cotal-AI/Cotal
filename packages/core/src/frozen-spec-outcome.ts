@@ -42,12 +42,9 @@ export function specIntentDigest(spec: unknown): string {
   return rawDigest(enc.encode(JSON.stringify(spec))).slice("sha256:".length);
 }
 
-/** Leader message get of `key`'s latest entry, headers included. A read failure throws. A KV that is
- *  not the client's Bucket (an in-memory test store) carries no headers, so it is read with `get`
- *  and every entry reads unattributed, which is what such a store's writes are. */
+/** Leader message get of `key`'s latest entry, headers included. A read failure throws. */
 export async function readFrozenSpecEntry(kv: KV, key: string): Promise<FrozenSpecEntry> {
-  if (!(kv instanceof Bucket)) return readPlainEntry(kv, key);
-  const bucket = kv;
+  const bucket = bucketOf(kv, "readFrozenSpecEntry");
   let m;
   try {
     m = await bucket.jsm.streams.getMessage(bucket.stream, { last_by_subj: bucket.subjectForKey(key) });
@@ -61,17 +58,6 @@ export async function readFrozenSpecEntry(kv: KV, key: string): Promise<FrozenSp
   const kind = m.header?.get("KV-Operation") ? "deleted" : "put";
   return { kind, revision: m.seq, ...(kind === "put" ? { value: m.data } : {}),
     ...(registrationOp ? { registrationOp } : {}), ...(repairFence ? { repairFence } : {}) };
-}
-
-async function readPlainEntry(kv: KV, key: string): Promise<FrozenSpecEntry> {
-  let e;
-  try {
-    e = await kv.get(key);
-  } catch (err) {
-    throw new EpEnvelopeError("unavailable", `the frozen registration's spec read-back failed; the gate stays frozen (SPEC 13.1): ${(err as Error)?.message ?? String(err)}`);
-  }
-  if (!e) return { kind: "absent", revision: 0 };
-  return e.operation === "PUT" ? { kind: "put", revision: e.revision, value: e.value } : { kind: "deleted", revision: e.revision };
 }
 
 /** A revision-pinned write of `value` (or the exact `bytes`) on `key` carrying one attribution header.

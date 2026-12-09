@@ -54,6 +54,8 @@ export function watchServeConnection(
   args: { creds: string; rowRevoked: () => Promise<boolean>; retire: (cause: RetireCause) => void; endpoint: string; log: (line: string) => void },
 ): { state: () => ServeConnection; stop: () => void } {
   let state: ServeConnection = { connection: "serving" };
+  // Read through a function: the status loop's writes are in other closures, so a direct read narrows.
+  const current = (): ServeConnection => state;
   let stopped = false;
   let lastRowCheck = 0;
   let checking = false;
@@ -64,7 +66,8 @@ export function watchServeConnection(
     args.retire(cause);
   };
   const retrying = (lastError: string): void => {
-    state = state.connection === "retrying" ? { ...state, lastError } : { connection: "retrying", since: new Date().toISOString(), lastError };
+    const cur = current();
+    state = cur.connection === "retrying" ? { ...cur, lastError } : { connection: "retrying", since: new Date().toISOString(), lastError };
   };
   const checkRow = (): void => {
     const now = Date.now();
@@ -82,8 +85,10 @@ export function watchServeConnection(
   void (async () => {
     for await (const s of nc.status()) {
       if (stopped) return;
-      if (s.type === "disconnect") retrying(state.connection === "retrying" ? state.lastError : "disconnected");
-      else if (s.type === "reconnect") state = { connection: "serving" };
+      if (s.type === "disconnect") {
+        const cur = current();
+        retrying(cur.connection === "retrying" ? cur.lastError : "disconnected");
+      } else if (s.type === "reconnect") state = { connection: "serving" };
       else if (s.type === "error") {
         retrying(s.error.message);
         if (isAuthError(s.error)) checkRow();
@@ -95,7 +100,7 @@ export function watchServeConnection(
     retire(`the serve connection closed${err ? `: ${err.message}` : ""}`);
   });
   return {
-    state: () => state,
+    state: current,
     stop: () => { stopped = true; clearTimeout(expiry); },
   };
 }

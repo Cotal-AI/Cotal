@@ -34,6 +34,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import type { KV } from "@nats-io/kv";
+import { asBucket } from "./_bucket-fake.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import {
   isReachable, createSpaceAuth, mintCreds, serverConfig, newIdentity, EpEnvelopeError, mintGeneration,
@@ -97,7 +98,7 @@ const regSvc = (kvArg: KV, a: Omit<Parameters<typeof registerServiceInstance>[1]
 function memKv(): KV {
   const store2 = new Map<string, { value: Uint8Array; revision: number; operation: "PUT" }>();
   let seq = 0;
-  return {
+  return asBucket({
     get: async (k: string) => store2.get(k),
     put: async (k: string, v: Uint8Array, o?: { previousSeq?: number }) => {
       if (o?.previousSeq === 0 && store2.has(k)) throw new Error(`wrong last sequence: ${k} exists`);
@@ -109,7 +110,7 @@ function memKv(): KV {
       store2.set(k, { value: v, revision: ++seq, operation: "PUT" });
       return seq;
     },
-  } as unknown as KV;
+  });
 }
 
 /** The shared in-memory §13.1 gate (`./_issuance-gate.ts`) in this smoke's space; a per-gate `space`
@@ -455,7 +456,7 @@ try {
   {
     const backing = new Map<string, { value: Uint8Array; revision: number; operation: "PUT" }>();
     let seq = 0;
-    const flakyKv = {
+    const flakyKv = asBucket({
       get: async (k: string) => backing.get(k),
       put: async (k: string, v: Uint8Array) => {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
@@ -468,7 +469,7 @@ try {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
         return seq;
       },
-    } as unknown as KV;
+    });
     const auth4: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec4 = { endpoint: "reg4", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "reg4", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });
@@ -491,7 +492,7 @@ try {
     const backing = new Map<string, { value: Uint8Array; revision: number; operation: "PUT" }>();
     let seq = 0;
     let loseSpecAck = false;
-    const kv1243 = {
+    const kv1243 = asBucket({
       get: async (k: string) => backing.get(k),
       put: async (k: string, v: Uint8Array) => {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
@@ -504,7 +505,7 @@ try {
         if (loseSpecAck && k.endsWith(".spec")) throw new Error("ack lost after the write committed");
         return seq;
       },
-    } as unknown as KV;
+    });
     const auth1243: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec1243 = { endpoint: "reg1243", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "reg1243", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });
@@ -537,7 +538,7 @@ try {
     const backing = new Map<string, { value: Uint8Array; revision: number; operation: "PUT" }>();
     let seq = 0;
     let failSpec = false;
-    const kv = {
+    const kv = asBucket({
       get: async (k: string) => backing.get(k),
       put: async (k: string, v: Uint8Array) => {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
@@ -550,7 +551,7 @@ try {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
         return seq;
       },
-    } as unknown as KV;
+    });
     const authority: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec = { endpoint: "regnc", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "regnc", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });
@@ -568,7 +569,7 @@ try {
     let loseSpecAck = false;
     let failSpecGet = false;
     let baselineRev = 0;
-    const kv = {
+    const kv = asBucket({
       get: async (k: string) => {
         const cur = backing.get(k);
         if (failSpecGet && k.endsWith(".spec") && cur && cur.revision > baselineRev)
@@ -586,7 +587,7 @@ try {
         if (loseSpecAck && k.endsWith(".spec")) throw new Error("ack lost after the write committed");
         return seq;
       },
-    } as unknown as KV;
+    });
     const authority: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec = { endpoint: "regrf", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "regrf", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });
@@ -617,7 +618,7 @@ try {
     let seq = 0;
     let losePromoteAck = false;
     let governWritesAfterArm = 0;
-    const kv = {
+    const kv = asBucket({
       get: async (k: string) => backing.get(k),
       put: async (k: string, v: Uint8Array) => {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
@@ -634,7 +635,7 @@ try {
         }
         return seq;
       },
-    } as unknown as KV;
+    });
     const authority: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec = { endpoint: "regp3b", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "regp3b", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });
@@ -652,7 +653,7 @@ try {
     let seq = 0;
     let loseReleaseAck = false;
     let governWritesAfterArm = 0;
-    const kv = {
+    const kv = asBucket({
       get: async (k: string) => backing.get(k),
       put: async (k: string, v: Uint8Array) => {
         backing.set(k, { value: v, revision: ++seq, operation: "PUT" });
@@ -669,7 +670,7 @@ try {
         }
         return seq;
       },
-    } as unknown as KV;
+    });
     const authority: ServiceNameAuthority = { authorize: (_n, o) => ({ authorized: o === "u_op", revision: 0 }) };
     const spec = { endpoint: "regrel", owner: "u_op", clusterDigests: [DC], protocol: { v: 1 as const } };
     const g = makeGate({ endpoint: "regrel", lifecycleUid: IID, generation: 0, processEpoch: EPOCH, registrationRevision: 0, nameAuthorityRevision: 0 });

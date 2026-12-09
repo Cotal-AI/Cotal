@@ -72,7 +72,18 @@ function memKv(): KV & {
       consumers: {
         delete: async () => true,
       },
+      // The leader message get a frozen-registration read makes: the latest entry of one key, with
+      // its KV operation header when it is a delete marker.
+      streams: {
+        getMessage: async (_stream: string, q: { last_by_subj: string }) => {
+          const stored = store.get(q.last_by_subj.slice("$KV.mem-kv.".length));
+          if (!stored) throw Object.assign(new Error("no message found"), { code: 10037 });
+          const header = new Map(stored.operation === "PUT" ? [] : [["KV-Operation", stored.operation]]);
+          return { seq: stored.revision, data: stored.value, header: { get: (k: string) => header.get(k) ?? "" } };
+        },
+      },
     },
+    subjectForKey: (key: string) => `$KV.mem-kv.${key}`,
     js: {
       consumers: {
         getPushConsumer: async (_stream: string, cc: { filter_subject?: string }) => {
