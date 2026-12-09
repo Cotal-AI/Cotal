@@ -1,9 +1,10 @@
 import { jetstreamManager } from "@nats-io/jetstream";
 import { displayLabelBucket, displayLabelStream } from "@cotal-ai/core";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { readJson } from "./_display-label-json.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 
 /** A purge of a channel whose card was removed and whose labels were kept clears them, and says so in the text, the JSON and the stored row. */
 export async function checkPurgeWord(f: { space: string; server: string; dataAccount: { pub: string; signingSeed: string }; cli: Cli; check: Check }) {
@@ -25,7 +26,7 @@ export async function checkPurgeWord(f: { space: string; server: string; dataAcc
     const middle = await row();
     const json = await cli("channel", "remove", name, "--purge", "--yes", "--space", space, "--json");
     const after = await row();
-    const reply = JSON.parse(json.out.trim()) as { result?: { displayLabels?: string; purged?: number; removed?: boolean } };
+    const reply = readJson(json, "JSON purge of kept labels") as { result?: { displayLabels?: string; purged?: number; removed?: boolean } };
     console.log("Purge word:", JSON.stringify({ before, text, middle, json, after }, null, 1));
     check("a purge that cleared kept labels of a channel with no card and no history prints 'cleared'", text.code === 0 &&
       /Display labels:\s+cleared\./.test(text.out) && !/Display labels:\s+checked/.test(text.out) && before?.labels.length === 1 && middle?.labels.length === 0 &&

@@ -3,7 +3,7 @@ import { ChannelLabelPurgeError, channelBucket, chatStream, chatSubject, clearCh
 import { openAuthorityClient } from "../src/authority-client.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 
 /** clearChannel on a user-auth mesh with a channel-purger bearer: without the signed-in session it refuses before removing anything, with it the whole purge runs. */
 export async function checkPurgerPath(f: { server: string; space: string; dataAccount: { pub: string; signingSeed: string }; owner: string; actor: string;

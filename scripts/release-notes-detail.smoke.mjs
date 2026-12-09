@@ -215,7 +215,7 @@ try {
 
   const desktop = parse(readFileSync(join(root, '.github/workflows/desktop.yml'), 'utf8')).jobs;
   const promotion = desktop['promote-release'];
-  suite.check('only successful native builds and uploads unlock serialized Latest promotion', [...promotion.needs].sort().join(',') === ['native-build', 'release', ...Object.keys(desktop).filter(name => name.startsWith('linux-'))].sort().join(',') && Object.keys(desktop).filter(name => name.startsWith('linux-')).length === 9 && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
+  suite.check('only successful native builds and uploads unlock serialized Latest promotion', [...promotion.needs].sort().join(',') === ['native-build', 'release', 'mac-proofs', 'mac-stage', ...Object.keys(desktop).filter(name => name.startsWith('linux-'))].sort().join(',') && Object.keys(desktop).filter(name => name.startsWith('linux-')).length === 9 && !promotion.if && promotion.concurrency.queue === 'max' && promotion.concurrency['cancel-in-progress'] === false);
   const promote = promotion.steps[0];
   const complete = githubLatest(promote);
   suite.check('six uploaded installers and the app update feed advance Latest', complete.status === 0 && complete.latest === `v${version}`, complete.stderr);

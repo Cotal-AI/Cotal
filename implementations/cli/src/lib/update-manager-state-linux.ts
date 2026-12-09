@@ -13,22 +13,22 @@ export function readSupervisorEnvironment(pid: number): NodeJS.ProcessEnv {
   }));
 }
 
-function canonical(path: string): string {
+export function canonicalStatePath(path: string): string {
   if (!isAbsolute(path)) throw new Error("relative state path");
   try { return realpathSync.native(path); }
   catch (error) {
     // A missing directory can acquire state later. A dangling symlink cannot prove separation.
     if (!missing(error) || lstatSync(path, { throwIfNoEntry: false })) throw error;
-    return join(canonical(dirname(path)), basename(path));
+    return join(canonicalStatePath(dirname(path)), basename(path));
   }
 }
 
-function within(root: string, path: string): boolean {
+export function withinStatePath(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function hasStateReferences(proc: string, overlaps: (path: string) => boolean): boolean {
+export function hasStateReferences(proc: string, overlaps: (path: string) => boolean): boolean {
   const sockets = new Set<string>();
   for (const fd of readdirSync(`${proc}/fd`)) {
     let path: string;
@@ -63,17 +63,17 @@ export function supervisorStateIsSeparate(pin: ProcessIdentityRecord | { pid: nu
     if (root.dev !== ownRoot.dev || root.ino !== ownRoot.ino || realpathSync.native(cwd) !== cwd) return false;
     const execution = executionIdentity();
     const install = dirname(dirname(execution?.logicalEntry ?? entry));
-    const projects = [findCotalRoot(), ...registeredRoots].map(canonical);
-    const project = canonical(findCotalRoot(cwd));
-    if (projects.some(own => within(own, project) || within(project, own))) return false;
+    const projects = [findCotalRoot(), ...registeredRoots].map(canonicalStatePath);
+    const project = canonicalStatePath(findCotalRoot(cwd));
+    if (projects.some(own => withinStatePath(own, project) || withinStatePath(project, own))) return false;
     const own = [homeCotalDir(), globalConfigDir(), join(process.env.XDG_RUNTIME_DIR || runtime, "cotal"),
       process.env.COTAL_SEAT_ROOT ?? join(homedir(), ".cotal", "seats"), install, dirname(dirname(entry)),
       join(dirname(dirname(install)), ".cotal-generations"),
-      ...projects.map(root => join(root, ".cotal"))].map(canonical);
+      ...projects.map(root => join(root, ".cotal"))].map(canonicalStatePath);
     const overlaps = (path: string) => {
       const clean = path.replace(/ \(deleted\)$/, "");
-      const resolved = canonical(clean);
-      return own.some(root => within(root, clean) || within(root, resolved) || within(resolved, root));
+      const resolved = canonicalStatePath(clean);
+      return own.some(root => withinStatePath(root, clean) || withinStatePath(root, resolved) || withinStatePath(resolved, root));
     };
     const peer = [env.COTAL_HOME || join(env.HOME, ".cotal"),
       join(env.XDG_CONFIG_HOME?.trim() || join(env.HOME, ".config"), "cotal"),

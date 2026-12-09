@@ -11,7 +11,8 @@ import { isConsumerAlreadyExists, isConsumerNotFound, isStreamNotFound } from ".
 import { effectiveReplay, effectiveReplayWindowMs, readChannelConfig, readChannelDefaults } from "./channels.js";
 import { isPermissionDenied } from "./permission-denied.js";
 import { hasStoredOrigin } from "./endpoint-provenance.js";
-import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta } from "./types.js";
+import { endpointChannelRoute, isRoutedPluginChannel, PLUGIN_CHANNEL_CATCHUP_AGE_MS } from "./endpoint-channel-route.js";
+import type { CotalMessage, DmHistoryRead, HistoryMessage, Delivery, MessageMeta, PluginMentionPointer } from "./types.js";
 import type { HistoryPage } from "./endpoint.js";
 
 type ChatHistoryRead = { untilSeq?: number; limit?: number; visitPage?: (page: readonly JsMsg[]) => Promise<void>; active?: () => boolean };
@@ -134,7 +135,7 @@ export class EndpointHistory {
   /** Per stream, the history-reader names of this connection's current reader id and the reads
    *  waiting for one (see {@link acquireHistoryReader}). */
   private readonly historyReaderSlots = new Map<string, HistoryReaderSlots>();
-  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointHistoryDeps, private readonly parts: Pick<EndpointParts, "controlPlane">) {}
+  constructor(private readonly identity: Readonly<EndpointIdentity>, private readonly conn: ConnectionState, private readonly lifecycle: Readonly<LifecycleState>, private readonly deps: EndpointHistoryDeps, private readonly parts: Pick<EndpointParts, "consumers" | "controlPlane">) {}
 
 
   /** Fetch recent messages from a channel's JetStream backlog. `signal` cancels the active pull and
@@ -152,6 +153,12 @@ export class EndpointHistory {
     channel: string,
     opts?: { limit?: number; signal?: AbortSignal; publisher?: { owner: string; actor: string } },
   ): Promise<HistoryMessage[]> {
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    if (route.kind !== "chat") {
+      const limit = opts?.limit ?? 100;
+      if (Number.isSafeInteger(limit) && limit <= 0) return [];
+      return (await this.channelHistoryPage(channel, { ...opts, limit })).items;
+    }
     const from = opts?.publisher;
     // A publisher is one principal. A `*` in either slot would widen the read back to any sender
     // while the caller believes it narrowed it, so both slots are checked as concrete tokens.
@@ -186,13 +193,14 @@ export class EndpointHistory {
     const jsm = this.conn.jsm ??= await jetstreamManager(this.conn.nc);
     const signal = AbortSignal.any([AbortSignal.timeout(10_000), ...(opts?.signal ? [opts.signal] : [])]);
     signal.throwIfAborted();
-    const stream = chatStream(this.identity.space);
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    const stream = route.stream;
     const name = chatHistDurable(this.identity.owner, this.identity.actor, this.deps.requireLifecycleUid("channelHistoryPage"));
     const from = opts?.publisher;
     // A `*` in either slot would widen the read back to any sender, so both are concrete tokens.
     const subject = from === undefined
-      ? chatSubject(this.identity.space, "*", "*", channel)
-      : chatSubject(this.identity.space, assertValidOwnerToken(from.owner), assertValidOwnerToken(from.actor), channel);
+      ? route.subject("*", "*")
+      : route.subject(assertValidOwnerToken(from.owner), assertValidOwnerToken(from.actor));
     const marker = randomUUID();
     let created: ConsumerInfo;
     for (;;) {
@@ -273,6 +281,9 @@ export class EndpointHistory {
    * field, and this method ignores it: the tag is derived from the subject the broker routed the
    * message on, the same derivation {@link listChannels} uses to name a channel in the first place.
    *
+   * This reads the chat rail only. A plugin (`ext`) channel of a space that has switched on is refused,
+   * because naming it here would read the chat stream, not the plugin stream.
+   *
    * A single channel family such as `events.>` uses one broker filter without enumerating its
    * concrete channels. Otherwise every channel must be concrete: mixing a family with other
    * filters, or using other wildcard patterns, is refused rather than risking overlapping filters.
@@ -298,6 +309,8 @@ export class EndpointHistory {
       // same aliasing `assertValidChannel` was written for on the policy path; the read path needs
       // it too, and it fails loud rather than serving a channel nobody asked for.
       assertValidChannel(channel);
+      if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel))
+        throw new Error(`multiChannelHistory reads the chat rail only; "${channel}" is a plugin channel in this space, read it with channelHistory`);
       return chatSubject(this.identity.space, "*", "*", channel);
     }))];
     // No channels is not an empty stream, but it IS an empty answer, and asking the broker for a
@@ -399,6 +412,35 @@ export class EndpointHistory {
     if (!Array.isArray(data?.items) || typeof data?.complete !== "boolean")
       throw new Error("readHistory: the delivery daemon returned a malformed page (expected { items, complete })");
     return { items: data.items as CotalMessage[], complete: data.complete };
+  }
+
+  async readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> {
+    const reply = await this.parts.controlPlane.requestDelivery("readPluginMentionHistory", { ...pointer });
+    if (!reply.ok) throw new Error(reply.error ?? "readPluginMentionHistory failed");
+    const data = reply.data;
+    if (!this.deps.isRecord(data) || !Object.hasOwn(data, "item")) throw new Error("invalid plugin mention history reply");
+    if (data.item === null) return undefined;
+    if (!this.deps.isRecord(data.item) || data.item.id !== pointer.message || data.item.channel !== pointer.channel ||
+        data.item.space !== this.identity.space || !Array.isArray(data.item.parts)) throw new Error("invalid plugin mention history reply");
+    return data.item as unknown as CotalMessage;
+  }
+
+  /** Daemon-only exact filtered read. Missing positions cannot slide forward to another post. */
+  async exactPluginHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> {
+    if (!this.conn.nc || !this.conn.jsm) throw new Error(this.deps.notLiveMsg());
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, pointer.channel);
+    if (route.kind === "chat") throw new Error("plugin history requires isolated channel routing");
+    const subject = route.subject("*", "*");
+    const signal = AbortSignal.timeout(4000);
+    const reader = await this.acquireHistoryReader(this.conn.nc, this.conn.jsm, route.stream, signal);
+    try {
+      const rows = await this.drainWindow(reader, [subject], pointer.seq, pointer.seq, 1, signal);
+      const row = rows[0];
+      return row?.seq === pointer.seq && subjectMatches(subject, row.subject) && row.msg.id === pointer.message &&
+        row.msg.channel === pointer.channel && row.msg.space === this.identity.space ? row.msg : undefined;
+    } finally {
+      this.releaseHistoryReader(reader);
+    }
   }
 
 
@@ -901,28 +943,29 @@ export class EndpointHistory {
    * The per-instance name means
    * calls must be serial — every reader here awaits to completion, so they are.
    */
-  async collectHistory(
+  private collectHistory(
     subject: string,
-    start: { seq: number } | { time: Date },
+    start: { seq: number } | { time: Date } | { last: true },
     opts: ChatHistoryRead = {},
+    stream = chatStream(this.identity.space),
   ): Promise<JsMsg[]> {
     // Serialize on the per-instance lock: the fixed `chathist_<id>` name means two concurrent reads
     // (recall + join-backfill + drop-marker can race in-process) would delete/recreate the consumer
     // under each other and cross-feed results. The chain makes the "serial callers" assumption true.
-    const run = this.histLock.then(() => this.collectHistoryInner(subject, start, opts));
+    const run = this.histLock.then(() => this.collectHistoryInner(stream, subject, start, opts));
     this.histLock = run.catch(() => {}); // keep the chain alive on error
     return run;
   }
 
 
   private async collectHistoryInner(
+    stream: string,
     subject: string,
-    start: { seq: number } | { time: Date },
+    start: { seq: number } | { time: Date } | { last: true },
     opts: ChatHistoryRead = {},
   ): Promise<JsMsg[]> {
     const { nc, js, jsm } = this.conn;
     if (!nc || !jsm || !js) throw new Error(this.deps.notLiveMsg());
-    const stream = chatStream(this.identity.space);
     const name = chatHistDurable(this.identity.owner, this.identity.actor, this.deps.requireLifecycleUid("chat history reads"));
     const out: JsMsg[] = [];
     let matched = 0;
@@ -941,7 +984,9 @@ export class EndpointHistory {
       inactive_threshold: nanos(30_000),
       ...("time" in start
         ? { deliver_policy: DeliverPolicy.StartTime, opt_start_time: start.time.toISOString() }
-        : { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start.seq }),
+        : "seq" in start
+          ? { deliver_policy: DeliverPolicy.StartSequence, opt_start_seq: start.seq }
+          : { deliver_policy: DeliverPolicy.Last }),
     });
     try {
       const consumer = await js.consumers.get(stream, name);
@@ -964,6 +1009,15 @@ export class EndpointHistory {
           if (page.length && opts.visitPage) await opts.visitPage(page);
         }
         if (got < want) {
+          if (stream !== chatStream(this.identity.space)) {
+            if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
+            const current = (await consumer.info()).num_pending;
+            if (current === 0) break;
+            if (got === 0 && current >= pending)
+              throw new Error("plugin channel history read ended before the requested window was complete");
+            pending = current;
+            continue;
+          }
           if (opts.visitPage) {
             if (nc.isClosed() || this.conn.nc !== nc) throw new Error(this.deps.notLiveMsg());
             // Retention can remove rows from the pending snapshot. A short page alone does not
@@ -978,6 +1032,56 @@ export class EndpointHistory {
       if (!nc.isClosed() && this.conn.nc === nc) await remove();
     }
     return out;
+  }
+
+  private async channelFrontier(channel: string): Promise<number> {
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    if (route.kind === "chat") return this.parts.consumers.chatFrontier();
+    await this.parts.consumers.manager();
+    const rows = await this.collectHistory(route.subject("*", "*"), { last: true }, { limit: 1 }, route.stream);
+    return rows[0]?.seq ?? 0;
+  }
+
+  async pluginJoinFrontier(channel: string): Promise<number | undefined> {
+    try { return await this.channelFrontier(channel); }
+    catch (error) {
+      if (isPermissionDenied(error) || isStreamNotFound(error)) throw error;
+      this.deps.emit("warning", error);
+      // Zero is a successful read of an empty channel, not a recovery position for a failed read.
+      return undefined;
+    }
+  }
+
+  /** Read plugin posts from their authoritative stream, without a stored-copy ACK. */
+  async recoverPluginHistory(channel: string, after: number, through: number, stillJoined: () => boolean): Promise<boolean> {
+    return after >= through || (await this.emitPluginHistory(channel, { seq: after + 1 }, through, stillJoined, false)) !== undefined;
+  }
+
+  private async emitPluginHistory(channel: string, start: { seq: number } | { time: Date }, through: number,
+    stillJoined: () => boolean, initialReplay: boolean): Promise<number | undefined> {
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    if (route.kind === "chat" || through < 1) return 0;
+    const subject = route.subject("*", "*");
+    const receipts = this.parts.consumers.pluginReceiptSnapshot(channel);
+    let rows: JsMsg[];
+    try { rows = await this.collectHistory(subject, start, { untilSeq: through }, route.stream); }
+    catch (error) {
+      if (isPermissionDenied(error) || isStreamNotFound(error)) throw error;
+      this.deps.emit("warning", error);
+      return undefined;
+    }
+    const delivery: Delivery = { ack: () => {}, nak: () => {}, durable: false };
+    let emitted = 0;
+    for (const row of rows) {
+      if (!stillJoined()) break;
+      const msg = this.deps.decodeHistory(row);
+      if (!msg || msg.from.id === this.identity.card.id) continue;
+      if (receipts.has(JSON.stringify([row.subject, msg.id])) ||
+          !this.parts.consumers.recordPluginReceipt(channel, row.subject, msg.id)) continue;
+      this.deps.emit("message", msg, delivery, { historical: initialReplay || Date.now() - msg.ts > PLUGIN_CHANNEL_CATCHUP_AGE_MS, kind: "channel" } satisfies MessageMeta);
+      if (++emitted % 128 === 0) await delay(0);
+    }
+    return emitted;
   }
 
 
@@ -1089,10 +1193,11 @@ export class EndpointHistory {
     if (!isConcreteChannel(channel)) return { messages: [], seqs: [], dropped: false, unanswered: true };
     const policy = await this.joinPolicyFresh(channel);
     if (!policy.replay) return { messages: [], seqs: [], dropped: true, unanswered: true };
-    const subject = chatSubject(this.identity.space, "*", "*", channel);
+    const route = endpointChannelRoute(this.identity.space, this.conn.pluginChannelsEnabled, channel);
+    const subject = route.subject("*", "*");
     let raw: JsMsg[];
     try {
-      raw = await this.collectHistory(subject, { seq: sinceSeq + 1 });
+      raw = await this.collectHistory(subject, { seq: sinceSeq + 1 }, {}, route.stream);
     } catch (e) {
       this.deps.emit("error", e as Error);
       if (isPermissionDenied(e)) throw e;
@@ -1117,7 +1222,11 @@ export class EndpointHistory {
     }
     let dropped: boolean;
     try {
-      dropped = await this.chatMayHaveLost(subject, sinceSeq);
+      // Plugin credentials cannot read stream-wide retention metadata. A gap before the first
+      // retained post may reflect eviction, so report it as possibly incomplete.
+      dropped = route.kind === "chat"
+        ? await this.chatMayHaveLost(subject, sinceSeq)
+        : (raw[0]?.seq ?? 0) > sinceSeq + 1;
     } catch (e) {
       // Completeness could not be read, so the read is reported as unanswered: nothing settles on it.
       this.deps.emit("error", e as Error);
@@ -1162,7 +1271,12 @@ export class EndpointHistory {
   async backfillArmed(frontiers: Map<string, number>, floorSeq?: number): Promise<number> {
     const filters: ReplayFilter[] = [];
     const now = Date.now();
+    let total = 0;
     for (const [channel, frontier] of frontiers) {
+      if (isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)) {
+        total += await this.backfillPluginJoin(channel, frontier, this.parts.consumers.pluginReplayFence(channel));
+        continue;
+      }
       const policy = await this.joinPolicyFresh(channel);
       if (!policy.replay || !this.identity.channels.includes(channel)) continue;
       const since = floorSeq === undefined && policy.windowMs !== undefined ? Math.max(0, now - policy.windowMs) : 0;
@@ -1170,7 +1284,6 @@ export class EndpointHistory {
     }
     const covers = (a: ReplayFilter, b: ReplayFilter) => patternCovers(a.channel, b.channel);
     const outer = filters.filter(b => !filters.some(a => a !== b && covers(a, b)));
-    let total = 0;
     const previous: ReplayFilter[] = [];
     for (const filter of outer) {
       const group = [filter, ...filters.filter(b => b !== filter && outer.find(a => covers(a, b)) === filter)];
@@ -1178,6 +1291,18 @@ export class EndpointHistory {
       previous.push(...group);
     }
     return total;
+  }
+
+  /** Finish initial replay for a plugin subscription with a confirmed frontier (including a retry). */
+  async backfillPluginJoin(channel: string, frontier: number, stillJoined: () => boolean): Promise<number> {
+    const policy = await this.joinPolicyFresh(channel);
+    if (!stillJoined()) return 0;
+    const since = policy.windowMs === undefined ? 0 : Date.now() - policy.windowMs;
+    const replayed = policy.replay
+      ? await this.emitPluginHistory(channel, since > 0 ? { time: new Date(since) } : { seq: 1 }, frontier, stillJoined, true)
+      : 0;
+    if (replayed !== undefined && stillJoined()) this.parts.consumers.rememberPluginHistory(channel, frontier);
+    return replayed ?? 0;
   }
 
   /** Replay policy + backfill window read straight from the registry bucket (vs the watch cache)
@@ -1189,7 +1314,8 @@ export class EndpointHistory {
     // KV keys, so a per-channel get would throw. Read only the space defaults for it; concrete
     // channels still get their per-channel override.
     const [cfg, defaults] = await Promise.all([
-      isConcreteChannel(channel) ? readChannelConfig(this.conn.channelKv, channel) : Promise.resolve(undefined),
+      isConcreteChannel(channel) && !isRoutedPluginChannel(this.conn.pluginChannelsEnabled, channel)
+        ? readChannelConfig(this.conn.channelKv, channel) : Promise.resolve(undefined),
       readChannelDefaults(this.conn.channelKv),
     ]);
     return { replay: effectiveReplay(cfg, defaults), windowMs: effectiveReplayWindowMs(cfg, defaults) };

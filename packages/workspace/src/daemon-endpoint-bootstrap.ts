@@ -128,7 +128,7 @@ async function handOver(
   const name = endpoint.endpoint;
   const instanceId = await loadOrCreateDaemonEndpointInstanceId(store, space, name);
   const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, name);
-  const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log };
+  const reg = { auth: target.auth, servers: target.servers, space, tls: target.tls, instanceId, serveIdentity, log, store };
   const minted = mode === "register" ? await registerDaemonEndpoint(reg, endpoint) : await remintDaemonEndpointServe(reg, endpoint);
   for (const cred of endpoint.storeCreds)
     await store.put(daemonEndpointKey(space, name, cred.kind), await mintCreds(target.auth, newIdentity(), cred.profile));

@@ -727,6 +727,7 @@ async function runStartedDelivery(
   // delivery-admin rail's `reloadCreds` (explicit class-2 adoption) also reloads the membership feed's
   // rw connection via this hook.
   await ep.startPlane3((owner, lifecycleUid) => ep.aclForOwner(owner, lifecycleUid), {
+    readPluginChannelAuthority: true,
     reloadMembershipCreds: async (expected?: string) => {
       if (!membership) {
         // Absent feed: a FAILURE when the renewal owner EXPECTED a membership generation (it re-signed
@@ -745,7 +746,7 @@ async function runStartedDelivery(
     // loudly on a pre-evictor space. Rare repair/flip step — never a standing $SYS conn here.
     evictPrincipal: (principal, connections) => executeEviction(server, scanTarget, principal, kickAuthority, connections),
     // The same executor over a set: one shared sweep for a large credential family's holders.
-    evictPrincipals: (principals) => executeEvictions(server, scanTarget, principals, "evictPrincipals", kickAuthority),
+    evictPrincipals: (principals, userKeys) => executeEvictions(server, scanTarget, principals, "evictPrincipals", kickAuthority, undefined, userKeys),
     // Plane-claim liveness oracle (#29 HIGH 3): read-only $SYS CONNZ per call; the auth plane's
     // stale-claim reclaim gates on this verdict (any refusal/unknown blocks takeover, fail-closed).
     planeConnLiveness: (query) => executePlaneLiveness(server, scanTarget, query),

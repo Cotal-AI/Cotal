@@ -75,7 +75,7 @@ const jq = doc => {
   process.exit(result.status);
 };
 if (args[0] === 'api' && args[1].endsWith('/jobs')) {
-  const key = filter.includes('native-build') ? 'jobs-native' : 'jobs-linux';
+  const key = filter.includes('mac-') ? 'jobs-mac' : filter.includes('native-build') ? 'jobs-native' : 'jobs-linux';
   if (fails(key)) refuse('gh: Server Error (HTTP 502)');
   jq({ jobs: state.jobs.map(([name, status, conclusion]) => ({ name, status, conclusion: conclusion === undefined ? null : conclusion })) });
 }
@@ -109,14 +109,15 @@ function run(scenario: Scenario) {
 }
 
 const done = "completed";
-const nativeDone = [["native-build (macos-15)", done, "success"], ["native-build (macos-15-intel)", done, "success"], ["native-build (windows-2022)", done, "success"]];
-const nativeRunning = [...nativeDone.slice(0, 2), ["native-build (windows-2022)", "in_progress"]];
+const nativeDone = [["native-build (macos-15, app,dmg)", done, "success"], ["native-build (macos-15-intel, app,dmg)", done, "success"], ["native-build (windows-2022, nsis,msi)", done, "success"]];
+const macDone = [["mac-proofs (macos-15)", done, "success"], ["mac-proofs (macos-15-intel)", done, "success"], ["mac-stage (ARM64)", done, "success"], ["mac-stage (X64)", done, "success"]];
+const nativeRunning = [...nativeDone.slice(0, 2), ["native-build (windows-2022, nsis,msi)", "in_progress"]];
 const linuxDone = [["linux-package", done, "success"], ["linux-stage", done, "success"]];
-const ended: State = { jobs: [...nativeDone, ...linuxDone], artifacts: ARTIFACTS };
+const ended: State = { jobs: [...nativeDone, ...macDone, ...linuxDone], artifacts: ARTIFACTS };
 const without = (name: string) => ARTIFACTS.filter(artifact => artifact !== name);
 const attached = (uploads: string[]) => uploads.filter(line => line.startsWith("ok ")).map(line => line.split(" ")[2]).sort();
 const everything = [...ARTIFACTS].sort();
-const windowsMissing: State = { jobs: [...nativeDone, ...linuxDone], artifacts: without("desktop-release-Windows-X64") };
+const windowsMissing: State = { jobs: [...nativeDone, ...macDone, ...linuxDone], artifacts: without("desktop-release-Windows-X64") };
 const windowsRunning: State = { jobs: [...nativeRunning, ...linuxDone], artifacts: without("desktop-release-Windows-X64") };
 
 test("a clean run attaches every platform and leaves, as before", { skip }, () => {
@@ -133,7 +134,7 @@ test("a clean run attaches every platform and leaves, as before", { skip }, () =
 
 test("one failed read, download or upload does not end the job; the loop tries again and attaches every platform", { skip }, () => {
   // The first state has a platform that is not there yet, so the job needs a second pass whatever fails in the first.
-  for (const key of ["jobs-native", "jobs-linux", "artifacts:desktop-release-macOS-X64", "download:desktop-release-macOS-X64"]) {
+  for (const key of ["jobs-native", "jobs-mac", "jobs-linux", "artifacts:desktop-release-macOS-X64", "download:desktop-release-macOS-X64"]) {
     const result = run({ states: [windowsMissing, ended], failures: { [key]: [1] } });
     assert.equal(result.status, 0, `${key}: ${result.out}`);
     assert.match(result.out, /All 4 platforms attached\./, key);
@@ -176,6 +177,10 @@ test("a read that keeps failing ends the job after the bound, with a line that n
   assert.match(jobs.out, new RegExp(`::error::.*${BOUND} passes in a row.*native builds`));
   assert.doesNotMatch(jobs.out, /Builds ended without installers/, "a read that could not be made is not reported as a missing platform");
   assert.deepEqual(attached(jobs.uploads), without("desktop-release-Windows-X64").sort(), "what could be read is attached");
+  const mac = run({ states: [windowsMissing], failures: { "jobs-mac": "always" } });
+  assert.equal(mac.status, 1, mac.out);
+  assert.equal(mac.sleeps, BOUND - 1);
+  assert.match(mac.out, new RegExp(`::error::.*${BOUND} passes in a row.*macOS jobs`));
   const linux = run({ states: [windowsMissing], failures: { "jobs-linux": "always" } });
   assert.equal(linux.status, 1, linux.out);
   assert.equal(linux.sleeps, BOUND - 1);
@@ -193,7 +198,7 @@ test("a read that keeps failing ends the job after the bound, with a line that n
 
 test("every platform attached ends the wait even when a read of the jobs keeps failing", { skip }, () => {
   // Nothing is missing is known from the loop's own uploads, so no read is needed to say so.
-  for (const key of ["jobs-native", "jobs-linux"]) {
+  for (const key of ["jobs-native", "jobs-mac", "jobs-linux"]) {
     const result = run({ states: [ended], failures: { [key]: "always" } });
     assert.equal(result.status, 0, `${key}: ${result.out}`);
     assert.match(result.out, /All 4 platforms attached\./, key);
@@ -213,7 +218,7 @@ test("a pass without a failed read starts the count again", { skip }, () => {
 });
 
 test("builds that end without a platform still fail with the existing error, also after a failed read", { skip }, () => {
-  const missing: State = { jobs: [...nativeDone, ...linuxDone], artifacts: without("desktop-release-macOS-X64") };
+  const missing: State = { jobs: [...nativeDone, ...macDone, ...linuxDone], artifacts: without("desktop-release-macOS-X64") };
   const plain = run({ states: [missing] });
   assert.equal(plain.status, 1, plain.out);
   assert.match(plain.out, /::error::Builds ended without installers for: desktop-release-macOS-X64/);

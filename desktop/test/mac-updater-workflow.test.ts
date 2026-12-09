@@ -53,7 +53,7 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   const closed = workflow.jobs['updater-closed-window'];
   assert.equal(closed.if, "github.event_name == 'workflow_dispatch' && inputs.updater_closed_window");
   assert.equal(closed.needs, undefined);
-  const excluded = ['render', 'native-build', ...Object.keys(workflow.jobs).filter(name => name.startsWith('linux-') && name !== 'linux-stage')];
+  const excluded = ['render', 'native-build', 'mac-proofs', ...Object.keys(workflow.jobs).filter(name => name.startsWith('linux-') && name !== 'linux-stage')];
   assert.ok(excluded.filter(name => name.startsWith('linux-')).length >= 8, 'the Linux jobs that run on a dispatch are covered');
   for (const name of excluded) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window\b/, `${name} excludes the closed-window case`);
   const preference = workflow.jobs['updater-closed-window-preference'];
@@ -64,7 +64,7 @@ test("hosted Mac proof is explicit, ARM first, and uses immutable shared fixture
   for (const name of excluded) assert.match(workflow.jobs[name].if, /!inputs\.updater_closed_window_preference/, `${name} excludes the preference case`);
   assert.match(workflow.jobs['linux-stage'].if, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
   assert.match(workflow.jobs.release.if, /startsWith\(github\.ref, 'refs\/tags\/v'\)/);
-  assert.ok(['native-build', 'release'].every(name => workflow.jobs['promote-release'].needs.includes(name)));
+  assert.ok(['native-build', 'release', 'mac-proofs', 'mac-stage'].every(name => workflow.jobs['promote-release'].needs.includes(name)));
   assert.ok(Object.entries(workflow.jobs).every(([name, job]) => !JSON.stringify((job as { needs?: unknown }).needs ?? []).includes('updater-closed-window')));
   assert.equal(workflow.jobs['updater-windows']['runs-on'], 'windows-2022');
   assert.equal(proof.on.workflow_call.inputs.fixture_head.required, true);

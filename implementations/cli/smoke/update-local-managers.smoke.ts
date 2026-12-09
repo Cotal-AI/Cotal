@@ -321,6 +321,9 @@ async function checkRenamedManagerInstall(): Promise<void> {
         [generated.entry, generatedMapping, "generation"], [aliasEntry, own.mapping, "alias"],
         [siblingEntry, own.mapping, "sibling"], [nodeOptions.entry, nodeOptions.mapping, "node-options"], [foreign.entry, foreign.mapping, "plain"],
       ] as const) {
+        // The plain cell's unanswered-custody check takes down this broker and owns its replacement.
+        // Reuse the live broker for the deleted service before the plain cell starts its Manager.
+        if (mode === "plain") await checkDeletedServiceManagerUpdate({ entry: own.entry, launch: stage("deleted-service"), root, env, server });
         const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
         const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
         const releaseChild = teardownOnSignal(child);
@@ -346,7 +349,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
           assert.ok(await settled(), `real Manager mapped its own PTY dependency: ${output}`);
           if (mode === "foreign-alias") {
             rmSync(deletedAlias);
-            checkUnrelatedManagerUpdate(own.entry, join(root, "isolated-update"), env, space, child.pid!);
+            await checkUnrelatedManagerUpdate(own.entry, join(root, "isolated-update"), env, space, child.pid!);
           } else if (mode === "plain" || mode === "generation") {
             if (mode === "generation") {
               assert.deepEqual(localUpdateManagers({ space }, own.entry), [], "a self-updated foreign Manager does not block while its launch entry resolves");
@@ -428,7 +431,239 @@ async function checkRenamedManagerInstall(): Promise<void> {
   }
 }
 
-function checkUnrelatedManagerUpdate(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number): void {
+async function checkDeletedServiceManagerUpdate({ entry, launch, root, env, server }: {
+  entry: string; launch: { entry: string; prefix: string }; root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  const { appendFileSync, existsSync, readlinkSync } = await import("node:fs");
+  const { serviceInstances, serviceInstanceStore } = await import("../src/lib/service-instances.js");
+  const project = join(root, "deleted-service-project");
+  mkdirSync(project, { mode: 0o700 });
+  mkdirSync(join(project, ".cotal"), { mode: 0o700 });
+  const space = `deleted-service-${process.pid}`;
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = env.COTAL_HOME;
+  try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { process.env.COTAL_HOME = previousHome; }
+  await awaitBrokerReady(() => isReachable(server), { servers: server, attempts: 50, delayMs: 100 });
+  const moveCwd = join(launch.prefix, "move-cwd");
+  const heldReference = join(root, "deleted-service-update", ".cotal", "held-reference");
+  // Keep the registered project and its live records intact. Move only the service child's cwd
+  // into its disposable launch tree after the controller has established native readiness.
+  appendFileSync(launch.entry, `\nimport { existsSync as fixtureExists, openSync as fixtureOpen, closeSync as fixtureClose } from "node:fs";
+if (process.argv.includes("__service-manager")) {
+  let held;
+  let moved = false;
+  const waitForFixtureCwd = setInterval(() => {
+    if (!moved && fixtureExists(${JSON.stringify(moveCwd)})) {
+      process.chdir(${JSON.stringify(launch.prefix)});
+      moved = true;
+    }
+    if (fixtureExists(${JSON.stringify(heldReference)})) held ??= fixtureOpen(${JSON.stringify(heldReference)}, "r");
+    else if (held !== undefined) { fixtureClose(held); held = undefined; }
+  }, 25);
+  waitForFixtureCwd.unref();
+}\n`);
+  const controller = spawn(process.execPath, [launch.entry, "manager", "start", "--foreground", "--plain", "--space", space,
+    "--console-port", "0"], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+  const release = teardownOnSignal(controller);
+  let output = "";
+  let ownedManager: { pid: number; token: string } | undefined;
+  for (const pipe of [controller.stdout, controller.stderr]) pipe.on("data", chunk => { output += chunk; });
+  try {
+    await once(controller, "spawn");
+    const deadline = Date.now() + 60_000;
+    const ready = () => /Owned (?:service )?process running/.test(output);
+    while (!ready() && controller.exitCode === null && controller.signalCode === null && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(ready(), output);
+
+    process.env.COTAL_HOME = env.COTAL_HOME;
+    let manager;
+    let stateDirectory;
+    try { manager = serviceInstances(space, "manager")[0]; stateDirectory = serviceInstanceStore(space).directory(); }
+    finally { process.env.COTAL_HOME = previousHome; }
+    const pin = manager?.record.value.process;
+    assert.ok(manager?.record.value.state === "running" && pin && stateDirectory, "controller records the running service child");
+    assert.deepEqual(identityRecord(pin.pid), pin);
+    const argv = readFileSync(`/proc/${pin.pid}/cmdline`, "utf8").split("\0");
+    assert.ok(argv.includes(launch.entry) && argv.includes("__service-manager"), "the service child loaded the copy about to be deleted");
+    ownedManager = pin;
+    const cwd = `/proc/${pin.pid}/cwd`;
+    writeFileSync(moveCwd, "");
+    const moveDeadline = Date.now() + 5_000;
+    while (readlinkSync(cwd) !== launch.prefix && Date.now() < moveDeadline)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(readlinkSync(cwd), launch.prefix);
+    rmSync(launch.prefix, { recursive: true });
+    assert.equal(existsSync(launch.entry), false, "the service Manager's entire launch copy was deleted");
+    assert.equal(readlinkSync(cwd), `${launch.prefix} (deleted)`);
+    const checkVetoes = await deletedServiceVetoes({ project, space, server, pin, peerEnv: env, instancePath: manager.path, heldReference, install: launch.prefix,
+      stateDirectory, instanceId: manager.name, launchRequestId: manager.record.value.launchRequestId, entry });
+    await checkUnrelatedManagerUpdate(entry, join(root, "deleted-service-update"), env, space, pin.pid, checkVetoes);
+  } finally {
+    await killAndAwaitExit(controller);
+    release();
+    // The controller normally reaps its child. A deleted cwd can break its graceful teardown.
+    if (ownedManager) {
+      const current = identityRecord(ownedManager.pid);
+      if ("token" in current && current.token === ownedManager.token) {
+        try { process.kill(ownedManager.pid, "SIGKILL"); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+    }
+  }
+}
+
+async function deletedServiceVetoes({ project, space, server, pin, peerEnv, instancePath, heldReference, install, stateDirectory, instanceId, launchRequestId, entry }: {
+  project: string; space: string; server: string; pin: { pid: number; token: string }; peerEnv: NodeJS.ProcessEnv;
+  instancePath: string; heldReference: string; install: string; stateDirectory: string; instanceId: string; launchRequestId: string; entry: string;
+}): Promise<(fixture: UnrelatedUpdateFixture) => Promise<void>> {
+  const { copyFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const { basename } = await import("node:path");
+  const { canonicalLocalProcessPath, identityPinPath, MANAGER_PIDFILE, serviceIdentityPath, serviceStartupPath, spaceSegment } = await import("@cotal-ai/workspace");
+  const context = { space, instanceId, launchRequestId, stateDirectory };
+  const registry = join(peerEnv.COTAL_HOME!, "meshes", `${spaceSegment(space)}.json`);
+  const definition = join(stateDirectory, "../definitions", `${spaceKey("manager")}.json`);
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: project, space });
+  return async ({ updater, assertRefused }) => {
+    const configAlias = join(updater.HOME!, "peer-config");
+    symlinkSync(peerEnv.XDG_CONFIG_HOME!, configAlias);
+    try { assertRefused("aliased connector config", { XDG_CONFIG_HOME: configAlias }); }
+    finally { unlinkSync(configAlias); }
+    assertRefused("shared runtime", { XDG_RUNTIME_DIR: peerEnv.XDG_RUNTIME_DIR });
+    assertRefused("shared seat root", { COTAL_SEAT_ROOT: join(peerEnv.HOME!, ".cotal", "seats") });
+    assertRefused("deleted launch install overlaps the updater's seat state", { COTAL_SEAT_ROOT: install });
+
+    const localServiceRoot = join(updater.COTAL_HOME!, "services");
+    const localInstances = join(localServiceRoot, spaceKey(space), "instances");
+    mkdirSync(localInstances, { recursive: true, mode: 0o700 });
+    copyFileSync(instancePath, join(localInstances, basename(instancePath)));
+    try { assertRefused("local instance records this lifetime outside the mesh registry"); }
+    finally { rmSync(localServiceRoot, { recursive: true }); }
+
+    const oldHome = process.env.COTAL_HOME;
+    process.env.COTAL_HOME = updater.COTAL_HOME;
+    try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+    finally { process.env.COTAL_HOME = oldHome; }
+    const localRegistry = join(updater.COTAL_HOME!, "meshes", `${spaceSegment(space)}.json`);
+    try { assertRefused("the local registry records the project and its live Manager"); }
+    finally { unlinkSync(localRegistry); }
+
+    for (const [label, path] of [["registration", registry], ["definition", definition], ["instance", instancePath],
+      ["identity", serviceIdentityPath(context)], ["serving receipt", serviceStartupPath(context)], ["project pid pin", identityPinPath(pidfile)]] as const) {
+      const aside = `${path}.fixture-aside`;
+      renameSync(path, aside);
+      try { assertRefused(`missing ${label}`); }
+      finally { renameSync(aside, path); }
+    }
+    const pinPath = identityPinPath(pidfile);
+    const priorPin = readFileSync(pinPath);
+    writeFileSync(pinPath, `${pin.pid} ${BigInt(pin.token) + 1n}\n`);
+    try { assertRefused("mismatched project lifetime"); }
+    finally { writeFileSync(pinPath, priorPin); }
+    const fds = `/proc/${pin.pid}/fd`;
+    const waitForReference = async (expected: boolean) => {
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const held = readdirSync(fds).some(fd => {
+          try { return [heldReference, `${heldReference} (deleted)`].includes(readlinkSync(join(fds, fd))); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+        });
+        if (held === expected) return;
+        assert.ok(Date.now() < deadline, "fixture Manager did not change its held file reference");
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+    writeFileSync(heldReference, "");
+    try { await waitForReference(true); assertRefused("open file in updated project state"); }
+    finally { unlinkSync(heldReference); await waitForReference(false); }
+    await checkDeletedServiceKernelVetoes(entry, pin, updater, heldReference, serviceStartupPath(context));
+  };
+}
+
+async function checkDeletedServiceKernelVetoes(entry: string, pin: { pid: number; token: string }, env: NodeJS.ProcessEnv,
+  localPath: string, startupReceipt: string): Promise<void> {
+  const { default: fs } = await import("node:fs");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const { localUpdateManagers } = await import("../src/lib/update-managers.js");
+  const { supervisorMayServe } = await import("../src/lib/manager-proc.js");
+  const { randomUUID } = await import("node:crypto");
+  const read = fs.readFileSync;
+  const proc = `/proc/${pin.pid}`;
+  const sockets = fs.readdirSync(`${proc}/fd`).flatMap(fd => {
+    try { return /^socket:\[(\d+)\]$/.exec(fs.readlinkSync(join(proc, "fd", fd)))?.[1] ?? []; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  });
+  assert.ok(sockets.length, "the broker-connected Manager has an open socket");
+  const cwd = process.cwd();
+  const keys = ["HOME", "COTAL_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "COTAL_SEAT_ROOT"] as const;
+  const previous = keys.map(key => process.env[key]);
+  try {
+    process.chdir(env.HOME!);
+    for (const key of keys) {
+      if (env[key] === undefined) delete process.env[key]; else process.env[key] = env[key];
+    }
+    for (const mode of ["unreadable maps", "overlapping mapping", "overlapping socket", "changed start token"] as const) {
+      let checkedMaps = false;
+      fs.readFileSync = ((path: Parameters<typeof read>[0], ...args: unknown[]) => {
+        if (path === `${proc}/maps`) {
+          checkedMaps = true;
+          if (mode === "unreadable maps") throw Object.assign(new Error("fixture maps permission denied"), { code: "EACCES" });
+          if (mode === "overlapping mapping") return `${String(Reflect.apply(read, fs, [path, ...args]))}1-2 rw-p 0 00:00 1 ${localPath}\n`;
+        }
+        if (path === `${proc}/net/unix` && mode === "overlapping socket") {
+          return `${String(Reflect.apply(read, fs, [path, ...args]))}0: 0 0 0 1 01 ${sockets[0]} ${localPath}\n`;
+        }
+        if (path === `${proc}/stat` && checkedMaps && mode === "changed start token") {
+          const stat = String(Reflect.apply(read, fs, [path, ...args])), end = stat.lastIndexOf(")") + 2;
+          const fields = stat.slice(end).split(" ");
+          fields[19] = String(BigInt(pin.token) + 1n);
+          return stat.slice(0, end) + fields.join(" ");
+        }
+        return Reflect.apply(read, fs, [path, ...args]);
+      }) as typeof read;
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => localUpdateManagers({}, entry), new RegExp(`Manager pid ${pin.pid}.*has no proven CLI entry`), mode);
+        checkedMaps = false;
+        assert.throws(() => supervisorMayServe(`deleted-service-${process.pid}`, entry), new RegExp(`supervise pid ${pin.pid}.*has no proven CLI entry`), mode);
+      } finally { fs.readFileSync = read; syncBuiltinESMExports(); }
+      assert.deepEqual(identityRecord(pin.pid), pin, `${mode} leaves the original Manager lifetime in place`);
+    }
+    // The protected reader opens the file and reads through its descriptor; change only the
+    // decoded second receipt, keeping the real file and the child untouched.
+    const parse = JSON.parse;
+    const receipt = read(startupReceipt, "utf8");
+    let reads = 0;
+    JSON.parse = ((input: string, ...args: unknown[]) => {
+      const value = Reflect.apply(parse, JSON, [input, ...args]);
+      if (input === receipt && ++reads === 2) value.launchRequestId = randomUUID();
+      return value;
+    }) as typeof JSON.parse;
+    try {
+      assert.throws(() => localUpdateManagers({}, entry), new RegExp(`Manager pid ${pin.pid}.*has no proven CLI entry`));
+      assert.equal(reads, 2, "the receipt changed between the two native startup reads");
+      reads = 0;
+      assert.throws(() => supervisorMayServe(`deleted-service-${process.pid}`, entry), new RegExp(`supervise pid ${pin.pid}.*has no proven CLI entry`));
+      assert.equal(reads, 2, "the target guard also rechecks the native startup receipt");
+    } finally { JSON.parse = parse; }
+    assert.deepEqual(identityRecord(pin.pid), pin, "a changed startup receipt leaves the original Manager lifetime in place");
+  } finally {
+    process.chdir(cwd);
+    keys.forEach((key, index) => {
+      const value = previous[index];
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    });
+  }
+}
+
+interface UnrelatedUpdateFixture {
+  updater: NodeJS.ProcessEnv;
+  assertRefused(cell: string, extra?: NodeJS.ProcessEnv): void;
+}
+
+async function checkUnrelatedManagerUpdate(entry: string, root: string, env: NodeJS.ProcessEnv, space: string, pid: number,
+  vetoes?: (fixture: UnrelatedUpdateFixture) => Promise<void>): Promise<void> {
   const version = JSON.parse(readFileSync(join(entry, "../../package.json"), "utf8")).version as string;
   const seed = join(root, "config/cotal/seed");
   mkdirSync(seed, { recursive: true, mode: 0o700 });
@@ -447,22 +682,33 @@ esac
 `, { mode: 0o700 });
   const pin = identityRecord(pid);
   assert.ok("token" in pin);
+  const assertManagerStillRunning = (cell: string) => {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    assert.doesNotMatch(stat.slice(stat.lastIndexOf(")") + 2), /^[TtZXx] /, `${cell} leaves the Manager running`);
+    assert.deepEqual(identityRecord(pid), pin, `${cell} leaves the original Manager lifetime in place`);
+  };
   const updater = { ...env, HOME: root, COTAL_HOME: join(root, "state"), XDG_CONFIG_HOME: join(root, "config"),
     XDG_RUNTIME_DIR: join(root, "runtime"), PATH: `${join(root, "tools")}:${env.PATH}` };
-  const update = (extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [entry, "update"], {
+  const update = (extra: NodeJS.ProcessEnv = {}) => spawnSync(process.execPath, [entry, "update", "--plain"], {
     cwd: root, encoding: "utf8", timeout: 30_000, env: { ...updater, ...extra },
   });
+  const assertRefused = (cell: string, extra?: NodeJS.ProcessEnv) => {
+    const result = update(extra);
+    assertManagerStillRunning(cell);
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, `${cell}: ${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, new RegExp(`installed connector reconciliation admission:.*Manager pid ${pid}.*has no proven CLI entry`), cell);
+    assert.ok(result.stderr.includes(`kill -TERM ${pid}`), result.stderr);
+  };
+  assertRefused("the same-home update", { COTAL_HOME: env.COTAL_HOME });
+  await vetoes?.({ updater, assertRefused });
   const result = update();
+  assertManagerStillRunning("the separate-home update");
   assert.ifError(result.error);
   assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
   assert.match(result.stdout, /connector integrations refreshed/);
-  const shared = update({ COTAL_HOME: env.COTAL_HOME });
-  assert.ifError(shared.error);
-  assert.equal(shared.status, 1, `${shared.stdout}${shared.stderr}`);
-  assert.ok(shared.stderr.includes(`Manager pid ${pid}`) && shared.stderr.includes(`kill -TERM ${pid}`), shared.stderr);
   assert.ok(readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(space));
-  assert.deepEqual(identityRecord(pid), pin, "the unrelated Manager keeps running");
-  console.log("update custody: unrelated Manager with a deleted launch alias stays live");
+  console.log("update custody: unrelated Manager with a deleted launch entry stays live");
 }
 
 async function checkBindMountedManager({ source, target, env, project, space, server, prefix, manifestEntry, currentEntry, mapping }: {

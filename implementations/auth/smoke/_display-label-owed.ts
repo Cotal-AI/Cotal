@@ -7,7 +7,7 @@ import { readMaintenanceJournal } from "@cotal-ai/workspace";
 import { tagsCommand } from "../../cli/src/commands/tags.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Options = Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space" | "dataAccount"> & {
   channel: string; cli: Cli; cliWith: (extra: Record<string, string>, ...args: string[]) => ReturnType<Cli>; root: string;

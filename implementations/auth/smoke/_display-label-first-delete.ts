@@ -7,7 +7,7 @@ import { channelBucket, chatStream, chatSubject, displayLabelBucket, displayLabe
 import { openAuthorityClient } from "../src/authority-client.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 
 const run = promisify(execFile);
 const storeExists = "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material. Nothing was removed.";

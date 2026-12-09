@@ -210,6 +210,22 @@ export function serviceInstances(space: string, definition?: string): ServiceIns
   return rows.filter((row) => definition === undefined || row.record.value.definition === definition);
 }
 
+/** Enumerate the service store independently of the mesh registry. */
+export function localServiceRecordSpaces(): string[] {
+  const root = join(homeCotalDir(), "services");
+  let directory;
+  try { directory = lstatSync(root); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  protectedLocalDirectory(root);
+  if (!directory.isDirectory() || directory.isSymbolicLink() || (localRecordAccess() === "posix" && (directory.uid !== process.getuid!() || (directory.mode & 0o077) !== 0))) throw new CommandFailure("refused", "PERMISSION_DENIED", "the service instance namespace is not an owned private directory; extension removal did not assume an empty inventory");
+  return readdirSync(root, { withFileTypes: true }).flatMap(entry => {
+    const space = spaceFromSegment(`space.${entry.name}`);
+    if (space === undefined) return [];
+    if (!entry.isDirectory() || entry.isSymbolicLink()) throw new CommandFailure("refused", "SCHEMA_INVALID", "a service space namespace is not a physical directory; extension removal did not skip its possible instances");
+    return [space];
+  });
+}
+
 /** `members-running` is Windows only: the launched program exited while other processes of its job
  *  still run under its live custodian. */
 export type ServiceProcessState = "running" | "members-running" | "gone" | "previous-boot" | "foreign-host" | "foreign-pid" | "unreadable" | "unresolved-launch";
@@ -274,18 +290,8 @@ export function instanceProjection(row: ServiceInstanceSnapshot) {
  *  store itself, including spaces no longer present in the mesh-selection registry. No provider
  *  is imported and an unreadable/foreign/unresolved instance never counts as stopped. */
 export function assertExtensionServiceInstancesStopped(pkg: string): void {
-  const root = join(homeCotalDir(), "services");
-  let directory;
-  try { directory = lstatSync(root); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-  protectedLocalDirectory(root);
-  // Owner and mode are POSIX checks; the Windows record model has neither.
-  if (!directory.isDirectory() || directory.isSymbolicLink() || (localRecordAccess() === "posix" && (directory.uid !== process.getuid!() || (directory.mode & 0o077) !== 0))) throw new CommandFailure("refused", "PERMISSION_DENIED", "the service instance namespace is not an owned private directory; extension removal did not assume an empty inventory");
   const blockers: { space: string; definition: string; instanceId: string; process: ServiceProcessState }[] = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const space = spaceFromSegment(`space.${entry.name}`);
-    if (space === undefined) continue;
-    if (!entry.isDirectory() || entry.isSymbolicLink()) throw new CommandFailure("refused", "SCHEMA_INVALID", "a service space namespace is not a physical directory; extension removal did not skip its possible instances");
+  for (const space of localServiceRecordSpaces()) {
     for (const row of serviceInstances(space)) {
       if (row.record.value.adapter?.package !== pkg) continue;
       const process = observeServiceProcess(row.record.value);
