@@ -155,7 +155,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
     const id = newIdentity();
     const creds = await mintCreds(auth, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: uid, allowSubscribe: [channel], allowPublish: [channel], capabilities: [ARTIFACTS_CAPABILITY] });
     const ep = new CotalEndpoint({ space, servers, creds, lifecycleUid: uid, channels: [], allowSubscribe: [channel], watchChannels: false, watchPresence: false, registerPresence: false,
-      card: { id: id.id, owner: DEV_OWNER, name: actor, kind: "agent" } });
+      card: { id: id.id, owner: DEV_OWNER, actor, name: actor, kind: "agent" } });
     ep.on("error", () => {}); await ep.start(); eps.push(ep);
     return ep;
   };
