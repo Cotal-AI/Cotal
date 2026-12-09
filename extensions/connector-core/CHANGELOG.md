@@ -1,5 +1,9 @@
 # @cotal-ai/connector-core
 
+## 0.202.1
+
+No changes in this release.
+
 ## 0.202.0
 
 No changes in this release.

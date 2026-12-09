@@ -1,5 +1,15 @@
 # @cotal-ai/runtime
 
+## 0.202.1
+
+### Patch Changes
+
+- fb1ed90: A hosted run's channel wait now reads the run's admission again before it returns the messages a fetch brought back, as SPEC 14.8 requires. Before, the admission was read only before the fetch, so a message that arrived during the fetch's two-second poll reached a run revoked during that poll.
+- Updated dependencies [ebe7144]
+  - @cotal-ai/core@0.202.1
+  - @cotal-ai/workspace@0.202.1
+  - @cotal-ai/lang@0.202.1
+
 ## 0.202.0
 
 ### Patch Changes
