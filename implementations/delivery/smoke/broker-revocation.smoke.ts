@@ -39,7 +39,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
-  accountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
+  accountRevocations, addAccountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
   mintLifecycleUid, mintMembershipObserverCreds, newIdentity, revokeAccountUser, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
@@ -49,7 +49,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 65;
+const EXPECTED_CELLS = 66;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -528,6 +528,33 @@ for (const kind of ["memory", "full"] as const) {
     check("2h: a saved entry beyond the budget that the broker has not applied is skipped, logged, and nothing is published",
       "skipped" in answer && answer.skipped === "not in the last applied claim" && (await readAppliedClaim(s.store, s.space))!.accountJwt === before
         && lines.some((l) => /may not have applied/.test(l)), { answer, lines: lines.slice(-2) });
+
+    // A saved claim re-signed by a host whose clock ran 10 minutes ahead: a skipping step answers at once, without
+    // waiting for that claim's issue time to pass under the claim lock.
+    const ahead = (await getSpaceAuth(s.store, s.space))!;
+    const realNow = Date.now;
+    let futureJwt: string;
+    Date.now = () => realNow() + 600_000;
+    try { futureJwt = await addAccountRevocations(ahead.operator.seed, ahead.account.jwt, [{ key: newIdentity().id, at: now() }]); }
+    finally { Date.now = realNow; }
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...ahead.account, jwt: futureJwt } });
+    const t0 = Date.now();
+    const quick = await revokeUserKeysAtBroker({ ...s.target, skipReason: async () => "cell: skip" }, [{ key: newIdentity().id, at: now() }]);
+    check("a skipping step over a saved claim issued 10 minutes ahead answers at once, without waiting for that claim's issue time",
+      "skipped" in quick && Date.now() - t0 < 5_000, { quick, ms: Date.now() - t0 });
+    // The publishing path keeps its wait: a saved claim issued 2 s ahead is published only once its issue time has
+    // passed, so the new claim's issue time is later than the saved one's.
+    const nearFuture = (await getSpaceAuth(s.store, s.space))!;
+    Date.now = () => realNow() + 2_000;
+    let nearJwt: string;
+    try { nearJwt = await addAccountRevocations(nearFuture.operator.seed, nearFuture.account.jwt, [{ key: newIdentity().id, at: now() }]); }
+    finally { Date.now = realNow; }
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...nearFuture.account, jwt: nearJwt } });
+    const iatOfClaim = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
+    const t1 = Date.now();
+    const published = await revokeUserKeysAtBroker(s.target, [{ key: newIdentity().id, at: now() }]);
+    check("a publishing step still waits out a saved claim issued ahead, and its claim is issued after it",
+      "applied" in published && Date.now() - t1 >= 1_000 && iatOfClaim(published.accountJwt) > iatOfClaim(nearJwt), { ms: Date.now() - t1 });
   } catch (e) {
     check("manager mint cells: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {

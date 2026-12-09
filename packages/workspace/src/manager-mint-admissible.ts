@@ -108,17 +108,23 @@ export async function admitMint(input: AdmitMintInput): Promise<string> {
   const beyond = (cutoff: number) => {
     input.log(`manager credential: key ${input.key} is revoked at the broker until ${new Date(cutoff * 1000).toISOString()}, more than ${SKEW_CAP_SEC}s ahead of this host's clock; minting without waiting`);
   };
-  const planned = await input.withLock(input.readCutoff);
-  if (planned === undefined) return input.withLock(input.mint);
-  if (planned > sec() + SKEW_CAP_SEC) { beyond(planned); return input.withLock(input.mint); }
-  await waitPast(planned);
-  const first = await input.withLock(async () => {
+  // E is read and, unless the clock must first pass it, minted against under the same hold of the lock, so no push
+  // can land between the read and the mint. The lock is released only for an actual wait.
+  type Minted = { creds: string; cutoff: number | undefined; admitted: boolean };
+  const readAndMint = async (mayWait: boolean): Promise<Minted | { waitFor: number }> => {
     const cutoff = await input.readCutoff();
     if (cutoff === undefined) return { creds: await input.mint(), cutoff, admitted: true };
     if (cutoff > sec() + SKEW_CAP_SEC) { beyond(cutoff); return { creds: await input.mint(), cutoff, admitted: true }; }
+    if (mayWait && (cutoff + 1) * 1000 > clock.now()) return { waitFor: cutoff };
     const creds = await input.mint();
     return { creds, cutoff, admitted: iatOf(creds) > cutoff };
-  });
+  };
+  const held = await input.withLock(() => readAndMint(true));
+  let first: Minted;
+  if ("waitFor" in held) {
+    await waitPast(held.waitFor);
+    first = (await input.withLock(() => readAndMint(false))) as Minted;
+  } else first = held;
   if (first.admitted) return first.creds;
   const cutoff = first.cutoff!;
   await waitPast(cutoff);
