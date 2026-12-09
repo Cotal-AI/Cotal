@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1248,
+    "total": 1249,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 1003
+    "non-render/control": 1004
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -8851,6 +8851,13 @@
       "anchor": "sleepingDmNotice(peer.status)",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/tags.ts",
+      "kind": "derived-output",
+      "anchor": "`Display labels ${result.status === \"unchanged\" ? \"unchanged\" : \"saved\"} for #${channel} (label version ${labelVersion}).`",
+      "class": "non-render/control",
+      "rationale": "The status is the outcome of a display label write, saved or unchanged, not a peer's presence or work progress."
     }
   ]
 }

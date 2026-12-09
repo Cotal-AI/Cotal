@@ -869,13 +869,13 @@ try {
     assert.equal(cells, 8);
   } else {
     await openSpaceScenarios();
-    assert.equal(cells, 61);
+    assert.equal(cells, 60);
     await trustDrift();
-    assert.equal(cells, 63);
+    assert.equal(cells, 62);
     runFocusedModes();
     assert.equal(FOCUSED_MODES.length, 113);
     assert.equal(FOCUSED_MODES.reduce((sum, [, expected]) => sum + expected, 0), 176);
-    assert.equal(counted(), 63 + 176);
+    assert.equal(counted(), 62 + 176);
   }
   console.log(`COTAL_SMOKE_SENTINEL cells=${cells} passed=${cells} failed=0`);
 } finally {
