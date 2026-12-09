@@ -10,7 +10,9 @@ const { parse } = createRequire(import.meta.url)("yaml");
 // The release job polls the run every 30 seconds until every build has ended, and attaches each platform's installers as
 // they are staged. These tests run the step's own script under bash against a stand-in gh and curl, so a failed read, a
 // failed download and a failed upload are the real ones the script meets. The stand-in applies the script's own jq filters.
-const posix = process.platform !== "win32";
+// The release job runs on Linux, and its script uses mapfile. The bash that macOS ships is 3.2 and has no mapfile, and
+// Windows has no bash to rely on, so these tests run where the step runs.
+const skip = process.platform === "linux" ? false : "the release job runs on Linux, and its script needs that bash";
 const ARTIFACTS = ["desktop-release-Linux-X64", "desktop-release-Windows-X64", "desktop-release-macOS-X64", "desktop-release-macOS-ARM64"];
 // Consecutive passes that may each have a failed read before the job gives up: ten minutes at one pass per 30 seconds.
 const BOUND = 20;
@@ -117,7 +119,7 @@ const everything = [...ARTIFACTS].sort();
 const windowsMissing: State = { jobs: [...nativeDone, ...linuxDone], artifacts: without("desktop-release-Windows-X64") };
 const windowsRunning: State = { jobs: [...nativeRunning, ...linuxDone], artifacts: without("desktop-release-Windows-X64") };
 
-test("a clean run attaches every platform and leaves, as before", { skip: !posix }, () => {
+test("a clean run attaches every platform and leaves, as before", { skip }, () => {
   const clean = run({ states: [ended] });
   assert.equal(clean.status, 0, clean.out);
   assert.match(clean.out, /All 4 platforms attached\./);
@@ -129,7 +131,7 @@ test("a clean run attaches every platform and leaves, as before", { skip: !posix
   assert.deepEqual(attached(waiting.uploads), everything);
 });
 
-test("one failed read, download or upload does not end the job; the loop tries again and attaches every platform", { skip: !posix }, () => {
+test("one failed read, download or upload does not end the job; the loop tries again and attaches every platform", { skip }, () => {
   // The first state has a platform that is not there yet, so the job needs a second pass whatever fails in the first.
   for (const key of ["jobs-native", "jobs-linux", "artifacts:desktop-release-macOS-X64", "download:desktop-release-macOS-X64"]) {
     const result = run({ states: [windowsMissing, ended], failures: { [key]: [1] } });
@@ -146,7 +148,7 @@ test("one failed read, download or upload does not end the job; the loop tries a
   assert.deepEqual(upload.uploads.filter(line => line.endsWith("Linux-X64")), ["fail clobber desktop-release-Linux-X64", "ok clobber desktop-release-Linux-X64"]);
 });
 
-test("a failed read is never taken as \"no build is running\", \"nothing is missing\" or final", { skip: !posix }, () => {
+test("a failed read is never taken as \"no build is running\", \"nothing is missing\" or final", { skip }, () => {
   // The Windows build is still running and has staged nothing. If the failed read of the jobs counted as "no build is running",
   // Linux has ended, so the pass would be final and end with "Builds ended without installers".
   const jobs = run({ states: [windowsRunning, ended], failures: { "jobs-native": [1] } });
@@ -167,7 +169,7 @@ test("a failed read is never taken as \"no build is running\", \"nothing is miss
   assert.doesNotMatch(linux.out, /Builds ended without installers/);
 });
 
-test("a read that keeps failing ends the job after the bound, with a line that names the call", { skip: !posix }, () => {
+test("a read that keeps failing ends the job after the bound, with a line that names the call", { skip }, () => {
   const jobs = run({ states: [windowsMissing], failures: { "jobs-native": "always" } });
   assert.equal(jobs.status, 1, jobs.out);
   assert.equal(jobs.sleeps, BOUND - 1, "it gives up at the last failed pass without waiting again");
@@ -189,7 +191,7 @@ test("a read that keeps failing ends the job after the bound, with a line that n
   assert.match(download.out.split("::error::").at(-1)!, new RegExp(`${BOUND} passes in a row.*download.*desktop-release-Windows-X64`));
 });
 
-test("every platform attached ends the wait even when a read of the jobs keeps failing", { skip: !posix }, () => {
+test("every platform attached ends the wait even when a read of the jobs keeps failing", { skip }, () => {
   // Nothing is missing is known from the loop's own uploads, so no read is needed to say so.
   for (const key of ["jobs-native", "jobs-linux"]) {
     const result = run({ states: [ended], failures: { [key]: "always" } });
@@ -200,7 +202,7 @@ test("every platform attached ends the wait even when a read of the jobs keeps f
   }
 });
 
-test("a pass without a failed read starts the count again", { skip: !posix }, () => {
+test("a pass without a failed read starts the count again", { skip }, () => {
   // Calls 1 to 39 fail except every twentieth, so 37 passes fail in all and never 20 in a row. The builds are running throughout.
   const failing: number[] = [];
   for (let n = 1; n <= 39; n++) if (n % BOUND !== 0) failing.push(n);
@@ -210,7 +212,7 @@ test("a pass without a failed read starts the count again", { skip: !posix }, ()
   assert.deepEqual(attached(flaky.uploads), everything);
 });
 
-test("builds that end without a platform still fail with the existing error, also after a failed read", { skip: !posix }, () => {
+test("builds that end without a platform still fail with the existing error, also after a failed read", { skip }, () => {
   const missing: State = { jobs: [...nativeDone, ...linuxDone], artifacts: without("desktop-release-macOS-X64") };
   const plain = run({ states: [missing] });
   assert.equal(plain.status, 1, plain.out);
@@ -223,7 +225,7 @@ test("builds that end without a platform still fail with the existing error, als
   assert.equal(afterFailure.out.split("::error::").length, 2, "one error, not two");
 });
 
-test("an upload that keeps failing ends the job after three tries of the same clobber upload, and names it", { skip: !posix }, () => {
+test("an upload that keeps failing ends the job after three tries of the same clobber upload, and names it", { skip }, () => {
   const result = run({ states: [ended], failures: { "upload:desktop-release-Linux-X64": "always" } });
   assert.equal(result.status, 1, result.out);
   assert.equal(result.uploads.filter(line => line.startsWith("fail ")).length, UPLOAD_TRIES);
@@ -235,7 +237,7 @@ test("an upload that keeps failing ends the job after three tries of the same cl
 const UPLOAD = "desktop-release-Linux-X64";
 const where = "(https://uploads.github.com/repos/owner/repo/releases/1/assets?name=file)";
 
-test("a failed upload shows gh's own message on every try and in the error that ends the job", { skip: !posix }, () => {
+test("a failed upload shows gh's own message on every try and in the error that ends the job", { skip }, () => {
   // gh exits 1 whatever the status, and its text differs by version and by path, so the step cannot tell a refusal from a server
   // failure. It does not guess: it tries the same clobber upload up to three times and never hides what gh said.
   for (const text of [`HTTP 422: Validation Failed ${where}`, `HTTP 403: Resource not accessible by integration ${where}`, `non-200 OK status code: 422 Unprocessable Content body: "{}"`, `Post "https://uploads.github.com/x": EOF`]) {
@@ -248,7 +250,7 @@ test("a failed upload shows gh's own message on every try and in the error that 
   }
 });
 
-test("a failed upload that works on the next try leaves no error and attaches the platform", { skip: !posix }, () => {
+test("a failed upload that works on the next try leaves no error and attaches the platform", { skip }, () => {
   for (const status of ["500", "502", "503", "504"]) {
     const result = run({ states: [ended], failures: { [`upload:${UPLOAD}`]: [1] }, uploadErrors: { [UPLOAD]: `HTTP ${status}: ${status} Server Error ${where}` } });
     assert.equal(result.status, 0, `${status}: ${result.out}`);
@@ -258,7 +260,7 @@ test("a failed upload that works on the next try leaves no error and attaches th
   }
 });
 
-test("platforms attached earlier in a pass stay attached when a later call in the same pass fails", { skip: !posix }, () => {
+test("platforms attached earlier in a pass stay attached when a later call in the same pass fails", { skip }, () => {
   // Linux is uploaded before the macOS lookup fails. The next pass must not upload Linux again.
   const result = run({ states: [windowsMissing, ended], failures: { "artifacts:desktop-release-macOS-X64": [1] } });
   assert.equal(result.status, 0, result.out);
