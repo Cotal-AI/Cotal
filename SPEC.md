@@ -2069,6 +2069,12 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses; a new run of the same broker clears it.
+- Every repair of a family whose registrations run the step runs it too (the reconciler and the
+  operator's gate repair), and refuses with the step's reason rather than reopen on the ledger
+  revoke alone.
+- A recovered pre-upgrade key may already carry an entry an operator wrote before its last JWT
+  was minted; that one entry is raised to the row's `max(now, exp)` and never lowered. Every other
+  existing entry stands.
 - Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
   configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
   the configuration last rendered and re-admits keys revoked since, until the next `up`.

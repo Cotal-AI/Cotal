@@ -166,6 +166,7 @@ repair, because the reopened gate is already past the slot's generation.
 | `not-frozen` / `no-gate` | The gate is open, or there is no gate at that coordinate | Nothing to repair: check `--endpoint` / `--instance` |
 | `wrong-op-kind` | Frozen under a takeover or retirement, not a registration | Out of scope for this command; it will not reinterpret another operation's intent |
 | `eviction-unverified` | The holder looked gone but eviction could not be verified | The gate is left frozen, unchanged. Investigate the broker before retrying |
+| `broker-revocation-refused` | On a delivery-daemon endpoint such as `artifacts`, the repair could not revoke the superseded credentials at the broker. The refusal names why: an unproven single-server broker, no operator seed, no retained system seed, an earlier push the broker never answered, or a pre-upgrade credential nothing binds | The gate stays frozen. Fix the named cause and run the command again, or restart the stack with `cotal down` then `cotal up` |
 | `raced` | A newer manager moved the gate mid-repair, and nothing was reopened | Run the command again, which reads the gate afresh |
 
 
