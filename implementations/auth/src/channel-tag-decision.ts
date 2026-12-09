@@ -170,12 +170,7 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
     for (const intent of owned) await authority.retire(operation, intent, fence);
   } : undefined;
   if (final.kind === "expiry") return closeExpired(store, final, cleanup && ((fence) => cleanup(final.snapshot, fence)));
-  if (final.kind === "terminal" && cleanup) {
-    if (final.chosen.kind !== "stop" || final.snapshot.head.fence <= operation.fence) {
-      return { kind: "unresolved", basis: final.basis };
-    }
-    await cleanup(final.snapshot, final.snapshot.head.fence);
-  }
+  if (final.kind === "terminal" && cleanup) return { kind: "unresolved", basis: final.basis };
   if (final.kind !== "live") return final;
   const finalCut = { ...cut, snapshot: final.snapshot };
   const release = cleanup && ((fence: number) => cleanup(final.snapshot, fence));
