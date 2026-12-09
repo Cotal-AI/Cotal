@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { publishedPredecessor, planPhase, planRelease, boundedCells, jobsMatrix, compareVersions, assertTarget, verifyResults, syntheticNextVersion, syntheticFollowOnVersion } from "./upgrade-matrix-plan.mjs";
+import { publishedPredecessor, planPhase, planRelease, boundedCells, jobsMatrix, splitJobsMatrix, compareVersions, assertTarget, verifyResults, syntheticNextVersion, syntheticFollowOnVersion } from "./upgrade-matrix-plan.mjs";
 
 const sourceSHA = "a".repeat(40), newerSHA = "b".repeat(40);
 const repository = "Cotal-AI/Cotal";
@@ -147,6 +147,44 @@ test("bounded enumeration is deterministic: 29 ordinary + 2 two-home + 3 fresh n
   }
   assert.deepEqual(jobsMatrix(cells).include.map(c => c.id), candidateIDs);
   assert.equal(cells.find(c => c.id === "win32-npm-daemon-scheduler").required, false);
+});
+
+test("the job matrices split the required cells: arm64 Mac cells in one, every other cell in the other, nothing dropped", () => {
+  for (const phase of ["candidate", "published"]) {
+    const cells = boundedCells(dispatch({ phase }));
+    const all = jobsMatrix(cells).include;
+    const { armMac, other } = splitJobsMatrix(cells);
+    assert.deepEqual(armMac.include, all.filter(cell => cell.platform === "darwin"));
+    assert.deepEqual(other.include, all.filter(cell => cell.platform !== "darwin"));
+    assert.equal(armMac.include.length, 18);
+    assert(armMac.include.every(cell => cell.runner === "macos-15" && cell.id.startsWith("darwin-")));
+    assert(other.include.every(cell => cell.runner !== "macos-15" && !cell.id.startsWith("darwin-")));
+    const ids = [...armMac.include, ...other.include].map(cell => cell.id);
+    assert.equal(new Set(ids).size, ids.length, "a cell is in both matrices");
+    assert.deepEqual([...ids].sort(), all.map(cell => cell.id).sort(), "a required cell is in neither matrix");
+    assert(![...armMac.include, ...other.include].some(cell => !cell.required), "an excluded cell is in a matrix");
+  }
+  assert.deepEqual(splitJobsMatrix([]), { armMac: { include: [] }, other: { include: [] } });
+  const cells = boundedCells(dispatch());
+  assert.throws(() => splitJobsMatrix([...cells, cells[0]]), /duplicate coordinate/);
+});
+
+test("an applicable plan always fills both job matrices, so neither cell job gets an empty matrix", () => {
+  const planned = [
+    ["version pull request", planPhase(pr(), context)],
+    ["publication", planPhase(run(), publishContext)],
+    ...["candidate", "published"].flatMap(phase => ["0.164.7", "0.195.1"].map(targetVersion => [`${phase} dispatch ${targetVersion}`, dispatch({ phase, targetVersion })])),
+  ];
+  for (const [label, plan] of planned) {
+    assert.equal(plan.status, "planned", label);
+    const { armMac, other } = splitJobsMatrix(boundedCells(plan));
+    assert(armMac.include.some(cell => cell.id === "darwin-npm-fresh"), `${label}: the arm64 Mac matrix is empty`);
+    for (const id of ["linux-npm-fresh", "win32-npm-fresh"]) assert(other.include.some(cell => cell.id === id), `${label}: ${id} is missing from the other matrix`);
+  }
+  assert.throws(() => dispatch({ profile: "extended" }), /profile must be bounded/);
+  const skipped = planPhase({ eventName: "push" }, {});
+  assert.equal(skipped.status, "skipped");
+  assert.deepEqual(splitJobsMatrix(boundedCells(skipped)), { armMac: { include: [] }, other: { include: [] } });
 });
 
 const nextIDs = ["linux", "darwin", "win32"].map(platform => `${platform}-npm-candidate-next-daemon-self`);
