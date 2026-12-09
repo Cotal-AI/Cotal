@@ -21,6 +21,12 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.rehearse
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        restart: [systemctl, desktop]
+    env:
+      DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -103,6 +109,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: deb-over-running-service
+          name: deb-over-running-service-${{ matrix.restart }}
           path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
           if-no-files-found: warn
