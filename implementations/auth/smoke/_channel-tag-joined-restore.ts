@@ -247,6 +247,61 @@ async function lostRecoveryMarkerRestored() {
   }
 }
 
+async function outsideSuffixRestored() {
+  const broker = await startHostedAuthFixture("tagrestoreouter", 1, { keepFiles: true });
+  const account = broker.accounts[0]!;
+  let f: Fixture | undefined;
+  const extra: Awaited<ReturnType<typeof openConnection>>[] = [];
+  try {
+    const fx = await fixture(broker, account);
+    f = fx;
+    assert(policyModule && fx.pinnedStore);
+    const { witness } = fx.placementAuthority, live = join(broker.dir, "js-primary"), saved = join(broker.dir, "checkpoint");
+    const checked = { opens: 0, refusals: 0, sequenceReads: 0 };
+    await fx.pinnedStore.read();
+    const tip = (await fx.manager.streams.info(fx.stream)).state.last_seq;
+    assert.equal(await copyHoldingTip(fx, live, saved), tip, "the copy holds the whole history");
+    const w0 = witness.snapshot();
+    // The outside record changes the context only; every registration stays as it was.
+    await fx.editFixtureHead(head => ({ ...head, now: 1100, lastTime: 1100 }));
+    const outside = await fx.manager.streams.getMessage(fx.stream, { seq: tip + 1 });
+    assert.equal((await fx.manager.streams.info(fx.stream)).state.last_seq, tip + 1, "one outside record is placed");
+    checked.sequenceReads++;
+    const id = outside?.header?.get("Nats-Msg-Id"), body = outside ? Buffer.from(outside.data).toString() : undefined;
+    assert(id && body);
+    const open = async (connection: Awaited<ReturnType<typeof openConnection>>) =>
+      (await policyModule!.openChannelTagPolicyStore({ ...fx.openOptions, ...connection })).read();
+    const second = await openConnection(broker, account);
+    extra.push(second);
+    const intact = await open(second);
+    checked.opens++;
+    assert.equal(intact?.revision, tip + 1, "the intact history opens at the outside record");
+    assert.equal(intact?.head.now, 1100, "and carries the edited context");
+    const { fresh, inspector } = await restoreCopy(broker, account, fx.stream, live, saved);
+    extra.push(fresh);
+    assert.equal((await inspector.streams.info(fx.stream)).state.last_seq, tip, "the broker is back before the outside record");
+    checked.sequenceReads++;
+    witness.restore(w0);
+    const alone = await open(fresh);
+    checked.opens++;
+    assert.equal(alone?.revision, tip, "the restored history by itself opens");
+    // STAND-IN: the witness is told that the outside record existed; its position is not certified as drained.
+    witness.noteExternal(id, tip + 1, body);
+    const state = witness.snapshot();
+    await assert.rejects(() => open(fresh), { name: "ChannelTagStoreUnavailable", message: /checkpoint cannot prove current history through possible suffix/ });
+    checked.refusals++;
+    assert.equal((await inspector.streams.info(fx.stream)).state.last_seq, tip, "the refused open appended nothing");
+    checked.sequenceReads++;
+    assert.deepEqual(witness.snapshot(), state, "refusing to open changes nothing in the witness");
+    assert.deepEqual(checked, { opens: 2, refusals: 1, sequenceReads: 3 });
+  } finally {
+    await Promise.all(extra.map(connection => connection.nc.close()));
+    if (f) await Promise.all([f.writer.nc.close(), f.inspector.nc.close()]);
+    await broker.close();
+    rmSync(broker.dir, { recursive: true, force: true });
+  }
+}
+
 async function lostRecoveryAck(broker: HostedAuthFixture, account: HostedAuthAccount, lost: "recovery" | "terminal") {
   for (const limit of [{ maxRetainedMessages: 7 }, { maxRetainedBytes: 49000 }]) {
     const f = await fixture(broker, account, { capacity: 8, maxHeadBytes: 8192, ...limit });
@@ -326,6 +381,7 @@ export function joinedRestoreCells(broker: HostedAuthFixture, account: HostedAut
       for (const variant of ["after-save", "at-marker", "witness-at-marker"] as const) await restoredSave(variant);
     }],
     ["P2 STAND-IN witness and its call site in the shipped open: a recovery marker whose acknowledgement was lost is a possible suffix after the broker is restored to before it", () => lostRecoveryMarkerRestored()],
+    ["P2 STAND-IN witness and its call site in the shipped open: an outside record missing after the broker is restored to before it is a possible suffix", () => outsideSuffixRestored()],
     ["P4 a lost recovery marker acknowledgement leaves the abort owed; a lost recovery terminal acknowledgement reconciles (current behaviour)", async () => {
       await lostRecoveryAck(broker, account, "recovery");
       await lostRecoveryAck(broker, account, "terminal");
