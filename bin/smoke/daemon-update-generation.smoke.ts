@@ -192,6 +192,125 @@ function scripted(steps: (Reply | Error)[]) {
   assert.ok(run.calls() >= 2, "the refusal was retried until the bound");
 }
 
+// The daemon, not the update, owns the restart of a hosted Manager it stops for a silent startup. The wait renews
+// once per stop it observes, at most twice per space, and the relaunch counts its startup afresh. The wait polls every
+// 250 ms from its first read, so each frame below sits 125 ms off that beat and is first seen by the poll after it.
+const hostedMany = (rows: readonly (readonly [space: string, state: string, progress?: number])[]): Reply => ({ ok: true, v: 1, id: null, result: {
+  state: "ready", protocol: 1, version: "2.0.0", pid: 1, startedAt: new Date().toISOString(), uptimeMs: 0,
+  managers: rows.map(([space, state, progress], index) => ({ space, state, pid: index + 2, restarts: 0,
+    ...(progress === undefined ? {} : { startup: { progress, elapsedSeconds: 1, lastLine: "one startup step completed" } }) })),
+} }) as unknown as Reply;
+const hosted = (state: string, progress?: number): Reply => hostedMany([["alpha", state, progress]]);
+
+/** Answer each status read with the last frame whose start has passed, counted from the first read. */
+function timeline(frames: readonly (readonly [number, Reply])[]) {
+  let start: number | undefined;
+  return (async () => {
+    start ??= Date.now();
+    const at = Date.now() - start;
+    return frames.filter(([from]) => from <= at).at(-1)![1];
+  }) as NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"];
+}
+
+/** One two-second wait, with the lines it printed about a Manager the daemon restarts. */
+async function waited(query: NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]>["query"], extra: NonNullable<Parameters<typeof waitForInstalledDaemonGeneration>[1]> = {}) {
+  const lines: string[] = [];
+  const prior = console.log;
+  console.log = (line?: unknown) => { lines.push(String(line)); };
+  try {
+    const error = await waitForInstalledDaemonGeneration("2.0.0", { installed: () => true, query, timeoutMs: 2000, ...extra })
+      .then(() => undefined, (cause: unknown) => cause as Error & { remedy?: string });
+    return { error, restartLines: lines.filter(line => line.startsWith("machine daemon: the hosted Manager for ")) };
+  } finally { console.log = prior; }
+}
+
+const oneRestart = "no convergence progress for 2s while waiting for Cotal 2.0.0 and its hosted Managers: hosted Manager alpha: stopping; connector reconciliation was not started by this update; the background service restarted it once during this update. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again";
+const afterRestartRemedy = "run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again";
+const todaysRemedy = "read `cotal daemon status` and the recorded daemon user service, restore the daemon and its hosted Managers, then run `cotal update` again";
+
+// A stop renews the window once and clears the space's high-water mark. The stop is seen at 500 and renews to 2500;
+// the relaunch's first step (count 1, after a launch that reached 3) is seen at 1500 and, because the mark is clear,
+// renews again to 3500. Without the clear that step earns nothing and the wait ends at 2500, before the answer at 3000.
+// Without the renewal the wait ends at 2000.
+{
+  const run = await waited(timeline([[0, hosted("starting", 3)], [375, hosted("stopping")], [1375, hosted("starting", 1)], [2875, hosted("answering")]]));
+  assert.equal(run.error?.message, undefined, "a Manager the daemon stops and starts again keeps the update waiting, and the relaunch's first startup step earns a new window");
+  assert.equal(run.restartLines.length, 1, "the one stop is announced once");
+  assert.match(run.restartLines[0]!, / \(1 of 2\)$/);
+}
+
+// At most two renewals per space. The stops are seen at 500, 1500 and 2500. The first two renew to 3500; a third
+// renewal would have kept the wait open to 4500, so the answer seen at 4250 would have ended it in success. The
+// message counts all three stops the service made, though the wait only waited for two.
+{
+  const run = await waited(timeline([
+    [0, hosted("starting")], [375, hosted("stopping")], [875, hosted("starting")], [1375, hosted("stopping")],
+    [1875, hosted("starting")], [2375, hosted("stopping")], [2875, hosted("starting")], [4125, hosted("answering")],
+  ]));
+  assert.equal(run.error?.message.split(":")[0], "no convergence progress for 2s while waiting for Cotal 2.0.0 and its hosted Managers", "a third stop renews nothing, so the wait still ends LIFECYCLE_BLOCKED at its window");
+  assert.match(run.error?.message ?? "", /: hosted Manager alpha: starting; connector reconciliation was not started by this update; the background service restarted it 3 times during this update\. Run `cotal daemon status`; /);
+  assert.equal(run.restartLines.length, 2, "only the first two stops are waited for");
+  assert.match(run.restartLines[1]!, / \(2 of 2\)$/);
+}
+
+// Two stops of one Manager read "twice". The stops are seen at 500 and 1500 and both renew, so the wait ends at 3500.
+{
+  const run = await waited(timeline([[0, hosted("starting")], [375, hosted("stopping")], [875, hosted("starting")], [1375, hosted("stopping")], [1875, hosted("starting")]]));
+  assert.match(run.error?.message ?? "", /; the background service restarted it twice during this update\. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again$/);
+  assert.equal(run.error?.remedy, afterRestartRemedy);
+}
+
+// Stops are counted for each Manager. Two Managers stopped once each is two restarts of two Managers, never one
+// Manager restarted twice, and each stop still renews the window: the stops are seen at 500 and 1500, so the wait ends at 3500.
+{
+  const run = await waited(timeline([
+    [0, hostedMany([["alpha", "starting"], ["beta", "starting"]])], [375, hostedMany([["alpha", "stopping"], ["beta", "starting"]])],
+    [875, hostedMany([["alpha", "starting"], ["beta", "starting"]])], [1375, hostedMany([["alpha", "starting"], ["beta", "stopping"]])],
+    [1875, hostedMany([["alpha", "starting"], ["beta", "starting"]])],
+  ]));
+  const message = run.error?.message ?? "";
+  assert.match(message, /^no convergence progress for 2s while waiting for Cotal 2\.0\.0 and its hosted Managers: hosted Manager alpha: starting; hosted Manager beta: starting; connector reconciliation was not started by this update; the background service restarted hosted Managers 2 times during this update\. Run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again$/);
+  assert.equal(run.restartLines.length, 2, "each Manager's first stop is waited for");
+  assert.deepEqual(run.restartLines.map(line => line.replace(/^machine daemon: the hosted Manager for (\w+) .* \((\d of 2)\)$/, "$1 $2")), ["alpha 1 of 2", "beta 1 of 2"], "each Manager has its own count");
+  assert.doesNotMatch(message, /restarted it/);
+}
+
+// One stop is one renewal however many polls see it. After a renewal the failure keeps today's prefix, carries the
+// count and no longer tells a person to restore the daemon, which keeps restarting the Manager by itself.
+{
+  const run = await waited(timeline([[0, hosted("starting", 1)], [375, hosted("stopping")]]));
+  assert.equal(run.restartLines.length, 1, "a Manager that stays stopping through many polls is one renewal");
+  assert.equal(run.restartLines[0], "machine daemon: the hosted Manager for alpha made no startup progress, so the background service is stopping it to start it again; this update waits for it (1 of 2)");
+  assert.equal(run.error?.message, oneRestart);
+  assert.equal(run.error?.remedy, afterRestartRemedy);
+  assert.doesNotMatch(run.error?.message ?? "", /restore the daemon and its hosted Managers/);
+}
+
+// A Manager the daemon never stops (a crash loop, a restart with no stop, a refusal) gets no renewal and ends as before.
+{
+  const cycle: (readonly [number, Reply])[] = [[0, hosted("starting")]];
+  for (let at = 500; at < 6000; at += 500) cycle.push([at + 125, hosted(at % 1000 === 0 ? "starting" : "restarting")]);
+  cycle.push([6125, hosted("answering")]);
+  const run = await waited(timeline(cycle));
+  assert.equal(run.restartLines.length, 0, "a Manager that restarts without a stop is not waited for");
+  assert.match(run.error?.message ?? "", /^no convergence progress for 2s while waiting for Cotal 2\.0\.0 and its hosted Managers: hosted Manager alpha: (starting|restarting); connector reconciliation was not started by this update\. Read `cotal daemon status` and the recorded daemon user service, restore the daemon and its hosted Managers, then run `cotal update` again$/);
+  assert.equal(run.error?.remedy, todaysRemedy);
+  const refusedRun = await waited(timeline([[0, hosted("refused")]]));
+  assert.equal(refusedRun.restartLines.length, 0);
+  assert.match(refusedRun.error?.message ?? "", /^hosted Manager alpha: /, "a refusal still ends the wait at once");
+}
+
+// The renewal does not depend on who reports to the person. The stop seen at 500 renews to 2500, so the answer seen at
+// 2250 ends the wait in success; without it the wait ended at 2000. A quiet wait still prints the line, as the
+// standalone update's hosted wait is quiet; a reconcile child whose parent reports leaves the line to that parent.
+{
+  for (const [extra, lines] of [[{ quiet: true }, 1], [{ reportConnection: false }, 0]] as const) {
+    const run = await waited(timeline([[0, hosted("starting", 1)], [375, hosted("stopping")], [2125, hosted("answering")]]), extra);
+    assert.equal(run.error?.message, undefined, `the renewal does not depend on ${JSON.stringify(extra)}`);
+    assert.equal(run.restartLines.length, lines, `a wait with ${JSON.stringify(extra)} prints the restart line ${lines} time(s)`);
+  }
+}
+
 // Ownership and authentication refusals still stop the wait at once.
 {
   const run = scripted([new EndpointRefusal("PEER_UID_MISMATCH", "another user answers")]);

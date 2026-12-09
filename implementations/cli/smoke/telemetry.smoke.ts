@@ -1344,6 +1344,10 @@ if (process.platform !== "win32") {
     }
     const word = telemetryErrorText("update", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the ${registered}s folder and hosted Manager ${registered}.`)).message;
     check("a recorded space name inside a longer word stays, and the name itself is masked", word === "the fixture-registered-spaces folder and hosted Manager <space>.", word);
+    // The update's failure after the background service stopped and restarted a Manager the wait was renewed for.
+    const restarted = telemetryErrorText("update", new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for 120s while waiting for Cotal 0.202.1 and its hosted Managers: hosted Manager ${registered}: stopping (waiting for the hosted Manager to initialize and register); the background service restarted it once during this update. Run \`cotal daemon status\`; when its hosted Managers answer, run \`cotal update\` again`)).message ?? "";
+    check("the failure after a restart sends the recorded space as <space> and keeps the appended clause",
+      restarted.includes("hosted Manager <space>: stopping (waiting for the hosted Manager to initialize and register); the background service restarted it once during this update.") && !restarted.includes(registered), restarted);
     if (process.platform !== "win32" && process.getuid?.() !== 0) {
       chmodSync(join(home, "meshes"), 0);
       try {

@@ -76,9 +76,13 @@ function convergenceProgress(version: string, bound: number) {
     "systemd started the worker process", "worker authenticated", "worker initialized", "Daemon worker verified retained Managers"];
   let daemonHighWater = 0;
   const highWater = new Map<string, number>();
+  const stopping = new Set<string>();
+  const stopCounts = new Map<string, number>();
   return {
     remaining: () => Math.max(0, deadline - performance.now()),
     advance,
+    /** How many times the background service began stopping each Manager during this wait. */
+    stops: (): ReadonlyMap<string, number> => stopCounts,
     daemon(status: DaemonStatus) {
       const generation = status.generation;
       const stage = status.version === version ? stages.length + 1
@@ -87,12 +91,28 @@ function convergenceProgress(version: string, bound: number) {
       daemonHighWater = stage;
       advance();
     },
-    manager(space: string, manager: HostedManager | undefined, settled: boolean) {
+    /** The number of the restart this observation renews the window for: the daemon began stopping the Manager and fewer
+     *  than `waitedRestartsPerSpace` earlier stops of it renewed the window. The relaunch counts its startup afresh. */
+    manager(space: string, manager: HostedManager | undefined, settled: boolean): number | undefined {
+      let restart: number | undefined;
+      if (manager?.state !== "stopping") stopping.delete(space);
+      else if (!stopping.has(space)) {
+        stopping.add(space);
+        const waited = (stopCounts.get(space) ?? 0) + 1;
+        stopCounts.set(space, waited);
+        if (waited <= waitedRestartsPerSpace) {
+          highWater.delete(space);
+          advance();
+          restart = waited;
+        }
+      }
       const count = manager?.state === "starting" ? manager.startup?.progress : undefined;
       const reached = settled ? Infinity : typeof count === "number" && Number.isSafeInteger(count) ? count : 0;
-      if (reached <= (highWater.get(space) ?? 0)) return;
-      highWater.set(space, reached);
-      advance();
+      if (reached > (highWater.get(space) ?? 0)) {
+        highWater.set(space, reached);
+        advance();
+      }
+      return restart;
     },
   };
 }
@@ -132,6 +152,26 @@ export function daemonWaitLine(version: string, seconds: number, continuityCheck
   return `${daemonWaitLineStart}${version} and its hosted Managers${continuityCheck ? " before the continuity check" : ""} (${seconds}s without progress)`;
 }
 
+/** Stops of one hosted Manager by the background service that the wait renews its window for. */
+const waitedRestartsPerSpace = 2;
+
+/** Printed once for each stop the wait renews for. The daemon, not the update, restarts the Manager. */
+function hostedRestartLine(space: string, restart: number): string {
+  return `machine daemon: the hosted Manager for ${space} made no startup progress, so the background service is stopping it to start it again; this update waits for it (${restart} of ${waitedRestartsPerSpace})`;
+}
+
+/** What a failed wait appends after the background service stopped Managers during it, and the remedy that replaces today's then. */
+function hostedRestartFailure(stops: ReadonlyMap<string, number>): { note: string; remedy: string } {
+  const counts = [...stops.values()];
+  const total = counts.reduce((sum, count) => sum + count, 0);
+  if (total === 0) return { note: "", remedy: "read `cotal daemon status` and the recorded daemon user service, restore the daemon and its hosted Managers, then run `cotal update` again" };
+  const times = total === 1 ? "once" : total === 2 ? "twice" : `${total} times`;
+  return {
+    note: counts.length === 1 ? `; the background service restarted it ${times} during this update` : `; the background service restarted hosted Managers ${total} times during this update`,
+    remedy: "run `cotal daemon status`; when its hosted Managers answer, run `cotal update` again",
+  };
+}
+
 async function observeConvergence(paths: DaemonPaths, version: string, probe: GenerationWaitProbe, expectedSpaces?: readonly string[]): Promise<DaemonStatus | undefined> {
   const query = probe.query ?? queryDaemon;
   const bound = probe.timeoutMs ?? 120_000;
@@ -148,9 +188,10 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
   try {
   for (;;) {
     const left = remaining();
-    if (left <= 0) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for ${seconds}s while waiting for Cotal ${version} and its hosted Managers: ${waiting}${expectedSpaces === undefined ? "; connector reconciliation was not started by this update" : ""}. Read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again`, {
-      remedy: "read \`cotal daemon status\` and the recorded daemon user service, restore the daemon and its hosted Managers, then run \`cotal update\` again",
-    });
+    if (left <= 0) {
+      const { note, remedy } = hostedRestartFailure(progress.stops());
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `no convergence progress for ${seconds}s while waiting for Cotal ${version} and its hosted Managers: ${waiting}${expectedSpaces === undefined ? "; connector reconciliation was not started by this update" : ""}${note}. ${remedy[0]!.toUpperCase()}${remedy.slice(1)}`, { remedy });
+    }
     if (await lifecycle?.poll(left) === false) return;
     if (remaining() <= 0) continue;
     try {
@@ -194,7 +235,10 @@ async function observeConvergence(paths: DaemonPaths, version: string, probe: Ge
           if (manager?.state === "refused") throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
             `hosted Manager ${manager.space}: ${manager.lastRefusal ?? manager.reason ?? "startup refused"}`, { remedy: manager.next });
         }
-        for (const [index, space] of spaces.entries()) progress.manager(space, hosted[index], false);
+        for (const [index, space] of spaces.entries()) {
+          const restart = progress.manager(space, hosted[index], false);
+          if (restart !== undefined && probe.reportConnection !== false) console.log(hostedRestartLine(space, restart));
+        }
         const parentConfirmsBroker = probe.parentConfirmsBroker === true;
         const canProbe = parentConfirmsBroker || Date.now() >= nextBrokerProbe;
         const settled = await Promise.all(hosted.map(manager => manager ? managerContinuitySettled(manager, canProbe ? Date.now() + remaining() : 0, parentConfirmsBroker) : false));
