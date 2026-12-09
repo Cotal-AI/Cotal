@@ -1,5 +1,26 @@
 # cotal-ai
 
+## 0.202.3
+
+### Patch Changes
+
+- 6e4f3ae: Usage telemetry now sends a channel the CLI writes as `#name` as `#<channel>`, and an invalid team channel card's path as `channels.<name>.<field>`. Before, `cotal team`, `cotal channel` and `cotal send` refusals that name channels sent those names in the error text. The text shown on screen is unchanged.
+- ad2d8bc: An update no longer gives up while the background service stops and starts a silent hosted Manager again.
+  
+  The wait for the daemon and its hosted Managers renews its 120-second window when the background service begins stopping a Manager that made no startup progress for 90 seconds, up to two stops for one Manager, and counts the relaunch's startup afresh. It prints one line for each stop it waits for. A Manager that exits on its own, restarts without a stop or refuses to start still ends the wait at the window. When the wait does end after a stop, the failure says how many times the background service restarted the Manager during the update, counted for each Manager, and tells you to run `cotal daemon status` and run `cotal update` again when its hosted Managers answer, instead of telling you to restore the daemon.
+- Updated dependencies [6e4f3ae]
+  - @cotal-ai/cli@0.202.3
+  - @cotal-ai/connector-core@0.202.3
+  - @cotal-ai/auth@0.202.3
+  - @cotal-ai/delivery@0.202.3
+  - @cotal-ai/manager@0.202.3
+  - @cotal-ai/registry@0.202.3
+  - @cotal-ai/runtime@0.202.3
+  - @cotal-ai/core@0.202.3
+  - @cotal-ai/owner-session@0.202.3
+  - @cotal-ai/seat@0.202.3
+  - @cotal-ai/workspace@0.202.3
+
 ## 0.202.2
 
 ### Patch Changes
