@@ -8,6 +8,7 @@ import { channelBucket, chatStream, chatSubject, createSpaceAuth, dialerFor, dis
 import { assertUserAuthInfo, authDir, recordMesh, removeMesh, saveSpaceAuth, userAuthStateDir, workspaceSecretStore } from "@cotal-ai/workspace";
 import { awaitBrokerReady, freePort, killAndAwaitExit, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { cotalAuthProvider, deriveOwnerForIdpSubject, grantActor, loadOwnerSecret } from "../src/index.js";
+import { readJson } from "./_display-label-json.js";
 
 type Fixture = {
   releasedBin: string;
@@ -17,7 +18,7 @@ type Fixture = {
   idpUrl: string;
   origin: string;
   sub: string;
-  cli(...args: string[]): Promise<{ code: number; out: string }>;
+  cli(...args: string[]): Promise<{ code: number; out: string; stdout: string; stderr: string }>;
   check(name: string, cond: boolean, detail?: unknown): void;
 };
 
@@ -74,13 +75,13 @@ async function qualifyReleasedDaemon(f: Fixture, opts: { space: string; server: 
       const jsm = await jetstreamManager(reader);
       assert.equal((await jsm.streams.names().next()).includes(stream), false, "the released auth service must not create a display label store");
       const result = await f.cli("tags", "list", channel, "--space", space, "--json");
-      const reply = JSON.parse(result.out.trim());
+      const reply = readJson(result, "tags list against the released service");
       f.check("new CLI names the absent display label feature on release 0.198.0", result.code === 2 &&
         reply.error?.code === "UNSUPPORTED" && /does not offer display labels/i.test(reply.error.message), result);
       f.check("refusal against release 0.198.0 does not create a display label bucket",
         !(await jsm.streams.names().next()).includes(stream));
       const purge = await f.cli("channel", "remove", channel, "--purge", "--yes", "--space", space, "--json");
-      const failure = JSON.parse(purge.out.trim());
+      const failure = readJson(purge, "purge against the released service");
       const registry = channelBucket(space);
       const card = await jsm.streams.getMessage(`KV_${registry}`, { last_by_subj: `$KV.${registry}.${channel}` });
       const messages = (await jsm.streams.info(chatStream(space))).state.messages;

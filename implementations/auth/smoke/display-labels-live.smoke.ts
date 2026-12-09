@@ -24,6 +24,7 @@ import { loadAuthServiceInfo, loadCalloutAuth, loadServiceKeys } from "../src/st
 import { approveDevice } from "./_device-approval.js";
 import { checkDisplayLabelBrokerFaults } from "./_display-label-broker-faults.js";
 import { checkDisplayLabelClientRefusals } from "./_display-label-client-checks.js";
+import { readJson } from "./_display-label-json.js";
 import { checkOlderDisplayLabelService } from "./_display-label-older-service.js";
 import { checkPurgerPath } from "./_display-label-purger-path.js";
 import { checkPurgeOfUnknownName } from "./_display-label-unknown.js";
@@ -57,11 +58,12 @@ async function cliWith(extra: Record<string, string>, ...args: string[]) {
   assertSmokeSandboxDown(sandbox, args, { cwd: root, env: childEnv });
   try {
     const result = await run(process.execPath, [bin, ...args], { cwd: root, env: childEnv, timeout: backupCase ? 120_000 : 45_000 });
-    return { code: 0, out: result.stdout + result.stderr };
+    return { code: 0, out: result.stdout + result.stderr, stdout: result.stdout, stderr: result.stderr };
   } catch (error) {
     const e = error as { code?: number; stdout?: string; stderr?: string };
     if (typeof e.code !== "number") throw error;
-    return { code: e.code, out: `${e.stdout ?? ""}${e.stderr ?? ""}` };
+    const stdout = e.stdout ?? "", stderr = e.stderr ?? "";
+    return { code: e.code, out: `${stdout}${stderr}`, stdout, stderr };
   }
 }
 
@@ -301,7 +303,7 @@ async function checkPurgeAfterPlainRemoval() {
     assert.equal(result.code, 0, result.out);
   }
   const purge = await cli("channel", "remove", name, "--purge", "--yes", "--json");
-  const reply = JSON.parse(purge.out.trim());
+  const reply = readJson(purge, "purge after a metadata-only removal");
   suite.check("purge clears labels kept after metadata-only removal", purge.code === 0 &&
     reply.result?.displayLabels === "cleared" && reply.result?.purged === 0 && reply.result?.removed === false, purge);
   const absent = await cli("tags", "list", name, "--json");
@@ -339,7 +341,7 @@ async function checkPartialPurge(caller: EpCaller) {
           partial.out.includes(`The display label record for #${name} could not be read. Nothing was removed.`) &&
           card.code === 0 && card.out.includes("Partial purge fixture") && state.subjects?.[history] === 1, { partial, card });
       } else {
-        const reply = JSON.parse(partial.out.trim());
+        const reply = readJson(partial, "JSON purge of an unreadable label row");
         suite.check("JSON purge names the unreadable label row and confirms no changes", partial.code === 2 && reply.outcome === "refused" &&
           reply.error?.code === "DEPENDENCY_UNAVAILABLE" &&
           reply.error?.message === `The display label record for #${name} could not be read. Nothing was removed.` && !reply.changed?.length, partial);
@@ -353,7 +355,7 @@ async function checkPartialPurge(caller: EpCaller) {
         await writer.nc.request(subject, new TextEncoder().encode(JSON.stringify({ kind: DISPLAY_LABEL_KIND, v: 1, space,
           channel: name, version: 1, labels: ["triage"], audit: { operation: "add", tag: "triage", principal: { kind: "person", ...caller } } })), { timeout: 3000 });
         const retry = await cli("channel", "remove", name, "--purge", "--yes", "--json");
-        const recovered = JSON.parse(retry.out.trim());
+        const recovered = readJson(retry, "retry of the purge after the label store recovered");
         suite.check("retry finishes label cleanup after history and metadata were removed", retry.code === 0 &&
           recovered.result?.displayLabels === "cleared" && recovered.result?.purged === 0 && recovered.result?.removed === false, retry);
         const recreated = await cli("channel", "set", name, "--desc", "Recreated after retry", "--plain");

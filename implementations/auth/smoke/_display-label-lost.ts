@@ -7,7 +7,7 @@ import { channelBucket, chatStream, chatSubject, DISPLAY_LABEL_KEY_PREFIX, displ
 import { readMaintenanceJournal } from "@cotal-ai/workspace";
 import { openAuthorityClient } from "../src/authority-client.js";
 
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 type Reply = { ok: boolean; data?: unknown; error?: { code: string; message: string; details?: unknown; outcome?: string } };
 type Options = Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space" | "dataAccount"> & {

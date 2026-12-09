@@ -1,9 +1,10 @@
 import { jetstreamManager } from "@nats-io/jetstream";
 import { channelBucket, displayLabelStream, isStreamNotFound } from "@cotal-ai/core";
 import { openAuthorityClient } from "../src/authority-client.js";
+import { readJson } from "./_display-label-json.js";
 
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 
 /** A purge of a name that never existed, and of a name whose card cannot be read, on a space whose label store was never created. */
 export async function checkPurgeOfUnknownName(f: { space: string; server: string; dataAccount: { pub: string; signingSeed: string }; cli: Cli; check: Check }) {
@@ -30,7 +31,7 @@ export async function checkPurgeOfUnknownName(f: { space: string; server: string
     await client.nc.request(registryKey, new TextEncoder().encode("not a channel card"), { timeout: 3000 });
     const undecodable = await cli("channel", "remove", broken, "--purge", "--yes", "--space", space, "--json");
     const afterBroken = await store();
-    const reply = JSON.parse(undecodable.out.trim()) as { result?: { displayLabels?: string; purged?: number; removed?: boolean } };
+    const reply = readJson(undecodable, "purge of an unreadable registry card") as { result?: { displayLabels?: string; purged?: number; removed?: boolean } };
     console.log("Purge of an unreadable card:", JSON.stringify({ undecodable, afterBroken }, null, 1));
     check("a name the registry holds but the service cannot call a channel has nothing to clear: the card is removed and the labels say not-present", undecodable.code === 0 &&
       reply.result?.displayLabels === "not-present" && reply.result.purged === 0 && reply.result.removed === true && afterBroken === "absent", { undecodable, afterBroken });
