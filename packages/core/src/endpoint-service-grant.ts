@@ -736,7 +736,7 @@ export interface EpIssuanceBarrier {
    *  barrier without it keeps ledger revocation plus verified eviction only. With it, every row must
    *  carry its `credentialKey` (or the step refuses), and it runs after the ledger revoke and before the
    *  eviction, so an evicted connection cannot come back on the same credential. */
-  revokeAtBroker?: (keys: readonly { key: string; at: number }[]) => Promise<void>;
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
   /** The key of a row written before keys were recorded, from evidence bound to that exact row (the
    *  retained credential whose digest is the row's `credentialId`), or `undefined`. Never derived from
    *  `holderPrincipal`. Used only with {@link revokeAtBroker}. */

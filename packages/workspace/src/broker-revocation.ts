@@ -138,7 +138,7 @@ async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimL
 /** Revoke `keys` in `space`'s account at the broker. Returns only once the proven server answered "jwt updated"
  *  for a saved claim that carries every key; refuses otherwise, and an unanswered push freezes further
  *  publication on that broker run (see the module comment). */
-export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number }[]): Promise<void> {
+export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
   const lock = claimLock(t);
   const release = await lock.acquire();
   try {

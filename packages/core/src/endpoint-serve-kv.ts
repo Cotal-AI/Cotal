@@ -406,7 +406,7 @@ export function endpointRegistrationBarrier(
   args: { endpoint: string; instanceId: string; opId: string;
     serviceRegistration?: { requestId: string; requestDigest: string };
     evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
-    revokeAtBroker?: (keys: readonly { key: string; at: number }[]) => Promise<void>;
+    revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
     recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<string | undefined> | string | undefined },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
