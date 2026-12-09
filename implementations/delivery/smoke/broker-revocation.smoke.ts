@@ -11,6 +11,8 @@
  *    `cotal down` / `cotal up`; after the broker restarts (a new server id), the next revocation publishes
  *    the newest claim and every key is refused;
  *  - a stripped signer, a missing system seed and a clustered (unproven) topology each refuse and revoke nothing;
+ *  - a space with no seed record of its own revokes with the seed another space of the same root retained for the
+ *    shared system account; a root that retained none refuses naming `cotal up --rotate-sys`;
  *  - `auth revoke-credential`'s writer and the step write only the account record; the broker record is untouched;
  *  - another space's account is untouched;
  *  - a real unanswered push (the broker paused with SIGSTOP mid-publication) leaves the note, written before
@@ -31,13 +33,13 @@ import {
   mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, authDir, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment,
+  BROKER_AUTH_KEY, NATS_PIDFILE, authDir, getSpaceAuth, identityRecord, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment, systemSigningSeedKey,
   workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 39;
+const EXPECTED_CELLS = 41;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -322,6 +324,15 @@ for (const kind of ["memory", "full"] as const) {
     check("no retained system seed refuses and revokes nothing", /system-account signing seed/.test(noSeed) && (await tryConnect(s.servers, k)) === "accepted", noSeed);
     const unproven = await refusal(revokeUserKeysAtBroker({ ...s.target, observerCreds: await mintCreds(s.auth, newIdentity(), "delivery") }, [{ key, at: Math.floor(Date.now() / 1000) }]));
     check("a topology that cannot be proven single-server refuses and revokes nothing", /not proven/.test(unproven) && (await tryConnect(s.servers, k)) === "accepted", unproven);
+    // A space created before seeds were retained has no record of its own; the root's other space retained the
+    // broker's system account seed, which every space on the root shares.
+    const ko = await mintCreds(s.otherAuth, newIdentity(), "delivery");
+    const sibling = await refusal(revokeUserKeysAtBroker({ ...s.target, space: s.other }, [{ key: credsClaims(ko).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a space with no seed record of its own revokes with the seed another space of the root retained", sibling === "ok" && (await tryConnect(s.servers, ko)) === "refused", sibling);
+    await s.store.delete(systemSigningSeedKey(s.space));
+    const kn = await mintCreds(s.otherAuth, newIdentity(), "delivery");
+    const none = await refusal(revokeUserKeysAtBroker({ ...s.target, space: s.other }, [{ key: credsClaims(kn).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a root that retained no seed refuses, names the rotation, and revokes nothing", /cotal up --rotate-sys/.test(none) && (await tryConnect(s.servers, kn)) === "accepted", none);
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {

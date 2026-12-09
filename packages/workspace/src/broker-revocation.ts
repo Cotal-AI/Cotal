@@ -35,7 +35,7 @@ import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
 import { NATS_PIDFILE } from "./local-process.js";
 import { assertRecordIdentity, loopbackListeners, verifyIdentityPin, type ProcessIdentityRecord } from "./pid.js";
 import { segmentedKey } from "./space-segmentation.js";
-import { readSystemSigningSeed } from "./system-signing-seed.js";
+import { readSystemSigningSeed, retainedSeedForSystemAccount } from "./system-signing-seed.js";
 
 /** What the step needs from the composition. */
 export interface BrokerRevocationTarget {
@@ -240,8 +240,13 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
   const auth = onDisk(t) ? await getSpaceAuth(t.store, t.space) : t.auth;
   if (!auth) throw new Error(`no trust record for space "${t.space}"; nothing was revoked`);
   if (!auth.operator.seed) throw new Error("this root holds a stripped signer (no operator seed), so it cannot re-sign the space account; nothing was revoked");
-  const seed = auth.sys.signingSeed ?? (await readSystemSigningSeed(t.store, t.space))?.signingSeed;
-  if (!seed) throw new Error("no system-account signing seed is retained for this space, so no push credential can be minted; nothing was revoked");
+  // A root on disk serves a space created before seeds were retained from another space's record for the same
+  // system account, since every space on a root shares the broker's system account.
+  const id = t.store.identity;
+  const seed = auth.sys.signingSeed ?? (id?.kind === "fs"
+    ? await retainedSeedForSystemAccount(t.store, id.root, auth.sys.pub)
+    : (await readSystemSigningSeed(t.store, t.space))?.signingSeed);
+  if (!seed) throw new Error("no system-account signing seed is retained for the broker's system account, so no push credential can be minted; nothing was revoked. Rotate the system account to retain one (`cotal down`, then `cotal up --rotate-sys`)");
   return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
 }
 

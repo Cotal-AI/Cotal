@@ -2069,7 +2069,10 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   `recoveredCredentialId`; these fields are absent when no step is injected.
 - The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
   both take the space's claim lock and write only the space's account record. It publishes to
-  one proven standalone server (§13.13) and refuses otherwise. One update is in flight per
+  one proven standalone server (§13.13) and refuses otherwise. It pushes as a `$SYS` user signed
+  with the broker's system-account seed. A root takes that seed from any of its spaces' retained
+  records for the same system account, since every space on a root shares it; a root that
+  retained none refuses and names `cotal up --rotate-sys`. One update is in flight per
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses. Only a proven replacement of the same controlled broker clears it: the
