@@ -776,6 +776,7 @@
     "smoke:display-labels:live:owed": "COTAL_SMOKE_DISPLAY_LABEL_BACKUP=owed tsx implementations/auth/smoke/display-labels-live.smoke.ts",
     "smoke:display-labels:live:lost": "COTAL_SMOKE_DISPLAY_LABEL_BACKUP=lost tsx implementations/auth/smoke/display-labels-live.smoke.ts",
     "smoke:display-labels:live:first-write": "COTAL_SMOKE_DISPLAY_LABEL_BACKUP=first-write tsx implementations/auth/smoke/display-labels-live.smoke.ts",
+    "smoke:display-label-started-agents:auth": "tsx extensions/connector-core/smoke/display-label-started-agents.smoke.ts",
     "smoke:tags-cli": "tsx implementations/cli/smoke/tags-cli.smoke.ts",
     "smoke:service-caller-policy": "tsx implementations/auth/smoke/service-caller-policy.smoke.ts",
     "smoke:service-caller-host:auth": "tsx implementations/auth/smoke/service-caller-host.smoke.ts",
