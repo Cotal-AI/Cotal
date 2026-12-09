@@ -21,6 +21,7 @@ import { assertSmokeSandboxDown, createSuite, freePort, killAndAwaitExit, listen
 import { acquireMaintenanceLock, authDir, canonicalLocalProcessPath, CommandFailure, ConnectRefusal, maintenancePaths, MANAGER_PIDFILE, MeshTargetError, recordEnvironmentOptOut, releaseMaintenanceLock, renewalRecordPath, saveSpaceAuth, spaceSegment, userAuthStateDir } from "@cotal-ai/workspace";
 import { scrubErrorText, telemetryErrorText } from "../src/telemetry.js";
 import { liveServicesRefusal } from "../src/commands/down-services.js";
+import { cardsWithoutLiveDelivery, invalidTeamChannelCards } from "../src/lib/team-deploy-inspection.js";
 import { recordedProcessRefusal } from "../src/commands/service-registry.js";
 import { membershipConversionRefusal } from "../src/commands/up-stores.js";
 import { clean, cotalPty, wait } from "./_console-pty.js";
@@ -1417,6 +1418,39 @@ if (process.platform !== "win32" && process.getuid?.() !== 0) {
       typeof event.errorCode === "string" && event.errorMessage === null && !JSON.stringify(r.sent).includes(space),
       { exit: r.status, outcome: event?.outcome, code: event?.errorCode, message: event?.errorMessage });
   } finally { chmodSync(dir, 0o700); }
+}
+
+// ---- a channel the CLI writes as #name stays out of telemetry error text ----
+{
+  const home = mkdtempSync(join(tmpdir(), "cotal-telemetry-channels-"));
+  homes.push(home);
+  const previous = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = home;
+  try {
+    const names = ["fixture-desk.private", "fixture_work", "fixture-a.b-c", ...Array.from({ length: 8 }, (_, i) => `fixture-lane-${i}`)];
+    const notLive = cardsWithoutLiveDelivery(names.map((name) => ({ name })))!;
+    const one = cardsWithoutLiveDelivery([{ name: names[0]! }])!;
+    const cases: [string, string | null, CommandFailure, readonly string[]][] = [
+      ["team", "deploy", new CommandFailure("refused", "UNSUPPORTED", `channel-only additive apply creates a card only with explicit live delivery, and ${notLive.cards} ${notLive.verb} not set deliveryClass: live; inherited or durable delivery needs a verified daemon first, so nothing was created`, { target: { cards: notLive.names } }), names.slice(0, 10)],
+      ["team", "deploy", new CommandFailure("refused", "UNSUPPORTED", `mixed team creation needs explicit live delivery on every channel, and ${one.cards} ${one.verb} not set deliveryClass: live; inherited or durable delivery was not silently replaced`, { target: { cards: one.names } }), names.slice(0, 1)],
+      ["channel", "members", new CommandFailure("refused", "TARGET_NOT_FOUND", `#${names[1]} has no observed members, no saved entry and no retained messages; registered channels: #${names[0]}, #${names[2]}`), names.slice(0, 3)],
+      ["send", null, new CommandFailure("refused", "PERMISSION_DENIED", `#${names[2]} does not exist in fixture-channel-space or this identity may not post to it; the broker refused the message, so it was not stored`), names.slice(2, 3)],
+    ];
+    for (const [index, [command, subcommand, failure, shown]] of cases.entries()) {
+      const sent = telemetryErrorText(command, failure, [], subcommand).message;
+      check(`${command} telemetry sends each #channel as #<channel> (message shape ${index + 1})`,
+        shown.every((name) => failure.message.includes(`#${name}`)) && sent !== null && shown.every((name) => !sent.includes(name)) && sent.includes("#<channel>"), sent);
+    }
+    // An invalid card names its channel by declaration path, with no `#`.
+    const card = invalidTeamChannelCards([{ name: names[0]!, deliveryClass: "fixture-bogus" }] as unknown as Parameters<typeof invalidTeamChannelCards>[0]).values().next().value!;
+    const invalid = new CommandFailure("refused", "SCHEMA_INVALID", `${card}; no intent or channel was written`);
+    const sent = telemetryErrorText("team", invalid, [], "deploy").message;
+    check("team telemetry sends an invalid card's declaration path without the channel name",
+      invalid.message.startsWith(`channels.${names[0]}.deliveryClass: `) && sent !== null && !sent.includes(names[0]!) && sent.startsWith("channels.<name>.deliveryClass: "), sent);
+  } finally {
+    if (previous === undefined) delete process.env.COTAL_HOME;
+    else process.env.COTAL_HOME = previous;
+  }
 }
 
 if (process.platform === "linux") {
