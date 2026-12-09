@@ -13,7 +13,8 @@
  *
  * Run: tsx packages/workspace/smoke/manager-mint-admissible.smoke.ts
  */
-import assert from "node:assert/strict";
+import nodeAssert from "node:assert/strict";
+import { countedAssert, emitSentinel } from "@cotal-ai/smoke-kit";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,9 @@ import { brokerRevocationForManager, managerBrokerPlan } from "../src/manager-br
 import { createManagerInstanceIdentity, claimManagerSiblingIdentities } from "../src/auth-identity.js";
 import { recordSingleUseKey } from "../src/broker-revocation.js";
 import { workspaceSecretStore } from "../src/secret-store-fs.js";
+
+const counted = countedAssert(nodeAssert);
+const assert: typeof nodeAssert = counted.assert;
 
 const auth = await createSpaceAuth("mgrmint");
 
@@ -100,6 +104,47 @@ const now0 = 1_900_000_000;
   assert.deepEqual([r.mints, c.slept], [[now0], []], "no cutoff on the key: one mint, no wait");
 }
 
+// One hold of the lock reads E and mints on every branch that does not wait, so a push between two holds cannot be
+// missed. The lock below serializes holds and lets a concurrent push land between them.
+{
+  let holds = 0;
+  let cutoff: number | undefined;
+  const c = fakeClock(now0);
+  const between = async () => { cutoff = c.sec(); };
+  const tracked = async <T>(fn: () => Promise<T>) => { holds++; const r = await withLock(fn); if (holds === 1) await between(); return r; };
+  const mints: number[] = [];
+  const creds = await admitMint({
+    key: "UKEY", clock: c.clock, log: () => {}, withLock: tracked,
+    readCutoff: async () => cutoff,
+    mint: async () => { const iat = c.sec(); mints.push(iat); return jwtAt(iat); },
+  });
+  assert.deepEqual([holds, mints.length], [1, 1], "no cutoff: one hold reads E and mints, with nothing between the read and the mint");
+  assert.equal(credsClaims(creds).iat, now0, "the mint is the one made under that hold");
+}
+{
+  // The same with a cutoff already past: no wait, one hold.
+  let holds = 0;
+  const c = fakeClock(now0);
+  const tracked = async <T>(fn: () => Promise<T>) => { holds++; return withLock(fn); };
+  await admitMint({ key: "UKEY", clock: c.clock, log: () => {}, withLock: tracked, readCutoff: async () => now0 - 5, mint: async () => jwtAt(c.sec()) });
+  assert.equal(holds, 1, "a cutoff already passed: one hold, no wait");
+  // And with a cutoff past the cap.
+  holds = 0;
+  await admitMint({ key: "UKEY", clock: c.clock, log: () => {}, withLock: tracked, readCutoff: async () => c.sec() + 600, mint: async () => jwtAt(c.sec()) });
+  assert.equal(holds, 1, "a cutoff past the cap: one hold, no wait");
+}
+{
+  // A push lands while the mint waits: the hold after the wait reads the new E, and the mint is past it.
+  const c = fakeClock(now0);
+  let cutoff = now0;
+  let pushed = false;
+  // One push, during the first wait, of a cutoff one second later than the one being waited past.
+  const clock: MintClock = { ...c.clock, sleep: async (ms) => { if (!pushed) { pushed = true; cutoff = now0 + 1; } await c.clock.sleep(ms); } };
+  const mints: number[] = [];
+  await admitMint({ key: "UKEY", clock, log: () => {}, withLock, readCutoff: async () => cutoff, mint: async () => { const iat = c.sec(); mints.push(iat); return jwtAt(iat); } });
+  assert.ok(pushed && mints.at(-1)! > cutoff, "a cutoff raised during the wait is read again under the lock, and the returned mint is past it");
+}
+
 // The takeover plan over a family on a root on disk.
 const root = mkdtempSync(join(tmpdir(), "mgr-plan-"));
 try {
@@ -166,6 +211,7 @@ try {
     rmSync(remoteRoot, { recursive: true, force: true });
   }
   console.log("manager mint admissible: same-second, boundary, clock-step, plan and remote-authority cells passed");
+  emitSentinel({ passed: counted.cells(), failed: 0 });
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

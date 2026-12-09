@@ -7,10 +7,10 @@
  * (`manager-mint-admissible.ts`). Keys proven single-use are revoked at their expiry. Every other row is evicted
  * by holder and logged, never refused. Every composition keeps the holder-only repair cursor.
  */
-import { accountRevocations, isUserNkey, principalKey, DEV_OWNER, type EpServeLedgerRow, type HolderRepairPlan, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
+import { accountRevocations, isUserNkey, parsePrincipalKey, principalKey, remoteManagerActors, DEV_OWNER, type EpServeLedgerRow, type HolderRepairPlan, type SecretStore, type SpaceAuth } from "@cotal-ai/core";
 import { loadManagerInstanceIdentity, loadManagerSiblingIdentities } from "./auth-identity.js";
 import { getSpaceAuth } from "./auth-paths.js";
-import { brokerRevocationUnavailable, revokeUserKeysAtBroker, singleUseKeyExpiry, unconfirmedPublication, withAccountClaimLock } from "./broker-revocation.js";
+import { assertNoUnansweredPublication, brokerRevocationUnavailable, revokeUserKeysAtBroker, singleUseKeyExpiry, unconfirmedPublication, withAccountClaimLock } from "./broker-revocation.js";
 import { readAppliedClaim } from "./claims-applied.js";
 import { confirmedAppliedClaim, SKEW_CAP_SEC } from "./manager-mint-admissible.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
@@ -104,22 +104,24 @@ export async function brokerRevocationForManager(t: ManagerRevocationTarget, sto
   let last: ManagerPlan | undefined;
   return {
     ...holderOnly,
-    brokerPlan: async (family) => (last = await managerBrokerPlan(t, store, family, own ?? [])),
+    // The plan is read on every attempt before any write, so an unanswered publication refuses here even when the plan
+    // has no key to publish and the step is never called (SPEC 13.1).
+    brokerPlan: async (family) => {
+      await assertNoUnansweredPublication({ ...publicationTarget(t, store, trust, ""), observerCreds: () => observerCredsOf(t, store) });
+      return (last = await managerBrokerPlan(t, store, family, own ?? []));
+    },
     revokeAtBroker: (keys) => publishOrSkip(t, store, trust, keys, own ?? [], last),
   };
 }
 
-/** A stripped signer's retained seed records pass the same checks a seeded root's do: each must name the trust
- *  record's system account and derive it, and an unreadable account record refuses. With no system account on
- *  the trust record, a seed record for the space cannot be checked, and refuses. */
+/** A stripped signer's retained seed records pass the same checks a seeded root's do: an unreadable account record of
+ *  the root refuses, and each retained record must name the trust record's system account and derive it. A stripped
+ *  trust record usually names no system account, so then any retained record is one it cannot check, and refuses. */
 async function assertStrippedSeedRecords(t: ManagerRevocationTarget, store: SecretStore, trust: SpaceAuth): Promise<void> {
-  if (!trust.sys.pub) {
-    if (await readSystemSigningSeed(store, t.space))
-      throw new Error(`this root holds a stripped signer and a system-account seed record for space "${t.space}" that it cannot check against its trust record; nothing was revoked`);
-    return;
-  }
-  if (store.identity?.kind === "fs") { await retainedSeedForSystemAccount(store, t.root, trust.sys.pub); return; }
   const record = await readSystemSigningSeed(store, t.space);
+  if (record && !trust.sys.pub)
+    throw new Error(`this root holds a stripped signer and a system-account seed record for space "${t.space}" that it cannot check against its trust record; nothing was revoked`);
+  if (store.identity?.kind === "fs") { await retainedSeedForSystemAccount(store, t.root, trust.sys.pub); return; }
   if (record) assertSeedForSystemAccount(record, trust.sys.pub, t.space);
 }
 
@@ -130,6 +132,8 @@ type ManagerPlan = HolderRepairPlan & { uncovered: { holder: string; credentialI
 export async function managerBrokerPlan(t: ManagerRevocationTarget, store: SecretStore, family: readonly EpServeLedgerRow[], persisted: readonly string[]): Promise<ManagerPlan> {
   const now = Math.floor(Date.now() / 1000);
   const persistedByPrincipal = new Map(persisted.map((k) => [principalKey(DEV_OWNER, k).key, k]));
+  const remoteKeyOf = remotePersistedKeys(t);
+  const persistedKeyOf = (holder: string) => persistedByPrincipal.get(holder) ?? remoteKeyOf(holder);
   const latest = new Map<string, number>();
   const single = new Map<string, number>();
   const holderOf = new Map<string, string>();
@@ -143,7 +147,7 @@ export async function managerBrokerPlan(t: ManagerRevocationTarget, store: Secre
     }
     if (expired(row)) continue;
     evictByHolder.add(row.holderPrincipal);
-    const persistedKey = persistedByPrincipal.get(row.holderPrincipal);
+    const persistedKey = persistedKeyOf(row.holderPrincipal);
     const until = row.exp !== undefined ? new Date(row.exp * 1000).toISOString() : "it expires";
     if (persistedKey && !key) {
       latest.set(persistedKey, latest.get(persistedKey) ?? 0); holderOf.set(persistedKey, row.holderPrincipal);
@@ -165,6 +169,18 @@ export async function managerBrokerPlan(t: ManagerRevocationTarget, store: Secre
   return { keys, holderOf, evictByHolder: [...evictByHolder].sort(), uncovered };
 }
 
+/** For this root's own remote-authority identity, the persisted key behind each of its standing principals: the
+ *  auth service stages those rows under the owner's actors for the instance (`remoteManagerActors`), unkeyed. */
+function remotePersistedKeys(t: ManagerRevocationTarget): (holder: string) => string | undefined {
+  if (!t.remote || t.remote.instanceId !== t.instanceId) return () => undefined;
+  const actors = remoteManagerActors(t.instanceId);
+  const byActor = new Map([[actors.serve, t.remote.serve], [actors.goalWriter, t.remote.goalWriter], [actors.sessionLedger, t.remote.sessionLedger]]);
+  return (holder) => {
+    const actor = parsePrincipalKey(holder)?.actor;
+    return actor === undefined ? undefined : byActor.get(actor);
+  };
+}
+
 function foreignResidual(t: ManagerRevocationTarget, persisted: readonly string[]): void {
   if (persisted.length > 0) return;
   once(t, "foreign", `instance ${t.instanceId} holds standing credentials whose keys are not recorded; they were evicted but are not revoked at the broker and stay valid until they expire. If it is a remote-authority Manager, its supervisor and executor credentials have no ledger row and were neither evicted nor revoked`);
@@ -177,11 +193,8 @@ async function publishOrSkip(
   persisted: readonly string[], plan: ManagerPlan | undefined,
 ): Promise<{ applied: true } | { skipped: string }> {
   await brokerRevocationUnavailable(store, t.space);
-  const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
-  const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
-  if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
   const outcome = await revokeUserKeysAtBroker({
-    space: t.space, servers: t.servers, tls: t.tls, store, ...(store.identity?.kind === "fs" ? {} : { auth: trust }), observerCreds, log: t.log,
+    ...publicationTarget(t, store, trust, await observerCredsOf(t, store)),
     skipReason: (ctx) => skipReason(t, store, persisted, ctx),
   }, keys);
   if ("skipped" in outcome) return outcome;
@@ -192,6 +205,18 @@ async function publishOrSkip(
     t.log(`manager takeover: key ${u.key} (row iat ${u.iat}) is ${u.iat - Math.floor(Date.now() / 1000)}s ahead of this host's clock, beyond the ${SKEW_CAP_SEC} s skew cap; its connections were evicted, but the broker does not refuse it until it expires at ${u.exp !== undefined ? new Date(u.exp * 1000).toISOString() : "its expiry"}. Check the clocks of the hosts that run this space's Manager.`);
   }
   return { applied: true };
+}
+
+/** The space's membership observer credential, which proves the broker is one server; refuses without it. */
+async function observerCredsOf(t: ManagerRevocationTarget, store: SecretStore): Promise<string> {
+  const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
+  const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
+  if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
+  return observerCreds;
+}
+
+function publicationTarget(t: ManagerRevocationTarget, store: SecretStore, trust: SpaceAuth, observerCreds: string) {
+  return { space: t.space, servers: t.servers, tls: t.tls, store, ...(store.identity?.kind === "fs" ? {} : { auth: trust }), observerCreds, log: t.log };
 }
 
 async function skipReason(t: ManagerRevocationTarget, store: SecretStore, persisted: readonly string[], ctx: { savedClaimJwt: string; serverId: string }): Promise<string | undefined> {

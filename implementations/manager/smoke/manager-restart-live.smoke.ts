@@ -28,7 +28,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,7 +46,7 @@ const {
   epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow, addAccountRevocations, reconcileSpaceMemoryBuckets,
   bindGoal, createGoal, commitGoalResult, readGoalResult, goalRefOf,
 } = await import("@cotal-ai/core");
-const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment, readAppliedClaim, replaceSpaceAccountAuth,
+const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment, readAppliedClaim, replaceSpaceAccountAuth, writeAppliedClaim,
   recordSingleUseKey, singleUseKeyKey, REVOCATION_PRUNE_MARGIN_SEC } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
 const { MANAGER_ENDPOINT } = await import("../src/manager-service-contract.js");
@@ -348,6 +348,20 @@ try {
   const notedError = await noted.start().then(() => "started", (e: Error) => e.message);
   await noted.stop().catch(() => {});
   check("cell 6: an unanswered publication on this broker run refuses the start, naming it", /never answered/.test(notedError), notedError);
+
+  // The same note, answered: the applied record carries its push key and this run's server, so the start clears the
+  // note and proceeds, and nothing is published for an answered note.
+  const notePath = join(authDir(workspaceRoot), `${spaceSegment(SPACE)}.claims-unconfirmed.json`);
+  const answeredKey = (JSON.parse(readFileSync(notePath, "utf8")) as { pushKey: string }).pushKey;
+  const claimNow = (await getSpaceAuth(store, SPACE))!.account.jwt;
+  await writeAppliedClaim(store, SPACE, { accountJwt: claimNow, serverId: runId, pushKey: answeredKey });
+  mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  const answeredStart = await mgr.start().then(() => "started", (e: Error) => e.message);
+  check("cell 6: a note the applied record answers is cleared, and the start proceeds",
+    answeredStart === "started" && JSON.parse(readFileSync(notePath, "utf8")) === null, answeredStart);
+
+  const EXPECTED = 25;
+  check(`every cell ran (${EXPECTED} before the sentinel)`, pass + fail === EXPECTED, { pass, fail });
 } finally {
   await mgr?.stop().catch(() => {});
   await delivery?.stop().catch(() => {});

@@ -46,7 +46,7 @@ import { managerSetCommand } from "./manager-set-command.js";
 import { answerConnectorQuestion } from "./hosted-connector-observation.js";
 import { acceptManagerServiceStop, armManagerServiceObserver, bindManagerServiceIdentity, managerServiceChild, managerServiceStopRequested, type ManagerServiceChild } from "./service-child.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
-import { managerBrokerStep } from "./manager-broker-step.js";
+import { managerRepairStep } from "./manager-broker-step.js";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate } from "./reconcile-gate.js";
@@ -1076,7 +1076,7 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
       ...(Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint)
         ? await brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: (line) => console.error(line) }, workspaceSecretStore(root), endpoint)
         : endpoint === MANAGER_ENDPOINT
-          ? await managerBrokerStep({ space, workspaceRoot: root, secrets: workspaceSecretStore(root) }, auth, instanceId, selected.server, selected.tlsRequired)
+          ? await managerRepairStep({ space, workspaceRoot: root, secrets: workspaceSecretStore(root) }, auth, instanceId, selected.server, selected.tlsRequired)
           : {}),
       log: () => {},
     });

@@ -52,6 +52,7 @@ import { SeatLaunch, seatLaunchDeps, type SpawnRun, type StaticSpawnBound } from
 import { ManagerSleep, type SleepCaller } from "./sleep.js";
 import { ManagerBoot, bootDeps } from "./boot.js";
 import { withTimeout } from "./manager-timeout.js";
+import { withDeclaredIdentity } from "./manager-broker-step.js";
 import { inlineSnapshotPath } from "./launch.js";
 import { authorizeNamedControl } from "./authorize.js";
 import { RunHosting } from "./run-hosting.js";
@@ -851,7 +852,7 @@ export class Manager {
         accountFromCreds(opts.remoteAuthority.supervisorCreds) !== opts.remoteAuthority.accountPublicKey))
       throw new Error("pooled control requires a proved assigned account for its initial supervisor credential");
     if (opts.remoteAuthority) config.managerLifecycleUid = opts.remoteAuthority.lifecycleUid;
-    config.secrets = opts.secretStore ?? workspaceSecretStore(this.config.workspaceRoot);
+    config.secrets = opts.secretStore ? withDeclaredIdentity(opts.secretStore) : workspaceSecretStore(this.config.workspaceRoot);
     if (opts.secretStore) this.credentialRenewal.secretStoreIdentity = injectedSecretStoreIdentity(opts.secretStore);
     this.installedExtensions = opts.installedExtensions ?? false;
     config.expectedConnectorGeneration = MANAGER_VERSION;

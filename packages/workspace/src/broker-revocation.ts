@@ -392,11 +392,12 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const pending = await answeredNoteCleared(t, lock, await lock.readNote(), serverId);
     if (pending) await assertControlledReplacement(t, pending, serverId);
     // The newest saved claim, never older than what any earlier publication carried; at most one claim a second.
+    // A skip re-signs nothing, so it is decided before the wait for the next second.
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
-    const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
-    while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
     const skipped = await t.skipReason?.({ savedClaimJwt: current.account.jwt, serverId });
     if (skipped !== undefined) return { skipped };
+    const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
+    while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
       throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
@@ -412,6 +413,23 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
     return { applied: true, accountJwt: jwt };
+  });
+}
+
+/** The publication guard of {@link revokeUserKeysAtBroker} for a step with nothing to publish: under the claim lock, a
+ *  note the applied-claim record answers is cleared, and any other note refuses unless the broker was proven
+ *  replaced, exactly as a publishing step decides it. With no note it returns at once, reading no observer credential
+ *  and asking nothing of the broker. It never re-signs or pushes. */
+export async function assertNoUnansweredPublication(t: Omit<BrokerRevocationTarget, "observerCreds"> & { observerCreds: () => Promise<string> }): Promise<void> {
+  const lock = claimLock({ ...t, observerCreds: "" });
+  await withAccountClaimLock(t.store, t.space, async () => {
+    const note = await lock.readNote();
+    if (!note) return;
+    const proving = { ...t, observerCreds: await t.observerCreds() };
+    const { auth } = await signingMaterial(proving);
+    const { serverId } = await provenServer(proving, auth.account.pub);
+    const pending = await answeredNoteCleared(proving, lock, note, serverId);
+    if (pending) await assertControlledReplacement(proving, pending, serverId);
   });
 }
 

@@ -36,7 +36,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
@@ -48,12 +48,13 @@ import {
   provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   epgateKey, parseEndpointGate, evictDeniedPrincipal, evictDeniedPrincipals, observePrincipalLiveness, mintLifecycleUid,
   MEMBERSHIP_INBOX_PREFIX,
-  loadEndpointRepairCursor, addAccountRevocations, mintClaimsUpdaterCreds, pushAccountClaim, accountRevocations, credsClaims,
+  loadEndpointRepairCursor, addAccountRevocations, mintClaimsUpdaterCreds, pushAccountClaim, accountRevocations, credsClaims, stripSpaceAuth,
 } from "@cotal-ai/core";
 import {
   REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForManager, createManagerInstanceIdentity, getSpaceAuth, loadManagerInstanceIdentity,
-  membershipObserverCredsKey, recordSingleUseKey, retainSystemSigningSeed, saveSpaceAuth, workspaceSecretStore,
+  membershipObserverCredsKey, readAppliedClaim, recordSingleUseKey, retainSystemSigningSeed, saveSpaceAuth, spaceSegment, workspaceSecretStore, writeAppliedClaim,
 } from "@cotal-ai/workspace";
+import { managerRepairStep } from "../src/manager-broker-step.js";
 import { holderLivenessFromReply } from "../src/holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate, type GateReconcileCondition, type HolderLiveness } from "../src/reconcile-gate.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
@@ -690,6 +691,59 @@ try {
         for (let t = 0; t < 5_000 && !live.nc.isClosed(); t += 100) await wait(100);
         check("2e(a): a single-use key this root's store records is revoked at the broker for another instance, at its expiry",
           r.ok && (accountRevocations((await getSpaceAuth(store, space))!.account.jwt)[sess.id] ?? 0) >= now + 300 && live.nc.isClosed(), { r: r.ok ? "ok" : r });
+      }
+
+      // The publication guard on a plan with no key to publish (SPEC 13.1): an unanswered note naming this broker run
+      // refuses a foreign evict-only repair before any write; the same note answered by the applied record lets it run.
+      {
+        const notePath = join(authDir(root), `${spaceSegment(space)}.claims-unconfirmed.json`);
+        const runId = observerNc!.info!.server_id;
+        const pushKey = newIdentity().id;
+        writeFileSync(notePath, JSON.stringify({ v: 1, serverId: runId, servers: SERVERS, pushKey, at: new Date().toISOString() }));
+        const holder = newIdentity(), fIid = mintLifecycleUid();
+        const kv = await frozenFamily(fIid, principalKey(DEV_OWNER, holder.id).key, [row(fIid, principalKey(DEV_OWNER, holder.id).key, {})]);
+        const calls = evictCalls.length;
+        const rowsBefore = (await endpointRegistrationBarrier(kv, space, { endpoint: ENDPOINT, instanceId: fIid, opId: mintLifecycleUid() }).enumerate()).map((r) => r.state);
+        const claimBefore = (await getSpaceAuth(store, space))!.account.jwt;
+        const recordBefore = await readAppliedClaim(store, space);
+        const refused = await repair(kv, fIid);
+        const rowsAfter = (await endpointRegistrationBarrier(kv, space, { endpoint: ENDPOINT, instanceId: fIid, opId: mintLifecycleUid() }).enumerate()).map((r) => r.state);
+        const notPublished = (await getSpaceAuth(store, space))!.account.jwt === claimBefore && (await readAppliedClaim(store, space))?.pushKey === recordBefore?.pushKey;
+        check("publication guard: an unanswered note on this run refuses a foreign evict-only repair, naming it, before any ledger write or eviction, and nothing is re-signed or pushed",
+          !refused.ok && refused.condition === "broker-revocation-refused" && /never answered/.test(refused.message) && evictCalls.length === calls && notPublished
+            && JSON.stringify(rowsAfter) === JSON.stringify(rowsBefore) && (await loadEndpointRepairCursor(kv, ENDPOINT, fIid)) === null, { refused, rowsBefore, rowsAfter, notPublished });
+        await writeAppliedClaim(store, space, { accountJwt: (await getSpaceAuth(store, space))!.account.jwt, serverId: runId, pushKey });
+        const answered = await repair(kv, fIid);
+        check("publication guard: the same note, answered by the applied record, is cleared and the repair completes",
+          answered.ok && (!existsSync(notePath) || JSON.parse(readFileSync(notePath, "utf8")) === null), answered);
+      }
+
+      // A composer refusal in `cotal manager reconcile` comes after the gate guards and names its cause: a stripped
+      // signer repairing another instance refuses broker-revocation-refused on a frozen gate, and a missing gate is
+      // still reported as no-gate first.
+      {
+        const signerRoot = mkdtempSync(join(tmpdir(), "gr-signer-"));
+        try {
+          mkdirSync(authDir(signerRoot), { recursive: true });
+          writeFileSync(join(authDir(signerRoot), "auth.json"), JSON.stringify(stripSpaceAuth(auth)));
+          const signerStore = workspaceSecretStore(signerRoot);
+          const step = async (instanceId: string) => managerRepairStep({ space, workspaceRoot: signerRoot, secrets: signerStore }, auth, instanceId, SERVERS);
+          const holder = newIdentity(), fIid = mintLifecycleUid();
+          const kv = await frozenFamily(fIid, principalKey(DEV_OWNER, holder.id).key, [row(fIid, principalKey(DEV_OWNER, holder.id).key, {})]);
+          const calls = evictCalls.length;
+          const refused = await attempt({ kv, recordsKv, space, endpoint: ENDPOINT, instanceId: fIid, probeHolder: async () => ({ state: "gone" as const, detail: "cell" }),
+            evictHolders: recordingEvict, ...(await step(fIid)), log: () => {} });
+          check("reconcile, stripped signer: another instance's frozen gate refuses broker-revocation-refused with the cause, and nothing is evicted",
+            !refused.ok && refused.condition === "broker-revocation-refused" && /stripped signer/.test(refused.message) && evictCalls.length === calls
+              && parseEndpointGate((await kv.get(epgateKey(ENDPOINT, fIid)))!.value, epgateKey(ENDPOINT, fIid)).state === "frozen", refused);
+          const missing = mintLifecycleUid();
+          const noGate = await attempt({ kv: await execFor(missing), recordsKv, space, endpoint: ENDPOINT, instanceId: missing, probeHolder: async () => ({ state: "gone" as const, detail: "cell" }),
+            evictHolders: recordingEvict, ...(await step(missing)), log: () => {} });
+          check("reconcile, stripped signer: a target with no gate is still reported no-gate, before the broker step",
+            !noGate.ok && noGate.condition === "no-gate", noGate);
+        } finally {
+          rmSync(signerRoot, { recursive: true, force: true });
+        }
       }
     } finally {
       rmSync(root, { recursive: true, force: true });

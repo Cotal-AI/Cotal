@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isUserNkey, type SecretStore } from "@cotal-ai/core";
+import { accountRevocations, isUserNkey, type SecretStore } from "@cotal-ai/core";
 import { authDir, spaceSegment } from "./auth-paths.js";
 import { segmentedKey } from "./space-segmentation.js";
 
@@ -65,6 +65,8 @@ export async function readAppliedClaim(store: SecretStore, space: string): Promi
     const o = JSON.parse(raw) as Partial<AppliedClaim> | null;
     if (!o || o.v !== 1 || typeof o.accountJwt !== "string" || !o.accountJwt || typeof o.serverId !== "string" || !o.serverId
       || typeof o.pushKey !== "string" || !isUserNkey(o.pushKey)) return undefined;
+    // A claim every reader decodes: one that does not decode is a record that does not read.
+    accountRevocations(o.accountJwt);
     return { v: 1, accountJwt: o.accountJwt, serverId: o.serverId, pushKey: o.pushKey };
   } catch {
     return undefined;
