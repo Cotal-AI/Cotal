@@ -2062,6 +2062,7 @@
   "ep:manager:spawn.runtime": "current:spawn --detach --runtime",
   "ep:manager:run-status.journal": "current:run show",
   "ep:manager:run-status.journal.offset": "current:run show",
+  "ep:manager:run-status.outline": "current:invoke --on --args",
   "tool:cotal_spawn.runtime": "current:spawn --detach --runtime",
   "tool:cotal_despawn.instance": "current:stop --on",
   "cli:up--auth-timeout": "current:up --auth-timeout",
