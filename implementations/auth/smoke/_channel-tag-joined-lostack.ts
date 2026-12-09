@@ -113,7 +113,7 @@ function required(s: Staged, logged: string[], answer: string, retired: string[]
 
 // One recovery call in which the append of the chosen kind reaches the broker and its acknowledgement is withheld.
 // STAND-IN: the withheld acknowledgement is the cell's wrapper around the writer's request; `onLoss` runs at that moment.
-async function recoverLosing(s: Staged, kind: "recovery" | "terminal" | "cleanup", onLoss: () => void) {
+async function recoverLosing(s: Staged, kind: "recovery" | "terminal", onLoss: () => void) {
   const nc = s.f.writer.nc, request = nc.request;
   let lost = 0;
   nc.request = async function(subject, data, options) {
@@ -229,6 +229,22 @@ async function cleanupRecord(s: Staged) {
     predecessorIsTerminal: !!cleanup && !!terminal && cleanup.header?.get("Nats-Expected-Last-Msg-Id") === terminal.header?.get("Nats-Msg-Id") };
 }
 
+// One recovery call in which the cleanup record reaches the broker and its acknowledgement is withheld, as `recoverLosing` does for the other kinds.
+// STAND-IN: the withheld acknowledgement is the cell's wrapper around the writer's request.
+async function recoverLosingCleanup(s: Staged) {
+  const nc = s.f.writer.nc, request = nc.request;
+  let lost = 0;
+  nc.request = async function(subject, data, options) {
+    const ack = await request.call(this, subject, data, options);
+    if (subject === s.f.subject && options?.headers?.get(eventHeader)?.startsWith("cleanup:")) {
+      lost++;
+      throw new Error("fixture withheld the actual cleanup acknowledgement");
+    }
+    return ack;
+  };
+  try { return { lost, ...await recoverCounted(s) }; } finally { nc.request = request; }
+}
+
 // The cleanup record lands and its acknowledgement is lost, with the proof present throughout. Setup A: the retry reconciles from the stored record and
 // sends nothing. Setup B: the same, but the witness refuses its reads before the retry, so continuity is not proved and the retry stays owed.
 // STAND-IN: the withheld acknowledgement, the attempt counter and the witness's refusal switch.
@@ -236,7 +252,7 @@ async function lostCleanupAck(broker: HostedAuthFixture, account: HostedAuthAcco
   const closed = ["recovery", "terminal", "cleanup"], exact = { count: 1, afterTerminal: true, predecessorIsTerminal: true };
   const a = await staged(broker, account);
   try {
-    const loss = await recoverLosing(a, "cleanup", () => undefined);
+    const loss = await recoverLosingCleanup(a);
     const cleanup = await cleanupRecord(a);
     const retry = await recoverCounted(a), after = await cleanupRecord(a);
     const observed = { loss, cleanup, retry, after };
@@ -254,7 +270,7 @@ async function lostCleanupAck(broker: HostedAuthFixture, account: HostedAuthAcco
   } finally { await a.f.close(); }
   const b = await staged(broker, account);
   try {
-    const loss = await recoverLosing(b, "cleanup", () => undefined);
+    const loss = await recoverLosingCleanup(b);
     b.f.placementAuthority.witness.refuseReads = true;
     let retry;
     try { retry = await recoverCounted(b); } finally { b.f.placementAuthority.witness.refuseReads = false; }
