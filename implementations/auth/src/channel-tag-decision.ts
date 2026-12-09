@@ -301,7 +301,7 @@ export async function recoverStagedChannelTagWrite(pinned: PinnedChannelTagSpace
     const [, channel, tag] = row.input;
     const inspected = inspectTagControls(authority, operation, intents, { snapshot, writer: row.writer, channel, tag,
       registrationCeiling: row.ceiling, key: ticket.key, attempt: ticket.attempt });
-    for (const intent of inspected.owned) await authority.retire(operation, intent, fence);
-    return inspected.unexplained ? "owed" : "reconciled";
+    for (const intent of inspected.proved) await authority.retire(operation, intent, fence);
+    return inspected.unexplained || inspected.proved.length < inspected.owned.length ? "owed" : "reconciled";
   });
 }

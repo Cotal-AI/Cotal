@@ -59,16 +59,17 @@ export async function acquireTagControls(authority: TagGate6Authority, operation
 
 export function inspectTagControls(authority: TagGate6Authority, operation: TagControlOwner, intents: readonly TagControl[], cut: DecisionCut) {
   let changed = false, missing = false, unexplained = false;
-  const owned: TagControl[] = [];
+  const owned: TagControl[] = [], proved: TagControl[] = [];
   for (const intent of intents) {
     const { owner, generation } = authority.inspect(cut, intent);
     const matchingOwner = isDeepStrictEqual(owner, operation);
     if (owner === null) unexplained = true;
     if (matchingOwner) owned.push(intent);
+    if (matchingOwner && boundedTagReference(generation) && generation === intent.generation) proved.push(intent);
     if (boundedTagReference(generation) && generation !== intent.generation) changed = true;
     if (!matchingOwner || !boundedTagReference(generation)) missing = true;
   }
-  return { changed, missing, unexplained, owned };
+  return { changed, missing, unexplained, owned, proved };
 }
 
 export function revalidateTagPaths(authority: TagGate6Authority, cut: DecisionCut, analysis: TagEffectAnalysis, controls: readonly TagControl[]) {
