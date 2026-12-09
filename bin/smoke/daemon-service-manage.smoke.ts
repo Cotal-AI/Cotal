@@ -348,6 +348,37 @@ if (process.platform !== "linux") {
         && refused.frame.error.native?.code === native && refused.frame.error.message === message
         && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op)), { frame: refused.frame, steps, stderr: refused.stderr });
     }
+    for (const [version, code, native, message] of [
+      ["0.189.0", "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version (0.189.0) that this app can't remove without stopping its agents. Nothing was changed, and its agents keep running."],
+      [undefined, "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version that this app can't remove without stopping its agents. Nothing was changed, and its agents keep running."],
+      ["0.189.0", "DEPENDENCY_UNAVAILABLE", "AGENTS_UNREADABLE", "Cotal couldn't check which agents would stop, so the background service wasn't changed."],
+    ] as const) {
+      reportedVersion = version;
+      admissionError = { code, message: unknownOp };
+      const before = operations().length;
+      const refused = await desktopLive({ op: "remove-service", confirm: true, agents: ids });
+      const steps = operations().slice(before);
+      check(`remove refuses a ${code} hold reply with status version ${version ?? "unknown"} before any service change`,
+        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
+        && refused.frame.error.native?.code === native && refused.frame.error.message === message
+        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op))
+        && readFileSync(unitPath, "utf8") === unitBytes && readFileSync(receiptPath).equals(receiptBytes), { frame: refused.frame, steps, stderr: refused.stderr });
+    }
+    for (const [version, sentence] of [
+      ["0.189.0", "The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running."],
+      [undefined, "The background service is on an older version that this app can't stop. Nothing was changed, and its agents keep running."],
+    ] as const) {
+      reportedVersion = version;
+      admissionError = { code: "UNKNOWN_OP", message: unknownOp };
+      const before = operations().length;
+      const refused = await desktopLive({ op: "stop", confirm: true, agents: ids });
+      const steps = operations().slice(before);
+      check(`stop refuses an UNKNOWN_OP hold reply with status version ${version ?? "unknown"} before any service change`,
+        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
+        && refused.frame.error.native?.code === "RESTART_ADMISSION_UNSUPPORTED" && refused.frame.error.message === sentence
+        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op))
+        && !existsSync(marker), { frame: refused.frame, steps, stderr: refused.stderr });
+    }
     reportedVersion = "0.185.3";
     admissionError = undefined;
     const beforeSwap = operations().length;

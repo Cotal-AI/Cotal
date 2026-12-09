@@ -3309,10 +3309,36 @@ export const scenarios = [
     assert.deepEqual(await requests(), [...before, { op: "stop", confirm: true, agents: ["alpha", "beta", "gamma"] }]);
     assert.equal(await page.evaluate(() => window.__renderState.stoppedByYou), true);
   } },
+  { name: "service-stop-older-version", state: { installed: true, connected: true, signedIn: true, platform: "linux", arch: "x64",
+    confirmNames: ["writer in Acme", "reviewer in Acme"],
+    servicePortrait: { availability: "running", version: "0.189.0", kind: "app", own: true, agents: ["writer in Acme", "reviewer in Acme"] },
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.getByText("Running · version 0.189.0 · set up by this app.", { exact: true }).waitFor();
+    await page.click("#stop-service");
+    await page.getByRole("heading", { name: "Stop the background service?" }).waitFor();
+    assert.deepEqual(await page.locator("#service-confirm-agents li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
+    await page.evaluate(() => { window.__renderState.stopRefusal = { code: "LIFECYCLE_BLOCKED", native: { code: "RESTART_ADMISSION_UNSUPPORTED" },
+      message: "The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running." }; });
+    await page.click("#service-confirm");
+    await page.getByText("The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running.", { exact: true }).waitFor();
+  }, expect: async page => {
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service is on an older version (0.189.0) that this app can't stop. Nothing was changed, and its agents keep running.");
+    for (const id of ["service-agent-names", "stop-service-retry", "service-manage-action", "stop-service", "start-service", "restart-service", "remove-service"]) {
+      assert.equal(await page.locator(`#${id}`).isHidden(), true, id);
+    }
+    assert.deepEqual(await page.evaluate(() => window.__renderState.powerRequests), [{ op: "stop" }, { op: "stop", confirm: true, agents: ["writer in Acme", "reviewer in Acme"] }]);
+    await page.click("#view-connection");
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#service-portrait").textContent(), "Running · version 0.189.0 · set up by this app.");
+    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
+    for (const id of ["stop-service", "restart-service", "remove-service"]) assert.equal(await page.locator(`#${id}`).isVisible(), true, id);
+  } },
   ...[
     ["agents", { code: "TARGET_UNAVAILABLE", message: "The running agents could not be read, so the background service was not stopped." }],
     ["not-sent", { code: "OPERATION_UNKNOWN", native: { code: "STOP_NOT_SENT" }, message: "The background service was not stopped. Automatic start is still on." }],
     ["lock-held", { code: "LOCK_HELD", message: "Another operation is changing the background service. It wasn't stopped." }],
+    ["lifecycle-blocked", { code: "LIFECYCLE_BLOCKED", message: "The background service is busy." }],
   ].map(([name, stopRefusal, fallback]) => ({ name: `service-stop-coded-${name}`, state: { installed: true, connected: true, signedIn: true, ...(name === "not-sent" ? { confirmNames: ["old agent"] } : { stopRefusal }) }, act: async page => {
     await page.click("#view-settings");
     await page.click("#stop-service");
@@ -3460,23 +3486,26 @@ export const scenarios = [
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
     assert.match(await page.locator("#service-portrait").textContent(), /^Running.*version/);
   } },
-  { name: "service-restart-older-version", state: { installed: true, connected: true, signedIn: true, platform: "linux", arch: "x64",
+  ...["restart", "remove"].map(action => ({ name: `service-${action}-older-version`, state: { installed: true, connected: true, signedIn: true, platform: "linux", arch: "x64",
     servicePortrait: { availability: "running", version: "0.189.0", kind: "app", own: true, agents: ["writer in Acme", "reviewer in Acme"] },
     serviceManageFails: true, serviceManageCode: "LIFECYCLE_BLOCKED", serviceManageNative: "RESTART_ADMISSION_UNSUPPORTED",
-    serviceManageMessage: "The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.",
+    serviceManageMessage: `The background service is on an older version (0.189.0) that this app can't ${action} without stopping its agents. Nothing was changed, and its agents keep running.`,
   }, act: async page => {
     await page.click("#view-settings");
     await page.getByText("Running · version 0.189.0 · set up by this app.", { exact: true }).waitFor();
-    await page.click("#restart-service");
+    await page.click(`#${action}-service`);
     assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
     await page.click("#service-manage-confirm");
-    await page.getByText("The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.", { exact: true }).waitFor();
+    await page.locator("#service-portrait").filter({ hasText: `this app can't ${action} without stopping its agents` }).waitFor();
   }, expect: async page => {
     for (const id of ["service-manage-confirmation", "service-manage-action", "restart-service", "remove-service", "stop-service", "start-service"]) {
       assert.equal(await page.locator(`#${id}`).isHidden(), true, id);
     }
-    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [
-      { op: "restart", confirm: true, agents: ["writer in Acme", "reviewer in Acme"] },
+    const op = action === "restart" ? "restart" : "remove-service";
+    const sentence = `The background service is on an older version (0.189.0) that this app can't ${action} without stopping its agents. Nothing was changed, and its agents keep running.`;
+    assert.equal(await page.locator("#service-portrait").textContent(), sentence);
+    assert.deepEqual(await page.evaluate(op => window.__renderState.serviceRequests.filter(request => request.op === op), op), [
+      { op, confirm: true, agents: ["writer in Acme", "reviewer in Acme"] },
     ]);
     await page.click("#view-connection");
     await page.click("#view-settings");
@@ -3484,11 +3513,11 @@ export const scenarios = [
     assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
     assert.equal(await page.locator("#restart-service").isVisible(), true);
     assert.equal(await page.locator("#remove-service").isVisible(), true);
-    await page.click("#restart-service");
+    await page.click(`#${action}-service`);
     await page.click("#service-manage-confirm");
-    await page.getByText("The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.", { exact: true }).waitFor();
+    await page.getByText(sentence, { exact: true }).waitFor();
     assert.equal(await page.locator("#service-manage-action").isHidden(), true);
-  } },
+  } })),
   { name: "service-restart-no-agents", state: { installed: true, connected: true, signedIn: true, serviceStopped: true, explicitStop: true }, act: async page => {
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Stopped \u00b7 version 0.185.3 \u00b7 set up by this app.");
