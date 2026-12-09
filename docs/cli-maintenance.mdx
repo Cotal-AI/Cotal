@@ -29,6 +29,22 @@ alone does not show where the Manager belongs because it could have been a symli
 For a native Manager service, the census also checks that the other home's mesh registration,
 service records and project PID record agree on the live launch. This works even if its launch
 directory was deleted, provided its state is separate from the home being updated.
+A standalone agent host (`__daemon-manager`) whose own home folder, launch entry and working
+folder are all gone is skipped when custody is otherwise unresolved. It must run as the same user
+in the same mount namespace and have no child process or service unit. The census checks twice
+that the claimed home is missing and that the process holds no file, mapping or socket under the
+roots the update writes, or a TCP port the updated home records. A project folder counts as written
+only in its `.cotal` folder, so a program installed elsewhere under the folder the update runs in
+does not overlap. The recorded ports are the broker addresses in its mesh registry, the broker
+address, console port and websocket port in its service definitions, and the NATS listeners its
+service instances report. No other record is read. A connected unix socket refuses because its peer
+cannot be read. Two reads that differ refuse. A host inside any service unit is outside this rule.
+A loader flag or `NODE_PATH` never proves that a host loaded only files outside the update. When
+everything else would admit such a host, the update stops and says why instead: the refusal names the
+process by number and age and gives `it was started from source code`, `it was started with a custom code loader`
+or `it was started with its own module search path (NODE_PATH)`, or both causes together. It ends with a
+`kill -TERM <pid>` command to use once you no longer need the process. Any other refusal keeps its
+sentence. This is absence of observed custody at inspection, not a guarantee about what the process does later.
 If the Manager may hold this installation's state, the refusal gives its PID, owner, start time
 and a `kill -TERM <pid>` command. Confirm the process still matches and stop it through its host
 or with the printed command. Stopping can end its running seats. Retry after it exits.
