@@ -52,7 +52,10 @@ the channels the new connection reads, may join and may post to, from the config
 produced, then carries the connection's orientation card and the shared
 [agent briefing](agent-briefing.mdx), because a conversation that joins here had no launch-time
 system prompt. `GATEWAY_TOOLS` names the default mesh tools, including `cotal_docs`. An embedder
-may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS`. The MCP tool list is shared
+may use `options.tools` to register tools from `NATIVE_GATEWAY_TOOLS` and from `GATEWAY_ENDPOINT_TOOLS`,
+the service endpoint tools `cotal_endpoints`, `cotal_describe` and `cotal_invoke`. Registering an endpoint
+tool grants nothing: the endpoint decides each call from its caller grant for the connection's own
+identity. The MCP tool list is shared
 across connections. Each connection can call only the registered tools its host lists in
 `GatewayConnection.tools` (defaults to `GATEWAY_TOOLS`) and its capabilities allow. The briefing
 reflects that narrower set. With `options.selection`, `cotal_connect` takes channels, a role and capabilities,

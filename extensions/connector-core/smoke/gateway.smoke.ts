@@ -45,7 +45,7 @@ import { MeshAgent } from "../src/agent.js";
 import type { AgentConfig } from "../src/config.js";
 import { formatInjection } from "../src/control.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { ApprovalRequired, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
+import { ApprovalRequired, GATEWAY_ENDPOINT_TOOLS, GATEWAY_INSTRUCTIONS, GATEWAY_TOOLS, NameTaken, WAIT_REPORT_NOW, handleGatewayRequest, registerCotalGatewayTools, serveGatewayStdio, type GatewayConnection, type GatewayHost } from "../src/gateway.js";
 import { DOCS_VERSION } from "../src/docs.js";
 import { REPLY_ETIQUETTE } from "../src/briefing.js";
 import { pickFreePort } from "./_free-port.js";
@@ -104,6 +104,7 @@ const spaceAttempts: { account: string; name: string; space: string; approvalId:
 const selections = new Map<string, unknown>();
 const reserved = new Set<string>();
 const managerTools = new Set([...GATEWAY_TOOLS, "cotal_spawn"]);
+const endpointTools = new Set([...GATEWAY_TOOLS, ...GATEWAY_ENDPOINT_TOOLS]);
 const pendingApproval = { requestId: "approval-request-0123456789012345", proposed: null,
   approval: { id: "a".repeat(26), url: `https://authority.example/approve/${"a".repeat(26)}`, expiresAt: "2099-01-01T00:00:00.000Z" } };
 const resumedApprovals: string[] = [];
@@ -150,7 +151,7 @@ const host: GatewayHost = {
       reserved.delete(key);
       throw new Error(`${name} did not connect`);
     }
-    const conn = { id: randomUUID(), agent, config, ...(name === "http_manager_allowed" ? { tools: managerTools } : {}) };
+    const conn = { id: randomUUID(), agent, config, ...(name === "http_manager_allowed" ? { tools: managerTools } : name === "http_endpoint_allowed" ? { tools: endpointTools } : {}) };
     live.set(conn.id, { account, conn });
     return conn;
   },
@@ -198,7 +199,7 @@ const http = createServer(async (req, res) => {
     req, res, body: req.method === "POST" ? await readBody(req) : undefined,
     waitSeconds: WAIT, approvalHoldSeconds: 3, approvalResume: true, selection,
     ...(req.url === "/mcp-space" ? { space: true } : {}),
-    ...(req.url === "/mcp-manager" ? { tools: managerTools } : {}), ...(auth ? { auth } : {}),
+    ...(req.url === "/mcp-manager" ? { tools: managerTools } : req.url === "/mcp-endpoints" ? { tools: endpointTools } : {}), ...(auth ? { auth } : {}),
   });
 });
 const httpPort = await new Promise<number>((resolve) => http.listen(0, "127.0.0.1", () => resolve((http.address() as { port: number }).port)));
@@ -337,6 +338,32 @@ async function httpManagerTools(): Promise<void> {
     allowedResult.isError && allowedResult.text.includes("`deadline` applies only to a once spawn"), allowedResult);
   check("a request-level tool cannot run on a connection that did not grant it",
     deniedResult.isError && deniedResult.text === "cotal_spawn is not available on this connection.", deniedResult);
+}
+
+async function httpEndpointTools(): Promise<void> {
+  const client = await clientFor("tok-a", new URL("/mcp-endpoints", url));
+  const listed = (await client.listTools()).tools;
+  const hint = (name: string) => listed.find((t) => t.name === name)?.annotations;
+  check("an embedder can register the endpoint tools, and invoke is marked open-world",
+    hint("cotal_endpoints")?.readOnlyHint === true && hint("cotal_describe")?.readOnlyHint === true &&
+      hint("cotal_invoke")?.readOnlyHint === false && hint("cotal_invoke")?.openWorldHint === true, listed.map((t) => t.name));
+  const allowed = await call(client, "cotal_connect", { name: "http_endpoint_allowed" });
+  const denied = await call(client, "cotal_connect", { name: "http_endpoint_default" });
+  check("connect names the endpoint tools only on a connection its host lists them for",
+    !allowed.isError && allowed.text.includes("cotal_endpoints") && !denied.isError && !denied.text.includes("cotal_endpoints"), { allowed, denied });
+  const list = (connection_id: string) => call(client, "cotal_endpoints", { connection_id });
+  const deniedList = await list(idOf(denied));
+  check("a connection its host did not list them for cannot call them",
+    deniedList.isError && deniedList.text === "cotal_endpoints is not available on this connection.", deniedList);
+  const allowedList = await list(idOf(allowed));
+  check("a listed connection's call reaches the endpoint tool itself", !allowedList.text.includes("is not available on this connection"), allowedList);
+  let threw = "";
+  try {
+    registerCotalGatewayTools(new McpServer({ name: "x", version: "0" }), host, "gateway", { tools: new Set([...GATEWAY_TOOLS, "cotal_feedback"]) });
+  } catch (e) {
+    threw = String(e);
+  }
+  check("a tool outside both offerable sets is still refused", threw.includes("the gateway cannot offer cotal_feedback"), threw);
 }
 
 async function overviewMail(client: Client, conn: GatewayConnection, sender: CotalEndpoint, focus: boolean, total: number): Promise<void> {
@@ -1104,6 +1131,7 @@ try {
   check("the other account's connection keeps working", !stillB.isError && stillB.text.includes("ready"), stillB);
 
   await httpManagerTools();
+  await httpEndpointTools();
   console.log(`\nGATEWAY TESTS PASSED ✅  (${pass} checks)`);
 } catch (e) {
   failure = e;
