@@ -74,19 +74,19 @@ async function readPlainEntry(kv: KV, key: string): Promise<FrozenSpecEntry> {
   return e.operation === "PUT" ? { kind: "put", revision: e.revision, value: e.value } : { kind: "deleted", revision: e.revision };
 }
 
-/** A revision-pinned write of `value` on `key` carrying one attribution header. `expectedRevision` 0
- *  pins absence, as `createRecordEntry` does. `deleteMarker` writes a KV delete marker instead of a
- *  value. A lost pin is a `conflict`; any other failure propagates. Returns the new revision. */
+/** A revision-pinned write of `value` (or the exact `bytes`) on `key` carrying one attribution header.
+ *  `expectedRevision` 0 pins absence, as `createRecordEntry` does. `deleteMarker` writes a KV delete
+ *  marker instead of a value. A lost pin is a `conflict`; any other failure propagates. Returns the new revision. */
 export async function publishAttributed(
   kv: KV,
   key: string,
-  write: { value?: unknown; deleteMarker?: true; expectedRevision: number; header: typeof REGISTRATION_OP_HEADER | typeof REPAIR_FENCE_HEADER; mark: string },
+  write: { value?: unknown; bytes?: Uint8Array; deleteMarker?: true; expectedRevision: number; header: typeof REGISTRATION_OP_HEADER | typeof REPAIR_FENCE_HEADER; mark: string },
 ): Promise<number> {
   const bucket = bucketOf(kv, "publishAttributed");
   const h = headers();
   h.set(write.header, write.mark);
   if (write.deleteMarker) h.set("KV-Operation", "DEL");
-  const data = write.deleteMarker ? new Uint8Array() : enc.encode(JSON.stringify(write.value));
+  const data = write.deleteMarker ? new Uint8Array() : write.bytes ?? enc.encode(JSON.stringify(write.value));
   try {
     const ack = await bucket.js.publish(bucket.subjectForKey(key, true), data, { headers: h, expect: { lastSubjectSequence: write.expectedRevision } });
     return ack.seq;
@@ -101,7 +101,7 @@ export async function publishAttributed(
 export type FrozenSpecOutcome =
   | { outcome: "committed"; revision: number; value: Uint8Array }
   | { outcome: "not-committed"; entry: FrozenSpecEntry }
-  | { outcome: "fenced"; revision: number }
+  | { outcome: "fenced"; revision: number; deleted: boolean }
   | { outcome: "foreign"; revision: number; detail: string };
 
 /** Decide whether the frozen op committed, from one leader read of its spec.
@@ -118,7 +118,7 @@ export async function readFrozenSpecOutcome(
   const entry = await readFrozenSpecEntry(kv, key);
   const mark = opMark(args.opId, args.opToken);
   if (entry.kind !== "absent" && entry.repairFence !== undefined) {
-    if (entry.repairFence === mark) return { outcome: "fenced", revision: entry.revision };
+    if (entry.repairFence === mark) return { outcome: "fenced", revision: entry.revision, deleted: entry.kind === "deleted" };
     if (entry.revision > args.registrationRevision)
       return { outcome: "foreign", revision: entry.revision, detail: `a repair fence of another freeze (${entry.repairFence}) is past the gate's revision` };
     return { outcome: "not-committed", entry };
