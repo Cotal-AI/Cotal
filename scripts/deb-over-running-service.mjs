@@ -99,6 +99,7 @@ const restartNotes = [
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
   'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
   'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
+  'Original attachment samples report the local client separately from received heartbeats. A running local client alone does not establish a live connection to the seat; a timestamped heartbeat records seat output, not whether the connection stayed open afterwards.',
 ];
 
 function safeFailure(stage, error) {
@@ -179,13 +180,15 @@ function attachFirstSeat(env, cwd, space, instanceId) {
   const child = spawn('script', ['-qefc', `${cli} attach ${firstSeat} --space ${space} --on ${instanceId} --no-reconnect`, '/dev/null'],
     { env, cwd, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
   const openedAt = Date.now();
-  const result = { markerSeen: false, newOutput: false, exit: null, signal: null, ended: false };
+  const result = { markerSeen: false, newOutput: false, lastHeartbeatAt: null, exit: null, signal: null, ended: false };
   let tail = '';
   const consume = bytes => {
     const text = tail + bytes.toString();
     if (text.includes(marker)) result.markerSeen = true;
     for (const match of text.matchAll(new RegExp(`${marker}:(\\d{13})(?=\\D)`, 'g'))) {
-      if (Number(match[1]) > openedAt) result.newOutput = true;
+      const at = Number(match[1]);
+      if (at > openedAt) result.newOutput = true;
+      if (at > (result.lastHeartbeatAt ?? 0)) result.lastHeartbeatAt = at;
     }
     tail = text.slice(-(marker.length + 15));
   };
@@ -197,6 +200,14 @@ function attachFirstSeat(env, cwd, space, instanceId) {
   return { result, close() { child.stdin.destroy(); if (!result.ended && child.pid) {
     try { process.kill(-child.pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
   } } };
+}
+
+function originalAttachment(attachment, since = null, now = Date.now()) {
+  const { markerSeen, lastHeartbeatAt, ended, exit, signal } = attachment.result;
+  return { localClientOpen: !ended, markerSeen, exit, signal,
+    lastHeartbeatAt: lastHeartbeatAt === null ? null : new Date(lastHeartbeatAt).toISOString(),
+    heartbeatAgeMs: lastHeartbeatAt === null ? null : now - lastHeartbeatAt,
+    outputSinceBoundary: since === null ? null : lastHeartbeatAt !== null && lastHeartbeatAt > since };
 }
 
 const journalMessages = [
@@ -494,7 +505,7 @@ async function observeWorkers(call, cotalHome) {
 }
 
 async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, targetVersion, unitPath, cotalHome }) {
-  let cursor, original;
+  let cursor, original, attachmentBoundary = null;
   async function snapshot(stage, live = false) {
     setStage(stage);
     const [native, cached, journal] = await Promise.all([
@@ -523,20 +534,22 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
       firstSeat: { listed: listed(seat), state: state(seat?.state), lifecycle: uid(seat?.lifecycleUid) },
       secondSeat: { listed: listed(second), state: state(second?.state), lifecycle: uid(second?.lifecycleUid) },
       sameSeat: originalSeat && inventory?.state === 'read' ? originalSeat === uid(seat?.lifecycleUid) : null,
-      attachment: { ...attachment.result, open: attachment.result.markerSeen && !attachment.result.ended }, journal: journal.rows };
+      attachment: originalAttachment(attachment, attachmentBoundary), journal: journal.rows };
     record(row);
     return row;
   }
   const before = await snapshot('initial service and first seat');
   assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
   if (restart === 'observe') {
-    return observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome });
+    return observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome,
+      setAttachmentBoundary: at => { attachmentBoundary = at; } });
   }
   if (sourceVersion !== targetVersion) {
     setStage('install replacement package');
     const installed = await installPackage(call, targetVersion);
     record(installed);
     const replacedAt = Date.parse(installed.finishedAt);
+    attachmentBoundary = replacedAt;
     await snapshot('immediately after dpkg');
     await delay(Math.max(0, 120_000 - (Date.now() - replacedAt)));
     await snapshot('two minutes after dpkg');
@@ -562,12 +575,13 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('perform selected service action');
   const restarted = await restartAction(call, record, restart, seatLifecycles, { unit: seatInventory.unit, daemonProcess: beforeRestart.daemonProcess }, socket);
   const restartedAt = Date.parse(restarted.command.finishedAt);
+  attachmentBoundary = restartedAt;
   await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles, preAction: seatInventory });
   setStage('restart desktop native unit');
   if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
 }
 
-async function observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome }) {
+async function observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome, setAttachmentBoundary }) {
   setStage('start second original seat before package replacement');
   await requireCall('start second original fake seat', spawnSeat(secondSeat));
   const before = await snapshot('both original seats before dpkg', true);
@@ -578,6 +592,7 @@ async function observeWithoutRestart({ root, call, invoke, record, setStage, soc
   const installed = await installPackage(call, targetVersion);
   record(installed);
   const replacedAt = Date.parse(installed.finishedAt);
+  setAttachmentBoundary(replacedAt);
   const probes = [];
   let final;
   for (const seconds of [10, 60, 120, 240, 360]) {
