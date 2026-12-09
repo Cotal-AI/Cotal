@@ -40,7 +40,7 @@ import {
   provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   epgateKey, parseEndpointGate, mintLifecycleUid, mkSecretDir, writeSecretFile,
 } from "@cotal-ai/core";
-import { putSpaceAuth, recordMesh, spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
+import { authDir, putSpaceAuth, recordMesh, retainSystemSigningSeed, spaceSegment, workspaceSecretStore } from "@cotal-ai/workspace";
 import { executePrincipalLiveness } from "../../delivery/src/evict-exec.js";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 import { SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -351,6 +351,52 @@ try {
     check("CLI (re-run): says the open gate has nothing to repair, and its Next says nothing is to be done",
       /gate for instance \S+ is open, so there is nothing to repair$/.test(r.envelope?.error?.message ?? "") && r.envelope?.error?.remedy?.startsWith("nothing to do;") === true,
       r.envelope?.error);
+  }
+
+  // ---- CELL 4b: a delivery-daemon endpoint's repair revokes at the broker, or refuses (SPEC 13.1) ----
+  // The superseded row carries the key of a real credential, as every serve credential's row does. A repair
+  // that reopened on the ledger revoke alone would leave a copy of it connecting beside a successor.
+  {
+    const ART = "artifacts";
+    const instanceId = mintLifecycleUid();
+    const actor = `h${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const principal = principalKey(DEV_OWNER, actor).key;
+    const execCreds = await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint: ART, instanceId } });
+    const execNc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: execCreds, tls: false }), maxReconnectAttempts: 0 });
+    execConns.push(execNc);
+    const kv = await new Kvm(execNc).open(epAuthBucket(space));
+    await retainSystemSigningSeed(workspaceSecretStore(ROOT), auth);
+    const supersededId = newIdentity();
+    const superseded = await mintCreds(auth, supersededId, "observer", { principal: { owner: DEV_OWNER, actor } });
+    const iat = (JSON.parse(Buffer.from(superseded.split("\n").find((l) => l.startsWith("ey"))!.split(".")[1]!, "base64url").toString("utf8")) as { iat: number }).iat;
+    await provisionEndpointGateOpen(kv, { endpoint: ART, instanceId, principal });
+    const gate = serveIssuanceGateKv(kv, space, { endpoint: ART, instanceId });
+    await gate.stage({
+      credentialId: mintLifecycleUid(), credentialKey: supersededId.id, iat, holderPrincipal: principal,
+      endpoint: ART, lifecycleUid: instanceId, sourceChain: ["root"], state: "active", exp: Math.floor(Date.now() / 1000) + 3600,
+      generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
+    });
+    const observed = (await gate.observe())!;
+    await endpointRegistrationBarrier(kv, space, { endpoint: ART, instanceId, opId: mintLifecycleUid() }).freeze(observed.revision);
+    const copyBefore = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: superseded, tls: false }), maxReconnectAttempts: 0 }).then(async (c) => { await c.close(); return "accepted"; }, (e: Error) => e.message);
+    const repairArt = () => runCli(["manager", "reconcile", "--space", space, "--server", SERVERS, "--endpoint", ART, "--instance", instanceId, "--yes", "--json"]);
+    // An earlier push to this broker run that was never answered: the step must refuse, and so must the repair.
+    const note = join(authDir(ROOT), `${spaceSegment(space)}.claims-unconfirmed.json`);
+    mkdirSync(authDir(ROOT), { recursive: true });
+    writeFileSync(note, JSON.stringify({ v: 1, serverId: execNc.info!.server_id, servers: SERVERS, pushKey: newIdentity().id, at: new Date().toISOString() }));
+    const refused = repairArt();
+    const frozenStill = parseEndpointGate((await kv.get(epgateKey(ART, instanceId)))!.value, epgateKey(ART, instanceId));
+    check("CLI (artifacts): when the broker step cannot run, the repair refuses by name and the gate stays frozen",
+      copyBefore === "accepted" && refused.code === 2 && refused.envelope?.target?.condition === "broker-revocation-refused"
+        && /never answered/.test(refused.envelope?.error?.message ?? "") && frozenStill.state === "frozen",
+      { copyBefore, code: refused.code, out: refused.out.slice(-800), err: refused.err.slice(-600) });
+    writeFileSync(note, "null");
+    const repaired = repairArt();
+    const reopened = parseEndpointGate((await kv.get(epgateKey(ART, instanceId)))!.value, epgateKey(ART, instanceId));
+    const copyAfter = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: superseded, tls: false }), maxReconnectAttempts: 0 }).then(async (c) => { await c.close(); return "accepted"; }, (e: Error) => e.message);
+    check("CLI (artifacts): the repair revokes the superseded key at the broker before it reopens: a copy of it is refused at connect",
+      repaired.code === 0 && reopened.state === "open" && /Authorization Violation/.test(copyAfter),
+      { code: repaired.code, copyAfter, out: repaired.out.slice(-800), err: repaired.err.slice(-600) });
   }
 
   // ---- CELL 5: THE ORACLE MUST BE LOOKING AT THE RIGHT ACCOUNT --------------------------------
