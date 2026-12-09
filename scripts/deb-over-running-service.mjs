@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { createConnection } from 'node:net';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
@@ -107,6 +107,7 @@ const restartNotes = [
   '[Read, v0.199.7] App Remove uses a separate review and confirmation with the same returned IDs (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:466–498). This variant uses only that flow, with no fallback removal or service command.',
   '[Read, v0.199.7] App Stop sends the reviewed IDs unchanged (desktop/src/main.ts:2247–2257; bin/daemon/desktop.ts:273–303). Stop refusal copy is filtered at desktop.ts:584–611, and desktop/src/model.ts:680–689 maps a retryable result to Stop again. The Stop variant does not invoke that retry.',
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
+  'The deleted-foreign-host variant leaves an independently running supervisor whose scratch package and launch directory were removed. The separately installed npm CLI shares the service home for the final update command only. The update last line is retained only for an exact known diagnostic; its byte length is always recorded when present.',
   'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
   'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
   'Original attachment samples report the local client separately from received heartbeats. A running local client alone does not establish a live connection to the seat; a timestamped heartbeat records seat output, not whether the connection stayed open afterwards.',
@@ -550,9 +551,9 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   }
   const before = await snapshot('initial service and first seat');
   assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
-  if (restart === 'observe') {
+  if (['observe', 'observe-with-deleted-foreign-host'].includes(restart)) {
     return observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome,
-      setAttachmentBoundary: at => { attachmentBoundary = at; } });
+      setAttachmentBoundary: at => { attachmentBoundary = at; }, env, sourceVersion, foreign: restart === 'observe-with-deleted-foreign-host' });
   }
   if (sourceVersion !== targetVersion) {
     setStage('install replacement package');
@@ -591,16 +592,129 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
 }
 
-async function observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome, setAttachmentBoundary }) {
+async function observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome, setAttachmentBoundary, env, sourceVersion, foreign }) {
   setStage('start second original seat before package replacement');
   await requireCall('start second original fake seat', spawnSeat(secondSeat));
   const before = await snapshot('both original seats before dpkg', true);
   const identities = await observeRestartInputs(root, call, socket, space);
   record({ stage: 'process identities before replacement', ...identities, workers: await observeWorkers(call, cotalHome) });
   assertRehearsal(before.firstSeat.listed && before.secondSeat.listed && Object.values(identities.processes).every(Boolean), 'original seats and Manager must be observed before dpkg');
-  setStage('install replacement package without restarting');
-  const installed = await installPackage(call, targetVersion);
-  record(installed);
+  let leftover;
+  try {
+    const commandLine = foreign ? await installReconciliationCli(root, call, setStage, targetVersion) : undefined;
+    if (foreign) leftover = await startDeletedForeignManager({ root, setStage, record, env, sourceVersion });
+    setStage('install replacement package without restarting');
+    const installed = await installPackage(call, targetVersion);
+    record(installed);
+    await observeReplacementWindow({ call, invoke, record, socket, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover });
+    if (commandLine) {
+      setStage('run installed command-line update after observations');
+      const result = await call('/bin/sh', ['-c', 'exec "$1" "$2" update --plain 2>&1', 'update-probe', process.execPath, commandLine], 175_000);
+      record({ stage: 'installed command-line update --plain', ...outcome(result), ...updateLastLine(result, root, env.HOME),
+        foreignManager: { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) } });
+    }
+  } finally { await leftover?.close(); }
+}
+
+async function installReconciliationCli(root, call, setStage, targetVersion) {
+  setStage('install isolated command-line copy for final update probe');
+  const prefix = join(root, 'command-line');
+  await requireCall('install released command-line package', call('npm', ['install', '--global', '--prefix', prefix,
+    '--ignore-scripts', '--no-audit', '--no-fund', `cotal-ai@${targetVersion}`], 175_000));
+  const pkg = join(prefix, 'lib/node_modules/cotal-ai');
+  assertRehearsal(parseJson(readFileSync(join(pkg, 'package.json'), 'utf8'))?.version === targetVersion, 'unexpected command-line package version');
+  return join(pkg, 'dist/cotal.js');
+}
+
+async function reserveLoopbackPort() {
+  const listener = createServer();
+  await new Promise((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', resolve);
+  });
+  const { port } = listener.address();
+  await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+  return port;
+}
+
+function startPrivateChild(file, args, env, cwd, readyPattern) {
+  const child = spawn(file, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const result = { ready: false, ended: false, stderrBytes: 0, exit: null, signal: null };
+  let tail = '';
+  const consume = bytes => {
+      const text = tail + bytes.toString();
+    if (readyPattern.test(text)) result.ready = true;
+    tail = text.slice(-1024);
+  };
+  child.stdout.on('data', consume);
+  child.stderr.on('data', bytes => { result.stderrBytes += bytes.length; consume(bytes); });
+  const closed = new Promise(resolve => {
+    child.once('error', () => { result.ended = true; resolve(); });
+    child.once('close', (exit, signal) => { Object.assign(result, { ended: true, exit, signal }); resolve(); });
+  });
+  return { child, result, async close() {
+    if (!result.ended) child.kill('SIGTERM');
+    let timer;
+    try { await Promise.race([closed, new Promise(resolve => { timer = setTimeout(resolve, 6000); })]); }
+    finally { clearTimeout(timer); }
+    if (!result.ended) { child.kill('SIGKILL'); await closed; }
+  } };
+}
+
+async function startDeletedForeignManager({ root, setStage, record, env, sourceVersion }) {
+  setStage('unpack isolated foreign desktop package');
+  const foreign = mkdtempSync(join(root, 'foreign-'));
+  const home = join(foreign, 'home'), unpacked = join(foreign, 'package'), project = join(unpacked, 'project');
+  const isolated = Object.fromEntries(Object.entries(env).filter(([key]) => !/^(?:COTAL_|XDG_|NODE_OPTIONS$|NODE_PATH$|DBUS_SESSION_BUS_ADDRESS$|npm_config_)/i.test(key)));
+  Object.assign(isolated, { HOME: home, USERPROFILE: home, COTAL_HOME: join(home, '.cotal'),
+    XDG_CONFIG_HOME: join(home, 'config'), XDG_RUNTIME_DIR: join(home, 'run'), XDG_DATA_HOME: join(home, 'data'), XDG_CACHE_HOME: join(home, 'cache'),
+    XDG_STATE_HOME: join(home, 'state'), TMPDIR: join(home, 'tmp'), COTAL_SKIP_CONNECTOR_SEED: '1', NO_COLOR: '1', DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' });
+  for (const dir of [home, unpacked, ...Object.entries(isolated).filter(([key]) => key.startsWith('XDG_') || key === 'TMPDIR').map(([, value]) => value)])
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const run = async (file, argv, cwd = foreign) => ({
+    ...await runDiagnosticCommand(file, argv, { cwd, env: isolated, timeoutMs: 120_000 }), program: basename(file),
+  });
+  await requireCall('unpack released foreign Debian package', run('dpkg-deb', ['--extract', join(process.env.DEB_REHEARSAL_DOWNLOADS, `Cotal_${sourceVersion}_amd64.deb`), unpacked]));
+  mkdirSync(join(project, '.cotal'), { recursive: true, mode: 0o700 });
+  const node = join(unpacked, 'usr/bin/cotal-node'), entry = join(unpacked, 'usr/lib/Cotal/runtime/dist/cotal.js');
+  const space = 'foreign-deleted-host', server = `nats://127.0.0.1:${await reserveLoopbackPort()}`;
+  let broker, manager;
+  const close = async () => { try { await manager?.close(); } finally { await broker?.close(); } };
+  try {
+    setStage('start isolated foreign broker and record its space');
+    const port = new URL(server).port;
+    broker = startPrivateChild('nats-server', ['-a', '127.0.0.1', '-p', port, '-js', '-sd', join(home, 'broker')], isolated, home, /Server is ready/);
+    await waitFor(() => broker.result, value => value.ready || value.ended, 10_000);
+    assertRehearsal(broker.result.ready && !broker.result.ended, 'foreign fixture broker did not become ready');
+    // The smoke uses the same open-mesh registry form as the stock foreign supervisor case.
+    await requireCall('register isolated open space', run(node, [entry, 'meshes', 'add', space, '--server', server, '--root', project, '--mode', 'open'], project));
+    setStage('start foreign Manager from unpacked CLI');
+    manager = startPrivateChild(node, [entry, 'supervise', '--space', space, '--server', server], isolated, project, /manager up/);
+    await waitFor(() => manager.result, value => value.ready || value.ended, 60_000);
+    const identity = processIdentity(manager.child.pid);
+    assertRehearsal(manager.result.ready && !manager.result.ended && identity, 'foreign fixture Manager did not become ready');
+    setStage('delete only the owned foreign package and launch directory');
+    assertRehearsal(realpathSync(unpacked) === unpacked && dirname(unpacked) === foreign, 'foreign package path was not owned');
+    rmSync(unpacked, { recursive: true });
+    assertRehearsal(!existsSync(unpacked) && processStillPresent(identity), 'foreign Manager did not survive deletion of its unpacked tree');
+    record({ stage: 'foreign Manager survives deletion', foreignManager: { ...identity, sameProcessAlive: true } });
+    return { identity, close };
+  } catch (error) { await close(); throw error; }
+}
+
+function updateLastLine(result, root, home) {
+  if (result.truncated || result.timeout) return { lastLine: null, lastLineBytes: null };
+  const last = result.stdout.trimEnd().split(/\r?\n/).at(-1);
+  if (!last) return { lastLine: null, lastLineBytes: null };
+  const line = last.replaceAll(root, '<scratch>').replaceAll(home, '<home>');
+  const fixed = /^(?:No changes\.|Already up to date\.|Nothing to update\.|Everything is up to date\.|Updated\.?)$/;
+  const continuity = /^(?:✗ )?(?:(?:installed connector reconciliation admission|running manager continuity check): )?local Manager continuity cannot be established: Manager pid \d+, user \d+, verb supervise has no proven CLI entry and may hold this installation's state; started (?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \(approximate, start token \d+\)|unavailable \(start token \d+ clock ticks since boot\)|unavailable \(no process creation pin\)); confirm this is still the named process, then stop it through its original host or run `kill -TERM \d+` as user \d+ and retry once it exits; stopping it can end its running seats; no Manager instance was guessed[.!]?$/;
+  // Match only fixed product text. The suggested shell invocation in the refusal is omitted.
+  const safeLine = continuity.test(line) ? line.replace(/`kill -TERM \d+`/, '<stop command>') : fixed.test(line) ? line : null;
+  return { lastLine: safeLine, lastLineBytes: Buffer.byteLength(last) };
+}
+
+async function observeReplacementWindow({ call, invoke, record, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover }) {
   const replacedAt = Date.parse(installed.finishedAt);
   setAttachmentBoundary(replacedAt);
   const probes = [];
@@ -613,6 +727,7 @@ async function observeWithoutRestart({ root, call, invoke, record, setStage, soc
     const status = await snapshot(`${seconds}s after dpkg without restart`, true);
     status.observedAfterMs = sampledAt - replacedAt;
     status.sameProcessesAlive = present;
+    if (leftover) status.foreignManager = { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) };
     status.serviceProcessRelation = identities.daemonProcess && status.daemonProcess
       ? identities.daemonProcess.pid === status.daemonProcess.pid && identities.daemonProcess.startTicks === status.daemonProcess.startTicks ? 'same' : 'different'
       : null;
@@ -669,13 +784,14 @@ async function main() {
   assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && process.env.GITHUB_REF_TYPE === 'branch' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
     && process.platform === 'linux' && process.arch === 'x64' && process.getuid() > 0, 'use only the disposable hosted Linux dispatch');
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
-  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove', 'observe', 'stop']);
+  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove', 'observe', 'stop', 'observe-with-deleted-foreign-host']);
   const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, Object.keys(sourceStartKinds));
-  const targetVersion = restart === 'observe' ? '0.200.0' : defaultTargetVersion;
+  const observing = ['observe', 'observe-with-deleted-foreign-host'].includes(restart);
+  const targetVersion = observing ? '0.200.0' : defaultTargetVersion;
   assert(restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
   assert(!['remove', 'stop'].includes(restart) || sourceVersion === '0.189.0', 'Stop and Remove use the old running service');
-  assert(restart !== 'observe' || sourceVersion === '0.199.7', 'the no-restart variant uses the newer running service');
+  assert(!observing || sourceVersion === '0.199.7', 'the no-restart variant uses the newer running service');
   assert(process.env.DEB_REHEARSAL_TARGET === targetVersion, 'unexpected target release for selected action');
   const root = mkdtempSync('/tmp/cotal-deb-');
   const project = join(root, 'project');
@@ -704,7 +820,7 @@ async function main() {
     const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'restartPolicy', 'killMode', 'cgroupMembers', 'daemonProcess', 'processes', 'cgroups',
       'sameProcessesAlive', 'managerProcess', 'managerProcessRelation', 'managerRetained', 'serviceChanged', 'unitFileChanged', 'observedAfterMs',
-      'generation', 'serviceProcessRelation', 'workers', 'originalSeatsListed', 'modelsProbe', 'spawnProbe', 'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button',
+      'generation', 'serviceProcessRelation', 'workers', 'originalSeatsListed', 'foreignManager', 'modelsProbe', 'spawnProbe', 'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'lastLine', 'lastLineBytes',
       'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
     const markdown = `## Service action: ${sourceVersion} → ${targetVersion}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;

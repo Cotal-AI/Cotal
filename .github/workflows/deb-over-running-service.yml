@@ -31,6 +31,9 @@ jobs:
           - source: '0.199.7'
             target: '0.200.0'
             restart: observe
+          - source: '0.199.7'
+            target: '0.200.0'
+            restart: observe-with-deleted-foreign-host
           - source: '0.189.0'
             restart: remove
           - source: '0.189.0'
