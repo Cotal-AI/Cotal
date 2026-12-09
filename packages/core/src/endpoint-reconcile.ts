@@ -53,6 +53,10 @@ export type GateReconcileCondition =
   | "liveness-unestablishable"
   /** A holder's eviction was not VERIFIED gone — the barrier's own fail-closed step. */
   | "eviction-unverified"
+  /** The broker revocation step refused (unproven topology, stripped signer, no system seed, an unconfirmed
+   *  push, an unbound pre-upgrade row): the superseded keys are not refused at the broker, so the gate stays
+   *  frozen. The ledger revocations stand. */
+  | "broker-revocation-refused"
   /** The token-pinned reopen lost its CAS: a newer barrier moved the gate. Re-observe. */
   | "raced";
 
@@ -151,13 +155,13 @@ function withVerified(cursor: EndpointRepairCursor, holders: string[], keys: str
 
 type BrokerPlan = Awaited<ReturnType<typeof brokerRevocationPlan>>;
 
-const brokerRefused = (e: unknown) => new GateReconcileRefused("eviction-unverified", `the superseded family could not be revoked at the broker — the gate stays frozen (fail-closed, SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+const brokerRefused = (e: unknown) => new GateReconcileRefused("broker-revocation-refused", `the superseded family could not be revoked at the broker — the gate stays frozen (fail-closed, SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
 
 /** The repair's broker step, before any eviction: revoke each planned key the cursor does not already record
  *  as applied, then record every key applied, so a resumed repair neither skips nor repeats it. */
 async function applyBrokerStep(
   plan: BrokerPlan,
-  revokeAtBroker: (keys: readonly { key: string; at: number }[]) => Promise<void>,
+  revokeAtBroker: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>,
   cursor: EndpointRepairCursor,
   cursorRevision: number | null,
   save: (cursor: EndpointRepairCursor, revision: number | null) => Promise<number>,
@@ -198,7 +202,7 @@ export async function reconcileEndpointGate(opts: {
   evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
   /** The same broker revocation a registration barrier runs (SPEC 13.1): when given, the family's keys are
    *  revoked at the broker after the ledger revoke and before any eviction, and eviction is by key. */
-  revokeAtBroker?: (keys: readonly { key: string; at: number }[]) => Promise<void>;
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
   /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
   recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined;
   log: (line: string) => void;

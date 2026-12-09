@@ -38,6 +38,7 @@ import {
   ConfirmationRequired, findMesh, folderSpace, folderSpaceHeld, getCurrent, targetErrorCode, targetErrorSpace, workspaceErrorParts, type MeshEntry, type MeshTargetError, type SeatCap,
   deprecatedDaemonEntry, DEPRECATED_MANAGER_ENTRY, loadRoster, migrateProjectTrust,
   managerMaxAgentsFlag, parseManagerMaxAgentsFlag, inspectManagerMaxAgents, recordManagerMaxAgents,
+  brokerRevocationForDaemonEndpoint, DAEMON_ENDPOINT_BOOTSTRAPS,
 } from "@cotal-ai/workspace";
 import { Manager } from "./manager.js";
 import { parentGenerationHandler } from "./parent-generation.js";
@@ -1069,6 +1070,11 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
       kv, space, endpoint, instanceId, recordsKv,
       probeHolder: makeManagerHolderLivenessProbe({ space, servers: selected.server, tlsRequired: selected.tlsRequired, auth, log: () => {} }),
       evictHolders: makeManagerEndpointHolderEvictor({ space, servers: selected.server, tlsRequired: selected.tlsRequired, auth, log: () => {} }),
+      // A delivery-daemon endpoint's registrations revoke at the broker (SPEC 13.1); its repair runs the same
+      // step, and refuses with the step's reason when it cannot. Every other endpoint repairs as before.
+      ...(Object.hasOwn(DAEMON_ENDPOINT_BOOTSTRAPS, endpoint)
+        ? brokerRevocationForDaemonEndpoint({ space, servers: selected.server, tls: selected.tlsRequired, auth, log: () => {} }, workspaceSecretStore(root), endpoint)
+        : {}),
       log: () => {},
     });
     const result = { kind: "manager-gate-repair", opId: native.opId, freezeToken: native.freezeToken, holderPrincipal: native.holderPrincipal, liveness: native.liveness.state, before: native.before, after: native.after, familyRows: native.familyRows, revokedCredentialIds: native.revoked, holdersVerifiedBeforeAttempt: native.holdersVerifiedBeforeAttempt, holdersVerifiedThisAttempt: native.holdersVerifiedThisAttempt, holdersRemaining: native.holdersRemaining, reopenedAtGeneration: native.reopenedAtGeneration, repairCursorCleanup: native.repairCursorCleanup, managerStarted: false };
@@ -1081,6 +1087,8 @@ async function runReconcileGate(args: ParsedArgs): Promise<void> {
     if (nothing) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${error.condition === "not-frozen" ? `the ${endpoint} gate for instance ${instanceId} is open` : `there is no ${endpoint} gate for instance ${instanceId}`}, so there is nothing to repair`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "nothing to do; if you meant another gate, name it with --endpoint and --instance" });
     // The guard's own sentence names the freeze-holder and the next step for this condition.
     if (beforeEffects) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the native gate-repair guard refused (${error.condition}); the repair did not pass its pre-effect guard`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "inspect the selected gate and the delivery liveness oracle; a timeout is not proof that its holder is gone" });
+    if (error instanceof GateReconcileRefused && error.condition === "broker-revocation-refused")
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `the ${endpoint} gate stays frozen: its superseded credentials could not be revoked at the broker, so the gate was not reopened (${error.message})`, { target: { ...target, condition: error.condition }, native: { code: error.condition, detail: error.message }, remedy: "clear the cause named above, then run the repair again; or restart the stack with cotal down then cotal up, which re-runs the registration with the same step" });
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "the native gate repair did not confirm completion; revocation, eviction or reopen work may have occurred. No mutation was retried", { target: { ...target, ...(error instanceof GateReconcileRefused ? { condition: error.condition } : {}) }, remedy: "re-observe this gate and its operation-bound native repair cursor before another explicit repair" });
   } finally { await drainAndClose(nc); }
 }
