@@ -3460,6 +3460,35 @@ export const scenarios = [
     assert.equal(await page.locator("#service-manage-confirmation").isVisible(), false);
     assert.match(await page.locator("#service-portrait").textContent(), /^Running.*version/);
   } },
+  { name: "service-restart-older-version", state: { installed: true, connected: true, signedIn: true, platform: "linux", arch: "x64",
+    servicePortrait: { availability: "running", version: "0.189.0", kind: "app", own: true, agents: ["writer in Acme", "reviewer in Acme"] },
+    serviceManageFails: true, serviceManageCode: "LIFECYCLE_BLOCKED", serviceManageNative: "RESTART_ADMISSION_UNSUPPORTED",
+    serviceManageMessage: "The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.",
+  }, act: async page => {
+    await page.click("#view-settings");
+    await page.getByText("Running · version 0.189.0 · set up by this app.", { exact: true }).waitFor();
+    await page.click("#restart-service");
+    assert.deepEqual(await page.locator("#service-manage-agents li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
+    await page.click("#service-manage-confirm");
+    await page.getByText("The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.", { exact: true }).waitFor();
+  }, expect: async page => {
+    for (const id of ["service-manage-confirmation", "service-manage-action", "restart-service", "remove-service", "stop-service", "start-service"]) {
+      assert.equal(await page.locator(`#${id}`).isHidden(), true, id);
+    }
+    assert.deepEqual(await page.evaluate(() => window.__renderState.serviceRequests.filter(request => request.op === "restart")), [
+      { op: "restart", confirm: true, agents: ["writer in Acme", "reviewer in Acme"] },
+    ]);
+    await page.click("#view-connection");
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#service-portrait").textContent(), "Running · version 0.189.0 · set up by this app.");
+    assert.deepEqual(await page.locator("#service-agent-names li").allTextContents(), ["writer in Acme", "reviewer in Acme"]);
+    assert.equal(await page.locator("#restart-service").isVisible(), true);
+    assert.equal(await page.locator("#remove-service").isVisible(), true);
+    await page.click("#restart-service");
+    await page.click("#service-manage-confirm");
+    await page.getByText("The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.", { exact: true }).waitFor();
+    assert.equal(await page.locator("#service-manage-action").isHidden(), true);
+  } },
   { name: "service-restart-no-agents", state: { installed: true, connected: true, signedIn: true, serviceStopped: true, explicitStop: true }, act: async page => {
     await page.click("#view-settings");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "Stopped \u00b7 version 0.185.3 \u00b7 set up by this app.");
@@ -3645,6 +3674,10 @@ export const scenarios = [
     await page.click("#restart-service");
     await page.click("#service-manage-confirm");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is still restarting." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
+    await page.click("#view-connection");
+    await page.click("#view-settings");
+    assert.equal(await page.locator("#service-portrait").textContent(), "The background service is still restarting.");
+    assert.equal(await page.getByRole("button", { name: "Check again", exact: true }).and(page.locator("#service-manage-action")).isVisible(), true);
     await page.click("#service-manage-action");
     await page.waitForFunction(() => document.querySelector("#service-portrait")?.textContent === "The background service is busy." && document.querySelector("#service-manage-action")?.textContent === "Check again" && document.querySelector("#service-manage-action")?.disabled === false);
     assert.equal(await page.locator("#repair-panel").isHidden(), true);
