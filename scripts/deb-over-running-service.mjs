@@ -19,6 +19,7 @@ const secondSeat = 'deb_proof_second';
 const marker = 'deb-rehearsal-seat-ready';
 const defaultTargetVersion = '0.199.7';
 const sourceStartKinds = { '0.189.0': 'packaged runtime', '0.199.7': 'launcher' };
+const desktopSelfUpdateRefusal = 'this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime';
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -108,7 +109,7 @@ const restartNotes = [
   '[Read, v0.199.7] App Remove uses a separate review and confirmation with the same returned IDs (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:466–498). This variant uses only that flow, with no fallback removal or service command.',
   '[Read, v0.199.7] App Stop sends the reviewed IDs unchanged (desktop/src/main.ts:2247–2257; bin/daemon/desktop.ts:273–303). Stop refusal copy is filtered at desktop.ts:584–611, and desktop/src/model.ts:680–689 maps a retryable result to Stop again. The Stop variant does not invoke that retry.',
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
-  'The deleted-foreign-host variant leaves an independently running supervisor whose scratch package and launch directory were removed. The separately installed npm CLI shares the service home for the final update command only. The update last line is retained only for an exact known diagnostic; its byte length is always recorded when present.',
+  'The deleted-foreign-host variant leaves an independently running supervisor whose scratch package and launch directory were removed. Both no-restart variants run the same separately installed npm CLI in the service home after sampling. The update record contains exit status, output byte counts, and two fixed phrase checks across stdout and stderr. The desktop refusal in v0.200.0 applies to explicit self-updates.',
   'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
   'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
   'Original attachment samples report the local client separately from received heartbeats. A running local client alone does not establish a live connection to the seat; a timestamped heartbeat records seat output, not whether the connection stayed open afterwards.',
@@ -633,18 +634,16 @@ async function observeWithoutRestart({ root, call, invoke, record, setStage, soc
   assertRehearsal(before.firstSeat.listed && before.secondSeat.listed && Object.values(identities.processes).every(Boolean), 'original seats and Manager must be observed before dpkg');
   let leftover;
   try {
-    const commandLine = foreign ? await installReconciliationCli(root, call, setStage, targetVersion) : undefined;
+    const commandLine = await installReconciliationCli(root, call, setStage, targetVersion);
     if (foreign) leftover = await startDeletedForeignManager({ root, setStage, record, env, sourceVersion });
     setStage('install replacement package without restarting');
     const installed = await installPackage(call, targetVersion);
     record(installed);
     await observeReplacementWindow({ call, invoke, record, socket, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover });
-    if (commandLine) {
-      setStage('run installed command-line update after observations');
-      const result = await call('/bin/sh', ['-c', 'exec "$1" "$2" update --plain 2>&1', 'update-probe', process.execPath, commandLine], 175_000);
-      record({ stage: 'installed command-line update --plain', ...outcome(result), ...updateLastLine(result, root, env.HOME),
-        foreignManager: { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) } });
-    }
+    setStage('run installed command-line update after observations');
+    const result = await call(process.execPath, [commandLine, 'update', '--plain'], 175_000);
+    record({ stage: 'installed command-line update --plain', ...updateProbeOutcome(result),
+      ...(leftover ? { foreignManager: { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) } } : {}) });
   } finally { await leftover?.close(); }
 }
 
@@ -737,16 +736,10 @@ async function startDeletedForeignManager({ root, setStage, record, env, sourceV
   } catch (error) { await close(); throw error; }
 }
 
-function updateLastLine(result, root, home) {
-  if (result.truncated || result.timeout) return { lastLine: null, lastLineBytes: null };
-  const last = result.stdout.trimEnd().split(/\r?\n/).at(-1);
-  if (!last) return { lastLine: null, lastLineBytes: null };
-  const line = last.replaceAll(root, '<scratch>').replaceAll(home, '<home>');
-  const fixed = /^(?:No changes\.|Already up to date\.|Nothing to update\.|Everything is up to date\.|Updated\.?)$/;
-  const continuity = /^(?:✗ )?(?:(?:installed connector reconciliation admission|running manager continuity check): )?local Manager continuity cannot be established: Manager pid \d+, user \d+, verb supervise has no proven CLI entry and may hold this installation's state; started (?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \(approximate, start token \d+\)|unavailable \(start token \d+ clock ticks since boot\)|unavailable \(no process creation pin\)); confirm this is still the named process, then stop it through its original host or run `kill -TERM \d+` as user \d+ and retry once it exits; stopping it can end its running seats; no Manager instance was guessed[.!]?$/;
-  // Match only fixed product text. The suggested shell invocation in the refusal is omitted.
-  const safeLine = continuity.test(line) ? line.replace(/`kill -TERM \d+`/, '<stop command>') : fixed.test(line) ? line : null;
-  return { lastLine: safeLine, lastLineBytes: Buffer.byteLength(last) };
+function updateProbeOutcome(result) {
+  const contains = phrase => result.stdout.includes(phrase) || result.stderr.includes(phrase);
+  return { ...outcome(result), hasNoProvenCliEntry: contains('has no proven CLI entry'),
+    hasDesktopSelfUpdateRefusal: contains(desktopSelfUpdateRefusal) };
 }
 
 async function observeReplacementWindow({ call, invoke, record, space, instanceId, openAttachment, snapshot, cotalHome, setAttachmentBoundary, before, identities, installed, leftover }) {
@@ -854,7 +847,8 @@ async function main() {
     const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'restartPolicy', 'killMode', 'cgroupMembers', 'daemonProcess', 'processes', 'cgroups',
       'sameProcessesAlive', 'managerProcess', 'managerProcessRelation', 'managerRetained', 'serviceChanged', 'unitFileChanged', 'observedAfterMs',
-      'generation', 'serviceProcessRelation', 'workers', 'originalSeatsListed', 'foreignManager', 'modelsProbe', 'spawnProbe', 'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'lastLine', 'lastLineBytes',
+      'generation', 'serviceProcessRelation', 'workers', 'originalSeatsListed', 'foreignManager', 'modelsProbe', 'spawnProbe', 'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button',
+      'stdoutBytes', 'stderrBytes', 'timedOut', 'truncated', 'hasNoProvenCliEntry', 'hasDesktopSelfUpdateRefusal',
       'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
     const markdown = `## Service action: ${sourceVersion} → ${targetVersion}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
