@@ -37,11 +37,12 @@ jobs:
           matrix=$(jq -cen --arg cases "$REHEARSAL_CASES" '
             [(["0.189.0", "0.199.7"][] as $source
               | ["systemctl", "desktop", "sigkill"][] as $kind
-              | {source: $source, restart: $kind}),
+              | {source: $source, restart: $kind}
+              | if $source == "0.189.0" and $kind == "desktop" then . + {target: "0.201.1"} else . end),
              {source: "0.199.7", target: "0.200.0", restart: "observe"},
              {source: "0.199.7", target: "0.200.0", restart: "observe-with-deleted-foreign-host"},
-             {source: "0.189.0", restart: "remove"},
-             {source: "0.189.0", restart: "stop"}] as $all
+             {source: "0.189.0", target: "0.201.1", restart: "remove"},
+             {source: "0.189.0", target: "0.201.1", restart: "stop"}] as $all
             | def trim: sub("^\\s+"; "") | sub("\\s+$"; "");
             ($cases | trim) as $input
             | if $input == "" then $all else

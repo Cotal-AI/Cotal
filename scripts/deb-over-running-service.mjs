@@ -18,6 +18,7 @@ const firstSeat = 'deb_proof_worker';
 const secondSeat = 'deb_proof_second';
 const marker = 'deb-rehearsal-seat-ready';
 const defaultTargetVersion = '0.199.7';
+const olderServiceAppVersion = '0.201.1';
 const sourceStartKinds = { '0.189.0': 'packaged runtime', '0.199.7': 'launcher' };
 const desktopSelfUpdateRefusal = 'this Cotal runtime belongs to the desktop app; npm self-update would separate it from its bundled runtime';
 
@@ -58,9 +59,11 @@ const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENO
 const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
   'PEER_NOT_LOCK_OWNER', 'DAEMON_LOST', 'UNAVAILABLE', 'CONFLICT', 'DEPENDENCY_UNAVAILABLE', 'LIFECYCLE_BLOCKED', 'PERMISSION_DENIED',
   'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'REMOVE_FAILED',
-  'STOP_NOT_SENT', 'AGENTS_CHANGED', 'LOCK_HELD', 'UNKNOWN_OP'];
+  'STOP_NOT_SENT', 'AGENTS_CHANGED', 'LOCK_HELD', 'RESTART_ADMISSION_UNSUPPORTED', 'UNKNOWN_OP'];
 
 const restartSentences = [
+  ...['restart without stopping its agents', 'remove without stopping its agents', 'stop'].flatMap(action =>
+    ['', ' (0.189.0)'].map(version => `The background service is on an older version${version} that this app can't ${action}. Nothing was changed, and its agents keep running.`)),
   "Cotal couldn't check which agents would stop, so the background service wasn't changed.",
   'The running agents could not be read, so the background service was not restarted.',
   'The running agents could not be read, so the background service was not removed.',
@@ -88,7 +91,7 @@ function restartReply({ command, reply }, op) {
   const replySentence = enumValue(reply?.error?.message, restartSentences);
   const action = nativeCode ?? code;
   const stopRetry = ['STOP_NOT_SENT', 'AGENTS_UNREADABLE'].includes(nativeCode) || ['TARGET_UNAVAILABLE', 'LOCK_HELD', 'LIFECYCLE_BLOCKED'].includes(code);
-  const button = op === 'stop' ? stopRetry ? 'Stop again' : null
+  const button = nativeCode === 'RESTART_ADMISSION_UNSUPPORTED' ? null : op === 'stop' ? stopRetry ? 'Stop again' : null
     : ['AGENTS_UNREADABLE', 'LIFECYCLE_BLOCKED'].includes(action) ? 'Check again'
     : action === 'RESTART_STOPPED' ? 'Start service' : action === 'SERVICE_ABSENT' ? 'Set up again' : action ? 'Repair' : null;
   return { ...outcome(command), code, nativeCode, replySentence, button };
@@ -108,6 +111,7 @@ const restartNotes = [
   '[Read, v0.189.0] The old protocol does not list service-hold-admission (bin/daemon/protocol.ts:25). An app Restart refusal is recorded without falling back to systemctl.',
   '[Read, v0.199.7] App Remove uses a separate review and confirmation with the same returned IDs (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:466–498). This variant uses only that flow, with no fallback removal or service command.',
   '[Read, v0.199.7] App Stop sends the reviewed IDs unchanged (desktop/src/main.ts:2247–2257; bin/daemon/desktop.ts:273–303). Stop refusal copy is filtered at desktop.ts:584–611, and desktop/src/model.ts:680–689 maps a retryable result to Stop again. The Stop variant does not invoke that retry.',
+  '[Read, v0.201.1] The older-service Restart, Remove and Stop cases use the installed app bridge. The app displays the fixed older-service reply sentence without a retry button when the bridge supplies RESTART_ADMISSION_UNSUPPORTED (bin/daemon/service-manage.ts:155–173; bin/daemon/desktop.ts:584–599; desktop/src/service-manage.ts:85–95,251–264; desktop/src/model.ts:689–695). The rehearsal records the bridge reply, with no GUI rendering or retry.',
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
   'The deleted-foreign-host variant leaves an independently running supervisor whose scratch package and launch directory were removed. Both no-restart variants run the same separately installed npm CLI in the service home after sampling. The update record contains exit status, output byte counts, and two fixed phrase checks across stdout and stderr. The desktop refusal in v0.200.0 applies to explicit self-updates.',
   'The post-update sample keeps the original process, seat and attachment baselines. The version comparison uses live status immediately before and after the CLI update, and is unknown if either version is unreadable.',
@@ -589,6 +593,13 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
     return observeWithoutRestart({ root, call, invoke, record, setStage, socket, space, instanceId, openAttachment, spawnSeat, snapshot, targetVersion, cotalHome,
       setAttachmentBoundary: at => { attachmentBoundary = at; }, env, sourceVersion, foreign: restart === 'observe-with-deleted-foreign-host' });
   }
+  const olderServiceAction = targetVersion === olderServiceAppVersion;
+  let launched;
+  if (olderServiceAction) {
+    setStage('start second original seat before app package replacement');
+    launched = await requireCall('start second fake seat on the old service', spawnSeat(secondSeat));
+    record({ stage: 'second fake seat started before app package replacement', ...outcome(launched) });
+  }
   if (sourceVersion !== targetVersion) {
     setStage('install replacement package');
     const installed = await installPackage(call, targetVersion);
@@ -605,18 +616,28 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   const status = await readStatus(socket, 'status');
   record({ stage: 'live daemon status read', serviceAnswers: status.serviceAnswers, serviceError: status.error ?? null,
     reportedVersion: version(status.status?.version), managerState: state(status.status?.managers?.find(row => row.space === space)?.state) });
-  setStage('probe live Manager models');
-  const models = await invoke(['models', '--harness', harness, '--refresh', '--on', instanceId, '--space', space, '--json']);
-  record({ stage: 'live Manager models read', ...outcome(models), fixtureModel: parseJson(models.stdout)?.result?.items?.some(item => item.models?.some(model => model.id === 'rehearsal-model')) ?? false });
-  setStage('probe live Manager second spawn');
-  const launched = await spawnSeat(secondSeat);
-  record({ stage: 'live Manager second spawn', ...outcome(launched) });
-  if (sourceVersion === targetVersion || ['sigkill', 'remove', 'stop'].includes(restart)) await requireCall('start second fake seat before service action', Promise.resolve(launched));
-  const seatInventory = await snapshot('seat inventory before restart', true);
+  if (!olderServiceAction) {
+    setStage('probe live Manager models');
+    const models = await invoke(['models', '--harness', harness, '--refresh', '--on', instanceId, '--space', space, '--json']);
+    record({ stage: 'live Manager models read', ...outcome(models), fixtureModel: parseJson(models.stdout)?.result?.items?.some(item => item.models?.some(model => model.id === 'rehearsal-model')) ?? false });
+    setStage('probe live Manager second spawn');
+    launched = await spawnSeat(secondSeat);
+    record({ stage: 'live Manager second spawn', ...outcome(launched) });
+    if (sourceVersion === targetVersion || restart === 'sigkill') await requireCall('start second fake seat before service action', Promise.resolve(launched));
+  }
+  const seatInventory = await snapshot('seat inventory before service action', true);
   const seatLifecycles = { firstSeat: seatInventory.firstSeat.lifecycle ?? originalSeat, secondSeat: seatInventory.secondSeat.lifecycle ?? uid(parseJson(launched.stdout)?.result?.lifecycleUid) };
-  setStage('observe process identities before restart');
+  setStage('observe process identities before service action');
   const beforeRestart = await observeRestartInputs(root, call, socket, space);
   record({ stage: 'before service action', ...beforeRestart });
+  if (olderServiceAction) {
+    assertRehearsal(seatInventory.reportedVersion === sourceVersion && seatInventory.sameProcess
+      && processRelation(seatInventory.daemonProcess, beforeRestart.daemonProcess) === 'same'
+      && seatInventory.managerInstanceId === instanceId && seatInventory.firstSeat.listed && seatInventory.secondSeat.listed
+      && seatInventory.firstSeat.lifecycle && seatInventory.secondSeat.lifecycle && Object.values(beforeRestart.processes).every(Boolean)
+      && seatInventory.attachment.localClientOpen && seatInventory.attachment.outputSinceBoundary,
+      'original service, both seats and the original terminal must be observed before the app request');
+  }
   setStage('perform selected service action');
   const restarted = await restartAction(call, record, restart, seatLifecycles, { unit: seatInventory.unit, daemonProcess: beforeRestart.daemonProcess }, socket);
   const restartedAt = Date.parse(restarted.command.finishedAt);
@@ -759,9 +780,7 @@ async function sampleReplacement({ stage, probeName, call, invoke, space, instan
   status.observedAfterMs = sampledAt - replacedAt;
   status.sameProcessesAlive = present;
   if (leftover) status.foreignManager = { ...leftover.identity, sameProcessAlive: processStillPresent(leftover.identity) };
-  status.serviceProcessRelation = identities.daemonProcess && status.daemonProcess
-    ? identities.daemonProcess.pid === status.daemonProcess.pid && identities.daemonProcess.startTicks === status.daemonProcess.startTicks ? 'same' : 'different'
-    : null;
+  status.serviceProcessRelation = processRelation(identities.daemonProcess, status.daemonProcess);
   status.workers = await workerRead;
   status.originalSeatsListed = Object.fromEntries(['firstSeat', 'secondSeat'].map(seat => [seat,
     status[seat].listed == null ? null : Boolean(status[seat].listed && before[seat].lifecycle && status[seat].lifecycle === before[seat].lifecycle)]));
@@ -794,6 +813,11 @@ async function observeReplacementWindow({ record, instanceId, openAttachment, sa
   await Promise.all(pending);
 }
 
+function processRelation(before, after) {
+  if (!before || !after) return null;
+  return before.pid === after.pid && before.startTicks === after.startTicks ? 'same' : 'different';
+}
+
 async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles, preAction }) {
   for (const seconds of [10, 60, 120]) {
     await delay(Math.max(0, restartedAt + seconds * 1000 - Date.now()));
@@ -801,10 +825,12 @@ async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, ope
     const observed = await snapshot(`${seconds}s after service action`, true);
     observed.observedAfterMs = Date.parse(observed.at) - restartedAt;
     observed.sameProcessesAlive = present;
+    observed.serviceProcessRelation = processRelation(beforeRestart.daemonProcess, observed.daemonProcess);
+    observed.originalSeatsListed = Object.fromEntries(['firstSeat', 'secondSeat'].map(seat => [seat,
+      observed[seat].listed == null || !seatLifecycles[seat] ? null : observed[seat].listed && observed[seat].lifecycle === seatLifecycles[seat]]));
     observed.serviceChanged = observed.unit.pid !== preAction.unit.pid || observed.unit.startMicros !== preAction.unit.startMicros;
     observed.unitFileChanged = observed.unitFilePresent !== preAction.unitFilePresent;
-    const prior = beforeRestart.processes.manager, current = observed.managerProcess;
-    observed.managerProcessRelation = prior && current ? prior.pid === current.pid && prior.startTicks === current.startTicks ? 'same' : 'different' : null;
+    observed.managerProcessRelation = processRelation(beforeRestart.processes.manager, observed.managerProcess);
     observed.reviewedAfter = reviewed.map(({ index, kind, seat }) => {
       const current = seat ? observed[seat] : null;
       const same = current?.lifecycle && current.lifecycle === seatLifecycles[seat];
@@ -828,7 +854,8 @@ async function main() {
   const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove', 'observe', 'stop', 'observe-with-deleted-foreign-host']);
   const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, Object.keys(sourceStartKinds));
   const observing = ['observe', 'observe-with-deleted-foreign-host'].includes(restart);
-  const targetVersion = observing ? '0.200.0' : defaultTargetVersion;
+  const olderServiceAction = sourceVersion === '0.189.0' && ['desktop', 'remove', 'stop'].includes(restart);
+  const targetVersion = observing ? '0.200.0' : olderServiceAction ? olderServiceAppVersion : defaultTargetVersion;
   assert(restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
   assert(!['remove', 'stop'].includes(restart) || sourceVersion === '0.189.0', 'Stop and Remove use the old running service');
