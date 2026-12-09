@@ -55,12 +55,19 @@ const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENO
   'ETIMEDOUT', 'EPIPE', 'ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE'];
 const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
   'PEER_NOT_LOCK_OWNER', 'DAEMON_LOST', 'UNAVAILABLE', 'CONFLICT', 'DEPENDENCY_UNAVAILABLE', 'LIFECYCLE_BLOCKED', 'PERMISSION_DENIED',
-  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'REMOVE_FAILED', 'UNKNOWN_OP'];
+  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'REMOVE_FAILED',
+  'STOP_NOT_SENT', 'AGENTS_CHANGED', 'LOCK_HELD', 'UNKNOWN_OP'];
 
 const restartSentences = [
   "Cotal couldn't check which agents would stop, so the background service wasn't changed.",
   'The running agents could not be read, so the background service was not restarted.',
   'The running agents could not be read, so the background service was not removed.',
+  'The running agents could not be read, so the background service was not stopped.',
+  'The running agents could not be read again, so the background service was not stopped.',
+  'The background service could not be asked to exit, so it was not stopped.',
+  'The daemon changed while its stop was prepared, so it was not stopped.',
+  'The background service was not stopped. Automatic start is still on.',
+  'Automatic start was turned off, and it could not be turned back on. The background service is still running.',
   "We couldn't tell what set it up.",
   'The background service is busy.',
   'No background service is set up.',
@@ -73,12 +80,14 @@ const restartSentences = [
   'The operation could not be completed, and no success is assumed. Settings shows the background service log.',
 ];
 
-function restartReply({ command, reply }) {
+function restartReply({ command, reply }, op) {
   const nativeCode = enumValue(reply?.error?.native?.code, bridgeCodes);
   const code = command.typedCode;
   const replySentence = enumValue(reply?.error?.message, restartSentences);
   const action = nativeCode ?? code;
-  const button = ['AGENTS_UNREADABLE', 'LIFECYCLE_BLOCKED'].includes(action) ? 'Check again'
+  const stopRetry = ['STOP_NOT_SENT', 'AGENTS_UNREADABLE'].includes(nativeCode) || ['TARGET_UNAVAILABLE', 'LOCK_HELD', 'LIFECYCLE_BLOCKED'].includes(code);
+  const button = op === 'stop' ? stopRetry ? 'Stop again' : null
+    : ['AGENTS_UNREADABLE', 'LIFECYCLE_BLOCKED'].includes(action) ? 'Check again'
     : action === 'RESTART_STOPPED' ? 'Start service' : action === 'SERVICE_ABSENT' ? 'Set up again' : action ? 'Repair' : null;
   return { ...outcome(command), code, nativeCode, replySentence, button };
 }
@@ -96,6 +105,7 @@ const restartNotes = [
   '[Read, v0.199.7] The installed-generation activation helper prefers hosted handoff and otherwise waits while seats exist (bin/daemon/command.ts:731–742). This is an update handoff path; no such handoff is requested by the Debian package script.',
   '[Read, v0.189.0] The old protocol does not list service-hold-admission (bin/daemon/protocol.ts:25). An app Restart refusal is recorded without falling back to systemctl.',
   '[Read, v0.199.7] App Remove uses a separate review and confirmation with the same returned IDs (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:466–498). This variant uses only that flow, with no fallback removal or service command.',
+  '[Read, v0.199.7] App Stop sends the reviewed IDs unchanged (desktop/src/main.ts:2247–2257; bin/daemon/desktop.ts:273–303). Stop refusal copy is filtered at desktop.ts:584–611, and desktop/src/model.ts:680–689 maps a retryable result to Stop again. The Stop variant does not invoke that retry.',
   'The no-restart variant installs a newer package after both original seats start. Each timed sample reads status and models and submits one distinct additional fake-seat start; those probe seats are left alone. No service restart, stop or activation is requested. Worker versions are read from the immutable retained runtime of each observed worker, separately from the service-reported version.',
   'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
   'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
@@ -435,8 +445,8 @@ async function restartAction(call, record, restart, seatLifecycles, before, sock
     return { command, reviewed: [] };
   }
   if (restart === 'sigkill') return killService(call, record, before, socket);
-  const op = restart === 'remove' ? 'remove-service' : 'restart';
-  const label = restart === 'remove' ? 'desktop remove' : 'desktop restart';
+  const op = restart === 'remove' ? 'remove-service' : restart === 'stop' ? 'stop' : 'restart';
+  const label = `desktop ${restart === 'desktop' ? 'restart' : restart}`;
   const requested = await desktopRequest(call, { op });
   const result = requested.reply?.result;
   const lines = result?.state === 'needs-confirm' && Array.isArray(result.lines) ? result.lines : [];
@@ -452,12 +462,12 @@ async function restartAction(call, record, restart, seatLifecycles, before, sock
     const seat = kind === 'agent' ? Object.entries(seatLifecycles).find(([, value]) => value && value === lifecycle)?.[0] ?? null : null;
     return { index, kind: enumValue(kind, ['agent', 'host']), idBytes: typeof id === 'string' ? Buffer.byteLength(id) : null, seat };
   });
-  const replyStates = ['needs-confirm', 'restarted', 'removed', 'absent', 'kept'];
-  record({ stage: `${label} review`, ...restartReply(requested),
+  const replyStates = ['needs-confirm', 'restarted', 'removed', 'stopped', 'absent', 'kept'];
+  record({ stage: `${label} review`, ...restartReply(requested, op),
     request: { op }, review: enumValue(result?.state, replyStates), listedCount: validIds ? ids.length : null, reviewed });
   if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed };
   const confirmed = await desktopRequest(call, { op, confirm: true, agents: ids });
-  record({ stage: `${label} confirmation`, ...restartReply(confirmed),
+  record({ stage: `${label} confirmation`, ...restartReply(confirmed, op),
     request: { op, confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, replyStates) });
   return { command: confirmed.command, reviewed };
 }
@@ -566,7 +576,7 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('probe live Manager second spawn');
   const launched = await spawnSeat(secondSeat);
   record({ stage: 'live Manager second spawn', ...outcome(launched) });
-  if (sourceVersion === targetVersion || restart === 'sigkill' || restart === 'remove') await requireCall('start second fake seat before service action', Promise.resolve(launched));
+  if (sourceVersion === targetVersion || ['sigkill', 'remove', 'stop'].includes(restart)) await requireCall('start second fake seat before service action', Promise.resolve(launched));
   const seatInventory = await snapshot('seat inventory before restart', true);
   const seatLifecycles = { firstSeat: seatInventory.firstSeat.lifecycle ?? originalSeat, secondSeat: seatInventory.secondSeat.lifecycle ?? uid(parseJson(launched.stdout)?.result?.lifecycleUid) };
   setStage('observe process identities before restart');
@@ -659,12 +669,12 @@ async function main() {
   assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && process.env.GITHUB_REF_TYPE === 'branch' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
     && process.platform === 'linux' && process.arch === 'x64' && process.getuid() > 0, 'use only the disposable hosted Linux dispatch');
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
-  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove', 'observe']);
+  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove', 'observe', 'stop']);
   const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, Object.keys(sourceStartKinds));
   const targetVersion = restart === 'observe' ? '0.200.0' : defaultTargetVersion;
   assert(restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
-  assert(restart !== 'remove' || sourceVersion === '0.189.0', 'the Remove variant uses the old running service');
+  assert(!['remove', 'stop'].includes(restart) || sourceVersion === '0.189.0', 'Stop and Remove use the old running service');
   assert(restart !== 'observe' || sourceVersion === '0.199.7', 'the no-restart variant uses the newer running service');
   assert(process.env.DEB_REHEARSAL_TARGET === targetVersion, 'unexpected target release for selected action');
   const root = mkdtempSync('/tmp/cotal-deb-');

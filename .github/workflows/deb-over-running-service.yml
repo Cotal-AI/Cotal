@@ -33,6 +33,8 @@ jobs:
             restart: observe
           - source: '0.189.0'
             restart: remove
+          - source: '0.189.0'
+            restart: stop
     env:
       DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
       DEB_REHEARSAL_TARGET: ${{ matrix.target || '0.199.7' }}
