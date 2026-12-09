@@ -1,5 +1,13 @@
 # @cotal-ai/core
 
+## 0.202.4
+
+### Patch Changes
+
+- 892f704: Read one channel's history across a slow link without losing the read's consumer. `channelHistoryPage` created each step's consumer with a 250 ms inactive threshold, then spent a round trip looking it up before its first pull. On a link with a round trip of a few hundred milliseconds the broker could reap the consumer first, and `cotal history` failed with "consumer not found" or timed out, on a channel of any size. The read now binds the consumer from its create's reply, and sets the threshold to twice the link's measured round trip, from 250 ms to 5 s.
+- bb14cb5: Reading one channel's history with an agent credential, or as a signed-in user, reads a busy channel from its tail. It used to deliver every retained message to keep the newest page, so `cotal history <channel>` timed out on a channel with a few thousand messages across a slow link, whatever `--limit` said. A channel that the measured round trip shows can be read whole in under a second is still read whole.
+- 76998d2: A signed-in agent whose bearer renewal fails now retries at most ten seconds apart for the first five minutes of the failure, so it reconnects within seconds of the auth service coming back instead of up to a minute later. The retry wait still starts at about five seconds and doubles, and a run of failures that lasts over five minutes backs off to a minute as before. A wait named by the service still wins, and what a successful or a refused renewal does is unchanged.
+
 ## 0.202.3
 
 No changes in this release.
