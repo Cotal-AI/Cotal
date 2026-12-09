@@ -17,6 +17,14 @@
  * create) or the tail path (floor, ceiling, then one or more windows). Its quiet-channel control
  * reads through the same proxy, which shows the link alone does not fail a read.
  *
+ * A second, far proxy delivers each chunk a fixed time after it arrived. Every read step creates one
+ * consumer that the broker reaps once nothing pulls from it for its inactive threshold plus 100 ms plus
+ * up to 900 ms, so each step's consumer has to outlive the round trips between its create and its
+ * reads. Across a 700 ms round trip the twenty-message channel is read whole, and across a 300 ms
+ * round trip the busy channel is read from its tail. The proxy reads the inactive threshold each create
+ * asks for and times the step's first pull against it, so these cells show the pull reached the broker
+ * before the broker could reap the step's consumer.
+ *
  * `--from` filters the window the CLI has read; it does not narrow the read. The `publisher` option
  * that does narrow it is read here with `channelHistoryPage` itself, as the owner session calls it.
  *
@@ -68,6 +76,12 @@ const DELAY_MS = 50;
 // The widening cell takes four steps, and each waits for the one before it to be reaped, so it runs on a
 // faster link to keep its time well under the budget. 903 posts still put a whole read past a second.
 const SPARSE_DELAY_MS = 25;
+// The broker reaps a pull consumer at its inactive threshold plus 100 ms plus up to 900 ms. Across a
+// 700 ms round trip, two round trips outlast the latest reap of a consumer with a 250 ms threshold.
+const FAR_DELAY_MS = 350;
+// A tail read takes three steps, each waiting for the one before it to be reaped, so the far tail cell
+// runs at a 300 ms round trip.
+const FAR_TAIL_DELAY_MS = 150;
 const BUDGET_MS = 10_000;
 const CHANNELS = ["busy", "quiet", "mid", "sparse", "filler"];
 
@@ -104,28 +118,39 @@ const texts = (r: { envelope?: Envelope }) => (r.envelope?.result?.items ?? []).
 const same = (a: readonly string[], b: readonly string[]) => JSON.stringify(a) === JSON.stringify(b);
 const range = (prefix: string, from: number, to: number) => Array.from({ length: to - from }, (_, i) => `${prefix}${from + i}`);
 
-/** A proxy that holds every chunk `DELAY_MS` in each direction, in order. It reads the client's
- *  plaintext stream for `chathist_` consumer creates and counts them by their unique description, so a
- *  create retried while the name is still taken counts once. `onCreate` runs before the chunk that
- *  carries a newly seen create is forwarded, so whatever it awaits lands before that create.
- *  `delayMs` applies to every chunk from the moment it is set. */
-type SlowProxy = { port: number; delayMs: number; reset: () => void; creates: (channel: string) => number; onCreate?: (subject: string) => Promise<void>; close: () => void };
-function slowProxy(target: number): Promise<SlowProxy> {
+/** A proxy that holds every chunk `DELAY_MS` in each direction, in order. With `fixed`, a chunk is
+ *  delivered `delayMs` after it arrived, so a burst of chunks takes one delay rather than one per chunk.
+ *  It reads the client's plaintext stream for `chathist_` consumer creates and counts them by their
+ *  unique description, so a create retried while the name is still taken counts once. For each one it
+ *  keeps the inactive threshold the create asked for, when the broker received its latest attempt, and
+ *  when the broker received that step's first pull. `onCreate` runs before the chunk that carries a
+ *  newly seen create is forwarded, so whatever it awaits lands before that create. `delayMs` applies to
+ *  every chunk from the moment it is set. */
+type ProxyStep = { subject: string; thresholdMs: number; createdAt: number; firstPullAt?: number };
+type SlowProxy = { port: number; delayMs: number; reset: () => void; creates: (channel: string) => number; steps: (channel: string) => ProxyStep[]; onCreate?: (subject: string) => Promise<void>; close: () => void };
+function slowProxy(target: number, fixed = false): Promise<SlowProxy> {
   const sockets = new Set<Socket>();
-  const seen = new Map<string, string>(); // description -> create subject
+  const seen = new Map<string, ProxyStep>(); // description -> step
   let text = "";
-  const createPattern = /PUB \$JS\.API\.CONSUMER\.CREATE\.(\S*chathist_\S*) [\s\S]{0,1200}?"description":"([0-9a-f-]{36})"/g;
+  const pattern = /PUB \$JS\.API\.CONSUMER\.(?:CREATE\.(\S*chathist_\S*) [\s\S]{0,1200}?"description":"([0-9a-f-]{36})"[\s\S]{0,600}?"inactive_threshold":(\d+)|MSG\.NEXT\.\S*chathist_\S* )/g;
   const scan = async (chunk: Buffer) => {
+    const now = Date.now(); // the chunk goes to the broker once this scan returns
     text = (text + chunk.toString("latin1")).slice(-65_536);
-    createPattern.lastIndex = 0;
+    pattern.lastIndex = 0;
     let match: RegExpExecArray | null;
     let consumed = 0;
     const fresh: string[] = [];
-    while ((match = createPattern.exec(text))) {
-      consumed = createPattern.lastIndex;
-      if (seen.has(match[2]!)) continue;
-      seen.set(match[2]!, match[1]!);
-      fresh.push(match[1]!);
+    while ((match = pattern.exec(text))) {
+      consumed = pattern.lastIndex;
+      if (match[1] === undefined) {
+        const step = [...seen.values()].at(-1);
+        if (step && step.firstPullAt === undefined) step.firstPullAt = now;
+        continue;
+      }
+      const known = seen.get(match[2]!);
+      if (known) { known.createdAt = now; continue; } // the latest attempt is the one that succeeded
+      seen.set(match[2]!, { subject: match[1], thresholdMs: Number(match[3]) / 1e6, createdAt: now });
+      fresh.push(match[1]);
     }
     text = text.slice(consumed);
     for (const subject of fresh) await proxy.onCreate?.(subject);
@@ -133,7 +158,9 @@ function slowProxy(target: number): Promise<SlowProxy> {
   const pipe = (from: Socket, to: Socket, inspect: boolean) => {
     let chain = Promise.resolve();
     from.on("data", (chunk: Buffer) => {
-      chain = chain.then(() => wait(proxy.delayMs)).then(() => inspect ? scan(chunk) : undefined).then(() => { if (!to.destroyed) to.write(chunk); });
+      const due = Date.now() + proxy.delayMs;
+      chain = chain.then(() => wait(fixed ? Math.max(0, due - Date.now()) : proxy.delayMs))
+        .then(() => inspect ? scan(chunk) : undefined).then(() => { if (!to.destroyed) to.write(chunk); });
     });
     from.on("close", () => void chain.then(() => to.destroy()));
     from.on("error", () => to.destroy());
@@ -148,7 +175,8 @@ function slowProxy(target: number): Promise<SlowProxy> {
     port: 0,
     delayMs: DELAY_MS,
     reset: () => { seen.clear(); text = ""; proxy.onCreate = undefined; },
-    creates: (channel) => [...seen.values()].filter((subject) => subject.endsWith(`.${channel}`)).length,
+    creates: (channel) => proxy.steps(channel).length,
+    steps: (channel) => [...seen.values()].filter((step) => step.subject.endsWith(`.${channel}`)),
     close: () => { for (const socket of sockets) socket.destroy(); server.close(); },
   };
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => { proxy.port = (server.address() as { port: number }).port; resolve(proxy); }));
@@ -156,6 +184,7 @@ function slowProxy(target: number): Promise<SlowProxy> {
 
 let provisioner: CotalEndpoint | undefined;
 let proxy: SlowProxy | undefined;
+let far: SlowProxy | undefined;
 const endpoints: CotalEndpoint[] = [];
 try {
   await awaitBrokerReady(() => isReachable(servers), { servers, attempts: 50, delayMs: 100 });
@@ -218,14 +247,19 @@ try {
   const direct = await rtt(servers), viaProxy = await rtt(slow);
   check(`fixture: a round trip through the proxy takes at least ${2 * DELAY_MS} ms and a direct one under 20 ms`, viaProxy >= 2 * DELAY_MS && direct < 20, { direct, viaProxy });
 
-  const read = async (channel: string, limit: number) => {
-    proxy!.reset();
-    const r = await run(["history", channel, "--creds", credsFile, "--space", space, "--server", slow, "--limit", String(limit), "--json"]);
-    const creates = proxy!.creates(channel);
-    console.log(`  history ${channel} --limit ${limit} through the slow link: ${r.ms} ms, ${creates} consumer create(s)`);
-    return { ...r, creates };
+  const read = async (channel: string, limit: number, via: SlowProxy = proxy!) => {
+    via.reset();
+    const r = await run(["history", channel, "--creds", credsFile, "--space", space, "--server", `nats://127.0.0.1:${via.port}`, "--limit", String(limit), "--json"]);
+    const creates = via.creates(channel), steps = via.steps(channel);
+    const pulls = steps.map((s) => `${s.firstPullAt === undefined ? "none" : s.firstPullAt - s.createdAt}/${s.thresholdMs}`).join(" ");
+    console.log(`  history ${channel} --limit ${limit} through a link holding each chunk ${via.delayMs} ms each way: ${r.ms} ms, ${creates} consumer create(s), first pull ms after create / threshold ms: ${pulls}`);
+    return { ...r, creates, steps };
   };
   const ok = (r: Run) => r.status === 0 && r.envelope?.outcome === "ok";
+  // The broker reaps a pull consumer no sooner than its inactive threshold plus 100 ms after its last
+  // pull or delivery, and its create counts as one. A first pull that reaches the broker sooner finds it.
+  const pulledInTime = (steps: readonly ProxyStep[]) => steps.length > 0 &&
+    steps.every((s) => s.firstPullAt !== undefined && s.firstPullAt - s.createdAt < s.thresholdMs + 100);
 
   const quiet = await read("quiet", 5);
   check("control: the twenty-message channel reads whole through the slow link, with one create", ok(quiet) &&
@@ -272,6 +306,23 @@ try {
   check(`history mid --limit ${MID + 100} reads all ${MID} whole, in order, with one create`, ok(midWhole) && same(texts(midWhole), range("mid-", 0, MID)) &&
     midWhole.envelope?.result?.window.olderRetained === false && midWhole.creates === 1 && midWhole.ms < BUDGET_MS, { ...shown(midWhole), creates: midWhole.creates, items: texts(midWhole).length });
 
+  // A far link, where every step's consumer must outlive the round trips between its create and its
+  // reads. The CLI's whole run is slower than the read's budget here, so only the read is bounded.
+  far = await slowProxy(port, true);
+  far.delayMs = FAR_DELAY_MS;
+  const farRtt = await rtt(`nats://127.0.0.1:${far.port}`);
+  check(`fixture: a round trip through the far proxy takes at least ${2 * FAR_DELAY_MS} ms`, farRtt >= 2 * FAR_DELAY_MS, { farRtt });
+  const farQuiet = await read("quiet", 5, far);
+  check(`history quiet --limit 5 reads whole across a ${2 * FAR_DELAY_MS} ms round trip, with one create pulled before the broker could reap it`,
+    ok(farQuiet) && same(texts(farQuiet), range("quiet-", 15, 20)) && farQuiet.creates === 1 && pulledInTime(farQuiet.steps),
+    { ...shown(farQuiet), creates: farQuiet.creates, steps: farQuiet.steps });
+  far.delayMs = FAR_TAIL_DELAY_MS;
+  const farTailRtt = await rtt(`nats://127.0.0.1:${far.port}`);
+  const farBusy = await read("busy", 5, far);
+  check(`history busy --limit 5 reads from the tail across a ${2 * FAR_TAIL_DELAY_MS} ms round trip, every step pulled before the broker could reap it`,
+    ok(farBusy) && farTailRtt >= 2 * FAR_TAIL_DELAY_MS && same(texts(farBusy), range(`sender${last}-`, PER_SENDER - 5, PER_SENDER)) &&
+    farBusy.creates >= 3 && pulledInTime(farBusy.steps), { ...shown(farBusy), creates: farBusy.creates, rtt: farTailRtt, steps: farBusy.steps });
+
   // A post that lands after the ceiling is read and before the window's consumer is created.
   {
     let injected: number | undefined;
@@ -288,6 +339,7 @@ try {
   }
 } finally {
   proxy?.close();
+  far?.close();
   for (const ep of endpoints) await ep.stop().catch(() => {});
   await provisioner?.stop().catch(() => {});
   await killAndAwaitExit(broker);

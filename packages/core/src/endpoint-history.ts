@@ -116,6 +116,23 @@ function abortReason(signal: AbortSignal | undefined): Error {
     : new DOMException("This operation was aborted", "AbortError");
 }
 
+/** The connection's round trip to its server, measured with one ping and cut short by `signal`. */
+async function roundTripMs(nc: NatsConnection, signal: AbortSignal): Promise<number> {
+  signal.throwIfAborted();
+  const ping = nc.rtt();
+  ping.catch(() => {}); // a ping that settles after the abort has nothing left to report to
+  let onAbort = () => {};
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([ping, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** The options of a `channelHistoryPage` read. */
 export interface ChannelHistoryPageOptions {
   limit?: number;
@@ -130,8 +147,14 @@ const CHAT_HIST_PULL = 32;
 /** How long reading a whole channel may be expected to take before `channelHistoryPage` reads it
  *  from its tail instead. */
 const CHAT_HIST_FULL_READ_MS = 1_000;
+/** The shortest inactive threshold a `channelHistoryPage` consumer is created with. */
+const CHAT_HIST_INACTIVE_MS = 250;
+/** The longest inactive threshold a `channelHistoryPage` consumer is created with, which bounds how
+ *  long one outlives its read. A link whose round trip passes 2.5 s cannot finish even a one-step read
+ *  (ping, create, pull, ownership check) inside the ten-second budget, so no read needs more. */
+const CHAT_HIST_INACTIVE_MAX_MS = 5_000;
 /** What every step of one `channelHistoryPage` read shares. */
-type ChatHistRead = { jsm: JetStreamManager; js: JetStreamClient; stream: string; name: string; subject: string; signal: AbortSignal };
+type ChatHistRead = { jsm: JetStreamManager; js: JetStreamClient; stream: string; name: string; subject: string; signal: AbortSignal; inactiveMs: number };
 /** One `chathist_` consumer this read created, with what its create reported. */
 type ChatHistStep = { consumer: Consumer; pending: number; rttMs: number; owns: (info: ConsumerInfo) => boolean };
 
@@ -211,7 +234,13 @@ export class EndpointHistory {
     const subject = from === undefined
       ? route.subject("*", "*")
       : route.subject(assertValidOwnerToken(from.owner), assertValidOwnerToken(from.actor));
-    const reader: ChatHistRead = { jsm, js: this.conn.js, stream, name, subject, signal };
+    // The broker reaps a step's consumer once nothing has pulled from it for its inactive threshold
+    // (plus 100 ms and a random part), and a create or an INFO does not count. A step's consumer has to
+    // outlive the round trip between its create and its first pull, and between its last delivery and
+    // its ownership check, so the threshold is twice the link's round trip, from 250 ms to 5 s.
+    const inactiveMs = Math.min(CHAT_HIST_INACTIVE_MAX_MS,
+      Math.max(CHAT_HIST_INACTIVE_MS, Math.ceil(2 * await roundTripMs(this.conn.nc, signal))));
+    const reader: ChatHistRead = { jsm, js: this.conn.js, stream, name, subject, signal, inactiveMs };
     const first = await this.openChatHistStep(reader, { deliver_policy: DeliverPolicy.All });
     const total = first.pending;
     // Reading the whole channel costs about one round trip per pull, so it is kept while the round
@@ -254,7 +283,7 @@ export class EndpointHistory {
         created = await r.jsm.consumers.add(r.stream, {
           name: r.name, description: marker, filter_subject: r.subject,
           ack_policy: AckPolicy.None, deliver_policy: DeliverPolicy.All, ...policy,
-          mem_storage: true, inactive_threshold: nanos(250),
+          mem_storage: true, inactive_threshold: nanos(r.inactiveMs),
         });
         rttMs = performance.now() - sent;
         break;
@@ -267,7 +296,9 @@ export class EndpointHistory {
     const owns = (info: ConsumerInfo) => info.created === created.created &&
       info.config.description === marker && info.config.filter_subject === r.subject;
     if (!owns(created)) throw new Error("channelHistoryPage: consumer ownership was not established");
-    return { consumer: await r.js.consumers.get(r.stream, r.name), pending: created.num_pending, rttMs, owns };
+    // Bound from the create's own reply. A lookup would spend a round trip the broker does not count
+    // as activity, before the first pull.
+    return { consumer: r.js.consumers.getConsumerFromInfo(created), pending: created.num_pending, rttMs, owns };
   }
 
 
