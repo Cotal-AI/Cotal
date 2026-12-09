@@ -24,8 +24,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Add a published source here and its package digest below.
         source: ['0.189.0', '0.199.7']
-        restart: [systemctl, desktop]
+        restart: [systemctl, desktop, sigkill]
+        include:
+          - source: '0.189.0'
+            restart: remove
     env:
       DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
       DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
@@ -47,7 +51,7 @@ jobs:
           echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
           cd "$work"
           while read -r version checksum; do
-            if [[ "$DEB_REHEARSAL_SOURCE" == 0.199.7 && "$version" != 0.199.7 ]]; then continue; fi
+            if [[ "$version" != "$DEB_REHEARSAL_SOURCE" && "$version" != 0.199.7 ]]; then continue; fi
             name="Cotal_${version}_amd64.deb"
             curl --fail --silent --show-error --location --retry 3 --max-time 180 \
               "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"

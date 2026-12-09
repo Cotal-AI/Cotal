@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,7 +16,8 @@ const harness = 'upgrade-standin';
 const firstSeat = 'deb_proof_worker';
 const secondSeat = 'deb_proof_second';
 const marker = 'deb-rehearsal-seat-ready';
-const versions = ['0.189.0', '0.199.7'];
+const targetVersion = '0.199.7';
+const sourceStartKinds = { '0.189.0': 'packaged runtime', '0.199.7': 'launcher' };
 
 function parseJson(text) {
   try { return JSON.parse(text); } catch { return undefined; }
@@ -54,15 +55,17 @@ const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENO
   'ETIMEDOUT', 'EPIPE', 'ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE'];
 const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
   'PEER_NOT_LOCK_OWNER', 'DAEMON_LOST', 'UNAVAILABLE', 'CONFLICT', 'DEPENDENCY_UNAVAILABLE', 'LIFECYCLE_BLOCKED', 'PERMISSION_DENIED',
-  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'UNKNOWN_OP'];
+  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'REMOVE_FAILED', 'UNKNOWN_OP'];
 
 const restartSentences = [
   "Cotal couldn't check which agents would stop, so the background service wasn't changed.",
   'The running agents could not be read, so the background service was not restarted.',
+  'The running agents could not be read, so the background service was not removed.',
   "We couldn't tell what set it up.",
   'The background service is busy.',
   'No background service is set up.',
   'Another copy of Cotal runs the background service, so it was not restarted.',
+  'The background service could not be removed.',
   'The background service could not be restarted.',
   'The background service could not be restarted. Automatic start is off.',
   'The background service could not be restarted. Automatic start is still on.',
@@ -92,7 +95,9 @@ const restartNotes = [
   '[Read, v0.199.7] Packaged daemon install leaves an existing recorded unit installed; daemon status reads the daemon and can repair a missing program, not a version mismatch with the same files present (bin/daemon/command.ts:276–288,518–540; install.ts:399–418,789–800). Explicit daemon stop asks before ending hosted work; a stop followed by start is different from starting an already-running service (command.ts:222–272,1018–1027).',
   '[Read, v0.199.7] The installed-generation activation helper prefers hosted handoff and otherwise waits while seats exist (bin/daemon/command.ts:731–742). This is an update handoff path; no such handoff is requested by the Debian package script.',
   '[Read, v0.189.0] The old protocol does not list service-hold-admission (bin/daemon/protocol.ts:25). An app Restart refusal is recorded without falling back to systemctl.',
-  'Post-restart timestamps are relative to the restart command returning. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
+  '[Read, v0.199.7] App Remove uses a separate review and confirmation with the same returned IDs (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:466–498). This variant uses only that flow, with no fallback removal or service command.',
+  'Manager process relation compares PID and start ticks, independently of the instance ID. A new answering daemon with the same Manager process demonstrates continued ownership of the original process; a different Manager process does not. The retained field is reported separately when present.',
+  'Samples are timed from the selected action returning, or from sending SIGKILL to the verified unit MainPID. The SIGKILL variant does not request a restart or stop. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
 ];
 
 function safeFailure(stage, error) {
@@ -240,8 +245,8 @@ function unitStartKind(source, daemonHome, sourceVersion) {
     .map(match => (match[1] ?? match[2]).replace(/\\([\\"])/g, '$1').replaceAll('%%', '%').replaceAll('$$', '$'));
   if (argv.length < 4 || argv.at(-3) !== `${desktop}/dist/cotal.js` || argv.at(-2) !== 'daemon' || argv.at(-1) !== 'serve'
     || !argv.slice(1, -3).every(arg => /^--[A-Za-z][A-Za-z0-9-]*(?:=[^\s"]*)?$/.test(arg))) return 'other';
-  if (sourceVersion === versions[0] && argv[0] === '/usr/bin/cotal-node') return 'packaged runtime';
-  if (sourceVersion !== versions[1]) return 'other';
+  if (sourceStartKinds[sourceVersion] === 'packaged runtime' && argv[0] === '/usr/bin/cotal-node') return 'packaged runtime';
+  if (sourceStartKinds[sourceVersion] !== 'launcher') return 'other';
   // v0.199.7 retains the Node executable, but ExecStart still names the installed JS entry.
   // Match the exact retained path, mode, owner and bytes to this package's bundled Node.
   const digest = file => createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -303,7 +308,7 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
     const openAttachment = instance => attachFirstSeat(env, project, space, instance);
-    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion });
+    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, unitPath: plan.unitPath });
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
@@ -391,7 +396,7 @@ function countCgroupMembers(group) {
 
 async function observeRestartInputs(root, call, socket, space) {
   const [native, observed] = await Promise.all([
-    call('systemctl', ['--user', 'show', unit, '--property=KillMode,ControlGroup,MainPID']),
+    call('systemctl', ['--user', 'show', unit, '--property=Restart,KillMode,ControlGroup,MainPID']),
     readStatus(socket),
   ]);
   const properties = Object.fromEntries(native.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
@@ -400,26 +405,32 @@ async function observeRestartInputs(root, call, socket, space) {
   const manager = observed.status?.managers?.find(row => row.space === space);
   const processes = { manager: processIdentity(pid(manager?.pid)) ?? null, firstSeat: processIdentity(readPid(join(root, `${firstSeat}.pid`))) ?? null,
     secondSeat: processIdentity(readPid(join(root, `${secondSeat}.pid`))) ?? null };
-  return { killMode: enumValue(properties.KillMode, ['control-group', 'mixed', 'process', 'none']),
+  return { restartPolicy: enumValue(properties.Restart, ['no', 'on-success', 'on-failure', 'on-abnormal', 'on-abort', 'on-watchdog', 'always']),
+    killMode: enumValue(properties.KillMode, ['control-group', 'mixed', 'process', 'none']),
     cgroupMembers: cgroup && cgroup === properties.ControlGroup ? countCgroupMembers(cgroup) : null,
     mainPidInUnitCgroup: cgroup === null || !properties.ControlGroup ? null : cgroup === properties.ControlGroup,
+    daemonProcess: processIdentity(mainPid) ?? null,
     processes, cgroups: Object.fromEntries(Object.entries({ daemon: processIdentity(mainPid), ...processes }).map(([name, process]) => {
       const path = process ? cgroupPath(process.pid) : null;
       return [name, { path: maskedCgroup(path), inServiceUnit: path && cgroup ? path === cgroup || path.startsWith(`${cgroup}/`) : null }];
     })) };
 }
 
-async function restartAction(call, record, restart, seatLifecycles) {
+async function restartAction(call, record, restart, seatLifecycles, before, socket) {
   if (restart === 'systemctl') {
     const command = await call('systemctl', ['--user', 'restart', unit], 180_000);
     record({ stage: 'explicit unit restart', ...outcome(command) });
     return { command, reviewed: [] };
   }
-  const requested = await desktopRequest(call, { op: 'restart' });
+  if (restart === 'sigkill') return killService(call, record, before, socket);
+  const op = restart === 'remove' ? 'remove-service' : 'restart';
+  const label = restart === 'remove' ? 'desktop remove' : 'desktop restart';
+  const requested = await desktopRequest(call, { op });
   const result = requested.reply?.result;
   const lines = result?.state === 'needs-confirm' && Array.isArray(result.lines) ? result.lines : [];
   const ids = lines.map(line => line?.id);
-  const validIds = result?.state === 'needs-confirm' && ids.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512);
+  const validIds = result?.state === 'needs-confirm' && Array.isArray(result.lines)
+    && ids.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512);
   // The app sends its reviewed IDs back in order. Evidence describes each ID by position/kind
   // and length; its opaque bytes never leave the request. Match seats by their exact fixture IDs.
   const reviewed = lines.map((line, index) => {
@@ -429,21 +440,38 @@ async function restartAction(call, record, restart, seatLifecycles) {
     const seat = kind === 'agent' ? Object.entries(seatLifecycles).find(([, value]) => value && value === lifecycle)?.[0] ?? null : null;
     return { index, kind: enumValue(kind, ['agent', 'host']), idBytes: typeof id === 'string' ? Buffer.byteLength(id) : null, seat };
   });
-  record({ stage: 'desktop restart review', ...restartReply(requested),
-    request: { op: 'restart' }, review: enumValue(result?.state, ['needs-confirm', 'restarted']), listedCount: validIds ? ids.length : null, reviewed });
+  const replyStates = ['needs-confirm', 'restarted', 'removed', 'absent', 'kept'];
+  record({ stage: `${label} review`, ...restartReply(requested),
+    request: { op }, review: enumValue(result?.state, replyStates), listedCount: validIds ? ids.length : null, reviewed });
   if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed };
-  const confirmed = await desktopRequest(call, { op: 'restart', confirm: true, agents: ids });
-  record({ stage: 'desktop restart confirmation', ...restartReply(confirmed),
-    request: { op: 'restart', confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, ['needs-confirm', 'restarted']) });
+  const confirmed = await desktopRequest(call, { op, confirm: true, agents: ids });
+  record({ stage: `${label} confirmation`, ...restartReply(confirmed),
+    request: { op, confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, replyStates) });
   return { command: confirmed.command, reviewed };
 }
 
-async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion }) {
+async function killService(call, record, before, socket) {
+  const [native, observed] = await Promise.all([
+    call('systemctl', ['--user', 'show', unit, '--property=MainPID,ActiveState,ControlGroup']),
+    readStatus(socket),
+  ]);
+  const properties = Object.fromEntries(native.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
+  const pinned = processIdentity(before.unit.pid);
+  assertRehearsal(native.exit === 0 && properties.ActiveState === 'active' && pinned && pinned.startTicks === before.daemonProcess?.startTicks
+    && pinned.pid === pid(properties.MainPID) && pinned.pid === pid(observed.status?.pid)
+    && properties.ControlGroup && cgroupPath(pinned.pid) === properties.ControlGroup, 'could not verify the owned unit MainPID before SIGKILL');
+  const command = await call('kill', ['-KILL', '--', String(pinned.pid)]);
+  record({ stage: 'SIGKILL to verified service MainPID', pid: pinned.pid, startTicks: pinned.startTicks, ...outcome(command) });
+  await requireCall('send SIGKILL to verified MainPID', Promise.resolve(command));
+  return { command, reviewed: [] };
+}
+
+async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion, unitPath }) {
   let cursor, original;
   async function snapshot(stage, live = false) {
     setStage(stage);
     const [native, cached, journal] = await Promise.all([
-      call('systemctl', ['--user', 'show', unit, '--property=MainPID,ActiveState,ExecMainStartTimestampMonotonic']),
+      call('systemctl', ['--user', 'show', unit, '--property=MainPID,ActiveState,LoadState,ExecMainStartTimestampMonotonic,NRestarts']),
       readStatus(socket, live ? 'status' : 'status-watch'), observeJournal(call, cursor),
     ]);
     cursor = journal.cursor;
@@ -455,10 +483,14 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
     const listed = value => inventory?.state === 'read' ? value !== undefined : null;
     const identity = { pid: pid(properties.MainPID), startMicros: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic) ? properties.ExecMainStartTimestampMonotonic : null };
     if (original === undefined) { original = identity; originalSeat ??= uid(seat?.lifecycleUid); }
-    const row = { stage, at: new Date().toISOString(), unit: { state: state(properties.ActiveState), ...identity },
+    const row = { stage, at: new Date().toISOString(), unit: { state: state(properties.ActiveState), ...identity,
+      load: enumValue(properties.LoadState, ['loaded', 'not-found', 'masked', 'error']),
+      restarts: /^\d+$/.test(properties.NRestarts) ? Number(properties.NRestarts) : null },
+      unitFilePresent: existsSync(unitPath), daemonProcess: processIdentity(identity.pid) ?? null, managerProcess: processIdentity(pid(manager?.pid)) ?? null,
       sameProcess: identity.pid !== null && identity.pid === original?.pid && identity.startMicros !== null && identity.startMicros === original?.startMicros,
       serviceAnswers: cached.serviceAnswers, serviceError: cached.error ?? null, reportedVersion: version(cached.status?.version),
       serviceStartedAt: timestamp(cached.status?.startedAt), managerState: state(manager?.state), managerInstanceId: uid(manager?.instanceId),
+      managerRetained: typeof manager?.retained === 'boolean' ? manager.retained : null,
       inventoryState: state(inventory?.state), inventoryAt: timestamp(inventory?.observedAt), seatState: state(seat?.state), seatLifecycle: uid(seat?.lifecycleUid),
       firstSeat: { listed: listed(seat), state: state(seat?.state), lifecycle: uid(seat?.lifecycleUid) },
       secondSeat: { listed: listed(second), state: state(second?.state), lifecycle: uid(second?.lifecycleUid) },
@@ -469,9 +501,9 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   }
   const before = await snapshot('initial service and first seat');
   assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
-  if (sourceVersion !== versions[1]) {
+  if (sourceVersion !== targetVersion) {
     setStage('install replacement package');
-    const installed = await installPackage(call, versions[1]);
+    const installed = await installPackage(call, targetVersion);
     record(installed);
     const replacedAt = Date.parse(installed.finishedAt);
     await snapshot('immediately after dpkg');
@@ -490,27 +522,31 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('probe live Manager second spawn');
   const launched = await spawnSeat(secondSeat);
   record({ stage: 'live Manager second spawn', ...outcome(launched) });
-  if (sourceVersion === versions[1]) await requireCall('start second fake seat for same-version fixture', Promise.resolve(launched));
+  if (sourceVersion === targetVersion || restart === 'sigkill' || restart === 'remove') await requireCall('start second fake seat before service action', Promise.resolve(launched));
   const seatInventory = await snapshot('seat inventory before restart', true);
   const seatLifecycles = { firstSeat: seatInventory.firstSeat.lifecycle ?? originalSeat, secondSeat: seatInventory.secondSeat.lifecycle ?? uid(parseJson(launched.stdout)?.result?.lifecycleUid) };
   setStage('observe process identities before restart');
   const beforeRestart = await observeRestartInputs(root, call, socket, space);
-  record({ stage: 'before explicit restart', ...beforeRestart });
-  setStage('restart desktop native unit');
-  const restarted = await restartAction(call, record, restart, seatLifecycles);
+  record({ stage: 'before service action', ...beforeRestart });
+  setStage('perform selected service action');
+  const restarted = await restartAction(call, record, restart, seatLifecycles, { unit: seatInventory.unit, daemonProcess: beforeRestart.daemonProcess }, socket);
   const restartedAt = Date.parse(restarted.command.finishedAt);
-  await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles });
+  await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles, preAction: seatInventory });
   setStage('restart desktop native unit');
   if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
 }
 
-async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles }) {
+async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles, preAction }) {
   for (const seconds of [10, 60, 120]) {
     await delay(Math.max(0, restartedAt + seconds * 1000 - Date.now()));
     const present = Object.fromEntries(Object.entries(beforeRestart.processes).map(([name, process]) => [name, processStillPresent(process)]));
-    const observed = await snapshot(`${seconds}s after restart attempt`, true);
+    const observed = await snapshot(`${seconds}s after service action`, true);
     observed.observedAfterMs = Date.parse(observed.at) - restartedAt;
     observed.sameProcessesAlive = present;
+    observed.serviceChanged = observed.unit.pid !== preAction.unit.pid || observed.unit.startMicros !== preAction.unit.startMicros;
+    observed.unitFileChanged = observed.unitFilePresent !== preAction.unitFilePresent;
+    const prior = beforeRestart.processes.manager, current = observed.managerProcess;
+    observed.managerProcessRelation = prior && current ? prior.pid === current.pid && prior.startTicks === current.startTicks ? 'same' : 'different' : null;
     observed.reviewedAfter = reviewed.map(({ index, kind, seat }) => {
       const current = seat ? observed[seat] : null;
       const same = current?.lifecycle && current.lifecycle === seatLifecycles[seat];
@@ -521,7 +557,7 @@ async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, ope
       const attachment = openAttachment(observed.managerInstanceId ?? instanceId);
       try {
         await waitFor(() => attachment.result, result => result.newOutput || result.ended, 10_000);
-        record({ stage: 'post-restart attachment attempt', attachment: { ...attachment.result, opened: attachment.result.markerSeen } });
+        record({ stage: 'fresh attachment after service action', attachment: { ...attachment.result, opened: attachment.result.markerSeen } });
       } finally { attachment.close(); }
     }
   }
@@ -531,10 +567,11 @@ async function main() {
   assert(process.env.GITHUB_ACTIONS === 'true' && process.env.GITHUB_EVENT_NAME === 'workflow_dispatch' && process.env.GITHUB_REF_TYPE === 'branch' && process.env.RUNNER_ENVIRONMENT === 'github-hosted'
     && process.platform === 'linux' && process.arch === 'x64' && process.getuid() > 0, 'use only the disposable hosted Linux dispatch');
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
-  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop']);
-  const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, versions);
+  const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop', 'sigkill', 'remove']);
+  const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, Object.keys(sourceStartKinds));
   assert(restart, 'select a rehearsal restart variant');
   assert(sourceVersion, 'select a rehearsal source version');
+  assert(restart !== 'remove' || sourceVersion === '0.189.0', 'the Remove variant uses the old running service');
   const root = mkdtempSync('/tmp/cotal-deb-');
   const project = join(root, 'project');
   const output = join(process.env.RUNNER_TEMP, 'deb-rehearsal-evidence');
@@ -558,12 +595,13 @@ async function main() {
     writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
-    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion: versions[1], restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion, restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
     const columns = ['stage', 'startCommandKind', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
-      'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
+      'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'restartPolicy', 'killMode', 'cgroupMembers', 'daemonProcess', 'processes', 'cgroups',
+      'sameProcessesAlive', 'managerProcess', 'managerProcessRelation', 'managerRetained', 'serviceChanged', 'unitFileChanged', 'observedAfterMs',
       'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
-    const markdown = `## Restart variant: ${sourceVersion} → ${versions[1]}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
+    const markdown = `## Service action: ${sourceVersion} → ${targetVersion}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
     writeFileSync(join(output, 'observations.md'), markdown, { mode: 0o600 });
     console.log(markdown);
   }
