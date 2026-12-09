@@ -189,6 +189,10 @@ endpoint methods; those go into `core`, generalized.
 
 ## Conventions
 
+- **Keep running work intact during updates.** New or changed update paths must not add a stop,
+  restart, disconnect, loss of accepted work, refusal, unbounded wait, or need for a person to
+  intervene. Verify the replacement before retiring the old owner. See
+  [Updates that stop nothing](docs/design/zero-downtime-updates.md) for the target and existing gaps.
 - **Never fix an issue you could not reproduce.** Reproduce the failure (live, not just in
 reasoning or a unit simulation) before writing a fix; the repro is also the only proof the
 fix works. If you can't reproduce it, report that and stop, don't ship a guess.

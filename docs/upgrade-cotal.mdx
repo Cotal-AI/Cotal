@@ -8,6 +8,7 @@ audience: "operators"
 import { Callout } from 'fumadocs-ui/components/callout';
 
 Upgrade an existing installation without recreating its space identity or losing its trust material.
+Updates do not yet keep all running work and connections intact. On Linux, macOS and Windows, automatic updates can wait for hosted agents to finish. A manual update can ask you to stop agents and retry, and Windows setup can refuse while agents are running.
 Use the [upgrade history](UPGRADING.md) for the migration instructions that apply to your source and target releases.
 When `cotal up` starts its own local broker for a stopped space, it converts an older File-backed derived membership feed to Memory before starting services and reports the conversion; durable channel membership and message history are kept.
 A computer that has never had `~/.config/cotal` needs one manual `npm install -g cotal-ai@latest` to receive the missing-config updater fix.
