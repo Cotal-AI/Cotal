@@ -106,7 +106,12 @@ async function externalTerminal(broker: HostedAuthFixture, account: HostedAuthAc
 // it: the fixture's own read through the pinned store rejects with the store's unavailable error and the transition cause, the record
 // stays in the stream, and every later read of the stream rejects. All five variants, well-formed or not, assert the same refusal.
 async function externalTerminalNeedsChecks(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  for (const variant of ["typed", "legacy", "predecessor", "revision", "legacy-phase"] as const) await externalTerminal(broker, account, variant);
+  const failures: string[] = [];
+  for (const variant of ["typed", "legacy", "predecessor", "revision", "legacy-phase"] as const) {
+    try { await externalTerminal(broker, account, variant); }
+    catch (error) { failures.push(`${variant}: ${error instanceof Error ? error.stack : String(error)}`); }
+  }
+  assert.equal(failures.length, 0, `variants that failed:\n${failures.join("\n")}`);
 }
 
 export function joinedProofCells(broker: HostedAuthFixture, account: HostedAuthAccount) {

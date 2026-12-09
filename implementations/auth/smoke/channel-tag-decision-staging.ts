@@ -541,7 +541,8 @@ async function earlierTerminal(handoff: Handoff) {
 
 async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { controls, profile, rules, grants } = mixedInventory();
-  for (const variant of ["owner", "ack", "ack-readable", "outside-terminal", "earlier-terminal"] as const) {
+  const failures: string[] = [];
+  for (const variant of ["owner", "ack", "ack-readable", "earlier-terminal", "outside-terminal"] as const) {
     const trace: Trace[] = [];
     const paths = pathAuthority(trace, { hidden: variant.startsWith("ack") ? "mediated" : undefined });
     const gate6 = { ...paths, beforeRevalidate: async () => {
@@ -584,7 +585,8 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
           [original.key]: { ...before.head.registrations[original.key], terminal },
         } } };
       if (outside || variant === "earlier-terminal") {
-        await (outside ? outsideTerminal : earlierTerminal)({ f, original, basis, before, trace, paths, controls, operation, decided });
+        try { await (outside ? outsideTerminal : earlierTerminal)({ f, original, basis, before, trace, paths, controls, operation, decided }); }
+        catch (error) { failures.push(`${variant}: ${error instanceof Error ? error.stack : String(error)}`); }
         continue;
       }
       if (variant === "ack-readable") {
@@ -610,6 +612,7 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       await assertNoEdit(f, before, variant === "owner" ? 3 : 2);
     } finally { await f.close(); }
   }
+  assert.equal(failures.length, 0, `variants that failed:\n${failures.join("\n")}`);
 }
 
 async function heldOnly(broker: HostedAuthFixture, account: HostedAuthAccount) {
