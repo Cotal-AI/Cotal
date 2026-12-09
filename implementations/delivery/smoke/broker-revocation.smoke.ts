@@ -346,18 +346,18 @@ for (const kind of ["memory", "full"] as const) {
       /no space of this root retained/.test(none) && /broker-wide, and this broker hosts 2 spaces/.test(none) && (await tryConnect(s.servers, kn)) === "accepted", none);
     // A daemon endpoint on that root composes no step: its takeovers complete as before, and say so once.
     const lines: string[] = [];
-    const composed = await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, log: (l: string) => lines.push(l) }, s.store, "artifacts");
-    await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, log: (l: string) => lines.push(l) }, s.store, "artifacts");
+    const composed = await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, auth: s.otherAuth, log: (l: string) => lines.push(l) }, s.store, "artifacts");
+    await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, auth: s.otherAuth, log: (l: string) => lines.push(l) }, s.store, "artifacts");
     check("a daemon endpoint on a root with no retained seed composes no broker step and warns once with the reason",
       !("revokeAtBroker" in composed) && lines.length === 1 && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(lines[0]!), { composed: Object.keys(composed), lines });
     // An unanswered publication an earlier step left is that step's to settle: with no step to settle it, refuse.
     const notePath = join(authDir(s.root), `${spaceSegment(s.other)}.claims-unconfirmed.json`);
     writeFileSync(notePath, JSON.stringify({ v: 1, serverId: "NEARLIER", servers: s.servers, pushKey: newIdentity().id, at: new Date().toISOString() }));
-    const noted = await refusal(brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, log: () => {} }, s.store, "artifacts"));
+    const noted = await refusal(brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, auth: s.otherAuth, log: () => {} }, s.store, "artifacts"));
     rmSync(notePath);
     check("with no step to compose, an unanswered earlier publication refuses rather than composing none", /never answered/.test(noted) && /no space of this root retained/.test(noted), noted);
     // A space with no trust record on the root is not a root without a seed: it refuses.
-    const untrusted = await refusal(brokerRevocationForDaemonEndpoint({ space: "nosuchspace", servers: s.servers, tls: false, log: () => {} }, s.store, "artifacts"));
+    const untrusted = await refusal(brokerRevocationForDaemonEndpoint({ space: "nosuchspace", servers: s.servers, tls: false, auth: s.auth, log: () => {} }, s.store, "artifacts"));
     check("a space with no trust record refuses rather than composing no step", /no trust record for space "nosuchspace"/.test(untrusted), untrusted);
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
