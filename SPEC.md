@@ -2258,6 +2258,16 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
 - A recovered pre-upgrade key may already carry an entry an operator wrote before its last JWT
   was minted; that one entry is raised to the row's `max(now, exp)` and never lowered. Every other
   existing entry stands.
+- Pruning. An entry protects every JWT on its key whose `iat` is at or before its `at`, so it can
+  be dropped only once every such JWT has expired. A daemon-served endpoint mints each serve JWT
+  on a fresh key, and records that key and the JWT's expiry where it mints it. No other key is
+  recorded, and `auth mint --identity` refuses to sign a recorded key again. A recorded key is spent once its expiry is more than 600 seconds past by the proven
+  broker's own clock, read from that server's replies to the topology proof. In each claim write,
+  under the claim lock, the step neither adds a spent key's entry nor keeps one, so the entries of
+  a family's retained historical rows do not pile up. Every other entry is kept: an operator's
+  entry, a raised entry for a recovered pre-upgrade key, and any key no mint recorded. Nothing is
+  spent when the broker's clock cannot be read, or reads as anything but an RFC 3339 date-time.
+  A record that does not read refuses the step, as does a key named twice.
 - Boundary: a broker that `cotal up` started is restarted by `cotal up`, which renders its
   configuration from the saved claims. An external reload of a MEMORY-resolver broker re-reads
   the configuration last rendered and re-admits keys revoked since, until the next `up`.

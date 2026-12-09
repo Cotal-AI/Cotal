@@ -26,7 +26,7 @@ import {
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, revokeUserKeysAtBroker } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
@@ -137,7 +137,11 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     });
     // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
     // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
-    const creds = await mintCreds(t.auth, newIdentity(), "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+    const key = newIdentity();
+    const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+    // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
+    const exp = credsClaims(creds).exp;
+    if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
 }

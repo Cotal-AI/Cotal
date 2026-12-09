@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  acquireLockAsync, addAccountRevocations, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
+  accountRevocations, acquireLockAsync, addAccountRevocations, isUserNkey, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
@@ -135,12 +135,12 @@ function claimLock(t: BrokerRevocationTarget): { acquire: () => Promise<() => vo
   };
 }
 
-/** The proven single server's id, or a refusal: every responder declares standalone topology and exactly one
- *  replies (SPEC 13.13). A cluster is not supported by this step. */
-async function provenServerId(t: BrokerRevocationTarget, accountPub: string): Promise<string> {
+/** The proven single server's id and, where its replies carry it, its own clock; or a refusal: every responder
+ *  declares standalone topology and exactly one replies (SPEC 13.13). A cluster is not supported by this step. */
+async function provenServer(t: BrokerRevocationTarget, accountPub: string): Promise<{ serverId: string; serverNow?: number }> {
   const sweep = await observeAccountLivenessWithCreds({ servers: t.servers, observerCreds: t.observerCreds, accountId: accountPub, tls: t.tls === true });
   if (!sweep.singleServerProven || !sweep.provenServerId) throw new Error("the broker is not proven to be one standalone server, so a revocation cannot be confirmed on every server; nothing was revoked");
-  return sweep.provenServerId;
+  return { serverId: sweep.provenServerId, ...(sweep.provenServerNow !== undefined ? { serverNow: sweep.provenServerNow } : {}) };
 }
 
 /** Recovery from an unanswered publication is a new run of the SAME controlled broker, never merely a different
@@ -318,25 +318,74 @@ async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimL
   await lock.writeNote(undefined);
 }
 
+/** How long past a single-use key's expiry, by the broker's own clock, before its entry is spent: the broker
+ *  refuses an expired JWT by its clock, and this covers the reading's age. */
+export const REVOCATION_PRUNE_MARGIN_SEC = 600;
+
+/** The store key recording that `key` signs exactly one JWT, and when it expires. */
+export const singleUseKeyKey = (space: string, key: string): string => `auth/${spaceSegment(space)}/single-use-keys/${key}.json`;
+
+/** Record, where a key is minted, that it signs exactly one JWT, expiring at `exp` (Unix seconds). Only a key
+ *  recorded here ever has its revocation skipped or pruned once spent (see {@link revokeUserKeysAtBroker}). */
+export async function recordSingleUseKey(store: SecretStore, space: string, key: string, exp: number): Promise<void> {
+  if (!isUserNkey(key) || !Number.isSafeInteger(exp) || exp <= 0) throw new Error("recordSingleUseKey: a user key and a positive whole expiry are required");
+  await store.put(singleUseKeyKey(space, key), JSON.stringify({ v: 1, exp }));
+}
+
+/** A recorded single-use key's expiry, or `undefined` when none is recorded. A record that does not read refuses. */
+async function singleUseKeyExpiry(store: SecretStore, space: string, key: string): Promise<number | undefined> {
+  const raw = await store.get(singleUseKeyKey(space, key));
+  if (raw === undefined) return undefined;
+  let exp: unknown;
+  try { const o = JSON.parse(raw) as { v?: unknown; exp?: unknown }; exp = o.v === 1 ? o.exp : undefined; } catch { exp = undefined; }
+  if (!Number.isSafeInteger(exp) || (exp as number) <= 0)
+    throw new Error(`the single-use key record ${singleUseKeyKey(space, key)} is not well formed; nothing was revoked. Removing it only keeps that key's revocation for good`);
+  return exp as number;
+}
+
+/** The keys a recorded single JWT of which the broker already holds expired: nothing on them can connect. */
+async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serverNow: number | undefined): Promise<Set<string>> {
+  const spent = new Set<string>();
+  if (serverNow === undefined) return spent;
+  for (const key of keys) {
+    if (!isUserNkey(key)) continue;
+    const exp = await singleUseKeyExpiry(t.store, t.space, key);
+    if (exp !== undefined && exp + REVOCATION_PRUNE_MARGIN_SEC < serverNow) spent.add(key);
+  }
+  return spent;
+}
+
 /** Revoke `keys` in `space`'s account at the broker. Returns only once the proven server answered "jwt updated"
- *  for a saved claim that carries every key; refuses otherwise, and an unanswered push freezes further
- *  publication on that broker run (see the module comment). */
+ *  for a saved claim that carries every key not spent; refuses otherwise, and an unanswered push freezes further
+ *  publication on that broker run (see the module comment).
+ *
+ *  A key {@link recordSingleUseKey} recorded is spent once its one JWT is more than
+ *  {@link REVOCATION_PRUNE_MARGIN_SEC} past its expiry by the proven broker's own clock. The claim then neither
+ *  gains its entry nor keeps it, in the same write (SPEC 13.1). Every other entry is kept, and nothing is spent
+ *  when the broker's clock cannot be read. */
 export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
   const lock = claimLock(t);
   await withAccountClaimLock(t.store, t.space, async () => {
     const { auth, sys } = await signingMaterial(t);
     const accountPub = auth.account.pub;
-    const serverId = await provenServerId(t, accountPub);
+    const { serverId, serverNow } = await provenServer(t, accountPub);
     const pending = await lock.readNote();
     if (pending) await assertControlledReplacement(t, pending, serverId);
     // The newest saved claim, never older than what any earlier publication carried; at most one claim a second.
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
-    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys);
+    // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
+    if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
+      throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
+    const revoked = accountRevocations(current.account.jwt);
+    const spent = await spentKeys(t, new Set([...Object.keys(revoked), ...keys.map((k) => k.key)]), serverNow);
+    const prune = Object.entries(revoked).filter(([key]) => spent.has(key)).map(([key, at]) => ({ key, at }));
+    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys.filter((k) => !spent.has(k.key)), prune);
     const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
     if (onDisk(t)) await replaceSpaceAccountAuth(t.store, { space: t.space, account: next.account });
     else if (t.auth) t.auth.account.jwt = jwt;
+    if (prune.length > 0) t.log(`broker-revocation: ${prune.length} spent entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
