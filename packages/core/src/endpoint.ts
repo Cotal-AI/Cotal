@@ -53,6 +53,7 @@ import type {
   AttentionMode,
   ChannelMode,
   CotalMessage,
+  PluginMentionPointer,
   DmHistoryRead,
   HistoryMessage,
   DeliveryClass,
@@ -1170,6 +1171,9 @@ export class CotalEndpoint extends EventEmitter {
     return this.history.readHistory(channel, opts);
   }
 
+  /** Reauthorize and fetch one retained plugin mention on the delivery service. */
+  readPluginMentionHistory(pointer: PluginMentionPointer): Promise<CotalMessage | undefined> { return this.history.readPluginMentionHistory(pointer); }
+
   /** Fetch recent DMs (any sender→any recipient) from the space's DM backlog. `signal` cancels the
    *  active pull and reclaims its ephemeral consumer. God-view only:
    *  a normal agent/observer's ACL denies CONSUMER.CREATE on DM_<space>, so this throws-and-
@@ -1918,11 +1922,7 @@ export class CotalEndpoint extends EventEmitter {
     emit: (event, ...args) => this.emit(event, ...args),
   }, this.parts);
 
-  /** Current frontier (last sequence) of the chat stream — a channel's join watermark, the
-   *  focus-watermark a connector captures on entering `focus` (recall reads ambient after it), and
-   *  the backfill floor a preservation cut records for each retained seat. The manager reads it in
-   *  open mode over its own `consume: false` endpoint, which binds no JetStream manager at start, so
-   *  the manager is obtained lazily here rather than assumed. */
+  /** Current frontier of the ordinary chat stream, including on a non-consuming endpoint. */
   async chatFrontier(): Promise<number> {
     return this.consumers.chatFrontier();
   }
@@ -1940,9 +1940,7 @@ export class CotalEndpoint extends EventEmitter {
     return this.consumers.storedBytes();
   }
 
-  /** Phase 1 of a join: capture each channel's current CHAT stream frontier before opening the
-   *  core subscription. The frontier bounds the {@link EndpointHistory.backfillArmed} read (`seq <= frontier`),
-   *  and the live subscription carries everything published after it. */
+  /** Capture the legacy CHAT frontiers before opening live subscriptions. */
   private async armJoin(channels: string[]): Promise<Map<string, number>> {
     const frontiers = new Map<string, number>();
     for (const ch of channels) {
