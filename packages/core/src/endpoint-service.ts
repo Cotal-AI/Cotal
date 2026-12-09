@@ -27,7 +27,7 @@ import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: the runtime graph stays verbs → service
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
 import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
-import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow } from "./endpoint-service-grant.js";
+import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
 
@@ -524,7 +524,7 @@ const LEGACY_EXPIRY_MARGIN_SEC = 60;
  *  superseded key again, so a future `at` cannot refuse a successor. */
 export async function brokerRevocationKeys(
   family: readonly EpServeLedgerRow[],
-  recover?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined,
+  recover?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined,
 ): Promise<{ key: string; at: number; raise?: true }[]> {
   return (await brokerRevocationPlan(family, recover)).keys;
 }
@@ -570,13 +570,14 @@ export async function evictSupersededKeys(
  *  was recovered, for the repair cursor. */
 export async function brokerRevocationPlan(
   family: readonly EpServeLedgerRow[],
-  recover?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined,
-): Promise<{ keys: { key: string; at: number; raise?: true }[]; holderOf: Map<string, string>; recoveredCredentialId?: string }> {
+  recover?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined,
+): Promise<{ keys: { key: string; at: number; raise?: true }[]; holderOf: Map<string, string>; recoveredCredentialId?: string; recovered?: { credentialId: string; key: string; iat: number } }> {
   const now = Math.floor(Date.now() / 1000);
   const atByKey = new Map<string, number>();
   const holderOf = new Map<string, string>();
   const unbound: EpServeLedgerRow[] = [];
   let recoveredCredentialId: string | undefined;
+  let recovered: { credentialId: string; key: string; iat: number } | undefined;
   const raised = new Set<string>();
   const add = (key: string, row: EpServeLedgerRow) => {
     atByKey.set(key, Math.max(atByKey.get(key) ?? now, now, row.iat ?? now, row.exp ?? now));
@@ -585,18 +586,22 @@ export async function brokerRevocationPlan(
   for (const row of family) {
     if (row.credentialKey) { add(row.credentialKey, row); continue; }
     if (row.exp !== undefined && row.exp + LEGACY_EXPIRY_MARGIN_SEC < now) continue;
-    const key = await recover?.(row);
+    const found = await recover?.(row);
+    const key = typeof found === "string" ? found : found?.key;
     // The recovered key was signed on before the upgrade at every start and renewal, so an operator's earlier
     // revocation of it can predate its last JWT: that one entry is raised, never lowered (SPEC 13.1).
-    if (key) { add(key, row); raised.add(key); recoveredCredentialId = row.credentialId; }
-    else unbound.push(row);
+    if (key) {
+      add(key, row); raised.add(key); recoveredCredentialId = row.credentialId;
+      if (typeof found === "object") recovered = { credentialId: row.credentialId, key, iat: found.iat };
+    } else unbound.push(row);
   }
   if (unbound.length > 0) {
     const clears = Math.max(...unbound.map((row) => (row.exp ?? Number.POSITIVE_INFINITY) + LEGACY_EXPIRY_MARGIN_SEC));
     const when = Number.isFinite(clears) ? `after ${new Date(clears * 1000).toISOString()}, when the broker refuses them by expiry` : "never by expiry, as they carry no expiry";
     throw new Error(`${unbound.length} credential(s) in the superseded family were written before keys were recorded and no retained credential binds them (${unbound.map((row) => row.credentialId).join(", ")}); the broker cannot be told to refuse them, so the takeover waits: it can proceed ${when}`);
   }
-  return { keys: [...atByKey].map(([key, at]) => (raised.has(key) ? { key, at, raise: true as const } : { key, at })), holderOf, ...(recoveredCredentialId ? { recoveredCredentialId } : {}) };
+  return { keys: [...atByKey].map(([key, at]) => (raised.has(key) ? { key, at, raise: true as const } : { key, at })), holderOf,
+    ...(recoveredCredentialId ? { recoveredCredentialId } : {}), ...(recovered ? { recovered } : {}) };
 }
 
 /** PHASE 2's work under the freeze `token`: revoke every active row of the superseded family in the ledger,
@@ -655,6 +660,9 @@ async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token:
   let revokedKeys: string[] | undefined;
   if (plan && barrier.revokeAtBroker) {
     if (plan.keys.length > 0) await barrier.revokeAtBroker(plan.keys);
+    // The broker confirmed the recovered pre-upgrade key revoked: record it on its row, so a later takeover finds a
+    // keyed row whose key is already revoked instead of an unkeyed row nothing binds any more (SPEC 13.1).
+    if (plan.recovered) await barrier.recordRecoveredKey?.(plan.recovered.credentialId, plan.recovered.key, plan.recovered.iat);
     if (barrier.progress && progress && (progress.revokedKeys ?? []).length !== userKeys!.length) {
       progress = { ...progress, revokedKeys: [...userKeys!] };
       progressRevision = await barrier.progress.save(progress, progressRevision);

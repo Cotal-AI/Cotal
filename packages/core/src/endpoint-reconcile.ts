@@ -30,7 +30,7 @@ import {
   loadEndpointRepairCursor, saveEndpointRepairCursor, deleteEndpointRepairCursor, repairCursorMatches,
 } from "./endpoint-serve-kv.js";
 import { epgateKey, parseEndpointGate, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, withVerifiedKeys, type EpServeLedgerRow } from "./endpoint-service.js";
+import { brokerRevocationPlan, completeFrozenRegistrationFromSpec, evictSupersededKeys, withVerifiedKeys, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { KV } from "@nats-io/kv";
 
@@ -172,10 +172,13 @@ async function applyBrokerStep(
   cursorRevision: number | null,
   save: (cursor: EndpointRepairCursor, revision: number | null) => Promise<number>,
   log: (line: string) => void,
+  recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>,
 ): Promise<{ cursor: EndpointRepairCursor; cursorRevision: number | null }> {
   if (plan.keys.length > 0) {
     try { await revokeAtBroker(plan.keys); } catch (e) { throw brokerRefused(e); }
   }
+  // The broker confirmed the recovered pre-upgrade key revoked: record it on its row (SPEC 13.1).
+  if (plan.recovered) await recordRecoveredKey?.(plan.recovered.credentialId, plan.recovered.key, plan.recovered.iat);
   if ((cursor.revokedKeys ?? []).length !== (cursor.userKeys ?? []).length) {
     cursor = { ...cursor, revokedKeys: [...cursor.userKeys!] };
     cursorRevision = await save(cursor, cursorRevision);
@@ -210,7 +213,7 @@ export async function reconcileEndpointGate(opts: {
    *  revoked at the broker after the ledger revoke and before any eviction, and eviction is by key. */
   revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
   /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
-  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined;
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
   log: (line: string) => void;
   /** Records store: same-op Phase-3 completion reads the spec key. Required so a missing store cannot silently abort-reopen a committed write. */
   recordsKv: KV;
@@ -309,7 +312,7 @@ export async function reconcileEndpointGate(opts: {
   const boundHolders = [...holders].sort();
   let { cursor, cursorRevision } = await openRepairCursor(kv, endpoint, instanceId, { opId, freezeToken, holders: boundHolders }, userKeys, plan?.recoveredCredentialId, log);
   const save = (c: EndpointRepairCursor, rev: number | null) => saveEndpointRepairCursor(kv, endpoint, instanceId, c, rev);
-  if (plan && opts.revokeAtBroker) ({ cursor, cursorRevision } = await applyBrokerStep(plan, opts.revokeAtBroker, cursor, cursorRevision, save, log));
+  if (plan && opts.revokeAtBroker) ({ cursor, cursorRevision } = await applyBrokerStep(plan, opts.revokeAtBroker, cursor, cursorRevision, save, log, barrier.recordRecoveredKey));
   const revokedKeys = plan ? cursor.userKeys! : undefined;
   const skipped = new Set(cursor.verified);
   const holdersVerifiedBeforeAttempt = [...cursor.verified];

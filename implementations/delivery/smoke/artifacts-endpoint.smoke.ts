@@ -555,7 +555,7 @@ try {
     space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
   });
   const secondUp = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()).then((r) => r, (e: Error) => e.message);
-  const afterSecondUp = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
+  const afterSecondUp = await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }).then((r) => r.reply, (e: Error) => ({ ok: false as const, error: e.message }));
   const preRowNow = (await endpointRegistrationBarrier(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId!, opId: mintLifecycleUid() }).enumerate())
     .find((r) => r.credentialId === credentialIdOf(preUpgrade));
   check("after the upgrade's takeover the next registration registers and serves, and the pre-upgrade row now records its revoked key",

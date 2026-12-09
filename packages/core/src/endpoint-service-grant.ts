@@ -695,6 +695,9 @@ export interface EpIssuanceGate {
   verifyServiceIssuance?: (row: EpServeLedgerRow, observed: EpGateState) => Promise<void> | void;
 }
 
+/** A pre-upgrade row's recovered key: the key alone, or with its credential's issue time (then it is recorded on the row). */
+export type RecoveredLegacyKey = string | { key: string; iat: number };
+
 /** The BARRIER half of the SAME single-key gate (§13.1): the typed protocol a takeover, a
  *  re-registration, or a name transfer runs to serialize itself against in-flight serve mints —
  *  NOT ad-hoc mutation. A barrier freezes the gate FIRST (so a fresh mint observes `frozen` and
@@ -739,8 +742,12 @@ export interface EpIssuanceBarrier {
   revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
   /** The key of a row written before keys were recorded, from evidence bound to that exact row (the
    *  retained credential whose digest is the row's `credentialId`), or `undefined`. Never derived from
-   *  `holderPrincipal`. Used only with {@link revokeAtBroker}. */
-  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined;
+   *  `holderPrincipal`. Used only with {@link revokeAtBroker}. With the credential's issue time, the key is
+   *  recorded on the row once the broker confirms it revoked ({@link recordRecoveredKey}). */
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<RecoveredLegacyKey | undefined> | RecoveredLegacyKey | undefined;
+  /** Record a recovered key and its credential's issue time on that pre-upgrade row, after the broker confirmed the key
+   *  revoked, so a later takeover sees a keyed, already-revoked row (SPEC 13.1). */
+  recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>;
   /** Token-pinned CAS `frozen` → `open` at the successor coordinate (§13.1). TRUE iff the gate is
    *  still frozen at THIS barrier's `token`; FALSE if a reconciler/newer barrier superseded it (a
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier
