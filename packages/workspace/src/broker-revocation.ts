@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
-  acquireLockAsync, addAccountRevocations, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
+  accountRevocations, acquireLockAsync, addAccountRevocations, isUserNkey, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
@@ -318,10 +318,37 @@ async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimL
   await lock.writeNote(undefined);
 }
 
+/** How long after an entry's `at` it may be pruned: the broker's clock may lag this host's, and it refuses an
+ *  expired JWT by its own. */
+export const REVOCATION_PRUNE_MARGIN_SEC = 600;
+
+/** The store key of the entries the step added for keys that each sign one JWT expiring by the entry's `at`:
+ *  the only entries it ever prunes. Beside the space's account record, so a restore carries both. */
+export const prunableRevocationsKey = (space: string): string => `auth/${spaceSegment(space)}/claims-prunable.json`;
+
+/** The recorded prunable entries, `key` to `at`; none when nothing was recorded. A record that does not read
+ *  refuses, naming what to do. */
+async function readPrunable(store: SecretStore, space: string): Promise<Record<string, number>> {
+  const raw = await store.get(prunableRevocationsKey(space));
+  if (raw === undefined) return {};
+  let o: unknown;
+  try { o = JSON.parse(raw); } catch { o = undefined; }
+  const keys = (o as { v?: unknown; keys?: unknown } | undefined)?.keys;
+  if ((o as { v?: unknown } | undefined)?.v !== 1 || keys === null || typeof keys !== "object" || Array.isArray(keys)
+    || Object.entries(keys as object).some(([k, at]) => !isUserNkey(k) || !Number.isSafeInteger(at) || (at as number) <= 0))
+    throw new Error(`the record of prunable revocations for space "${space}" (${prunableRevocationsKey(space)}) is not well formed; nothing was revoked. Removing it only stops expired entries from being pruned`);
+  return keys as Record<string, number>;
+}
+
 /** Revoke `keys` in `space`'s account at the broker. Returns only once the proven server answered "jwt updated"
  *  for a saved claim that carries every key; refuses otherwise, and an unanswered push freezes further
- *  publication on that broker run (see the module comment). */
-export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
+ *  publication on that broker run (see the module comment).
+ *
+ *  A key marked `once` signs exactly one JWT, which expires by `at`. When the step adds its entry, it records
+ *  it as prunable. In the same claim it drops each recorded entry whose `at` is more than
+ *  {@link REVOCATION_PRUNE_MARGIN_SEC} past and which the claim still holds at that `at` (SPEC 13.1). No other
+ *  entry is ever pruned. */
+export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true; once?: true }[]): Promise<void> {
   const lock = claimLock(t);
   await withAccountClaimLock(t.store, t.space, async () => {
     const { auth, sys } = await signingMaterial(t);
@@ -333,10 +360,18 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
-    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys);
+    const revoked = accountRevocations(current.account.jwt), now = Math.floor(Date.now() / 1000);
+    const recorded = Object.entries(await readPrunable(t.store, t.space)).filter(([key, at]) => revoked[key] === at);
+    const prune = recorded.filter(([key, at]) => at + REVOCATION_PRUNE_MARGIN_SEC < now && !keys.some((k) => k.key === key));
+    const jwt = await addAccountRevocations(current.operator.seed, current.account.jwt, keys, prune.map(([key, at]) => ({ key, at })));
     const next: SpaceAuth = { ...current, account: { ...current.account, jwt } };
     if (onDisk(t)) await replaceSpaceAccountAuth(t.store, { space: t.space, account: next.account });
     else if (t.auth) t.auth.account.jwt = jwt;
+    // Written after the claim: a crash between the two leaves an entry unrecorded, so kept, never one pruned twice.
+    const pruned = new Set(prune.map(([key]) => key));
+    const added = keys.filter((k) => k.once && !k.raise && revoked[k.key] === undefined).map((k): [string, number] => [k.key, k.at]);
+    await t.store.put(prunableRevocationsKey(t.space), JSON.stringify({ v: 1, keys: Object.fromEntries([...recorded.filter(([key]) => !pruned.has(key)), ...added]) }));
+    if (prune.length > 0) t.log(`broker-revocation: ${prune.length} expired entr${prune.length === 1 ? "y" : "ies"} pruned from ${t.space}'s account claim`);
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);

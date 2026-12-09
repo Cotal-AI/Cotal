@@ -172,7 +172,10 @@ export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTa
       await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
-      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
+      // A daemon endpoint mints each serve JWT on a fresh key, so a key revoked here without `raise` signs one JWT,
+      // which expires by its `at`. A recovered pre-upgrade key is first revoked with `raise`, and the step records
+      // only a key it newly adds, so it never records one (SPEC 13.1).
+      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys.map((k) => (k.raise ? k : { ...k, once: true as const })));
     },
     recoverLegacyKey: async (row: EpServeLedgerRow) => {
       const retained = await store.get(daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
