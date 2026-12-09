@@ -426,7 +426,7 @@ export async function reconcileEndpointGate(opts: {
   let processEpochAfter = row.processEpoch;
   let registrationRevisionAfter = row.registrationRevision;
   const finished = attributed
-    ? await settleAttributedRepair(recordsKv, barrier, { endpoint, instanceId, row, gateToken: attributed.gateToken,
+    ? await settleAttributedRepair(recordsKv, barrier, { endpoint, instanceId, row, gateToken: attributed.gateToken, stream: opts.attributedRepair!.stream,
       op: { opId, opToken: attributed.opToken, specDigest: row.op.intent!.specDigest } })
     : await completeFrozenRegistrationFromSpec(recordsKv, {
       endpoint, instanceId, barrier, freezeToken,

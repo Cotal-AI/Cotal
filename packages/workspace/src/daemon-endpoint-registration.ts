@@ -29,7 +29,7 @@ import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
 import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
-import { attributedRepairFor, executorTtl, isRootStore, PostReopenFailure, registrationAttribution, repairSession } from "./daemon-endpoint-heal.js";
+import { attributedRepairFor, executorTtl, isRootStore, PostReopenFailure, recordsStream, registrationAttribution, repairSession } from "./daemon-endpoint-heal.js";
 
 /** Spaces whose missing broker-revocation step this process has already reported. */
 const warnedWithoutStep = new Set<string>();
@@ -139,7 +139,7 @@ async function registerInSession(t: DaemonEndpointTarget, contract: DaemonEndpoi
     await resumeFrozenRegistration(t, authKv, recordsKv, endpoint);
   const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 as const } };
   const step = t.store ? await brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {};
-  const attributed = step.revokeAtBroker && isRootStore(t.store) ? registrationAttribution(s.executor, spec, () => nc.isClosed()) : undefined;
+  const attributed = step.revokeAtBroker && isRootStore(t.store) ? registrationAttribution(s.executor, spec, () => nc.isClosed(), await recordsStream(nc, t.space)) : undefined;
   const barrier = endpointRegistrationBarrier(authKv, t.space, {
     endpoint, instanceId: t.instanceId, opId,
     evict: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
@@ -307,7 +307,7 @@ async function healInSession(t: DaemonEndpointTarget, endpoint: string, s: Execu
     evictHolders: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
     ...step,
     expectedFreeze: { opId: observed.opId, opToken: observed.opToken },
-    attributedRepair: attributedRepairFor(t, t.store, s.executor, repairId),
+    attributedRepair: attributedRepairFor(t, t.store, s.executor, repairId, await recordsStream(s.nc, t.space)),
     log: t.log,
   });
   t.log(`✓ ${endpoint}/${t.instanceId}: the frozen registration was settled by repair ${repairId}; the gate reopened at generation ${report.reopenedAtGeneration}, epoch ${report.after.processEpoch}`);

@@ -17,7 +17,7 @@ import { GOVERN_HEAD, RECORD_KINDS, recordAtomicKey, recordSpecKey } from "./end
 import { GateReconcileRefused } from "./endpoint-reconcile-refused.js";
 import { completeFrozenRegistrationFromSpec, type EpIssuanceBarrier } from "./endpoint-service.js";
 import type { EndpointGateRow } from "./lifecycle-state.js";
-import { opMark, publishAttributed, readFrozenSpecEntry, readFrozenSpecOutcome, REPAIR_FENCE_HEADER } from "./frozen-spec-outcome.js";
+import { opMark, publishAttributed, readFrozenSpecEntry, readFrozenSpecOutcome, REPAIR_FENCE_HEADER, type SpecStream } from "./frozen-spec-outcome.js";
 
 /** The frozen op as the repair identifies it: its id, the freeze's own revision and its intent. */
 export interface FrozenOpRef {
@@ -45,10 +45,10 @@ async function pinned<T>(what: string, write: () => Promise<T>): Promise<T> {
  *  repair of this freeze: `abort` at that revision. Not committed: fence it now, then `abort` at the
  *  fence's revision. Advanced by anyone else: refuse, the gate stays frozen. */
 export async function decideAndFenceSpec(
-  recordsKv: KV, endpoint: string, instanceId: string, op: FrozenOpRef, gateRegistrationRevision: number,
+  recordsKv: KV, stream: SpecStream, endpoint: string, instanceId: string, op: FrozenOpRef, gateRegistrationRevision: number,
 ): Promise<RepairDecision> {
   const key = recordSpecKey(RECORD_KINDS.svc, [endpoint, instanceId]);
-  const outcome = await readFrozenSpecOutcome(recordsKv, key, { registrationRevision: gateRegistrationRevision, ...op });
+  const outcome = await readFrozenSpecOutcome(recordsKv, key, { registrationRevision: gateRegistrationRevision, ...op, stream });
   if (outcome.outcome === "committed") return { kind: "commit" };
   if (outcome.outcome === "fenced") return { kind: "abort", registrationRevision: outcome.deleted ? gateRegistrationRevision : outcome.revision };
   if (outcome.outcome === "foreign")
@@ -58,11 +58,11 @@ export async function decideAndFenceSpec(
   // An absent or deregistered spec is fenced by a tagged delete marker pinned to what was read. Every
   // reader already treats it as not registered, so the abort keeps the gate's registrationRevision.
   if (entry.kind !== "put") {
-    await pinned("spec fence", () => publishAttributed(recordsKv, key, { deleteMarker: true, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
+    await pinned("spec fence", () => publishAttributed(stream, key, { deleteMarker: true, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
     return { kind: "abort", registrationRevision: gateRegistrationRevision };
   }
   const revision = await pinned("spec fence", () =>
-    publishAttributed(recordsKv, key, { bytes: entry.value!, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
+    publishAttributed(stream, key, { bytes: entry.value!, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
   return { kind: "abort", registrationRevision: revision };
 }
 
@@ -70,23 +70,23 @@ export async function decideAndFenceSpec(
  *  `generation` (the binding commands kept), else re-put the head's own bytes; either way pinned to the
  *  revision read and tagged with the repair's fence. */
 export async function fenceGovernance(
-  recordsKv: KV, endpoint: string, op: FrozenOpRef, generation: number, instanceId: string,
+  recordsKv: KV, stream: SpecStream, endpoint: string, op: FrozenOpRef, generation: number, instanceId: string,
 ): Promise<void> {
   const key = recordAtomicKey(GOVERN_HEAD, [endpoint]);
-  const entry = await readFrozenSpecEntry(recordsKv, key);
+  const entry = await readFrozenSpecEntry(recordsKv, key, stream);
   const mark = opMark(op.opId, op.opToken);
   if (entry.kind === "deleted")
     throw new GateReconcileRefused("spec-advanced", `the governance head ${key} carries a deletion marker; the gate stays frozen (SPEC 13.7)`);
   if (entry.kind === "absent") {
-    await pinned("governance fence", () => publishAttributed(recordsKv, key, { value: { commands: {} }, expectedRevision: 0, header: REPAIR_FENCE_HEADER, mark }));
+    await pinned("governance fence", () => publishAttributed(stream, key, { value: { commands: {} }, expectedRevision: 0, header: REPAIR_FENCE_HEADER, mark }));
     return;
   }
   const head = JSON.parse(new TextDecoder().decode(entry.value!)) as { commands?: unknown; provisional?: { instanceId?: unknown; generation?: unknown } };
   if (head.provisional?.instanceId === instanceId && head.provisional.generation === generation) {
-    await pinned("governance slot release", () => publishAttributed(recordsKv, key, { value: { commands: head.commands }, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
+    await pinned("governance slot release", () => publishAttributed(stream, key, { value: { commands: head.commands }, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
     return;
   }
-  await pinned("governance fence", () => publishAttributed(recordsKv, key, { bytes: entry.value!, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
+  await pinned("governance fence", () => publishAttributed(stream, key, { bytes: entry.value!, expectedRevision: entry.revision, header: REPAIR_FENCE_HEADER, mark }));
 }
 
 /** Settle an attributed freeze after the repair's own revoke, broker step and keyed eviction (SPEC
@@ -96,18 +96,18 @@ export async function fenceGovernance(
 export async function settleAttributedRepair(
   recordsKv: KV,
   barrier: EpIssuanceBarrier,
-  args: { endpoint: string; instanceId: string; row: EndpointGateRow; op: FrozenOpRef; gateToken: number },
+  args: { endpoint: string; instanceId: string; row: EndpointGateRow; op: FrozenOpRef; gateToken: number; stream: SpecStream },
 ): Promise<{ completed: true; registrationRevision: number; processEpoch: number; aborted?: true }> {
-  const { endpoint, instanceId, row, op, gateToken } = args;
+  const { endpoint, instanceId, row, op, gateToken, stream } = args;
   const gate = { generation: row.generation, processEpoch: row.processEpoch, registrationRevision: row.registrationRevision, nameAuthorityRevision: row.nameAuthorityRevision };
-  const decision = await decideAndFenceSpec(recordsKv, endpoint, instanceId, op, row.registrationRevision);
+  const decision = await decideAndFenceSpec(recordsKv, stream, endpoint, instanceId, op, row.registrationRevision);
   if (decision.kind === "commit") {
-    const finished = await completeFrozenRegistrationFromSpec(recordsKv, { endpoint, instanceId, barrier, freezeToken: gateToken, gate, op });
+    const finished = await completeFrozenRegistrationFromSpec(recordsKv, { endpoint, instanceId, barrier, freezeToken: gateToken, gate, op, stream });
     if (finished.completed) return finished;
     if (finished.raced) throw new GateReconcileRefused("raced", `the reopen of ${endpoint}/${instanceId} lost its claim token; another repair superseded this one`);
     throw new GateReconcileRefused("pin-lost", `the spec of ${endpoint}/${instanceId} changed between the decision and the completion; the next attempt starts from a fresh read`);
   }
-  await fenceGovernance(recordsKv, endpoint, op, row.generation, instanceId);
+  await fenceGovernance(recordsKv, stream, endpoint, op, row.generation, instanceId);
   const reopened = await barrier.reopen(gateToken, { ...gate, generation: row.generation + 1, registrationRevision: decision.registrationRevision });
   if (!reopened) throw new GateReconcileRefused("raced", `the abort-reopen of ${endpoint}/${instanceId} lost its claim token; another repair superseded this one`);
   return { completed: true, registrationRevision: decision.registrationRevision, processEpoch: row.processEpoch, aborted: true };

@@ -19,6 +19,7 @@ import { isCanonicalEd25519PublicCoordinate, type ServiceAuthorityInfo, type Ser
 import type { EVICT_PRINCIPALS_MAX } from "./evict.js"; // type-only: only a {@link} names it, so no runtime edge into the cycle
 import type { EndpointRepairCursor, GateOpExecutor, GateStateOp } from "./lifecycle-state.js";
 import type { BrokerStepAnswer, HolderRepairPlan, repairByHolders } from "./endpoint-repair-holders.js"; // type-only: repairByHolders is named by a {@link}
+import type { SpecStream } from "./frozen-spec-outcome.js";
 import type { ServiceEndpointCredential } from "./auth-provider.js";
 import { type ServiceSpec, parseServiceSpec, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 
@@ -758,8 +759,9 @@ export interface EpIssuanceBarrier {
    *  revoked, so a later takeover sees a keyed, already-revoked row (SPEC 13.1). */
   recordRecoveredKey?: (credentialId: string, credentialKey: string, iat: number) => Promise<void>;
   /** The executor and intended spec this barrier's freeze records (§13.1). When present, the
-   *  registration's spec write carries `Cotal-Registration-Op: <opId>:<freezeToken>`. */
-  readonly attribution?: { executor: GateOpExecutor; intent: { specDigest: string } };
+   *  registration's spec write carries `Cotal-Registration-Op: <opId>:<freezeToken>`, published and
+   *  read back through `stream`, the records stream. */
+  readonly attribution?: { executor: GateOpExecutor; intent: { specDigest: string }; stream?: SpecStream };
   /** Token-pinned CAS `frozen` → `open` at the successor coordinate (§13.1). TRUE iff the gate is
    *  still frozen at THIS barrier's `token`; FALSE if a reconciler/newer barrier superseded it (a
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier

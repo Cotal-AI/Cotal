@@ -28,7 +28,7 @@ import type { EpRegistrationState } from "./endpoint-verbs.js"; // type-only: th
 import { ISSUANCE_GATE_OP_KINDS, type EndpointRepairCursor } from "./lifecycle-state.js";
 import { type ServiceSpec, type ServiceStatus, SERVICE_READY, SERVICE_EXITED, SERVICE_ESCALATED, SERVICE_RESTART_HISTORY_FIELD, SERVICE_RETIRED_MARK_FIELD, parseServiceSpec, parseServiceStatus, type ServiceNameAuthority, assertServiceNameAuthority } from "./endpoint-service-spec.js";
 import { holderRepairPlanOf, repairByHolders, requireApplied, type HolderRepairPlan } from "./endpoint-repair-holders.js";
-import { opMark, readFrozenSpecOutcome, recoverCommittedSpecWrite, specIntentDigest, writeRegistrationSpec, type FrozenSpecOutcome } from "./frozen-spec-outcome.js";
+import { opMark, readFrozenSpecOutcome, recoverCommittedSpecWrite, specIntentDigest, writeRegistrationSpec, type FrozenSpecOutcome, type SpecStream } from "./frozen-spec-outcome.js";
 import { type EpServeGrant, authorizeServeGrant, type EpGateSuccessor, type EpIssuanceBarrier, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service-grant.js";
 export * from "./endpoint-service-grant.js";
 export * from "./endpoint-service-spec.js";
@@ -324,6 +324,7 @@ export async function registerServiceInstance(
         nameAuthorityRevision: obs.nameAuthorityRevision,
       },
       op: { opId: obs.op.opId, opToken: token, ...(obs.op.intent ? { specDigest: obs.op.intent.specDigest } : {}) },
+      ...(args.barrier.attribution?.stream ? { stream: args.barrier.attribution.stream } : {}),
     });
     if (finished.completed) {
       // The reopen has committed, so a later registration may already have frozen the gate and
@@ -473,9 +474,9 @@ export async function registerServiceInstance(
     // the (name, owner) pair is authorized fresh under the frozen gate. What a tombstone loses is
     // the stored-owner comparison two branches up — it has no value to compare — and that check is
     // a defence-in-depth read of the same fact the name authority decides.
-    newRev = await writeRegistrationSpec(kv, key, spec, current, registrationMark);
+    newRev = await writeRegistrationSpec(kv, key, spec, current, registrationMark, args.barrier.attribution?.stream);
   } catch (err) {
-    newRev = await recoverCommittedSpecWrite(kv, key, spec, current, err, registrationMark);
+    newRev = await recoverCommittedSpecWrite(kv, key, spec, current, err, registrationMark, args.barrier.attribution?.stream);
   }
 
   // PHASE 3b — PROMOTE the governance slot to binding, now that the spec publish committed: the
@@ -799,11 +800,13 @@ export async function completeFrozenRegistrationFromSpec(
      *  repair claim); `specDigest` is present on an attributed freeze, which then commits only on its
      *  own `Cotal-Registration-Op` header (SPEC 13.1). Defaults to the barrier's op at `freezeToken`. */
     op?: { opId: string; opToken: number; specDigest?: string };
+    /** The records stream the leader read goes through; required for an attributed op. */
+    stream?: SpecStream;
   },
 ): Promise<{ completed: false; raced: boolean; fenced?: FrozenSpecOutcome } | { completed: true; registrationRevision: number; processEpoch: number }> {
   const specKey = recordSpecKey(RECORD_KINDS.svc, [args.endpoint, assertLifecycleToken(args.instanceId, "instanceId")]);
   const op = args.op ?? { opId: args.barrier.operationId ?? "", opToken: args.freezeToken };
-  const outcome = await readFrozenSpecOutcome(recordsKv, specKey, { registrationRevision: args.gate.registrationRevision, ...op });
+  const outcome = await readFrozenSpecOutcome(recordsKv, specKey, { registrationRevision: args.gate.registrationRevision, ...op, ...(args.stream ? { stream: args.stream } : {}) });
   if (outcome.outcome === "fenced" || outcome.outcome === "foreign") return { completed: false, raced: false, fenced: outcome };
   if (outcome.outcome === "not-committed") return { completed: false, raced: false };
   try {

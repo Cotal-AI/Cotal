@@ -10,8 +10,10 @@
  */
 import {
   mintLifecycleUid, observeAccountLivenessWithCreds, SKEW_MARGIN_SEC, specIntentDigest,
-  type AttributedRepair, type EndpointServeExecutorCredential, type GateOpExecutor, type SecretStore,
+  recordsBucket, type AttributedRepair, type EndpointServeExecutorCredential, type GateOpExecutor, type SecretStore, type SpecStream,
 } from "@cotal-ai/core";
+import { jetstreamManager } from "@nats-io/jetstream";
+import type { NatsConnection } from "@nats-io/transport-node";
 import { spentUserKeys } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import type { DaemonEndpointTarget } from "./daemon-endpoint-registration.js";
@@ -36,10 +38,11 @@ export function attributedRepairFor(
   store: SecretStore,
   executor: EndpointServeExecutorCredential,
   repairId: string,
+  stream: SpecStream,
 ): AttributedRepair {
   const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
   return {
-    executor, repairId,
+    executor, repairId, stream,
     sweep: async () => {
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the frozen registration's executor cannot be proven finished; nothing was written");
@@ -61,9 +64,10 @@ export function registrationAttribution(
   executor: EndpointServeExecutorCredential,
   spec: unknown,
   isClosed: () => boolean,
-): { attribution: { executor: GateOpExecutor; intent: { specDigest: string } }; beforePublish: () => void } {
+  stream: SpecStream,
+): { attribution: { executor: GateOpExecutor; intent: { specDigest: string }; stream: SpecStream }; beforePublish: () => void } {
   return {
-    attribution: { executor, intent: { specDigest: specIntentDigest(spec) } },
+    attribution: { executor, intent: { specDigest: specIntentDigest(spec) }, stream },
     beforePublish: () => {
       if (isClosed() || Math.floor(Date.now() / 1000) >= executor.exp - 5)
         throw new Error("this registration's executor has ended, so it publishes nothing");
@@ -91,4 +95,9 @@ export class HealNotYetEligible extends Error {
     super(message);
     this.name = "HealNotYetEligible";
   }
+}
+
+/** The records stream of `space`, reached through the executor session's own connection. */
+export async function recordsStream(nc: NatsConnection, space: string): Promise<SpecStream> {
+  return { jsm: await jetstreamManager(nc), bucket: recordsBucket(space) };
 }

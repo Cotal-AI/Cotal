@@ -20,6 +20,7 @@ import type { LivenessSweep } from "./evict.js";
 import { epgateKey, parseEndpointGate, type EndpointGateRow, type GateOpExecutor } from "./lifecycle-state.js";
 import { brokerRevocationPlan, SKEW_MARGIN_SEC, type EpServeLedgerRow, type RecoveredLegacyKey } from "./endpoint-service.js";
 import { claimFrozenRegistration } from "./endpoint-serve-kv.js";
+import type { SpecStream } from "./frozen-spec-outcome.js";
 import { GateReconcileRefused } from "./endpoint-reconcile-refused.js";
 
 /** What proves an attributed freeze finished: one complete sweep of the space account's connections
@@ -104,6 +105,8 @@ export async function proveAttributedRepair(evidence: AttributedRepairEvidence, 
 export interface AttributedRepair extends AttributedRepairEvidence {
   executor: GateOpExecutor;
   repairId: string;
+  /** The records stream the repair reads the spec through and writes its fences on. */
+  stream: SpecStream;
 }
 
 /** Prove an attributed freeze finished and claim it for this repair (SPEC 13.1), before any other

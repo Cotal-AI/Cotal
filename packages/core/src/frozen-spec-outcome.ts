@@ -7,10 +7,17 @@
  * revision, which no repair claim changes.
  *
  * The KV client takes no custom header, so these writes are JetStream publishes on the key's own
- * subject carrying the KV revision pin, and the header is read back with a leader message get.
+ * subject carrying the KV revision pin, and the header is read back with a leader message get. Both
+ * go through a {@link SpecStream} the caller passes in, as `readSvcRecordLeader` reads through an explicit
+ * `JetStreamManager`.
+ *
+ * A caller whose frozen op is not attributed may pass none: it reads the KV value as before. That
+ * read carries no headers and needs none. No unattributed op writes a header, and a fence is always
+ * followed by a reopen at its own revision, so a later unattributed freeze never sees a fenced entry
+ * past its gate.
  */
 import { headers } from "@nats-io/nats-core";
-import { Bucket } from "@nats-io/kv/internal";
+import type { JetStreamManager } from "@nats-io/jetstream";
 import type { KV } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { createRecordEntry, decodeRecordJson, isCasLoss, updateRecordEntry } from "./endpoint-records.js";
@@ -27,9 +34,19 @@ export type FrozenSpecEntry =
   | { kind: "absent"; revision: 0 }
   | { kind: "deleted" | "put"; revision: number; value?: Uint8Array; registrationOp?: string; repairFence?: string };
 
-function bucketOf(kv: KV, what: string): Bucket {
-  if (!(kv instanceof Bucket)) throw new EpEnvelopeError("internal", `${what} needs the @nats-io/kv Bucket implementation to address its stream`);
-  return kv;
+/** The records stream a frozen registration's spec lives on: the leader-read and publish handle,
+ *  and the records bucket's name. */
+export interface SpecStream {
+  jsm: JetStreamManager;
+  bucket: string;
+}
+
+const subjectOf = (stream: SpecStream, key: string): string => `$KV.${stream.bucket}.${key}`;
+
+/** Refuse an attributed read or write that was given no stream. */
+function needStream(stream: SpecStream | undefined, what: string): SpecStream {
+  if (!stream) throw new EpEnvelopeError("internal", `${what} of an attributed registration needs the records stream; nothing was read or written (SPEC 13.1)`);
+  return stream;
 }
 
 /** The `<opId>:<freezeToken>` an attributed write names. */
@@ -42,15 +59,22 @@ export function specIntentDigest(spec: unknown): string {
   return rawDigest(enc.encode(JSON.stringify(spec))).slice("sha256:".length);
 }
 
-/** Leader message get of `key`'s latest entry, headers included. A read failure throws. */
-export async function readFrozenSpecEntry(kv: KV, key: string): Promise<FrozenSpecEntry> {
-  const bucket = bucketOf(kv, "readFrozenSpecEntry");
+/** The latest entry of `key`: a leader message get with headers through `stream`, or without one the
+ *  KV value as before (see the module comment). A read failure throws. */
+export async function readFrozenSpecEntry(kv: KV, key: string, stream?: SpecStream): Promise<FrozenSpecEntry> {
+  const failed = (e: unknown) => new EpEnvelopeError("unavailable", `the frozen registration's spec read-back failed; the gate stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+  if (!stream) {
+    let e;
+    try { e = await kv.get(key); } catch (err) { throw failed(err); }
+    if (!e) return { kind: "absent", revision: 0 };
+    return e.operation === "PUT" ? { kind: "put", revision: e.revision, value: e.value } : { kind: "deleted", revision: e.revision };
+  }
   let m;
   try {
-    m = await bucket.jsm.streams.getMessage(bucket.stream, { last_by_subj: bucket.subjectForKey(key) });
+    m = await stream.jsm.streams.getMessage(`KV_${stream.bucket}`, { last_by_subj: subjectOf(stream, key) });
   } catch (e) {
     if ((e as { code?: unknown }).code === 10037) return { kind: "absent", revision: 0 };
-    throw new EpEnvelopeError("unavailable", `the frozen registration's spec read-back failed; the gate stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+    throw failed(e);
   }
   if (!m) return { kind: "absent", revision: 0 };
   const registrationOp = m.header?.get(REGISTRATION_OP_HEADER) || undefined;
@@ -64,17 +88,16 @@ export async function readFrozenSpecEntry(kv: KV, key: string): Promise<FrozenSp
  *  `expectedRevision` 0 pins absence, as `createRecordEntry` does. `deleteMarker` writes a KV delete
  *  marker instead of a value. A lost pin is a `conflict`; any other failure propagates. Returns the new revision. */
 export async function publishAttributed(
-  kv: KV,
+  stream: SpecStream,
   key: string,
   write: { value?: unknown; bytes?: Uint8Array; deleteMarker?: true; expectedRevision: number; header: typeof REGISTRATION_OP_HEADER | typeof REPAIR_FENCE_HEADER; mark: string },
 ): Promise<number> {
-  const bucket = bucketOf(kv, "publishAttributed");
   const h = headers();
   h.set(write.header, write.mark);
   if (write.deleteMarker) h.set("KV-Operation", "DEL");
   const data = write.deleteMarker ? new Uint8Array() : write.bytes ?? enc.encode(JSON.stringify(write.value));
   try {
-    const ack = await bucket.js.publish(bucket.subjectForKey(key, true), data, { headers: h, expect: { lastSubjectSequence: write.expectedRevision } });
+    const ack = await stream.jsm.jetstream().publish(subjectOf(stream, key), data, { headers: h, expect: { lastSubjectSequence: write.expectedRevision } });
     return ack.seq;
   } catch (e) {
     if (isCasLoss(e))
@@ -99,9 +122,9 @@ export type FrozenSpecOutcome =
 export async function readFrozenSpecOutcome(
   kv: KV,
   key: string,
-  args: { registrationRevision: number; opId: string; opToken: number; specDigest?: string },
+  args: { registrationRevision: number; opId: string; opToken: number; specDigest?: string; stream?: SpecStream },
 ): Promise<FrozenSpecOutcome> {
-  const entry = await readFrozenSpecEntry(kv, key);
+  const entry = await readFrozenSpecEntry(kv, key, args.specDigest === undefined ? args.stream : needStream(args.stream, "the spec read"));
   const mark = opMark(args.opId, args.opToken);
   if (entry.kind !== "absent" && entry.repairFence !== undefined) {
     if (entry.repairFence === mark) return { outcome: "fenced", revision: entry.revision, deleted: entry.kind === "deleted" };
@@ -127,8 +150,9 @@ export async function writeRegistrationSpec(
   spec: unknown,
   prior: { revision: number } | null | undefined,
   mark: string | undefined,
+  stream?: SpecStream,
 ): Promise<number> {
-  if (mark !== undefined) return publishAttributed(kv, key, { value: spec, expectedRevision: prior?.revision ?? 0, header: REGISTRATION_OP_HEADER, mark });
+  if (mark !== undefined) return publishAttributed(needStream(stream, "the spec write"), key, { value: spec, expectedRevision: prior?.revision ?? 0, header: REGISTRATION_OP_HEADER, mark });
   return prior ? updateRecordEntry(kv, key, spec, prior.revision) : createRecordEntry(kv, key, spec);
 }
 
@@ -142,6 +166,7 @@ export async function recoverCommittedSpecWrite(
   prior: { revision: number } | null | undefined,
   cause: unknown,
   mark?: string,
+  stream?: SpecStream,
 ): Promise<number> {
   const fail = (extra: string): never => {
     throw new EpEnvelopeError(
@@ -151,7 +176,7 @@ export async function recoverCommittedSpecWrite(
   };
   let again: FrozenSpecEntry;
   try {
-    again = await readFrozenSpecEntry(kv, key);
+    again = await readFrozenSpecEntry(kv, key, mark === undefined ? stream : needStream(stream, "the spec read-back"));
   } catch (e) {
     return fail(`; spec read-back failed: ${(e as Error)?.message ?? String(e)}`);
   }

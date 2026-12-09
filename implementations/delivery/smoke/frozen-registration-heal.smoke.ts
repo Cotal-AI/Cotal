@@ -38,7 +38,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers } from "@nats-io/transport-node";
 import { Kvm } from "@nats-io/kv";
-import { jetstream } from "@nats-io/jetstream";
+import { jetstream, jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACTS_ENDPOINT, DEV_OWNER, KEYED_CURSOR_WITHOUT_STEP, RECORD_KINDS, REGISTRATION_OP_HEADER, REPAIR_FENCE_HEADER, accountRevocations, claimFrozenRegistration,
   credsClaims, endpointRegistrationBarrier, epAuthBucket, idFromCreds, mintCreds, mintLifecycleUid, newIdentity, observeAccountLivenessWithCreds, opMark,
@@ -130,7 +130,7 @@ async function keyBindings(s: Stack): Promise<void> {
     probeHolder: async () => ({ state: "unestablishable", detail: "attributed" }), evictHolders: async (h) => h.map(() => false),
     revokeAtBroker: async () => {}, log: () => {},
     attributedRepair: { executor: { principal: principalKey(DEV_OWNER, "eprep_x").key, key: newIdentity().id, exp: 1 }, repairId: mintLifecycleUid(),
-      sweep: sweepWith(row), spentKeys: async () => new Set() },
+      sweep: sweepWith(row), spentKeys: async () => new Set(), stream: await s.recordsStream() },
   }));
   const other = await repairUnder({ principal: "local.someoneelse", userNkey: exec.key });
   const none = await repairUnder({ userNkey: exec.key });
@@ -228,6 +228,7 @@ async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
         executor: { principal: principalKey(DEV_OWNER, `eprep_${repairId}`).key, key: id.id, exp: credsClaims(creds).exp! }, repairId,
         sweep: async () => observeAccountLivenessWithCreds({ servers: s.servers, observerCreds: await s.observerCreds(), accountId: s.auth.account.pub }),
         spentKeys: (keys, now) => spentUserKeys(s.store, s.space, keys, now),
+        stream: { jsm: await jetstreamManager(nc), bucket: recordsBucket(s.space) },
       },
     }));
   } finally {
@@ -237,20 +238,19 @@ async function repair(s: Stack, opts: { revokeAtBroker?: boolean } = {}) {
 
 /** Cells 4b, 4g, 4c, 4l, 4f and 4e: the fence and the outcome. */
 async function fenceOutcomes(s: Stack): Promise<void> {
-  const leaderHeader = async (kv: Awaited<ReturnType<Stack["recordsKv"]>>, key: string, name: string) => {
-    const b = kv as unknown as { jsm: { streams: { getMessage: (s: string, q: unknown) => Promise<{ header?: { get(n: string): string }; seq: number }> } }; stream: string; subjectForKey(k: string): string };
-    const m = await b.jsm.streams.getMessage(b.stream, { last_by_subj: b.subjectForKey(key) });
-    return { value: m.header?.get(name), seq: m.seq };
+  const stream = await s.recordsStream();
+  const leaderHeader = async (key: string, name: string) => {
+    const m = await stream.jsm.streams.getMessage(`KV_${stream.bucket}`, { last_by_subj: `$KV.${stream.bucket}.${key}` });
+    return { value: m?.header?.get(name) || undefined, seq: m?.seq ?? 0 };
   };
   /** A write on the spec key as an executor would make it, with an optional header, pinned to `rev`. */
   const writeSpec = async (f: Awaited<ReturnType<typeof attributedFreeze>>, value: unknown, header?: [string, string]) => {
-    const b = f.recordsKv as unknown as { subjectForKey(k: string, edit?: boolean): string };
     const nc = await connect({ servers: s.servers, authenticator: credsAuthenticator(new TextEncoder().encode(f.creds)), inboxPrefix: `_INBOX_${f.executor.key}` });
     try {
       const h = headers();
       if (header) h.set(header[0], header[1]);
       const cur = await f.recordsKv.get(f.specKey);
-      return (await jetstream(nc).publish(b.subjectForKey(f.specKey, true), new TextEncoder().encode(JSON.stringify(value)), { headers: h, expect: { lastSubjectSequence: cur?.revision ?? 0 } })).seq;
+      return (await jetstream(nc).publish(`$KV.${recordsBucket(s.space)}.${f.specKey}`, new TextEncoder().encode(JSON.stringify(value)), { headers: h, expect: { lastSubjectSequence: cur?.revision ?? 0 } })).seq;
     } finally { await nc.close(); }
   };
   const gateOf = async () => (await s.gate())!;
@@ -261,7 +261,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   let r = await repair(s);
   let after = await gateOf();
-  const fence = await leaderHeader(f.recordsKv, f.specKey, REPAIR_FENCE_HEADER);
+  const fence = await leaderHeader(f.specKey, REPAIR_FENCE_HEADER);
   check("4b: no commit: the spec is fenced at the same value, tagged with this freeze, and the gate reopens at its revision with processEpoch unchanged",
     r === "ok" && after.row.state === "open" && after.row.registrationRevision === fence.seq && fence.value === opMark(f.opId, f.freezeToken)
       && after.row.processEpoch === before.row.processEpoch && after.row.generation === before.row.generation + 1, { r, after: after.row, fence });
@@ -315,7 +315,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   r = await repair(s);
   const marker = await f.recordsKv.get(f.specKey);
-  const markerFence = await leaderHeader(f.recordsKv, f.specKey, REPAIR_FENCE_HEADER);
+  const markerFence = await leaderHeader(f.specKey, REPAIR_FENCE_HEADER);
   after = await gateOf();
   check("4g: an absent spec is fenced by a tagged delete marker and the abort reopens at revision 0",
     r === "ok" && marker?.operation === "DEL" && markerFence.value === opMark(f.opId, f.freezeToken) && after.row.state === "open" && after.row.registrationRevision === 0,

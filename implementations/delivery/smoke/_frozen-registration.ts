@@ -10,10 +10,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV } from "@nats-io/kv";
+import { jetstreamManager } from "@nats-io/jetstream";
 import {
   ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, CotalEndpoint, DEV_OWNER, composeSpaceAuth, confirmAttach, createBrokerAuth, createSpaceAccountAuth,
   epAuthBucket, epgateKey, fetchArtifact, idFromCreds, isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds,
-  newIdentity, parseEndpointGate, provisionAgentDurables, putArtifact, recordsBucket, serverConfig, setupSpaceStreams, type EndpointGateRow, type SecretStore, type SpaceAuth,
+  newIdentity, parseEndpointGate, provisionAgentDurables, putArtifact, recordsBucket, serverConfig, setupSpaceStreams, type EndpointGateRow, type SecretStore, type SpaceAuth, type SpecStream,
 } from "@cotal-ai/core";
 import {
   ARTIFACT_DATA_CREDS_KIND, DAEMON_ENDPOINT_BOOTSTRAPS, NATS_PIDFILE, bootstrapDaemonEndpoint, connectionEvictorCredsKey, renewDaemonEndpoint, deliveryCredsKey, getSpaceAuth, membershipObserverCredsKey,
@@ -82,6 +83,7 @@ export interface Stack {
   gate: () => Promise<{ row: EndpointGateRow; revision: number } | undefined>;
   authKv: () => Promise<KV>;
   recordsKv: () => Promise<KV>;
+  recordsStream: () => Promise<SpecStream>;
   observerCreds: () => Promise<string>;
   instanceId: () => Promise<string>;
   restartDaemon: () => Promise<void>;
@@ -175,6 +177,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
   };
   const authKv = async () => new Kvm(await executorNc()).open(epAuthBucket(space));
   const recordsKv = async () => new Kvm(await executorNc()).open(recordsBucket(space));
+  const recordsStream = async (): Promise<SpecStream> => ({ jsm: await jetstreamManager(await executorNc()), bucket: recordsBucket(space) });
   return {
     root, space, servers, auth, store: rootStore, holds, failPut, target, logs, admin,
     fetch: () => fetchArtifact(bob, put.digest, channel).then((r) => (Buffer.from(r.bytes).equals(Buffer.from(bytes)) ? "ok" : "wrong bytes"), (e: Error) => `FAILED: ${e.message}`),
@@ -190,7 +193,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
       const e = await kv.get(key);
       return e ? { row: parseEndpointGate(e.value, key), revision: e.revision } : undefined;
     },
-    authKv, recordsKv, instanceId,
+    authKv, recordsKv, recordsStream, instanceId,
     observerCreds: async () => (await rootStore.get(membershipObserverCredsKey(space, composition)))!,
     restartDaemon: async () => { await daemon.close().catch(() => {}); daemon = await startDaemon(); },
     restartBroker: async () => { releaseBroker?.(); await wait(400); await startBroker(); },

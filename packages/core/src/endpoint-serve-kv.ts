@@ -440,7 +440,7 @@ export function endpointRegistrationBarrier(
     cursorMode?: "holders";
     log?: (line: string) => void;
     /** The registration's executor and intended spec, recorded on the freeze (§13.1). */
-    attribution?: { executor: GateOpExecutor; intent: { specDigest: string } } },
+    attribution?: { executor: GateOpExecutor; intent: { specDigest: string }; stream?: import("./frozen-spec-outcome.js").SpecStream } },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
