@@ -14,7 +14,7 @@
  *  - a space with no seed record of its own revokes with the seed another space of the same root retained for the
  *    shared system account; a retained record naming another system account refuses; a root that retained none
  *    refuses the step and says why a rotation is or is not open to it, and a daemon endpoint there composes no step
- *    and warns once;
+ *    and warns once, unless an earlier publication is still unanswered; a space with no trust record refuses;
  *  - `auth revoke-credential`'s writer and the step write only the account record; the broker record is untouched;
  *  - another space's account is untouched;
  *  - a real unanswered push (the broker paused with SIGSTOP mid-publication) leaves the note, written before
@@ -41,7 +41,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 43;
+const EXPECTED_CELLS = 45;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -350,6 +350,15 @@ for (const kind of ["memory", "full"] as const) {
     await brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, log: (l: string) => lines.push(l) }, s.store, "artifacts");
     check("a daemon endpoint on a root with no retained seed composes no broker step and warns once with the reason",
       !("revokeAtBroker" in composed) && lines.length === 1 && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(lines[0]!), { composed: Object.keys(composed), lines });
+    // An unanswered publication an earlier step left is that step's to settle: with no step to settle it, refuse.
+    const notePath = join(authDir(s.root), `${spaceSegment(s.other)}.claims-unconfirmed.json`);
+    writeFileSync(notePath, JSON.stringify({ v: 1, serverId: "NEARLIER", servers: s.servers, pushKey: newIdentity().id, at: new Date().toISOString() }));
+    const noted = await refusal(brokerRevocationForDaemonEndpoint({ space: s.other, servers: s.servers, tls: false, log: () => {} }, s.store, "artifacts"));
+    rmSync(notePath);
+    check("with no step to compose, an unanswered earlier publication refuses rather than composing none", /never answered/.test(noted) && /no space of this root retained/.test(noted), noted);
+    // A space with no trust record on the root is not a root without a seed: it refuses.
+    const untrusted = await refusal(brokerRevocationForDaemonEndpoint({ space: "nosuchspace", servers: s.servers, tls: false, log: () => {} }, s.store, "artifacts"));
+    check("a space with no trust record refuses rather than composing no step", /no trust record for space "nosuchspace"/.test(untrusted), untrusted);
   } catch (e) {
     check("the refusal cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {

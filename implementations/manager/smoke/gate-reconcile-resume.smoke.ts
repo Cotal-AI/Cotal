@@ -9,7 +9,8 @@
  * It also proves the freeze-holder liveness guard runs on every attempt, the holders a shared sweep
  * verified are persisted even when another holder in it is not, an interrupted sweep persists none,
  * a mismatched later freeze restarts from zero, failed cleanup cannot authorize that later freeze,
- * and the executor grant names one exact repair key.
+ * and the executor grant names one exact repair key. A repair with no broker revocation step refuses a
+ * cursor its own op left with keys for that step, and is not held back by one an earlier op left.
  *
  * Run: pnpm smoke:gate-reconcile-resume
  */
@@ -28,6 +29,7 @@ import {
   principalKey,
   provisionEndpointGateOpen,
   repairCursorMatches,
+  saveEndpointRepairCursor,
   serveIssuanceGateKv,
 } from "@cotal-ai/core";
 import { GateReconcileRefused, reconcileEndpointGate } from "../src/reconcile-gate.js";
@@ -330,7 +332,32 @@ console.log("C. cursor binding and executor authority are exact");
   check("the executor has no wildcard or sibling repair-key grant", !publish.includes(foreign) && !publish.some((row: string) => row.includes("eprepair") && row.includes(">")), publish);
 }
 
-const EXPECTED = 23;
+console.log("D. a repair with no broker step refuses a cursor its op keyed for that step");
+{
+  const kv = memKv();
+  const instanceId = mintLifecycleUid();
+  await provisionEndpointGateOpen(kv, { endpoint: ENDPOINT, instanceId, principal: freezeHolder });
+  await stage(kv, instanceId, holder1);
+  const opId = mintLifecycleUid();
+  const freezeToken = await freeze(kv, instanceId, opId);
+  const holders = [holder1, freezeHolder].sort();
+  const keyed = { v: 1 as const, opId, freezeToken, holders, verified: [], userKeys: ["UKEYEDCURSOR"], revokedKeys: ["UKEYEDCURSOR"], verifiedKeys: [] };
+  await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, keyed, null);
+  const calls: string[] = [];
+  const refused = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "freeze holder gone" }), async (p) => { calls.push(p); return true; });
+  check("a keyed cursor of this op refuses a repair that composes no broker step", !refused.ok && refused.condition === "broker-revocation-refused" &&
+    /recorded superseded keys for broker revocation/.test(refused.message), refused);
+  const kept = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
+  check("the refusal evicts nothing, keeps the gate frozen and keeps the keyed cursor", calls.length === 0 && gateState(kv, instanceId) === "frozen" &&
+    JSON.stringify(kept?.cursor.userKeys) === JSON.stringify(["UKEYEDCURSOR"]), { calls, gate: gateState(kv, instanceId), kept });
+
+  // A keyed cursor an earlier op left (its gate reopened, its cleanup failed) binds that op only.
+  await saveEndpointRepairCursor(kv, ENDPOINT, instanceId, { ...keyed, opId: mintLifecycleUid() }, kept!.revision);
+  const later = await attempt(kv, instanceId, async () => ({ state: "gone", detail: "freeze holder gone" }), async () => true);
+  check("a keyed cursor of an earlier op does not hold back this op's repair", later.ok && gateState(kv, instanceId) === "open", later);
+}
+
+const EXPECTED = 26;
 check(`every cell ran (${EXPECTED} before the sentinel)`, passed() + failed() === EXPECTED, { passed: passed(), failed: failed() });
 console.log(`\nGATE-RECONCILE RESUME SMOKE ${failed() === 0 ? "OK" : "FAILED"} (${passed()} passed, ${failed()} failed)`);
 finish();

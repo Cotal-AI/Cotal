@@ -150,7 +150,9 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
  *
  *  A workstation root with nothing to sign the step with (no space retained the broker's system seed, or a
  *  stripped signer) composes no step: its takeovers complete as they did before broker revocation, evicting the
- *  superseded family without refusing it at the broker, and the reason is logged once per space (SPEC 13.1). */
+ *  superseded family without refusing it at the broker, and the reason is logged once per space (SPEC 13.1).
+ *  A missing trust record, or an unanswered publication an earlier step left, refuses instead; so does the
+ *  barrier or reconciler when the op's cursor already recorded keys for the step. */
 export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
   const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
   const unavailable = await brokerRevocationUnavailable(store, t.space);

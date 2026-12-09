@@ -2076,7 +2076,10 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   nothing to sign the step with (no retained seed, or a stripped signer) composes no step for a
   daemon-served endpoint: its takeovers evict the superseded family as before this step existed,
   without refusing it at the broker, and the daemon logs the reason once, with the rotation that
-  would retain a seed where one is open to that root. One update is in flight per
+  would retain a seed where one is open to that root. Composing no step never settles what an
+  earlier step started: a space with an unanswered publication note refuses, as does an op whose
+  repair cursor already recorded keys for the step, and a space with no trust record refuses
+  rather than counting as a root without a seed. One update is in flight per
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses. Only a proven replacement of the same controlled broker clears it: the

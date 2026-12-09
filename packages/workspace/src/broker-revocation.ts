@@ -246,17 +246,22 @@ function rotationAdvice(root: string): string {
   }
 }
 
-/** Why a workstation root's step has nothing to sign with, or `undefined` when it has. A missing trust record, a
- *  stripped signer and a root no space of which retained the broker's system seed are each "unavailable"; a
- *  retained seed that is unreadable or names another account refuses here (see {@link retainedSeedForSystemAccount}). */
+/** Why a workstation root's step has nothing to sign with, or `undefined` when it has. A stripped signer and a
+ *  root no space of which retained the broker's system seed are each "unavailable". It refuses, rather than
+ *  answering, for a missing trust record, for a retained seed that is unreadable or names another account (see
+ *  {@link retainedSeedForSystemAccount}), and for an unavailable step whose space still has an unanswered
+ *  publication note, which an earlier step left and only a step can settle. */
 export async function brokerRevocationUnavailable(store: SecretStore, space: string): Promise<string | undefined> {
   const id = store.identity;
   if (id?.kind !== "fs") return undefined;
   const auth = await getSpaceAuth(store, space);
-  if (!auth) return `no trust record for space "${space}"`;
-  if (!auth.operator.seed) return "this root holds a stripped signer (no operator seed), so it cannot re-sign the space account";
-  if (auth.sys.signingSeed || (await retainedSeedForSystemAccount(store, id.root, auth.sys.pub))) return undefined;
-  return `no space of this root retained the broker's system-account signing seed, so no push credential can be minted; ${rotationAdvice(id.root)}`;
+  if (!auth) throw new Error(`no trust record for space "${space}" is on this root, so whether a takeover revokes at the broker cannot be decided; nothing was revoked`);
+  const reason = !auth.operator.seed ? "this root holds a stripped signer (no operator seed), so it cannot re-sign the space account"
+    : auth.sys.signingSeed || (await retainedSeedForSystemAccount(store, id.root, auth.sys.pub)) ? undefined
+    : `no space of this root retained the broker's system-account signing seed, so no push credential can be minted; ${rotationAdvice(id.root)}`;
+  if (reason !== undefined && (await claimLock({ space, servers: "", store, observerCreds: "", log: () => {} }).readNote()))
+    throw new Error(`an earlier claim publication for space "${space}" was never answered, and ${reason}, so a takeover cannot finish what that publication started; nothing was revoked`);
+  return reason;
 }
 
 /** The trust and the system signing seed the step signs and pushes with. */
