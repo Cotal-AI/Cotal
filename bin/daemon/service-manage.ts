@@ -42,6 +42,7 @@ export interface ServicePortrait {
 
 type Peer = Pick<QueryOptions, "peerUid" | "peerPid">;
 type Confirmed = { readonly confirm?: boolean; readonly agents?: readonly string[] };
+type HoldAction = { verb: "restart" | "remove" | "stop"; runningVersion: string | null };
 type StatusBody = {
   readonly version?: unknown;
   readonly managers?: readonly { readonly state?: unknown; readonly space?: unknown }[];
@@ -113,36 +114,34 @@ function listedAgents(status: StatusBody): ServiceLine[] | null {
   return uniqueLines(lines);
 }
 
-async function readAgentLines(paths: DaemonPaths, opts: Peer, home?: string): Promise<ServiceLine[] | undefined> {
+export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: string): Promise<{ lines: ServiceLine[]; runningVersion: string | null } | undefined> {
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
     if (!reply.ok) return undefined;
     const names = listedAgents(reply.result);
-    return names === null ? undefined : names;
+    return names === null ? undefined : { lines: names, runningVersion: versionOf(reply.result.version) };
   } catch (error) {
     if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
-      try { return listedAgents({ agents: await offlineHostedAgents(paths, home) }) ?? undefined; }
+      try {
+        const lines = listedAgents({ agents: await offlineHostedAgents(paths, home) });
+        return lines === null ? undefined : { lines, runningVersion: null };
+      }
       catch { return undefined; }
     }
     return undefined;
   }
 }
 
-/** Lines Stop shows. Undefined when that list cannot be read. */
-export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: string): Promise<ServiceLine[] | undefined> {
-  return readAgentLines(paths, opts, home);
-}
-
 /** Hold the replying daemon and its Managers through the native action. An old daemon that
  * cannot hold admission cannot authorize a window operation. */
-export async function holdServiceAgents(paths: DaemonPaths, opts: Peer, home?: string, restart?: { runningVersion: string | null }): Promise<{ lines: ServiceLine[]; running: boolean; release(): void }> {
+export async function holdServiceAgents(paths: DaemonPaths, opts: Peer, home?: string, action?: HoldAction): Promise<{ lines: ServiceLine[]; running: boolean; release(): void }> {
   const release = tryServiceAdmission(paths);
   if (!release) throw serviceBusy();
-  try { return await readHeldServiceAgents(paths, opts, home, release, restart); }
+  try { return await readHeldServiceAgents(paths, opts, home, release, action); }
   catch (error) { release(); throw error; }
 }
 
-async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: string | undefined, release: () => void, restart?: { runningVersion: string | null }) {
+async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: string | undefined, release: () => void, action?: HoldAction) {
   let socket: Awaited<ReturnType<typeof openVerified>>;
   try { socket = await openVerified({ paths, ...opts }); }
   catch (error) {
@@ -159,9 +158,10 @@ async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: strin
     const response = JSON.parse(await readLine(socket, 30_000)) as DaemonResponse;
     socket.on("error", () => {});
     if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id) throw serviceBusy();
-    if (restart && response.ok === false && response.error?.code === "UNKNOWN_OP") {
-      const version = restart.runningVersion ? ` (${restart.runningVersion})` : "";
-      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `The background service is on an older version${version} that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.`, { native: { code: "RESTART_ADMISSION_UNSUPPORTED" } });
+    if (action && response.ok === false && response.error?.code === "UNKNOWN_OP") {
+      const version = action.runningVersion ? ` (${action.runningVersion})` : "";
+      const restriction = action.verb === "stop" ? "stop" : `${action.verb} without stopping its agents`;
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `The background service is on an older version${version} that this app can't ${restriction}. Nothing was changed, and its agents keep running.`, { native: { code: "RESTART_ADMISSION_UNSUPPORTED" } });
     }
     if (!response.ok || !("result" in response) || !("agents" in response.result) || !Array.isArray(response.result.agents)) throw serviceBusy();
     const lines = listedAgents(response.result as StatusBody);
@@ -235,7 +235,7 @@ async function readServicePortrait(paths: DaemonPaths, home: string | undefined,
     return { portrait: portraitOf(identity, "running", runningVersion ?? installed, lines), runningVersion };
   } catch (error) {
     if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
-      const lines = await readAgentLines(paths, opts, home);
+      const lines = (await runningAgentNames(paths, opts, home))?.lines;
       return { portrait: portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null), runningVersion: null };
     }
     return { portrait: portraitOf(identity, "unknown", installed, null), runningVersion: null };
@@ -438,7 +438,7 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
 }
 
 async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[], runningVersion: string | null): Promise<Listed | { state: "restarted"; unit: string }> {
-  const held = await holdServiceAgents(paths, opts, home, { runningVersion });
+  const held = await holdServiceAgents(paths, opts, home, { verb: "restart", runningVersion });
   try {
     if (!sameIds(held.lines, expected)) return listed(held.lines);
     return await restartChecked(paths, home, held.running);
@@ -475,7 +475,7 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
 async function removeDesktopService(agents: readonly string[], paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  const { portrait } = await readServicePortrait(paths, home, opts);
+  const { portrait, runningVersion } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") return { state: "absent" };
   if (!portrait.identityKnown) throw identityUnread();
@@ -483,7 +483,7 @@ async function removeDesktopService(agents: readonly string[], paths: DaemonPath
   if (portrait.availability === "unknown" || portrait.lines === null) throw unread("removed");
   if (!sameIds(portrait.lines, agents)) return listed(portrait.lines);
   return withAppMutation(paths, () => withServiceLock(paths, async () => {
-    const held = await holdServiceAgents(paths, opts, home);
+    const held = await holdServiceAgents(paths, opts, home, { verb: "remove", runningVersion });
     try {
       if (!sameIds(held.lines, agents)) return listed(held.lines);
       return await removeChecked(paths, home, opts);
@@ -513,7 +513,7 @@ export async function manageDesktopService(req: { readonly op: "service" } | ({ 
   if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
     if (typeof identity !== "string" && identity.same) {
-      const lines = await readAgentLines(paths, opts, home);
+      const lines = (await runningAgentNames(paths, opts, home))?.lines;
       if (lines === undefined) throw unread("removed");
       if (lines.length) return listed(lines);
       return removeDesktopService([], paths, home, opts);

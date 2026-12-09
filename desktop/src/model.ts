@@ -687,14 +687,17 @@ export function servicePowerUnconfirmed(error: unknown): boolean {
 export type StopRetryView = { description: string; action: "stop"; label: string };
 
 /** Stop again only when another try can send the stop. Any other confirmed refusal keeps that code's own button. */
-export function stopOutcomeView(error: unknown): StopRetryView | undefined {
+export function stopOutcomeView(error: unknown): StopRetryView | { description: string; action: "none"; label: "" } | undefined {
   if (!(error instanceof DaemonRefusal) || servicePowerUnconfirmed(error)) return undefined;
+  const message = error.message.split("\n")[0]?.trim();
+  if (error.native === "RESTART_ADMISSION_UNSUPPORTED") {
+    return { description: message && !forTerminal(message) ? message : "The background service was not stopped.", action: "none", label: "" };
+  }
   const retry = error.native === "STOP_NOT_SENT" || error.native === "AGENTS_UNREADABLE" || error.code === "TARGET_UNAVAILABLE" || error.code === "LOCK_HELD" || error.code === "LIFECYCLE_BLOCKED";
   if (!retry) return undefined;
   const fallback = error.native === "STOP_NOT_SENT" ? "The background service was not asked to stop."
     : error.code === "TARGET_UNAVAILABLE" ? "Cotal couldn't check the background service, so it wasn't stopped."
     : "Another operation is changing the background service. It wasn't stopped.";
-  const message = error.message.split("\n")[0]?.trim();
   return { description: message && !message.startsWith("Next:") && !forTerminal(message) ? message : fallback, action: "stop", label: "Stop again" };
 }
 

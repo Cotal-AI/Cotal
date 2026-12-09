@@ -102,6 +102,13 @@ test("an older service restart refusal shows its sentence and has no button", ()
   assert.deepEqual(serviceFix(refusal.native), { label: "", fix: null });
 });
 
+test("an older service remove refusal shows its sentence and has no button", () => {
+  const sentence = "The background service is on an older version (0.189.0) that this app can't remove without stopping its agents. Nothing was changed, and its agents keep running.";
+  const refusal = new DaemonRefusal("LIFECYCLE_BLOCKED", sentence, "RESTART_ADMISSION_UNSUPPORTED");
+  assert.equal(serviceSentence(refusal, "The background service could not be removed."), sentence);
+  assert.deepEqual(serviceFix(refusal.native), { label: "", fix: null });
+});
+
 test("a plain refusal is shown and a command or path is not", () => {
   const plain = new DaemonRefusal("CONFLICT", "Another copy of Cotal runs the background service, so it was not restarted.", "SERVICE_KEPT");
   assert.equal(serviceSentence(plain, "The background service could not be restarted."), plain.message);

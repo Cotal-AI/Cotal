@@ -422,13 +422,14 @@ function renderServiceControls(): void {
   const canStop = serviceStatus?.state === "ready";
   const disabled = busy || loginActive || setupActive || appApplyRunning;
   const shown = servicePowerShown();
-  const reviewing = !!stopNames || !!stopRefusal;
+  const retry = stopRefusal?.action === "stop" ? stopRefusal : undefined;
+  const reviewing = !!stopNames || !!retry;
   el("service-controls").hidden = servicePowerUnknown === "stop" || !reviewing;
   el("stop-service").hidden = servicePowerUnknown === "stop" || reviewing || (shown ? !shown.stop : !canStop);
   el("start-service").hidden = servicePowerUnknown !== undefined || reviewing || (shown ? !shown.start : true);
-  el("service-stop-refusal").hidden = !stopRefusal;
-  text("service-stop-refusal-copy", stopRefusal?.description ?? "");
-  text("stop-service-retry", stopRefusal?.label ?? "");
+  el("service-stop-refusal").hidden = !retry;
+  text("service-stop-refusal-copy", retry?.description ?? "");
+  text("stop-service-retry", retry?.label ?? "");
   el<HTMLButtonElement>("stop-service-retry").disabled = disabled || !canStop;
   el("service-confirmation").hidden = !stopNames;
   el<HTMLButtonElement>("stop-service").disabled = disabled || !canStop;
@@ -446,7 +447,7 @@ function renderSettings(skipPortraitLoad = false): void {
   syncViewTabs();
   renderApps();
   renderServiceControls();
-  renderServiceManagement(settingsOpen, serviceStatus, skipPortraitLoad);
+  renderServiceManagement(settingsOpen, serviceStatus, skipPortraitLoad, stopRefusal?.action === "none" ? stopRefusal.description : undefined);
   const offered = offeredVersion();
   const release = currentReleaseCheck();
   const notify = installerOnly() ? notifyUpdates ?? updateStatus?.notify ?? false : updateStatus?.notify;
