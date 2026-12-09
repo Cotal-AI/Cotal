@@ -14,6 +14,7 @@ import { observeServiceProcess, serviceInstances } from "./service-instances.js"
 import { isCliEntry, supervisorInstallScope, supervisorProcessUid } from "./manager-proc.js";
 import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
+import { foreignServiceManagerExclusion } from "./update-manager-service-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
 /** Read-only update admission: skip roots that do not stat, or saved broker definitions
@@ -319,6 +320,8 @@ export function localUpdateManagers(
       const mapped = process.platform === "linux" ? mappedManagerInstallScope(pin, argv, ownEntry) : "unknown";
       if (mapped === "foreign") continue;
       if (mapped !== "local" && !known.has(pid) && supervisorStateIsSeparate(pin, uid, argv, cwd, env, ownEntry, entries.map(entry => entry.root))) continue;
+      if (mapped !== "local" && argv.includes("__service-manager") &&
+        foreignServiceManagerExclusion(pin, uid, argv, cwd, env, ownEntry, entries, known.has(pid)).kind === "excluded") continue;
       if (mapped !== "local") unprovenManagerEntry(pid, uid, pin, argv);
     }
     const recorded = known.get(pid);

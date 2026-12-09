@@ -26,6 +26,9 @@ When a standalone Manager's launch entry is missing, the Linux update census can
 Cotal home, project state, runtime directory and connector config are separate, and the census
 finds no local record or live reference tying it to this installation. A missing launch entry
 alone does not show where the Manager belongs because it could have been a symlink.
+For a native Manager service, the census also checks that the other home's mesh registration,
+service records and project PID record agree on the live launch. This works even if its launch
+directory was deleted, provided its state is separate from the home being updated.
 If the Manager may hold this installation's state, the refusal gives its PID, owner, start time
 and a `kill -TERM <pid>` command. Confirm the process still matches and stop it through its host
 or with the printed command. Stopping can end its running seats. Retry after it exits.
