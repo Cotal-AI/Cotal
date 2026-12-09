@@ -13,6 +13,7 @@ import { writeSecretFileAtomic } from "@cotal-ai/core";
 import {
   clearSharedServiceSessions,
   deleteIdpSpaceCatalog,
+  endCloudSessions,
   loadIdpSession,
   normalizeIdpUrl,
   signOutIdpSession,
@@ -1016,6 +1017,7 @@ async function performLocalOnlyLogoutSteps(opts: {
   let removedRegistrations: string[] = [];
   try {
     if (session) {
+      await endCloudSessions(normalized, session.token);
       const warnings: string[] = [];
       serviceStores = clearSharedServiceSessions(home, normalized, session, warnings);
       if (warnings.length) return localOnlyFailure(

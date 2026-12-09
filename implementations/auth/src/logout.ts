@@ -1,5 +1,6 @@
 import { registry } from "@cotal-ai/core";
 import { CommandFailure, COTAL_CLOUD_IDP, loginRecoveryCommand, removeCatalogAccount, type ConversationSignOut, type KeptCatalogCredential, type UnconfirmedConversation } from "@cotal-ai/workspace";
+import { endCloudSessions } from "./end-cloud-sessions.js";
 import { clearSharedServiceSessions } from "./service-sessions.js";
 import { conversationAccountKey, deleteIdpSession, deleteIdpSpaceCatalog, loadIdpSession, normalizeIdpUrl, revokeIdpSession, withIdpSessionLock, type IdpSession } from "./login.js";
 import { withConversationLogoutSession, withIdpSessionDir } from "./session-context.js";
@@ -90,6 +91,7 @@ export async function signOutIdpSession({ dir, idp, local, onCredentialKept, onC
     try { await revokeIdpSession(idp, session.token); }
     catch { throw new CommandFailure("unknown", "OPERATION_UNKNOWN", ["server-side session revocation was not confirmed; the local login is kept so it can be retried", ...conversationLogoutWarnings(conversations)].join("\n"), { target: { idp }, remedy: `retry logout for this provider, or revoke the session at the provider; to forget the login on this machine only, run \`cotal logout --idp ${idp} --local\`` }); }
   }
+  if (local) await endCloudSessions(idp, session.token);
   const skippedServices: string[] = [];
   clearSharedServiceSessions(dir, idp, session, skippedServices);
   let localCleared = false;

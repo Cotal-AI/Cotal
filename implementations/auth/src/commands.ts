@@ -39,7 +39,7 @@ import { INTERACTIVE_RETIRE_PATH } from "./service.js";
 import { runAuthService } from "./service-host.js";
 import { loadAuthServiceInfo, loadOwnerSecret, loadPinnedIdp } from "./store.js";
 
-import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, openLoginBrowser, readCurrent, recordOperationContext, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
+import { isDiscoveryName, resolveDiscoveryLogin, resolveNativeMigration, COTAL_CLOUD_IDP, cloudAuthUrl, isCotalCloudIdp, openLoginBrowser, readCurrent, recordOperationContext, recordOperationWarning, setAdoptedCurrent } from "@cotal-ai/workspace";
 
 const DEFAULT_CLIENT_ID = "cotal-cli";
 
@@ -370,14 +370,18 @@ export function renderLogoutResult(
   const { localLoginCleared } = result;
   const title = localLoginCleared ? (local ? "Signed out on this computer" : "Signed out") : "Newer sign-in kept";
   const conversationWarnings = conversationLogoutWarnings(result);
+  const endsCloudSessions = local && isCotalCloudIdp(idp);
   writeResult(presentation, { command: "logout", target: { idp }, result }, (data) => ({ sections: [
     { title, blocks: [{ kind: "fields", rows: [
       ["Provider", idp],
-      ["Provider session", local ? { text: "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
+      ["Provider session", local ? { text: endsCloudSessions ? "kept; it stays valid until it expires or is revoked at the provider" : "not contacted; it stays valid until it expires or is revoked at the provider", tone: "waiting" } : { text: localLoginCleared ? "revoked" : "previous session revoked", tone: "ok" }],
       ["Local login", localLoginCleared ? "cleared" : "kept"],
       ...(data.disconnectedSpaces?.length ? [["Spaces disconnected", data.disconnectedSpaces.join(", ")] as [string, string]] : []),
       ["Spaces removed from this computer", String(data.removedRegistrations.length)],
-    ] }, ...(localLoginCleared ? [{ kind: "lines" as const, lines: [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] }] : [])] },
+    ] }, ...(localLoginCleared || endsCloudSessions ? [{ kind: "lines" as const, lines: [
+      ...(localLoginCleared ? [{ text: "Sign in again to use this computer from your spaces.", tone: "hint" as const }] : []),
+      ...(endsCloudSessions ? [{ text: "Cotal also tried once to sign out the Cotal Cloud pages in the desktop app. If that did not work, they may stay signed in until their session expires.", tone: "hint" as const }] : []),
+    ] }] : [])] },
     ...(data.skippedServices.length ? [{ title: "Manager services skipped", blocks: [{ kind: "lines" as const, lines: data.skippedServices }] }] : []),
     ...(conversationWarnings.length ? [{ title: "Conversation retirements not confirmed", blocks: [{ kind: "lines" as const, lines: conversationWarnings }] }] : []),
     ...(localLoginCleared ? [{ title: "Next", blocks: [{ kind: "commands" as const, items: [{ command: "cotal login", description: "Sign in deliberately when needed" }] }] }] : []),
@@ -860,7 +864,7 @@ const authCommands: Command[] = [
       jsonFlag, plainFlag,
       { name: "idp", type: "string", value: "<auth base URL>", description: "Auth base URL, e.g. <origin>/api/auth" },
       { name: "stop-agents", type: "boolean", description: "Stop running agents on this computer for this account's spaces without prompting" },
-      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login without contacting the provider; the provider session and remote Manager registrations stay until they expire or are removed there" },
+      { name: "local", type: "boolean", description: "disconnect this computer's spaces locally and forget its cached login without needing the provider; the provider session and remote Manager registrations stay until they expire or are removed there. For a Cotal Cloud login it also tries once to sign out the Cotal Cloud pages in the desktop app" },
     ],
     run: runLogout,
   },

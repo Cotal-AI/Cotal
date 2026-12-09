@@ -37,7 +37,7 @@ cotal logout [--idp <auth base URL>] [--stop-agents] [--local] [--json|--plain]
 |---|---|
 | `--idp <url>` | Sign out of one specific identity provider. |
 | `--stop-agents` | Stop running agents on this computer for this account's spaces without prompting. |
-| `--local` | Disconnect spaces and forget the cached login on this machine without contacting the provider. |
+| `--local` | Disconnect spaces and forget the cached login on this machine without needing the provider. For a Cotal Cloud login it also tries once to sign out the Cotal Cloud pages in the desktop app; the sign-out completes whatever the answer. |
 
 Sign-out leaves saved conversations at their space authorities. If a newer login replaces the cached session while `logout` runs, `logout` keeps it and reports `localLoginCleared: false`. `serverRevoked` then refers to the previous session. After an ordinary sign-out, the spaces enabled for this computer reconnect when you sign in again. After `--local`, enable a space again to resume hosting its Manager.
 

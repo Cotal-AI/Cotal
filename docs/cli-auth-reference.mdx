@@ -320,8 +320,10 @@ their refusal names the selected sign-in store and a command such as
 These services share the approved provider session, including its expiry and revocation.
 `cotal logout` disconnects this computer from the account's spaces while still signed in,
 revokes the session, and clears the cached login. `cotal logout --local` disconnects this
-computer's spaces and removes matching shared copies on this machine without contacting the
-provider. Independently approved service sessions are not cleared.
+computer's spaces and removes matching shared copies on this machine without needing the provider.
+For a Cotal Cloud login it also makes one request, bounded at five seconds, asking Cotal Cloud to
+end that login's sessions in the desktop app's Cloud pages; the login itself is not revoked, and the
+sign-out completes whatever the answer. Independently approved service sessions are not cleared.
 
 ```bash
 cotal login [--cloud | --idp <auth base URL>] [--client-id <id>] [--no-browser] [--plain]

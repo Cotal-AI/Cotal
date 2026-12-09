@@ -3,6 +3,7 @@ export { observeSpaceQuiescence, type SpaceQuiescenceOptions, type SpaceQuiescen
 export { foldManagerAuthorityRoute, ManagerAuthorityTransportError, preflightManagerAuthorityRoute, retainManagerAuthorityRoute } from "./provider.js";
 export { retireConversations, retryConversationCleanup, signOutIdpSession, type ConversationCleanupResult, type SignOutIdpSessionResult } from "./logout.js";
 export { clearSharedServiceSessions } from "./service-sessions.js";
+export { endCloudSessions, type EndCloudSessionsOutcome } from "./end-cloud-sessions.js";
 export { mintServiceCallerPayloadObserverCreds, type ServiceCallerPayloadBootstrap } from "./service-caller-payload-bootstrap.js";
 export { deriveOwnerToken, deriveOwnerForIdpSubject, platformControlOwner } from "./derive.js";
 export { parsePlatformControlAuthorityRequest, type ManagerAuthorityHolder } from "./platform-control.js";
