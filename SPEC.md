@@ -1299,6 +1299,8 @@ Every revision 58 command keeps its schemas, digests and capability. `spawn`'s s
 its `resume` MAY name an `ncs1_` handle, and its `launchOptions` MAY carry `seat-mode`.
 Revision 62 adds an optional live `source` pin to `harness-sessions`. It changes no other command
 or grant.
+Revision 63 adds the optional `outline` request and the `outline` and `outlineUnreadable` reply
+fields to `run-status`. It changes no other command or grant.
 
 On such a runtime, a caller-supplied persona `config` override MUST be refused before resolving,
 checking or reading its host path. Every path shape MUST receive `failed-precondition` and the
@@ -8776,6 +8778,13 @@ recorded program, which is the value the run list carries for that run. It is re
 program record alone. It is absent when the run has no recorded program. A program record that
 cannot be read or parsed MUST be reported as `programUnreadable: string`, with no `programHash`,
 and never as a hash or as an absent program.
+
+A `run-status` request MAY carry `outline: true`. The view then also carries `outline`, the
+language's outline of the recorded program: every effect and scope its source writes, nested as
+step keys nest, with nothing run. A view MUST NOT carry `outline` unless the request asked for it.
+It is absent when the run has no readable recorded program. A recorded program that the answering
+host reads but refuses to parse MUST be reported as `outlineUnreadable: string` beside its
+`programHash`, with no `outline`, and never as an empty outline.
 
 An open checkpoint's journal step row MAY carry `schema`, the uninterpreted value recorded with
 its question. A status reader MUST preserve a recorded schema, including an empty record or
