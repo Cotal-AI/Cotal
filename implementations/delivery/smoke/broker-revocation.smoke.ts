@@ -17,8 +17,8 @@
  *    the send, naming that run; the next revocation refuses; after a restart it publishes (8a);
  *  - an injected store's note is durable in the store: a fresh process on the same broker run still refuses;
  *  - recovery on a root needs its records to pin a live replacement of the owned broker process the push went to:
- *    records still naming the old process, pinning a dead one, a registry entry naming another root, and a note
- *    with no process pin each refuse; an injected composition recovers only with its own replacement proof;
+ *    records still naming the old process, pinning a dead one, pinning a live process that is not what listens at
+ *    the broker address, a registry entry naming another root, and a note with no process pin each refuse; an injected composition recovers only with its own replacement proof;
  *  - an account with no live connection still has its single server proven.
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -37,7 +37,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 38;
+const EXPECTED_CELLS = 39;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -278,6 +278,18 @@ for (const kind of ["memory", "full"] as const) {
     recordMesh({ space: s.space, server: s.servers, root: mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "brother-")), mode: "auth", origin: "up", ts: new Date().toISOString() });
     const foreign = await refusal(revokeUserKeysAtBroker(s.target, await key()));
     check("a registry entry naming another root refuses: this root did not start the broker at that address", /name no owned broker/.test(foreign), foreign);
+    // A live process that is not the broker: the records pin it, it runs, but it is not what listens at the
+    // address that answered. Refused.
+    const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
+    try {
+      await wait(200);
+      writePidPair(pidfile, unrelated.pid!);
+      s.own(); note();
+      const notBroker = await refusal(revokeUserKeysAtBroker(s.target, await key()));
+      check("records pinning a live process that is not the one listening at the broker address refuse",
+        /is not the process listening at/.test(notBroker), notBroker);
+    } finally { unrelated.kill(); }
+    writePidPair(pidfile, s.proc()!.pid!);
     // A note from before process pins were recorded refuses too: nothing proves which process the push went to.
     s.own(); note({ broker: undefined });
     const unpinned = await refusal(revokeUserKeysAtBroker(s.target, await key()));

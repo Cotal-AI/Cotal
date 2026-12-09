@@ -2070,7 +2070,10 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses. Only a proven replacement of the same controlled broker clears it: the
   same address and a new `server_id`, and on a root its own records pin the broker process the push
-  went to (kept in the note) as exited and now pin a different, running process; an injected
+  went to (kept in the note, only when that process held the address's listening socket) as exited,
+  and now pin a different, running process that holds that listening socket. Where the listener's
+  holder cannot be read (anything but a loopback address on Linux) a root never recovers by itself,
+  and the refusal names the note to remove once the broker run is known to be over. An injected
   composition must supply its own proof of replacement, and without one never clears the note.
 - Every repair of a family whose registrations run the step runs it too (the reconciler and the
   operator's gate repair), and refuses with the step's reason rather than reopen on the ledger

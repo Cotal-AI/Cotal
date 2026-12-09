@@ -33,7 +33,7 @@ import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
 import { NATS_PIDFILE } from "./local-process.js";
-import { assertRecordIdentity, verifyIdentityPin, type ProcessIdentityRecord } from "./pid.js";
+import { assertRecordIdentity, loopbackListeners, verifyIdentityPin, type ProcessIdentityRecord } from "./pid.js";
 import { segmentedKey } from "./space-segmentation.js";
 import { readSystemSigningSeed } from "./system-signing-seed.js";
 
@@ -98,7 +98,7 @@ function claimLock(t: BrokerRevocationTarget): { acquire: () => Promise<() => vo
   if (!id) throw new Error("the secret store reports no identity, so no claim lock can be placed; nothing was revoked");
   if (id.kind === "fs") {
     const lockPath = join(authDir(id.root), `${spaceSegment(t.space)}.claims.lock`);
-    const notePath = join(authDir(id.root), `${spaceSegment(t.space)}.claims-unconfirmed.json`);
+    const notePath = noteLocation(id.root, t.space);
     return {
       acquire: async () => {
         mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
@@ -164,6 +164,10 @@ async function assertControlledReplacement(t: BrokerRevocationTarget, pending: U
     return;
   }
   const refuse = (why: string) => new Error(`an earlier claim publication was never answered, and ${why}, so the new broker run cannot be shown to be this root's own broker restarted with the old run over; restart this root's own stack with \`cotal down\` then \`cotal up\`; nothing was revoked`);
+  // Binding a broker run to its process reads the listening socket's holder, which only a loopback address on
+  // Linux can show. Elsewhere recovery is never proven, and says so.
+  if (!listenerProvable(t.servers))
+    throw new Error(`an earlier claim publication was never answered, and on this host the process serving ${t.servers} cannot be identified (it needs a loopback address on Linux), so no new broker run can be shown to be this root's own broker restarted; nothing was revoked. Once that broker run is known to be over, remove ${noteLocation(id.root, t.space)} to allow publication again`);
   if (!pending.broker) throw refuse("the root's records named no owned broker process when that push was sent");
   const old = assertRecordIdentity(pending.broker).kind;
   if (old !== "gone" && old !== "mismatch") throw refuse(`the broker process the push went to (pid ${pending.broker.pid}) ${old === "match" ? "is still running" : "cannot be shown to have exited"}`);
@@ -171,6 +175,34 @@ async function assertControlledReplacement(t: BrokerRevocationTarget, pending: U
   if (!now) throw refuse(`this root's records name no owned broker for "${t.space}" at ${t.servers}`);
   if (now.pid === pending.broker.pid && now.token === pending.broker.token) throw refuse("this root's records still name the broker process the push went to");
   if (assertRecordIdentity(now).kind !== "match") throw refuse(`the broker process this root's records name (pid ${now.pid}) is not running`);
+  if (!servesAddress(now.pid, t.servers)) throw refuse(`the broker process this root's records name (pid ${now.pid}) is not the process listening at ${t.servers}, which answered as server ${serverId}`);
+}
+
+/** The owned broker process, only when its records' pin is live and it is the very process listening at the
+ *  address the step dials (and so the one whose run answered); `undefined` otherwise, which leaves the note
+ *  without a process and any later recovery refused. */
+function servingOwnedBroker(root: string, space: string, servers: string): ProcessIdentityRecord | undefined {
+  const p = ownedBrokerProcess(root, space, brokerUrlKey(servers));
+  return p && assertRecordIdentity(p).kind === "match" && servesAddress(p.pid, servers) ? p : undefined;
+}
+
+/** Whether this host can name the process listening at `servers`: a loopback address on Linux. */
+function listenerProvable(servers: string): boolean {
+  if (process.platform !== "linux") return false;
+  try {
+    const host = new URL(servers.includes("://") ? servers : `nats://${servers}`).hostname.replace(/^\[|\]$/g, "");
+    return host === "localhost" || host === "::1" || /^127\.\d+\.\d+\.\d+$/.test(host);
+  } catch { return false; }
+}
+
+/** The unconfirmed-publication note's path on a root on disk. */
+const noteLocation = (root: string, space: string) => join(authDir(root), `${spaceSegment(space)}.claims-unconfirmed.json`);
+
+/** Whether `pid` is the process holding the listening socket a loopback `servers` address dials, the only
+ *  socket the step's connections reach (Linux; any other host or platform cannot show it, and answers false). */
+function servesAddress(pid: number, servers: string): boolean {
+  const holders = loopbackListeners(servers);
+  return holders.length === 1 && holders[0] === pid;
 }
 
 /** The broker process `root` started for `space` at `serverKey`, as its records pin it (pid and start token):
@@ -195,9 +227,9 @@ function ownedBrokerProcess(root: string, space: string, serverKey: string): Pro
     if (!entry || entry.origin !== "up" || canonicalRoot(entry.root) !== canonical || brokerUrlKey(entry.server) !== serverKey) return undefined;
   } catch { return undefined; }
   const pin = verifyIdentityPin(join(root, ".cotal", NATS_PIDFILE));
-  if (pin.kind === "match") return pin.record;
-  if (pin.kind === "mismatch") return pin.record;
-  return undefined;
+  // A reused pid (`mismatch`) still names the recorded process, which is not running: every caller checks the
+  // record against the live process, so it is refused as a current broker and accepted only as an exited one.
+  return pin.kind === "match" || pin.kind === "mismatch" ? pin.record : undefined;
 }
 
 /** Whether the store is a root on disk (its saved trust is read and written there). */
@@ -216,7 +248,7 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
 /** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only on "jwt updated". */
 async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimLock>, sys: { pub: string; signingSeed: string }, accountPub: string, accountJwt: string, serverId: string): Promise<void> {
   const pusher = newIdentity();
-  const id = t.store.identity, owned = id?.kind === "fs" ? ownedBrokerProcess(id.root, t.space, brokerUrlKey(t.servers)) : undefined;
+  const id = t.store.identity, owned = id?.kind === "fs" ? servingOwnedBroker(id.root, t.space, t.servers) : undefined;
   await lock.writeNote({ v: 1, serverId, servers: brokerUrlKey(t.servers), pushKey: pusher.id, at: new Date().toISOString(), ...(owned ? { broker: owned } : {}) });
   const creds = await mintClaimsUpdaterCreds(sys, accountPub, pusher);
   const nc = await dialerFor(t.servers)({
