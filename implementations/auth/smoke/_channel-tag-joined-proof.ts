@@ -67,7 +67,9 @@ async function clockIsNotSubstituted(broker: HostedAuthFixture, account: HostedA
 }
 
 type ExternalVariant = "typed" | "legacy" | "predecessor" | "revision" | "legacy-phase";
-const externalRefusals: Record<"predecessor" | "revision" | "legacy-phase", string> = {
+const externalRefusals: Record<ExternalVariant, string> = {
+  typed: "well-formed typed terminal",
+  legacy: "well-formed legacy stop with a decision",
   predecessor: "typed terminal that names a predecessor other than the previous position",
   revision: "typed terminal that names a policy revision other than the one in the head",
   "legacy-phase": "legacy stop whose decision phase does not match the stop reason",
@@ -90,12 +92,6 @@ async function externalTerminal(broker: HostedAuthFixture, account: HostedAuthAc
     const outcome = await f.editHere(edit).then(() => undefined, (error: unknown) => error);
     const after = await f.read();
     assert.equal((await f.manager.streams.info(f.stream)).state.last_seq, before.position + 1, "the record is in the stream either way: the broker append is not what refuses it");
-    if (variant === "typed" || variant === "legacy") {
-      assert.equal(outcome, undefined, `${variant}: a well-formed external terminal is accepted`);
-      assert.deepEqual(after, { position: before.position + 1, head: edit(before.head, before.position) });
-      assert.equal((await f.pinnedStore!.read())?.revision, before.position + 1, `${variant}: and read back through the log reader`);
-      return;
-    }
     assert(outcome instanceof Error, `${variant}: ${externalRefusals[variant]} is refused when the next read replays it`);
     assert.equal(outcome.name, "ChannelTagStoreUnavailable");
     assert.match(outcome.message, /invalid retained history transition/);
@@ -105,8 +101,11 @@ async function externalTerminal(broker: HostedAuthFixture, account: HostedAuthAc
   } finally { await f.close(); }
 }
 
+// An outside record that turns a pending registration into a typed terminal or a legacy stop with a decision is placed in the stream
+// by the fixture (the broker keeps the bytes, read from the stream's last sequence and the store's head). The log reader must refuse
+// it: the fixture's own read through the pinned store rejects with the store's unavailable error and the transition cause, the record
+// stays in the stream, and every later read of the stream rejects. All five variants, well-formed or not, assert the same refusal.
 async function externalTerminalNeedsChecks(broker: HostedAuthFixture, account: HostedAuthAccount) {
-  // Each refused variant differs from the accepted typed or legacy control in exactly one field, so that field is the cause.
   for (const variant of ["typed", "legacy", "predecessor", "revision", "legacy-phase"] as const) await externalTerminal(broker, account, variant);
 }
 
@@ -114,6 +113,6 @@ export function joinedProofCells(broker: HostedAuthFixture, account: HostedAuthA
   return [
     ["P2 a Save needs the generations it was checked against at native acceptance", () => saveAuthorityToken(broker, account)],
     ["P2 a missing clock is not substituted", () => clockIsNotSubstituted(broker, account)],
-    ["P2 MARKED DEFAULT Q10 an external terminal needs the typed or legacy checks", () => externalTerminalNeedsChecks(broker, account)],
+    ["P2 an outside record that settles a pending attempt is refused, typed or legacy", () => externalTerminalNeedsChecks(broker, account)],
   ] as const;
 }

@@ -6,9 +6,15 @@ import { decide, pin, policyModule, type FixtureHead } from "./_channel-tag-deci
 import { alice, effectFixture } from "./channel-tag-decision-effects.js";
 import { emptyGuarantee, mixedInventory, pathAuthority } from "./channel-tag-decision-staging.js";
 import { eventHeader, retained } from "./_channel-tag-saved-request.js";
+import { assertReadRefused, observeUnsettled, refusedOutsideRecord } from "./_channel-tag-decision-legacy.js";
 
 type Mode = "same-content" | "lost-ack" | "external" | "late-rival";
 
+// The mode `external` places an outside typed terminal through the fixture just before this operation's own append, and the log reader
+// must refuse it. Read from the broker and the store: the record is the stream's last message with an outside header, every read of the
+// store rejects, and no message follows it. Counted on the stand-in: no cleanup, and the controls stay installed. What this operation's own
+// append and its answer are is observed and printed, and only a settling result is excluded. The mode `same-content` is the legitimate
+// second store binding: its own prepared terminal lands first, and the loser keeps its controls owed and stays unresolved.
 // Every mode runs the staged decision that stops with K because one installed hold cannot be read back, as the
 // partial-install cell does. Its cleanup retires the two readable controls, so one retire entry is one cleanup action.
 async function race(broker: HostedAuthFixture, account: HostedAuthAccount, mode: Mode) {
@@ -31,7 +37,7 @@ async function race(broker: HostedAuthFixture, account: HostedAuthAccount, mode:
       registrations: { [original.key]: { ...head.registrations[original.key]!, terminal: stop(head, position) } } });
     store.append = async (snapshot, head) => {
       if (mode === "same-content") results.rival = await rival.append(await rival.read() ?? snapshot, structuredClone(head));
-      if (mode === "external") await f.editHere(external);
+      if (mode === "external") await refusedOutsideRecord(() => f.editHere(external), "outside typed terminal");
       results.own = await append(snapshot, head);
       if (mode === "late-rival") results.rival = await rival.append(stale!, structuredClone(head));
       return results.own;
@@ -48,23 +54,30 @@ async function race(broker: HostedAuthFixture, account: HostedAuthAccount, mode:
         return ack;
       };
     }
-    let seen;
-    try { seen = await decide(f, original, basis); } finally { nc.request = request; store.append = append; }
+    let seen, thrown: { error: unknown } | undefined;
+    try { seen = await decide(f, original, basis); }
+    catch (error) { if (mode !== "external") throw error; thrown = { error }; }
+    finally { nc.request = request; store.append = append; }
     const cleanups = trace.filter(([step]) => step === "retire").length;
     const after = await f.read();
+    if (mode === "external") observeUnsettled("external-mode", thrown ?? { value: seen }, original.transportId, `; own append: ${String(results.own)}`);
     const kinds = (await retained(f, before.position + 1)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
     assert.notEqual(results.own, mode === "late-rival" ? "unknown" : "landed", "the append that reached the broker decides what this operation's append reported");
     if (mode === "external") {
       assert.deepEqual(after, { position: before.position + 1, head: external(before.head, before.position) });
-      assert.deepEqual({ kinds, cleanups, seen: seen.kind, relinquished: f.relinquished }, { kinds: ["external"], cleanups: 0, seen: "unresolved",
-        relinquished: [original.attempt] }, "the pending request is not settled by the external terminal and stays owed to recovery");
+      assert.deepEqual({ kinds, cleanups }, { kinds: ["external"], cleanups: 0 }, "the refused record is the only message and runs no cleanup");
+      await assertReadRefused(f, "external-mode: every read of the store refuses the record");
     } else {
       const terminal = stop(before.head, before.position + 1);
       assert.deepEqual(after, { position: before.position + 2, head: { ...before.head, fence: before.head.fence + 1,
         registrations: { [original.key]: { ...before.head.registrations[original.key], terminal } } } }, "one terminal is stored");
       assert.deepEqual(kinds, ["prepare", "terminal"], "exactly one marker and terminal pair is retained");
     }
-    if (mode === "same-content") assert.equal(results.rival, "landed");
+    if (mode === "same-content") {
+      assert.equal(results.rival, "landed");
+      assert.equal(seen?.kind, "unresolved");
+      assert.deepEqual(f.relinquished, [original.attempt]);
+    }
     if (mode === "late-rival") assert.notEqual(results.rival, "landed");
     if (mode === "lost-ack") assert.equal(lost, 1);
     const own = mode === "lost-ack" || mode === "late-rival";

@@ -3,7 +3,8 @@ import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixtur
 import type { DecisionCut } from "../src/channel-tag-gates.js";
 import { transitionHeader } from "../src/channel-tag-log-records.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
-import { agent, decide, decisionModule, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { agent, decide, decisionModule, memberKey, operationId, pin, policyModule, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { assertReadRefused, observeUnsettled, refusedOutsideRecord } from "./_channel-tag-decision-legacy.js";
 import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
@@ -468,27 +469,62 @@ async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAut
 type Handoff = { f: Fixture; original: Creator; basis: Awaited<ReturnType<typeof pin>>; before: Awaited<ReturnType<Fixture["read"]>>;
   trace: Trace[]; paths: ReturnType<typeof pathAuthority>; controls: readonly Control[]; operation: Operation; decided: unknown };
 
-// Retire calls and installed controls are counted on the stand-in; the store and the retained log are read from the broker.
-async function earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided }: Handoff) {
+function handoffProbes({ f, trace, paths, controls }: Pick<Handoff, "f" | "trace" | "paths" | "controls">) {
   const retires = () => trace.filter(([step]) => step === "retire").length;
   let acquired: Control[] = [];
   const owners = async () => {
     const cut = { snapshot: { head: (await f.read()).head } } as unknown as DecisionCut;
     return acquired.map((control) => paths.inspect(cut, control).owner);
   };
+  const collect = () => {
+    acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
+    assert.equal(acquired.length, controls.length);
+    return acquired;
+  };
+  return { retires, owners, collect };
+}
+
+// A fixture outside record that settles the pending attempt is placed at revalidation and the log reader must refuse it.
+// Read from the broker and the store: the record is the stream's last message at the next position with an outside header, reading the
+// store rejects with the store's unavailable error, and nothing follows it. Counted on the stand-in: no retire call, and every acquired
+// control is still installed and owned by this operation. What decide answers is observed and printed, and only a settling result is excluded.
+async function outsideTerminal(handoff: Handoff) {
+  const { f, original, basis, before, operation, decided } = handoff;
+  const { retires, owners, collect } = handoffProbes(handoff);
+  const outcome = await decide(f, original, basis).then((value) => ({ value }), (error: unknown) => ({ error }));
+  observeUnsettled("outside-terminal decide", outcome, original.transportId, `; retire calls on the stand-in: ${retires()}`);
+  const acquired = collect();
+  assert.equal(retires(), 0, "count of retire calls on the stand-in: the refused record authorizes no cleanup");
+  assert.deepEqual(await owners(), acquired.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
+  assert.deepEqual(await f.read(), decided, "read from the broker: the stream's head is the outside record");
+  const { state } = await f.manager.streams.info(f.stream);
+  assert.deepEqual([state.messages, state.last_seq], [before.position + 1, before.position + 1], "read from the broker: no message after the outside record");
+  const edit = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
+  assert(edit?.header?.get(transitionHeader)?.startsWith("external:"), "read from the broker: the one new message is the outside record");
+  await assertReadRefused(f, "outside-terminal: every read of the store refuses the record");
+}
+
+// Retire calls and installed controls are counted on the stand-in; the store and the retained log are read from the broker.
+// A second store binding of the same space lands its own prepared terminal, so the stream holds two messages (a prepare marker at
+// before.position + 1 and the terminal at before.position + 2) and the ticket's basis is the position the revalidation read, the terminal's.
+async function earlierTerminal(handoff: Handoff) {
+  const { f, original, basis, before, trace, controls, operation, decided } = handoff;
+  const { retires, owners, collect } = handoffProbes(handoff);
   assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") },
     `an earlier terminal found at revalidation is handed off; retire calls on the stand-in: ${retires()}`);
-  acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
+  const acquired = collect();
   assert.equal(retires(), 0, "count of retire calls on the stand-in: this invocation appended nothing, so it cleans nothing");
-  assert.equal(acquired.length, controls.length);
   assert.deepEqual(await owners(), acquired.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
   assert.deepEqual(f.relinquished, [original.attempt]);
-  assert.deepEqual(f.abandoned, [{ key: original.key, attempt: original.attempt, basis: before.position + 1 }], "one ticket for this key, attempt and basis");
-  assert.deepEqual(await f.read(), decided, "read from the broker: the store holds only the outside edit");
+  assert.deepEqual(f.abandoned, [{ key: original.key, attempt: original.attempt, basis: before.position + 2 }], "one ticket for this key, attempt and basis");
+  assert.deepEqual(await f.read(), decided, "read from the broker: the store holds the other binding's terminal");
   const { state } = await f.manager.streams.info(f.stream);
-  assert.deepEqual([state.messages, state.last_seq], [before.position + 1, before.position + 1], "read from the broker: no message after the outside edit");
-  const edit = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
-  assert(edit?.header?.get(transitionHeader)?.startsWith("external:"), "read from the broker: the one new message is the outside edit");
+  assert.deepEqual([state.messages, state.last_seq], [before.position + 2, before.position + 2], "read from the broker: no message after the terminal");
+  const kinds = [];
+  for (const seq of [before.position + 1, before.position + 2]) {
+    kinds.push((await f.manager.streams.getMessage(f.stream, { seq }))?.header?.get(transitionHeader)?.split(":", 1)[0]);
+  }
+  assert.deepEqual(kinds, ["prepare", "terminal"], "read from the broker: the two new messages are the marker and the terminal");
   await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
   const recover = decisionModule?.recoverStagedChannelTagWrite;
   assert(recover, "the handed-off controls need C7 recovery");
@@ -505,18 +541,30 @@ async function earlierTerminal({ f, original, basis, before, trace, paths, contr
 
 async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { controls, profile, rules, grants } = mixedInventory();
-  for (const variant of ["owner", "ack", "ack-readable", "earlier-terminal"] as const) {
+  for (const variant of ["owner", "ack", "ack-readable", "outside-terminal", "earlier-terminal"] as const) {
     const trace: Trace[] = [];
     const paths = pathAuthority(trace, { hidden: variant.startsWith("ack") ? "mediated" : undefined });
     const gate6 = { ...paths, beforeRevalidate: async () => {
       if (variant === "owner") f.loseOwner();
-      else if (variant === "earlier-terminal") {
-        await f.editHere((head, predecessor) => {
+      else if (variant === "outside-terminal") {
+        // The refused record makes the fixture's own read reject; that rejection is asserted here and the hook returns normally,
+        // so what decide does next is its own reaction to the refused record.
+        await refusedOutsideRecord(() => f.editHere((head, predecessor) => {
           const [key, row] = Object.entries(head.registrations)[0]!;
           return { ...head, fence: head.fence + 1, registrations: { [key]: { ...row,
             terminal: { kind: "stop", phase: "projected", reason: "K", revision: "7", at: head.now!, predecessor, ceiling: "cap-2" },
           } } };
-        });
+        }), "outside typed terminal");
+      } else if (variant === "earlier-terminal") {
+        // A second store binding of the same space lands its own prepared terminal: a prepare marker and the terminal.
+        const other = await policyModule!.openChannelTagPolicyStore({ ...f.openOptions, ...f.inspector });
+        const snapshot = await other.read();
+        assert(snapshot && snapshot.head.now !== null);
+        const [key, row] = Object.entries(snapshot.head.registrations)[0]!;
+        const terminal = { kind: "stop", phase: "projected", reason: "K", revision: "7", at: snapshot.head.now,
+          predecessor: snapshot.revision, ceiling: "cap-2" } as const;
+        assert.equal(await other.append(snapshot, { ...snapshot.head, fence: snapshot.head.fence + 1, lastTime: snapshot.head.now,
+          registrations: { [key]: { ...row, terminal } } }), "landed");
       } else f.loseTerminalAck(variant === "ack-readable");
     } };
     const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
@@ -528,13 +576,15 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const installed = [["generations"], ...controls.map((intent) => ["register", intent, operation]),
         ...controls.map((intent) => ["acquire", intent, operation])];
       const selected = variant.startsWith("ack") ? [...installed, ["generations"], ...controls.map((intent) => ["inspect", intent])] : installed;
-      const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position + Number(variant !== "earlier-terminal"),
+      const outside = variant === "outside-terminal";
+      const terminal = { kind: "stop", revision: "7", at: before.head.now, predecessor: before.position + Number(!outside),
         ...(variant === "owner" ? { phase: "before-target", reason: "A" } : { phase: "projected", ceiling: "cap-2", reason: "K" }) };
-      const decided = { position: before.position + (variant === "owner" ? 3 : variant === "earlier-terminal" ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1, registrations: {
-        [original.key]: { ...before.head.registrations[original.key], terminal },
-      } } };
-      if (variant === "earlier-terminal") {
-        await earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided });
+      const decided = { position: before.position + (variant === "owner" ? 3 : outside ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1,
+        ...(variant === "earlier-terminal" ? { lastTime: before.head.now } : {}), registrations: {
+          [original.key]: { ...before.head.registrations[original.key], terminal },
+        } } };
+      if (outside || variant === "earlier-terminal") {
+        await (outside ? outsideTerminal : earlierTerminal)({ f, original, basis, before, trace, paths, controls, operation, decided });
         continue;
       }
       if (variant === "ack-readable") {

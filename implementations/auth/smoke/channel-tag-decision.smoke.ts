@@ -14,7 +14,7 @@ import { guaranteeCells } from "./channel-tag-decision-guarantee.js";
 import { finalReadyCells } from "./channel-tag-decision-ready.js";
 import { stagingCells } from "./channel-tag-decision-staging.js";
 import { cleanupOwnerCells } from "./channel-tag-decision-cleanup-owner.js";
-import { legacyCells } from "./_channel-tag-decision-legacy.js";
+import { assertReadRefused, legacyCells, refusedOutsideRecord } from "./_channel-tag-decision-legacy.js";
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
   original: Creator, control: { floor?: number; fenced?: boolean; stop?: "A" | "K" },
@@ -201,24 +201,32 @@ async function expiryAndPrior(broker: HostedAuthFixture, account: HostedAuthAcco
         },
       });
   }
-  // STAND-IN: seed a pre-target P at a live cut, then expire under a separate broker position.
-  await firstCutCase(broker, account, (head) => ({ ...head, now: 1100, lastTime: 1100 }),
-    (original) => ({ kind: "prior", reason: "P", application: reply(original.transportId, "P") }), {}, {
-      pinBeforeEdit: true,
-      before: async (f, original) => {
-        await f.editFixtureHead((head, position) => {
-          assert.equal(head.now, 1000);
-          const row = head.registrations[original.key];
-          assert(row);
-          return { ...head, registrations: { ...head.registrations, [original.key]: {
-            ...row, stop: "P", decision: { phase: "before-target", at: head.now, predecessor: position },
-          } } };
-        });
-        const timely = await f.read();
-        assert.equal(timely.head.now, 1000);
-        assert.equal(timely.head.registrations[original.key]?.stop, "P");
-      },
-    });
+  await outsideLegacyPriorIsRefused(broker, account);
+}
+
+// The fixture places a legacy stop P with a before-target decision on the pending registration as an outside record, at the live cut.
+// The log reader must refuse it: the fixture's read through the pinned store rejects with the store's unavailable error, the record is the
+// last message of the stream (read from the broker), every later read rejects, and the stand-in lists show no relinquishment or ticket.
+async function outsideLegacyPriorIsRefused(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account);
+  try {
+    const original = await f.register();
+    const before = await f.read();
+    const edit = (head: FixtureHead, position: number): FixtureHead => {
+      assert.equal(head.now, 1000);
+      const row = head.registrations[original.key];
+      assert(row);
+      return { ...head, registrations: { ...head.registrations, [original.key]: {
+        ...row, stop: "P", decision: { phase: "before-target", at: head.now, predecessor: position },
+      } } };
+    };
+    await refusedOutsideRecord(() => f.editFixtureHead(edit), "legacy P before the target");
+    const { state } = await f.manager.streams.info(f.stream);
+    assert.deepEqual([state.messages, state.last_seq], [before.position + 1, before.position + 1], "read from the broker: no message follows the record");
+    assert.deepEqual(await f.read(), { position: before.position + 1, head: edit(before.head, before.position) }, "the record stays in the stream");
+    await assertReadRefused(f, "legacy P before the target: every later read refuses it too");
+    assert.deepEqual([f.relinquished, f.abandoned], [[], []]);
+  } finally { await f.close(); }
 }
 
 const { check, finish, passed, failed } = createSuite();
