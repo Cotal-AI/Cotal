@@ -299,7 +299,7 @@ async function fenceOutcomes(s: Stack): Promise<void> {
   // 4e: a fence that committed, then a crash before the reopen: every completer finds it and none completes.
   f = await attributedFreeze(s);
   await writeSpec(f, f.value, [REPAIR_FENCE_HEADER, opMark(f.opId, f.freezeToken)]);
-  const resumed = await refusal(f.barrier.reopen(f.freezeToken, { generation: 99, processEpoch: 99, registrationRevision: 99, nameAuthorityRevision: 0 }).then((ok) => { if (!ok) throw new Error("reopen lost"); }));
+  const resumed = await refusal(Promise.resolve(f.barrier.reopen(f.freezeToken, { generation: 99, processEpoch: 99, registrationRevision: 99, nameAuthorityRevision: 0 })).then((ok: boolean) => { if (!ok) throw new Error("reopen lost"); }));
   await wait((f.executor.exp + 62) * 1000 - Date.now());
   r = await repair(s);
   after = await gateOf();

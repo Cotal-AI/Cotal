@@ -584,7 +584,7 @@ export function endpointRegistrationBarrier(
 /** Claim a frozen, attributed registration gate for one repair (§13.1): a CAS at `expectedRevision`
  *  that writes the same frozen row with `op.repairClaim` set, replacing any earlier claim. The
  *  freeze stays under the same op and keeps the freeze's own revision as `freezeToken`, so the
- *  original's reopen, pinned to that revision, can no longer win. Returns the claimed revision, or
+ *  original's reopen, pinned to that revision, loses its CAS. Returns the claimed revision, or
  *  null when the CAS lost (the gate moved). */
 export async function claimFrozenRegistration(
   kv: KV,

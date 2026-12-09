@@ -81,7 +81,7 @@ export const eligibleAtMs = (executor: GateOpExecutor): number => (executor.exp 
 
 /** A failure after the gate is open, in a heal or a re-mint: the mint, a store-credential put or the
  *  adoption. The gate stands, and the renewal owner retries every minute until the daemon reports the
- *  credential bound or the gate is no longer open at `epoch`. */
+ *  credential bound or the gate has left the open state at `epoch`. */
 export class PostReopenFailure extends Error {
   constructor(readonly endpoint: string, readonly healed: boolean, readonly epoch: number, readonly step: string, cause: unknown) {
     super(`${endpoint}: ${healed ? "the frozen registration was completed (or aborted) and the gate is open" : "the gate is open"} at epoch ${epoch}, but ${step} failed: ${(cause as Error)?.message ?? String(cause)}; retrying every minute`);
