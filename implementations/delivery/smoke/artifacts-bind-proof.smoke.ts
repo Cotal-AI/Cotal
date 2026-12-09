@@ -1,10 +1,13 @@
 /**
  * The daemon-served endpoint's bind proof and serve fence, without a broker (A1, plan section 2, E4/S15).
  *
- *  - Claims equality: `assertServeCandidateClaims` takes a candidate only when its JWT names the
- *    persisted serve nkey and carries exactly the rows the derived grant implies plus its own inbox.
- *    Each way to be wrong is its own cell: another nkey, a missing command row (a partial subscribe
- *    set), a reply row pinned to another epoch, an extra row, a deny row, and a credential with no rows.
+ *  - Claims equality: `assertServeCandidateClaims` takes a candidate only when its JWT is under the
+ *    persisted serve principal (or, from before each credential had its own key, signed on the serve key
+ *    itself) and carries exactly the rows the derived grant implies plus its own key's inbox. A fresh key
+ *    under that principal is accepted. Each way to be wrong is its own cell: another key under no such
+ *    principal, a fresh key under another principal, a fresh key with the serve key's inbox, a missing
+ *    command row (a partial subscribe set), a reply row pinned to another epoch, an extra row, a deny
+ *    row, and a credential with no rows.
  *  - The serve fence: a handler that captured its generation refuses before an effect once a quiesce
  *    ends that generation, with `outcome: not-executed`; a held handler released after the quiesce
  *    does nothing; a regained lease does not revive an old generation.
@@ -26,7 +29,7 @@ import { attachmentIndexKey, attachmentKey, attachmentKeyDigest, channelAttachme
 /** A manager no cell reaches: an adoption refused before the bind starts never reads the gate. */
 const unreachedJsm = new Proxy({}, { get: () => { throw new Error("no broker in this cell"); } }) as JetStreamManager;
 
-const EXPECTED_CELLS = 19;
+const EXPECTED_CELLS = 22;
 const { check, finish, passed, failed } = createSuite();
 
 const space = "bindproof";
@@ -43,10 +46,11 @@ const grantAt = (epoch: number): EpServeGrant => authorizeTrustedServeSnapshot({
 /** A credential for `id` carrying exactly `pub`/`sub` (and any deny). The claims check reads the
  *  decoded claims and never the signature (the broker verifies that at connect), so the token is
  *  built unsigned here: what is graded is the rows, which is all this check decides on. */
-async function credsWith(id: Identity, pub: string[], sub: string[], deny?: { pub?: string[]; sub?: string[] }): Promise<string> {
+async function credsWith(id: Identity, pub: string[], sub: string[], deny?: { pub?: string[]; sub?: string[] }, principal?: string): Promise<string> {
   const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString("base64url");
   const claims = { sub: id.id, iss: "ABINDPROOF", nats: {
     pub: { allow: pub, ...(deny?.pub ? { deny: deny.pub } : {}) }, sub: { allow: sub, ...(deny?.sub ? { deny: deny.sub } : {}) }, type: "user", version: 2,
+    ...(principal ? { tags: [`principal:${principal}`] } : {}),
   } };
   return credsFromJwt(`${b64({ typ: "JWT", alg: "ed25519-nkey" })}.${b64(claims)}.unsigned`, id);
 }
@@ -66,7 +70,19 @@ check("a candidate carrying exactly the derived rows plus its inbox is accepted"
 
 const otherKey = newIdentity();
 const wrongKey = refusal(() => assertServeCandidateClaims(credsWith0, grant, otherKey.id));
-check("a candidate that does not name the persisted serve nkey is refused", wrongKey?.startsWith("permission-denied") === true && /serve nkey/.test(wrongKey), wrongKey);
+check("a candidate on another key and under no principal of the persisted serve identity is refused", wrongKey?.startsWith("permission-denied") === true && /persisted serve principal/.test(wrongKey), wrongKey);
+
+// A serve credential on its own fresh key, under the persisted serve principal, with that key's own inbox.
+const fresh = newIdentity();
+const freshCreds = await credsWith(fresh, rows.pub, [...rows.sub, `_INBOX_${fresh.id}.>`], undefined, `local.${serve.id}`);
+const freshAccepted = refusal(() => assertServeCandidateClaims(freshCreds, grant, serve.id));
+check("a candidate on a fresh key under the persisted serve principal, with its own key's inbox, is accepted", freshAccepted === undefined, freshAccepted);
+const freshOtherPrincipal = await credsWith(fresh, rows.pub, [...rows.sub, `_INBOX_${fresh.id}.>`], undefined, `local.${otherKey.id}`);
+const freshWrong = refusal(() => assertServeCandidateClaims(freshOtherPrincipal, grant, serve.id));
+check("a candidate on a fresh key under another principal is refused", freshWrong?.startsWith("permission-denied") === true && /persisted serve principal/.test(freshWrong), freshWrong);
+const freshServeInbox = await credsWith(fresh, rows.pub, [...rows.sub, inbox], undefined, `local.${serve.id}`);
+const freshInboxWrong = refusal(() => assertServeCandidateClaims(freshServeInbox, grant, serve.id));
+check("a fresh-key candidate whose inbox row names the serve key rather than its own is refused", freshInboxWrong?.startsWith("permission-denied") === true && /missing \[/.test(freshInboxWrong), freshInboxWrong);
 
 const listRows = rows.sub.filter((r) => r.includes(`.${ARTIFACTS_LIST_COMMAND}.`));
 const partial = await credsWith(serve, rows.pub, [...rows.sub.filter((r) => !listRows.includes(r)), inbox]);

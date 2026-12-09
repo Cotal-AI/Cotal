@@ -820,6 +820,8 @@ export async function mintCreds(
       // lineage is the root anchor (not owner/actor principal components).
       sourceChain: ["root"],
       ...(validDates.exp !== undefined ? { exp: validDates.exp } : {}),
+      // The issue time travels with the key, so the ledger row can name both for a broker revocation.
+      iat: credsClaims(creds).iat!,
     });
   }
   return creds;
@@ -1032,6 +1034,43 @@ export async function mintAccountCensusCreds(
   }, { signer: nativeNkeySigner(new TextEncoder().encode(auth.sys.signingSeed)), exp });
   if (exp <= Math.floor(Date.now() / 1000)) throw new Error("account census credential expired before release");
   return new TextDecoder().decode(fmtCreds(jwt, user));
+}
+
+/** Mint a one-push SYSTEM-account user that may only update ONE account's claim and read its own replies:
+ *  `$SYS.REQ.ACCOUNT.<account>.CLAIMS.UPDATE` and `_INBOX_<key>.>`. Valid 60 s, never stored: the
+ *  broker-revocation step mints one per publication (SPEC 13.1). Its subject grant scopes the account,
+ *  not the content of the claim; the content's authority is the operator signature on the claim. */
+export async function mintClaimsUpdaterCreds(sys: { pub: string; signingSeed: string }, accountPub: string, identity: Identity): Promise<string> {
+  if (!isAccountNkey(accountPub)) throw new Error("mintClaimsUpdaterCreds: not an account public key");
+  const user = fromSeed(new TextEncoder().encode(identity.seed));
+  if (!isUserNkey(identity.id) || user.getPublicKey() !== identity.id) throw new Error("mintClaimsUpdaterCreds: the identity does not match its user key");
+  const jwt = await encodeUser("claims-updater", fromPublic(identity.id), fromPublic(sys.pub), {
+    pub: { allow: [`$SYS.REQ.ACCOUNT.${accountPub}.CLAIMS.UPDATE`] }, sub: { allow: [`_INBOX_${identity.id}.>`] },
+  }, { signer: nativeNkeySigner(new TextEncoder().encode(sys.signingSeed)), exp: Math.floor(Date.now() / 1000) + 60 });
+  return new TextDecoder().decode(fmtCreds(jwt, user));
+}
+
+/** Re-sign `accountJwt` (an account claim this broker's operator signed) with each `{ key, at }` added to
+ *  its revocations where the key is not already revoked; an existing entry is kept as it stands, unless the
+ *  entry is marked `raise`, which advances an earlier entry to `at` and never lowers it (a key no JWT is
+ *  signed on again, SPEC 13.1). Every other claim field is carried over, including the claim's own expiry.
+ *  `at` must be a positive whole number of seconds. */
+export async function addAccountRevocations(operatorSeed: string, accountJwt: string, keys: readonly { key: string; at: number; raise?: true }[]): Promise<string> {
+  if (!operatorSeed) throw new Error("addAccountRevocations: the broker operator seed is required - a stripped broker cannot re-sign the space account");
+  for (const { key, at } of keys) {
+    if (!isUserNkey(key)) throw new Error("addAccountRevocations: not a user public key");
+    if (!Number.isSafeInteger(at) || at <= 0) throw new Error("addAccountRevocations: at must be a positive whole number of seconds");
+  }
+  const claims = decode<Account>(accountJwt);
+  const okp = fromSeed(new TextEncoder().encode(operatorSeed));
+  if (claims.iss !== okp.getPublicKey() || !isAccountNkey(claims.sub ?? ""))
+    throw new Error("addAccountRevocations: the account was not signed by this broker's operator - refusing to re-sign it");
+  const revocations = { ...(claims.nats.revocations ?? {}) };
+  for (const { key, at, raise } of keys)
+    if (revocations[key] === undefined || (raise && revocations[key]! < at)) revocations[key] = at;
+  return encodeAccount(claims.name, claims.sub!, { ...claims.nats, revocations }, {
+    signer: okp, ...(claims.exp !== undefined ? { exp: claims.exp } : {}), ...(claims.nbf !== undefined ? { nbf: claims.nbf } : {}),
+  });
 }
 
 /** Mint the scoped `connection-evictor` creds — the kick-only SYSTEM-account user for live

@@ -17,15 +17,18 @@
 import { createHash } from "node:crypto";
 import {
   authorizeServeGrant, contractArtifactCanonicalBytes, contractStoreContext,
-  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, parseEndpointGate, reconcileEndpointGate,
+  DEV_OWNER, endpointRegistrationBarrier, epgateKey, GateReconcileRefused, mintCreds, mintLifecycleUid, newIdentity, parseEndpointGate, reconcileEndpointGate,
   principalKey, provisionEndpointGateOpen, publishContractArtifact, readEndpointGateGeneration,
   registerServiceInstance, serveIssuanceGateKv, SERVICE_READY, withEndpointServeExecutorSession,
-  writeServiceStatus, jwtFromCreds,
+  writeServiceStatus, jwtFromCreds, credentialIdOf, credsClaims, type EpServeLedgerRow, type SecretStore,
   type ClusterDocument, type ContractClosureManifest, type EpServeGrant, type Identity,
   type ServiceNameAuthority, type SpaceAuth,
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
+import { revokeUserKeysAtBroker } from "./broker-revocation.js";
+import { membershipObserverCredsKey } from "./space-segmentation.js";
+import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
 /** What a daemon-served endpoint brings: its name and its built-in contract. */
 export interface DaemonEndpointContract {
@@ -43,9 +46,14 @@ export interface DaemonEndpointTarget {
   tls?: boolean;
   /** The persisted instance id: the same id on every start, so a restart is a takeover. */
   instanceId: string;
-  /** The persisted serve identity: the same nkey on every start, so the gate's principal holds. */
+  /** The persisted serve identity: the gate's principal on every start. Its public key is the principal's
+   *  actor; each serve credential is signed on a fresh key of its own under that principal. */
   serveIdentity: Identity;
   log: (line: string) => void;
+  /** The space's secret store. With it, a takeover revokes the superseded serve keys at the broker (SPEC
+   *  13.1): it holds the claim lock, the retained serve credential for a pre-upgrade row, and the observer
+   *  credential for the single-server proof. */
+  store?: SecretStore;
 }
 
 /** The SHA-256 of a credential's user JWT, hex: the token a daemon's `serveState` reports. */
@@ -106,6 +114,7 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
       const barrier = endpointRegistrationBarrier(authKv, t.space, {
         endpoint, instanceId: t.instanceId, opId,
         evict: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
+        ...(t.store ? brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
       });
       const spec = { endpoint, owner: DEV_OWNER, clusterDigests: [cluster.closureDigest], protocol: { v: 1 as const } };
       ({ processEpoch } = await registerServiceInstance(recordsKv, {
@@ -123,9 +132,34 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     const grant = await authorizeServeGrant(recordsKv, {
       space: t.space, endpoint, instanceId: t.instanceId, epoch: processEpoch, holder: { owner: DEV_OWNER }, authority, readClusterArtifact, readProcessEpoch,
     });
-    const creds = await mintCreds(t.auth, t.serveIdentity, "endpoint-serve", { serveIssuance: fence, endpointServe: grant });
+    // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
+    // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
+    const creds = await mintCreds(t.auth, newIdentity(), "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
+}
+
+/** The barrier's broker-revocation inputs for a daemon-served endpoint: the stock step, and the recovery of a
+ *  pre-upgrade row's key from the retained serve credential bound to that exact row (its digest is the
+ *  row's `credentialId`, its subject's principal is the row's holder, its expiry is the row's). A store
+ *  without an observer credential cannot prove a single server, so the step refuses there. Every caller that
+ *  finishes a daemon-served endpoint's barrier composes this, `cotal manager reconcile-gate` included. */
+export function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, "space" | "servers" | "tls" | "auth" | "log">, store: SecretStore, endpoint: string) {
+  const composition = store.identity?.kind === "fs" ? { injected: false as const, root: store.identity.root } : { injected: true as const };
+  return {
+    revokeAtBroker: async (keys: readonly { key: string; at: number; raise?: true }[]) => {
+      const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
+      if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
+      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
+    },
+    recoverLegacyKey: async (row: EpServeLedgerRow) => {
+      const retained = await store.get(daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));
+      if (!retained || credentialIdOf(retained) !== row.credentialId) return undefined;
+      const claims = credsClaims(retained);
+      if (!claims.sub || principalKey(DEV_OWNER, claims.sub).key !== row.holderPrincipal || claims.exp !== row.exp) return undefined;
+      return claims.sub;
+    },
+  };
 }
 
 /** The bucket handle the reconciler takes, without a direct `@nats-io/kv` dependency here. */
@@ -143,6 +177,7 @@ async function resumeFrozenRegistration(t: DaemonEndpointTarget, authKv: GateKv,
       kv: authKv, recordsKv, space: t.space, endpoint, instanceId: t.instanceId,
       probeHolder: makeManagerHolderLivenessProbe({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
       evictHolders: makeManagerEndpointHolderEvictor({ space: t.space, servers: t.servers, auth: t.auth, tlsRequired: t.tls, log: t.log, unreachableWaitMs: DELIVERY_ADMIN_BOOT_WAIT_MS }),
+      ...(t.store ? brokerRevocationForDaemonEndpoint(t, t.store, endpoint) : {}),
       log: t.log,
     });
     t.log(`✓ ${endpoint}/${t.instanceId}: a frozen registration was completed and its gate reopened at generation ${report.reopenedAtGeneration}; registering`);

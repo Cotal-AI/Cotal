@@ -656,6 +656,9 @@ export interface EpServeLedgerRow {
   sourceChain: readonly string[];
   state: "active" | "revoked";
   exp?: number;
+  /** The credential's issue time (JWT `iat`). With it, the durable row records `credentialKey` so a
+   *  barrier can revoke that key at the broker; without it the row keeps neither (SPEC 13.1). */
+  iat?: number;
   generation: number;
   processEpoch: number;
   registrationRevision: number;
@@ -727,7 +730,17 @@ export interface EpIssuanceBarrier {
    *  a set because a family keeps a row for every credential it ever staged, so evicting one holder
    *  at a time makes every restart slower than the last; registration passes at most
    *  {@link EVICT_PRINCIPALS_MAX} holders per call and records the verdicts before the next call. */
-  evict: (holderPrincipals: readonly string[]) => Promise<boolean[]> | boolean[];
+  evict: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
+  /** Broker-enforced revocation of the family's user keys (§13.1): the composition revokes each key in
+   *  the space account and returns only once the broker applied it, refusing otherwise. Optional: a
+   *  barrier without it keeps ledger revocation plus verified eviction only. With it, every row must
+   *  carry its `credentialKey` (or the step refuses), and it runs after the ledger revoke and before the
+   *  eviction, so an evicted connection cannot come back on the same credential. */
+  revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
+  /** The key of a row written before keys were recorded, from evidence bound to that exact row (the
+   *  retained credential whose digest is the row's `credentialId`), or `undefined`. Never derived from
+   *  `holderPrincipal`. Used only with {@link revokeAtBroker}. */
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined;
   /** Token-pinned CAS `frozen` → `open` at the successor coordinate (§13.1). TRUE iff the gate is
    *  still frozen at THIS barrier's `token`; FALSE if a reconciler/newer barrier superseded it (a
    *  stale reopen loses and never clobbers the newer gate). Advances the currency the barrier
@@ -763,6 +776,8 @@ export interface EpServeCredential {
   sourceChain: readonly string[];
   /** The credential's expiry (unix seconds), or `undefined` for a non-expiring credential. */
   exp?: number;
+  /** The credential's issue time (JWT `iat`, unix seconds), recorded on the ledger row with the key. */
+  iat?: number;
 }
 
 /** A §13.1 source-chain element, EXACT grammar: the `root` anchor, a handle-redemption step
@@ -865,6 +880,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
     sourceChain: Object.freeze([...credential.sourceChain]),
     state: "active",
     ...(credential.exp !== undefined ? { exp: credential.exp } : {}),
+    ...(credential.iat !== undefined ? { iat: credential.iat } : {}),
     generation: obs.generation,
     processEpoch: obs.processEpoch,
     registrationRevision: obs.registrationRevision,

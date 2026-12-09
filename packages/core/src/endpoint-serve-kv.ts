@@ -145,6 +145,7 @@ export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: str
         credentialId: row.credentialId, holderPrincipal: row.holderPrincipal,
         lifecycleUid: instanceId, endpoint, sourceChain: [...row.sourceChain], state: "active", exp: row.exp,
         ...(row.serviceConnection ? { serviceConnection: row.serviceConnection } : {}),
+        ...(row.iat !== undefined ? { credentialKey: row.credentialKey, iat: row.iat } : {}),
       };
       const rowKey = epcredRowKey(endpoint, instanceId, row.credentialId);
       // Round-trip the writer's own bytes through the consuming parser BEFORE the create: a row
@@ -349,13 +350,16 @@ export async function deleteEndpointRepairCursor(
 /** True only when the stored cursor is the SAME freeze op, freeze token, and holder set. */
 export function repairCursorMatches(
   cursor: EndpointRepairCursor,
-  binding: { opId: string; freezeToken: number; holders: readonly string[] },
+  binding: { opId: string; freezeToken: number; holders: readonly string[]; userKeys?: readonly string[] },
 ): boolean {
   const holders = [...new Set(binding.holders)].sort();
+  const keys = binding.userKeys === undefined ? undefined : [...new Set(binding.userKeys)].sort();
   return cursor.opId === binding.opId
     && cursor.freezeToken === binding.freezeToken
     && cursor.holders.length === holders.length
-    && cursor.holders.every((h, i) => h === holders[i]);
+    && cursor.holders.every((h, i) => h === holders[i])
+    && (keys === undefined ? cursor.userKeys === undefined
+      : cursor.userKeys !== undefined && cursor.userKeys.length === keys.length && cursor.userKeys.every((k, i) => k === keys[i]));
 }
 
 /** Provision the endpoint's issuance gate OPEN (create-only), the §13.1 pre-registration a
@@ -401,13 +405,15 @@ export function endpointRegistrationBarrier(
   space: string,
   args: { endpoint: string; instanceId: string; opId: string;
     serviceRegistration?: { requestId: string; requestDigest: string };
-    evict?: (holderPrincipals: readonly string[]) => Promise<boolean[]> | boolean[] },
+    evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
+    revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
+    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<string | undefined> | string | undefined },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
   const opId = assertLifecycleToken(args.opId, "opId");
   const key = epgateKey(endpoint, instanceId);
-  const evict = args.evict ?? ((holderPrincipals: readonly string[]) => holderPrincipals.map(() => false)); // FAIL-CLOSED: no evictor ⇒ eviction not verified (a takeover fails closed)
+  const evict = args.evict ?? ((holderPrincipals: readonly string[], _userKeys?: readonly string[]) => holderPrincipals.map(() => false)); // FAIL-CLOSED: no evictor ⇒ eviction not verified (a takeover fails closed)
   const observed = () => readEndpointGate(kv, key);
   const assertEmptyServiceFamily = async () => {
     const current = await observed();
@@ -473,7 +479,8 @@ export function endpointRegistrationBarrier(
         // nkey in serviceConnection. Gate coordinates below are placeholders, not fresh authority;
         // the barrier revokes by credentialId and evicts by holderPrincipal.
         rows.push({
-          credentialId: led.credentialId, credentialKey: led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+          credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+          ...(led.iat !== undefined ? { iat: led.iat } : {}),
           ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
           endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
           generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
@@ -484,7 +491,9 @@ export function endpointRegistrationBarrier(
     revoke: async (row) => {
       await markLedgerRowRevoked(kv, epcredRowKey(endpoint, instanceId, row.credentialId));
     },
-    evict: async (holderPrincipals: readonly string[]) => evict(holderPrincipals),
+    evict: async (holderPrincipals: readonly string[], userKeys?: readonly string[]) => evict(holderPrincipals, userKeys),
+    ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
+    ...(args.recoverLegacyKey ? { recoverLegacyKey: args.recoverLegacyKey } : {}),
     reopen: async (token: number, successor) => {
       const cur = await observed();
       // Token-pinned: only THIS barrier (still holding its freeze at `token`) reopens; a reconciler
