@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { decide, fixture, person, pin, revision, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
+import { decide, fixture, person, pin, reply, revision, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { assignment } from "./channel-tag-decision-effects.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
-import { retained } from "./_channel-tag-saved-request.js";
+import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 
 const previousRevision = "9007199254740992";
 
@@ -64,9 +64,27 @@ async function epochLostInReply(broker: HostedAuthFixture, account: HostedAuthAc
   } finally { await f.close(); }
 }
 
+// STAND-IN: the fixture withdraws its history proof when the terminal acknowledgement is lost (the terminal itself lands). The witness stays
+// readable and the route stays safe, so the release read finds the requester's standing continuous but cannot verify a terminal.
+async function safeHandoffWithoutTerminal(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const { f, original, basis, before, stored } = await setup(broker, account);
+  try {
+    f.loseTerminalAck(false);
+    const result = await decide(f, original, basis);
+    assert.deepEqual(result, { kind: "unresolved", application: reply(original.transportId, "U") },
+      "a safe, continuous handoff that verified no terminal answers unavailable and returns no terminal");
+    assert.equal(f.terminalSends(), 1, "the terminal was sent once");
+    assert.deepEqual(await f.read(), stored, "read from the broker: the acknowledged terminal is retained");
+    const kinds = (await retained(f, before.position + 1)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
+    assert.deepEqual(kinds, ["prepare", "terminal"], "read from the broker: the marker and the terminal only");
+    await releasedOnce(f, original, basis, before, stored.position);
+  } finally { await f.close(); }
+}
+
 export const joinedHandoffCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
   ["R1 a non-Save Stop whose witness is unreadable at release is unresolved, not a definite private result", () => witnessLostAtRelease(broker, account)],
   ["R2 an epoch lost after the release read releases no terminal-bearing reply", () => epochLostInReply(broker, account)],
   ["R8 a non-Save Unchanged whose witness is unreadable at release is unresolved, not a definite private result",
     () => witnessLostAtRelease(broker, account, true)],
+  ["R9 a safe continuous handoff that verified no terminal answers unavailable with one ticket", () => safeHandoffWithoutTerminal(broker, account)],
 ] as const;
