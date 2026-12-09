@@ -13,6 +13,7 @@ import { g3Cells } from "./channel-tag-decision-effects.js";
 import { guaranteeCells } from "./channel-tag-decision-guarantee.js";
 import { finalReadyCells } from "./channel-tag-decision-ready.js";
 import { stagingCells } from "./channel-tag-decision-staging.js";
+import { cleanupOwnerCells } from "./channel-tag-decision-cleanup-owner.js";
 
 function assertAfter(before: Awaited<ReturnType<Fixture["read"]>>, after: Awaited<ReturnType<Fixture["read"]>>,
   original: Creator, control: { floor?: number; fenced?: boolean; stop?: "A" | "K" },
@@ -235,11 +236,12 @@ try {
     ...finalReadyCells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ...guaranteeCells.map(([name, run]) => [name, () => run(broker, account)] as const),
     ...stagingCells.map(([name, run]) => [name, () => run(broker, account)] as const),
+    ...cleanupOwnerCells.map(([name, run]) => [name, () => run(broker, account)] as const),
   ] as const) {
     try { await run(); check(name, true); }
     catch (error) { check(name, false, error instanceof Error ? error.stack : String(error)); }
   }
-  check("cell count: 67 behavior cells plus this count check", passed() + failed() === 67, passed() + failed());
+  check("cell count: 71 behavior cells plus this count check", passed() + failed() === 71, passed() + failed());
 } finally {
   await broker.close();
   finish();

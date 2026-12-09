@@ -6,7 +6,7 @@ import { agent, decide, decisionModule, memberKey, operationId, pin, reply, sile
 import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
 import { gainProfileEffect, memberSchedule, native, nativeAssurance, nativeProof } from "./channel-tag-decision-guarantee.js";
 
-const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
+export const emptyGuarantee = (cut: DecisionCut) => ({ position: cut.snapshot.revision, native: [], service: null, window: null });
 
 async function neutral(broker: HostedAuthFixture, account: HostedAuthAccount) {
   for (const denied of [false, true]) {
