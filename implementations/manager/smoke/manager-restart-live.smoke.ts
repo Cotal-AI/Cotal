@@ -43,10 +43,11 @@ process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
   mintLifecycleUid, DEV_OWNER, accountRevocations, credsClaims, mintMembershipObserverCreds, standaloneConnectOpts,
-  epAuthBucket, epgateKey, parseEndpointGate,
+  epAuthBucket, epgateKey, parseEndpointGate, epcredRowKey, parseLedgerRow,
   bindGoal, createGoal, commitGoalResult, readGoalResult, goalRefOf,
 } = await import("@cotal-ai/core");
-const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment } = await import("@cotal-ai/workspace");
+const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment,
+  recordSingleUseKey, singleUseKeyKey, REVOCATION_PRUNE_MARGIN_SEC } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
 const { MANAGER_ENDPOINT } = await import("../src/manager-service-contract.js");
 
@@ -85,6 +86,15 @@ const readManagerGate = async (instanceId: string) => {
     const key = epgateKey(MANAGER_ENDPOINT, instanceId);
     const entry = await (await new Kvm(nc).open(epAuthBucket(SPACE))).get(key);
     return entry?.operation === "PUT" ? { revision: entry.revision, state: parseEndpointGate(entry.value, key).state } : undefined;
+  } finally { await nc.close(); }
+};
+/** One ledger row of the manager family, by credential id. */
+const readFamilyRow = async (instanceId: string, credentialId: string) => {
+  const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint: MANAGER_ENDPOINT, instanceId } }), tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const key = epcredRowKey(MANAGER_ENDPOINT, instanceId, credentialId);
+    const entry = await (await new Kvm(nc).open(epAuthBucket(SPACE))).get(key);
+    return entry?.operation === "PUT" ? parseLedgerRow(entry.value, key) : undefined;
   } finally { await nc.close(); }
 };
 const standing = (m: MgrPriv) => [m.servePlane.serviceServe!.creds!, m.goalWriterComponent.goalWriterCreds!, m.servePlane.sessionLedgerCreds!];
@@ -183,8 +193,44 @@ try {
     second.won === false && second.fact.state === "failed" && (second.fact.data as { by?: string })?.by === "pre-restart",
     { won: second.won, fact: second.fact });
 
+  // Cells 7 and 8 (session part): a per-session credential minted through the Manager's own session seam is keyed,
+  // recorded single-use, and revoked at its expiry by the next takeover; an already-spent one gets no entry.
+  const sessionSeam = (m: unknown) => (m as { servePlane: { sessionServingCredentials(): {
+    mint(grant: unknown): Promise<{ id: string; creds: string; exp: number }>;
+    observeGate(endpoint: string, instanceId: string): Promise<unknown>;
+    stage(grant: unknown, cred: unknown, pin: unknown): Promise<void>;
+  } } }).servePlane.sessionServingCredentials();
+  const openSession = async (m: unknown, exp: number) => {
+    const seam = sessionSeam(m);
+    const grant = { endpoint: MANAGER_ENDPOINT, sessionId: mintLifecycleUid(), serving: { instanceId: iid1, epoch: (m as MgrPriv).servePlane.serviceServe!.grant.epoch }, exp };
+    const cred = await seam.mint(grant);
+    await seam.stage(grant, cred, await seam.observeGate(MANAGER_ENDPOINT, iid1));
+    return cred;
+  };
+  const sessionCred = await openSession(mgr, Date.now() + 3600_000);
+  const sessionKey = credsClaims(sessionCred.creds).sub!;
+  const sessionRow = await readFamilyRow(iid1, sessionCred.id);
+  const record = await store.get(singleUseKeyKey(SPACE, sessionKey));
+  check("cell 8: the per-session row carries its key and the JWT's iat, and the key is recorded single-use",
+    sessionRow?.credentialKey === sessionKey && sessionRow.iat === credsClaims(sessionCred.creds).iat && record !== undefined, { sessionRow, record });
+  const sessionConn = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: sessionCred.creds, tls: false }), maxReconnectAttempts: -1, reconnectTimeWait: 200 });
+  // A short session whose single-use record already reads as spent: the next takeover publishes no entry for it.
+  const spentCred = await openSession(mgr, Date.now() + 300_000);
+  const spentKey = credsClaims(spentCred.creds).sub!;
+  await recordSingleUseKey(store, SPACE, spentKey, Math.floor(Date.now() / 1000) - REVOCATION_PRUNE_MARGIN_SEC - 60);
+  await mgr.stop();
+  mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  await mgr.start();
+  const afterSessions = accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt);
+  for (let t = 0; t < 5_000 && !sessionConn.isClosed(); t += 100) await wait(100);
+  check("cell 7: the takeover revokes the session key at its expiry and closes its connection; a fresh connect is refused",
+    (afterSessions[sessionKey] ?? 0) >= credsClaims(sessionCred.creds).exp! && sessionConn.isClosed() && (await tryConnect(sessionCred.creds)) === "refused",
+    { at: afterSessions[sessionKey], exp: credsClaims(sessionCred.creds).exp });
+  check("cell 7: a single-use key already spent gets no entry", afterSessions[spentKey] === undefined, afterSessions[spentKey]);
+
   // Cell 3: two more takeovers raise the three entries each time, and the claim never holds more for them.
-  let last = keys.map((k) => revoked[k]!);
+  let last = keys.map((k) => accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)[k]!);
+  const entriesBefore = Object.keys(accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)).length;
   for (let i = 0; i < 2; i++) {
     const before = standing(mgr as unknown as MgrPriv);
     await mgr.stop();
@@ -199,6 +245,9 @@ try {
       Object.keys(now).filter((k) => keys.includes(k)).length === 3, Object.keys(now).length);
     last = raised;
   }
+  // Cell 7b (bounded form): restarts with no new sessions add no entries, so the claim does not grow with restarts.
+  check("cell 7b: two more takeovers add no entries to the account claim",
+    Object.keys(accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)).length === entriesBefore, entriesBefore);
 
   // Cell 2h: the running server applied a cutoff 10 minutes ahead on the serve key. The start refuses before the
   // freeze, naming when it can run, and changes nothing.

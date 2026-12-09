@@ -40,16 +40,16 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
-  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
+  mintLifecycleUid, mintMembershipObserverCreds, newIdentity, revokeAccountUser, serverConfig, standaloneConnectOpts, stripSpaceAuth, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, NATS_PIDFILE, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, putSpaceAuth, readAppliedClaim, recordMesh,
-  recordSingleUseKey, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
+  BROKER_AUTH_KEY, NATS_PIDFILE, brokerRevocationForManager, createManagerInstanceIdentity, REVOCATION_PRUNE_MARGIN_SEC, authDir, brokerRevocationForDaemonEndpoint, getSpaceAuth, identityRecord, mintAdmissible, putSpaceAuth, readAppliedClaim, membershipObserverCredsKey, recordMesh,
+  recordSingleUseKey, replaceSpaceAccountAuth, retainSystemSigningSeed, revokeUserKeysAtBroker, singleUseKeyKey, spaceSegment, systemSigningSeedKey, workspaceSecretStore, writePidPair,
 } from "@cotal-ai/workspace";
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 60;
+const EXPECTED_CELLS = 65;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -456,6 +456,80 @@ for (const kind of ["memory", "full"] as const) {
     check("an unreadable applied record reads as not confirmed", (await readAppliedClaim(s.store, s.space)) === undefined);
   } catch (e) {
     check("applied record: the cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// A Manager's admissible mint and its push-or-skip step against a real broker (design cells 2b, 2c, 2o, 2s, 2h).
+{
+  const s = await stack("memory", "m");
+  const conns: NatsConnection[] = [];
+  try {
+    const now = () => Math.floor(Date.now() / 1000);
+    const serve = newIdentity();
+    const mintServe = () => mintCreds(s.auth, serve, "delivery");
+    const claimSrc = { space: s.space, servers: s.servers, store: s.store };
+    // As `cotal up` stores it: the observer the applied-record read and the Manager step prove the server with.
+    await s.store.put(membershipObserverCredsKey(s.space, { injected: false, root: s.root }), s.target.observerCreds);
+    const lines: string[] = [];
+    const admit = () => mintAdmissible({ ...claimSrc, log: (l) => lines.push(l) }, serve.id, mintServe);
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: await mintCreds(s.auth, newIdentity(), "delivery"), tls: false }), maxReconnectAttempts: -1 });
+    conns.push(hold);
+
+    // 2c(a): an operator's saved entry with no push since: the applied record lacks it, so a renewal is neither held nor refused.
+    await revokeUserKeysAtBroker(s.target, [{ key: newIdentity().id, at: now() }]);
+    const saved = (await getSpaceAuth(s.store, s.space))!;
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: (await revokeAccountUser(saved, serve.id, now())).account });
+    const t0 = Date.now();
+    const unpushed = await admit();
+    check("2c(a): an unpushed operator entry is not waited on and the credential connects, as before",
+      Date.now() - t0 < 1500 && (await tryConnect(s.servers, unpushed)) === "accepted", { ms: Date.now() - t0 });
+
+    // 2o: another writer's push of that entry: the next mint reads the applied record and waits past it.
+    await revokeUserKeysAtBroker(s.target, [{ key: serve.id, at: now(), raise: true }]);
+    const applied = accountRevocations((await readAppliedClaim(s.store, s.space))!.accountJwt)[serve.id]!;
+    const after = await admit();
+    check("2o: after another writer's push, the mint is past that push's cutoff and connects",
+      credsClaims(after).iat! > applied && (await tryConnect(s.servers, after)) === "accepted", { iat: credsClaims(after).iat, applied });
+
+    // 2b: a renewal raced against a push held under the claim lock waits for it and mints past its cutoff.
+    const slowStore = { ...s.store, identity: s.store.identity, get: s.store.get.bind(s.store), create: s.store.create.bind(s.store), delete: s.store.delete.bind(s.store),
+      put: async (k: string, v: string) => { await wait(1_500); return s.store.put(k, v); } } as typeof s.store;
+    const pushing = revokeUserKeysAtBroker({ ...s.target, store: slowStore }, [{ key: serve.id, at: now() + 1, raise: true }]);
+    await wait(300);
+    const raced = await admit();
+    await pushing;
+    const e2 = accountRevocations((await getSpaceAuth(s.store, s.space))!.account.jwt)[serve.id]!;
+    check("2b: a mint during a held push waits for it and is minted past the new cutoff",
+      credsClaims(raced).iat! > e2 && (await tryConnect(s.servers, raced)) === "accepted", { iat: credsClaims(raced).iat, e2 });
+
+    // 2s (same root): a second process's push through this root's lock is seen by the next mint.
+    const sameRoot = revokeUserKeysAtBroker({ ...s.target, store: workspaceSecretStore(s.root) }, [{ key: serve.id, at: now() + 2, raise: true }]);
+    await wait(100);
+    const shared = await admit();
+    await sameRoot;
+    const e3 = accountRevocations((await getSpaceAuth(s.store, s.space))!.account.jwt)[serve.id]!;
+    check("2s: a push by another process on this root is waited past, and the mint connects",
+      credsClaims(shared).iat! > e3 && (await tryConnect(s.servers, shared)) === "accepted", { iat: credsClaims(shared).iat, e3 });
+
+    // 2h (current record lacks a saved entry 10 minutes ahead): the Manager step skips, and the broker's claim is unchanged.
+    const ahead = now() + 600;
+    const savedNow = (await getSpaceAuth(s.store, s.space))!;
+    const other = newIdentity();
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: (await revokeAccountUser(savedNow, other.id, ahead)).account });
+    const before = (await readAppliedClaim(s.store, s.space))!.accountJwt;
+    const root = s.root, space = s.space;
+    const iid = createManagerInstanceIdentity(root, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: other })).instanceId;
+    const step = await brokerRevocationForManager({ space, servers: s.servers, root, instanceId: iid, log: (l) => lines.push(l) }, s.store);
+    await step.brokerPlan!([]);
+    const answer = await step.revokeAtBroker!([{ key: other.id, at: now(), raise: true }]);
+    check("2h: a saved entry beyond the budget that the broker has not applied is skipped, logged, and nothing is published",
+      "skipped" in answer && answer.skipped === "not in the last applied claim" && (await readAppliedClaim(s.store, s.space))!.accountJwt === before
+        && lines.some((l) => /may not have applied/.test(l)), { answer, lines: lines.slice(-2) });
+  } catch (e) {
+    check("manager mint cells: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
     for (const c of conns) await c.close().catch(() => {});
     await s.cleanup();
