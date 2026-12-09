@@ -20,6 +20,10 @@
  * thing — the terminal SURVIVES the evicting restart, and the successor's contradictory second
  * terminal loses the create-only CAS.
  *
+ * The takeover also revokes the predecessor's three persisted keys at the broker (SPEC 13.1): its credentials are
+ * refused afterwards, the successor's connect, each takeover raises the entries, a start refuses before the freeze
+ * when the running server enforces a cutoff it cannot wait past, and an unanswered publication refuses the start.
+ *
  * Run: pnpm smoke:manager-restart-live   (needs nats-server + node on PATH; boots its own JWT broker)
  */
 import { randomUUID } from "node:crypto";
@@ -29,6 +33,8 @@ import { SMOKE_BROKER_TOKEN, freePort, teardownOnSignal } from "@cotal-ai/smoke-
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ActionContext, EpCaller, ParsedEpRequest } from "@cotal-ai/core";
+import { connect } from "@nats-io/transport-node";
+import { Kvm } from "@nats-io/kv";
 import { workspaceSecretStore } from "@cotal-ai/workspace";
 import { bootDeliveryDaemon } from "./_boot-delivery.js";
 
@@ -36,10 +42,11 @@ const dir = mkdtempSync(join(tmpdir(), SMOKE_BROKER_TOKEN));
 process.env.COTAL_HOME = join(dir, "home");
 const {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
-  mintLifecycleUid, DEV_OWNER,
+  mintLifecycleUid, DEV_OWNER, accountRevocations, credsClaims, mintMembershipObserverCreds, standaloneConnectOpts,
+  epAuthBucket, epgateKey, parseEndpointGate,
   bindGoal, createGoal, commitGoalResult, readGoalResult, goalRefOf,
 } = await import("@cotal-ai/core");
-const { authDir, saveSpaceAuth, recordMesh } = await import("@cotal-ai/workspace");
+const { authDir, getSpaceAuth, saveSpaceAuth, recordMesh, retainSystemSigningSeed, membershipObserverCredsKey, revokeUserKeysAtBroker, spaceSegment } = await import("@cotal-ai/workspace");
 const { Manager } = await import("../src/manager.js");
 const { MANAGER_ENDPOINT } = await import("../src/manager-service-contract.js");
 
@@ -63,7 +70,24 @@ const caller: EpCaller = { owner: DEV_OWNER, actor: newIdentity().id, uid: mintL
 const reqFor = (goalId: string): ParsedEpRequest =>
   ({ plane: "request", route: "one", endpoint: MANAGER_ENDPOINT, command: "spawn", caller, id: goalId } as unknown as ParsedEpRequest);
 
-type MgrPriv = { managerInstanceId: string; goalWriterComponent: { goalWriter?: { ctx: ActionContext }; }; servePlane: { serviceServe?: { grant: { epoch: number; instanceId: string } }; } };
+type MgrPriv = {
+  managerInstanceId: string;
+  goalWriterComponent: { goalWriter?: { ctx: ActionContext }; goalWriterCreds?: string; goalWriterIdentity?: { id: string } };
+  servePlane: { serviceServe?: { grant: { epoch: number; instanceId: string }; creds?: string; identity: { id: string } }; sessionLedgerCreds?: string; sessionLedgerIdentity?: { id: string } };
+};
+const tryConnect = (creds: string): Promise<"accepted" | "refused"> =>
+  connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), reconnect: false, maxReconnectAttempts: 0 })
+    .then(async (c) => { await c.close(); return "accepted" as const; }, () => "refused" as const);
+/** The manager gate's row and revision, read over a one-shot executor. */
+const readManagerGate = async (instanceId: string) => {
+  const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: { endpoint: MANAGER_ENDPOINT, instanceId } }), tls: false }), maxReconnectAttempts: 0 });
+  try {
+    const key = epgateKey(MANAGER_ENDPOINT, instanceId);
+    const entry = await (await new Kvm(nc).open(epAuthBucket(SPACE))).get(key);
+    return entry?.operation === "PUT" ? { revision: entry.revision, state: parseEndpointGate(entry.value, key).state } : undefined;
+  } finally { await nc.close(); }
+};
+const standing = (m: MgrPriv) => [m.servePlane.serviceServe!.creds!, m.goalWriterComponent.goalWriterCreds!, m.servePlane.sessionLedgerCreds!];
 const kids: ReturnType<typeof spawn>[] = [];
 let releaseBroker: (() => void) | undefined;
 let mgr: InstanceType<typeof Manager> | undefined;
@@ -77,6 +101,11 @@ try {
   if (!up) throw new Error(`auth nats-server did not come up on ${PORT}`);
   await setupSpaceStreams({ servers: SERVERS, space: SPACE, creds: await mintCreds(auth, newIdentity(), "provisioner") });
   recordMesh({ space: SPACE, server: SERVERS, root: workspaceRoot, mode: "auth", ts: new Date().toISOString() });
+  // As `cotal up` leaves a root: the system seed retained and the membership observer stored, so a takeover's
+  // broker step can sign and prove the single server.
+  const store = workspaceSecretStore(workspaceRoot);
+  await retainSystemSigningSeed(store, auth);
+  await store.put(membershipObserverCredsKey(SPACE, { injected: false, root: workspaceRoot }), await mintMembershipObserverCreds(auth, newIdentity()));
 
   // ── the shipped delivery-admin rail (lease held and renewed, both eviction verbs served) ──
   let evictCalls = 0;
@@ -93,6 +122,8 @@ try {
   const epoch1 = M1.servePlane.serviceServe!.grant.epoch;
   check("incarnation 1 registered its persisted instanceId at epoch 0 (a FIRST registration on AUTH)",
     M1.servePlane.serviceServe!.grant.instanceId === iid1 && epoch1 === 0, { iid1, epoch1 });
+  check("cell 2f: a first start publishes no revocation for this Manager's keys",
+    Object.keys(accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt)).length === 0);
 
   // A goal ACCEPTED under epoch 0 and terminated by incarnation 1 before it dies — the legitimate
   // pre-restart winner, whose survival across a REAL auth restart is what this leg proves.
@@ -111,10 +142,24 @@ try {
   check("incarnation 1 sees the terminal it committed under its own accepted epoch", (await readGoalResult(gw1, ref1))?.state === "failed");
 
   // ── the AUTH restart: PHASE-2 verify-evicts the superseded serve family via the delivery daemon ──
+  const predecessor = standing(M1);
   await mgr.stop();
   mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
   await mgr.start(); // this SUCCEEDS only because the delivery-admin eviction responder answered
   const M2 = mgr as unknown as MgrPriv;
+  // Cell 1: the predecessor's three standing credentials are revoked at the broker, not only in the ledger.
+  const revoked = accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt);
+  const keys = [M2.servePlane.serviceServe!.identity.id, M2.goalWriterComponent.goalWriterIdentity!.id, M2.servePlane.sessionLedgerIdentity!.id];
+  const fresh = await Promise.all(predecessor.map(tryConnect));
+  check("cell 1: a fresh connect with each of the predecessor's serve, goal-writer and session-ledger credentials is refused",
+    fresh.every((r) => r === "refused") && keys.every((k) => revoked[k] !== undefined), { fresh, revoked: keys.map((k) => revoked[k]) });
+  await wait(3000);
+  check("cell 1: they stay refused after the takeover (+3 s)", (await Promise.all(predecessor.map(tryConnect))).every((r) => r === "refused"));
+  // Cell 2u: the successor's credentials, on the same persisted keys, postdate the cutoff and connect.
+  const successor = standing(M2);
+  check("cell 2u: every successor credential was minted after its key's cutoff (iat > E) and connects",
+    successor.every((c) => credsClaims(c).iat! > revoked[credsClaims(c).sub!]!) && (await Promise.all(successor.map(tryConnect))).every((r) => r === "accepted"),
+    successor.map((c) => ({ iat: credsClaims(c).iat, e: revoked[credsClaims(c).sub!] })));
   const iid2 = M2.managerInstanceId;
   const epoch2 = M2.servePlane.serviceServe!.grant.epoch;
 
@@ -137,6 +182,51 @@ try {
   check("the successor's CONTRADICTORY second terminal loses the create-only CAS and reads back the winner",
     second.won === false && second.fact.state === "failed" && (second.fact.data as { by?: string })?.by === "pre-restart",
     { won: second.won, fact: second.fact });
+
+  // Cell 3: two more takeovers raise the three entries each time, and the claim never holds more for them.
+  let last = keys.map((k) => revoked[k]!);
+  for (let i = 0; i < 2; i++) {
+    const before = standing(mgr as unknown as MgrPriv);
+    await mgr.stop();
+    mgr = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+    await mgr.start();
+    const now = accountRevocations((await getSpaceAuth(store, SPACE))!.account.jwt);
+    const raised = keys.map((k) => now[k]!);
+    check(`cell 3: takeover ${i + 2} raised each persisted key's entry and refuses its predecessor's credentials`,
+      raised.every((at, j) => at >= last[j]!) && raised.some((at, j) => at > last[j]!) && (await Promise.all(before.map(tryConnect))).every((r) => r === "refused"),
+      { last, raised });
+    check(`cell 3: after takeover ${i + 2} the claim holds exactly the three standing entries for this Manager`,
+      Object.keys(now).filter((k) => keys.includes(k)).length === 3, Object.keys(now).length);
+    last = raised;
+  }
+
+  // Cell 2h: the running server applied a cutoff 10 minutes ahead on the serve key. The start refuses before the
+  // freeze, naming when it can run, and changes nothing.
+  const serveKey = keys[0]!;
+  const ahead = Math.floor(Date.now() / 1000) + 600;
+  const observerCreds = (await store.get(membershipObserverCredsKey(SPACE, { injected: false, root: workspaceRoot })))!;
+  const target = { space: SPACE, servers: SERVERS, store, observerCreds, log: () => {} };
+  await mgr.stop();
+  mgr = undefined;
+  await revokeUserKeysAtBroker(target, [{ key: serveKey, at: ahead, raise: true }]);
+  const gateBefore = await readManagerGate(iid1);
+  const refused = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  const named = await refused.start().then(() => "started", (e: Error) => e.message);
+  await refused.stop().catch(() => {});
+  const gateAfter = await readManagerGate(iid1);
+  check("cell 2h: the start refuses before the freeze, naming the time it can run and that nothing was changed",
+    /cannot start until/.test(named) && /Nothing was changed/.test(named) && gateAfter?.revision === gateBefore?.revision && gateAfter?.state === "open",
+    { named, gateBefore, gateAfter });
+
+  // Cell 6: an unanswered publication on this broker run refuses the start, naming it.
+  const runId = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, newIdentity(), "delivery"), tls: false }) })
+    .then(async (c) => { const id = c.info!.server_id; await c.close(); return id; });
+  writeFileSync(join(authDir(workspaceRoot), `${spaceSegment(SPACE)}.claims-unconfirmed.json`),
+    JSON.stringify({ v: 1, serverId: runId, servers: SERVERS, pushKey: newIdentity().id, at: new Date().toISOString() }));
+  const noted = new Manager({ space: SPACE, servers: SERVERS, runtime: "pty", workspaceRoot });
+  const notedError = await noted.start().then(() => "started", (e: Error) => e.message);
+  await noted.stop().catch(() => {});
+  check("cell 6: an unanswered publication on this broker run refuses the start, naming it", /never answered/.test(notedError), notedError);
 } finally {
   await mgr?.stop().catch(() => {});
   await delivery?.stop().catch(() => {});
