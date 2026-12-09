@@ -579,9 +579,17 @@ try {
       const lines: string[] = [];
       const keyedEvict = async (principals: readonly string[], userKeys?: readonly string[]): Promise<boolean[]> =>
         (await evictDeniedPrincipals(observerNc!, evictorNc!, auth.account.pub, principals, { ...SWEEP, ...(userKeys ? { userKeys } : {}) })).map((r) => r.verifiedGone);
-      const liveAs = async (id: ReturnType<typeof newIdentity>, actor: string) => {
+      // A key the broker revokes refuses the reconnect, so its connection stays closed. A key it does not revoke
+      // is only kicked, and its client would reconnect (the residual SPEC 13.1 states); `kickOnly` connections do
+      // not reconnect, so their close is the evidence that the eviction kicked them.
+      const evictCalls: { holders: string[]; userKeys?: string[] }[] = [];
+      const recordingEvict = async (principals: readonly string[], userKeys?: readonly string[]): Promise<boolean[]> => {
+        evictCalls.push({ holders: [...principals], ...(userKeys ? { userKeys: [...userKeys] } : {}) });
+        return keyedEvict(principals, userKeys);
+      };
+      const liveAs = async (id: ReturnType<typeof newIdentity>, actor: string, kickOnly = false) => {
         const creds = await mintCreds(auth, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: mintLifecycleUid() });
-        const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: -1, reconnectTimeWait: 200 });
+        const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), ...(kickOnly ? { reconnect: false, maxReconnectAttempts: 0 } : { maxReconnectAttempts: -1, reconnectTimeWait: 200 }) });
         holderConns.push(nc);
         return { nc, creds };
       };
@@ -600,8 +608,9 @@ try {
       });
       const repair = async (kv: KV, instanceId: string) => attempt({
         kv, recordsKv, space, endpoint: ENDPOINT, instanceId, probeHolder: async () => ({ state: "gone" as const, detail: "cell" }),
-        evictHolders: keyedEvict, log: () => {},
+        evictHolders: recordingEvict,
         ...(await brokerRevocationForManager({ space, servers: SERVERS, root, instanceId, log: (l) => lines.push(l) }, store)),
+        log: () => {},
       });
 
       // 2t / 2g: this root's own instance. Its serve principal has a keyed row and an unkeyed legacy row, and a live
@@ -611,7 +620,7 @@ try {
         const own = createManagerInstanceIdentity(root, space, () => ({ instanceId: mintLifecycleUid(), serveIdentity: serve }));
         const principal = principalKey(DEV_OWNER, serve.id).key;
         const keyed = await liveAs(serve, serve.id);
-        const unknownKey = await liveAs(newIdentity(), serve.id);
+        const unknownKey = await liveAs(newIdentity(), serve.id, true);
         const kv = await frozenFamily(own.instanceId, principal, [
           row(own.instanceId, principal, { credentialKey: serve.id, iat: credsClaims(keyed.creds).iat }),
           row(own.instanceId, principal, {}),
@@ -619,8 +628,10 @@ try {
         const r = await repair(kv, own.instanceId);
         for (let t = 0; t < 5_000 && !(keyed.nc.isClosed() && unknownKey.nc.isClosed()); t += 100) await wait(100);
         const cursor = await loadEndpointRepairCursor(kv, ENDPOINT, own.instanceId);
+        const sweeps = evictCalls.filter((c) => c.holders.includes(principal));
         check("2t/2g: the keyed connection and the unknown-key connection of one holder are both evicted before the holder is recorded, and the gate reopens",
-          r.ok && keyed.nc.isClosed() && unknownKey.nc.isClosed(), { r: r.ok ? "ok" : r, keyed: keyed.nc.isClosed(), unknown: unknownKey.nc.isClosed() });
+          r.ok && keyed.nc.isClosed() && unknownKey.nc.isClosed() && sweeps.some((c) => c.userKeys?.includes(serve.id)) && sweeps.some((c) => c.userKeys === undefined),
+          { r: r.ok ? "ok" : r, keyed: keyed.nc.isClosed(), unknown: unknownKey.nc.isClosed(), sweeps });
         check("2t: the serve key is revoked at the broker and the Manager cursor carried no key field",
           accountRevocations((await getSpaceAuth(store, space))!.account.jwt)[serve.id] !== undefined && (cursor === null || cursor.cursor.userKeys === undefined), cursor);
       }
@@ -630,7 +641,7 @@ try {
       {
         const iid = loadManagerInstanceIdentity(root, space)!.instanceId;
         const keeper = newIdentity();
-        const live = await liveAs(keeper, keeper.id);
+        const live = await liveAs(keeper, keeper.id, true);
         await recordSingleUseKey(store, space, keeper.id, now - REVOCATION_PRUNE_MARGIN_SEC - 60);
         const kv = await execFor(iid);
         const gate = serveIssuanceGateKv(kv, space, { endpoint: ENDPOINT, instanceId: iid });
@@ -639,7 +650,8 @@ try {
         const r = await repair(kv, iid);
         for (let t = 0; t < 5_000 && !live.nc.isClosed(); t += 100) await wait(100);
         check("2n: a spent single-use key gets no claim entry, and its still-open connection is evicted by key before the reopen",
-          r.ok && live.nc.isClosed() && accountRevocations((await getSpaceAuth(store, space))!.account.jwt)[keeper.id] === undefined, { r: r.ok ? "ok" : r });
+          r.ok && live.nc.isClosed() && evictCalls.some((c) => c.userKeys?.includes(keeper.id)) && accountRevocations((await getSpaceAuth(store, space))!.account.jwt)[keeper.id] === undefined,
+          { r: r.ok ? "ok" : r, closed: live.nc.isClosed(), evictCalls });
       }
 
       // 2i / 2e(b) / 2k: an instance this root does not hold. Its keyed standing rows and its per-session row (with no
@@ -647,7 +659,7 @@ try {
       {
         const fServe = newIdentity(), fGw = newIdentity(), fSess = newIdentity();
         const fIid = mintLifecycleUid();
-        const lServe = await liveAs(fServe, fServe.id), lGw = await liveAs(fGw, fGw.id), lSess = await liveAs(fSess, fSess.id);
+        const lServe = await liveAs(fServe, fServe.id, true), lGw = await liveAs(fGw, fGw.id, true), lSess = await liveAs(fSess, fSess.id, true);
         const kv = await frozenFamily(fIid, principalKey(DEV_OWNER, fServe.id).key, [
           row(fIid, principalKey(DEV_OWNER, fServe.id).key, { credentialKey: fServe.id, iat: now - 5 }),
           row(fIid, principalKey(DEV_OWNER, fGw.id).key, { credentialKey: fGw.id, iat: now - 5 }),
@@ -658,8 +670,10 @@ try {
         const r = await repair(kv, fIid);
         for (let t = 0; t < 5_000 && ![lServe, lGw, lSess].every((c) => c.nc.isClosed()); t += 100) await wait(100);
         const claim = accountRevocations((await getSpaceAuth(store, space))!.account.jwt);
+        const swept = new Set(evictCalls.filter((c) => c.userKeys === undefined).flatMap((c) => c.holders));
         check("2i/2e(b): another instance's reusable and unproven keys are evicted by holder and none enters the claim",
-          r.ok && [lServe, lGw, lSess].every((c) => c.nc.isClosed()) && [fServe, fGw, fSess].every((k) => claim[k.id] === undefined), { r: r.ok ? "ok" : r, claim: [fServe, fGw, fSess].map((k) => claim[k.id]) });
+          r.ok && [lServe, lGw, lSess].every((c) => c.nc.isClosed()) && [fServe, fGw, fSess].every((k) => swept.has(principalKey(DEV_OWNER, k.id).key) && claim[k.id] === undefined),
+          { r: r.ok ? "ok" : r, closed: [lServe, lGw, lSess].map((c) => c.nc.isClosed()), claim: [fServe, fGw, fSess].map((k) => claim[k.id]), evictCalls });
         check("2k: the residual for an instance whose keys are not recorded is logged once, naming the supervisor and executor, with no tracker id",
           lines.filter((l) => /keys are not recorded/.test(l)).length === 1 && lines.some((l) => /supervisor and executor/.test(l)) && !lines.some((l) => /[A-Z]{3,}-\d+/.test(l)), lines);
         check("2i: another instance's credentials still connect afresh, so its owner's next start is not refused",
