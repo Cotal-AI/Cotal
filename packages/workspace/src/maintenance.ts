@@ -223,10 +223,13 @@ export {
   restoreReplacedNewerCut,
   restoreOtherAccounts,
   restoreLeftOut,
+  restoreLeftOutParts,
+  restoreOnlyCopyClause,
   type RolledBackRun,
   restoreRolledBackRuns,
   restoreLeftOutReason,
   cleanupRestoreFallback,
+  DISPLAY_LABEL_SEAL_OWED_REFUSAL,
 } from "./maintenance-restore.js";
 
 /** Attempt binding persisted BEFORE the manager is fenced, so a crash between manager preparation
@@ -1179,6 +1182,56 @@ export function consumeRetiredMaintenance(lock: MaintenanceLock): OrdinaryResume
   unlinkSync(paths.journal);
   fsyncDirectory(paths.versionDir);
   return record;
+}
+
+type LabelSealFor = { readonly attemptId: string; readonly revision: number; readonly targetPath: string };
+
+/** Record the empty, sealed display label stream of a restore that an earlier release began and journaled
+ *  with no label cut. Its previous store was never inspected for labels and an earlier release left no
+ *  label history to keep, so the journal says so. The write is refused unless the journal is still the
+ *  attempt, revision and target the seal was made for. */
+function writeEarlierReleaseLabelSeal<T extends CommitIntentRecord | RestoreManagerCommittedRecord | RestoreDegradedRecord | RestoreActiveRecord>(
+  lock: MaintenanceLock, record: T, expected: LabelSealFor, launch: T["launch"],
+): T {
+  if (record.restore.attemptId !== expected.attemptId || record.revision !== expected.revision || record.restore.target.path !== expected.targetPath)
+    maintenanceError("invalid-transition", "the maintenance journal no longer holds the restore attempt, revision and target that the display label seal was made for; nothing was recorded", { root: lock.root, attemptId: expected.attemptId });
+  const { displayLabelSealOwed: _owed, ...launchWithoutOwedMark } = launch;
+  return writeJournal(lock, record, { ...record, launch: { ...launchWithoutOwedMark, displayLabelCut: null, displayLabelState: null, beganInEarlierRelease: true } }) as T;
+}
+
+/** The label seal of an interrupted restore from an earlier release, which journaled no label cut. */
+export function recordEarlierReleaseLabelSeal(lock: MaintenanceLock, expected: LabelSealFor): CommitIntentRecord | RestoreManagerCommittedRecord {
+  const record = currentJournal(lock);
+  if ((record.state !== "commit-intent" && record.state !== "manager-committed") || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "a label seal is recorded only for a commit-intent or manager-committed restore that recorded none", { root: lock.root });
+  return writeEarlierReleaseLabelSeal(lock, record, expected, record.launch);
+}
+
+/** The same record for a degraded restore that never committed its listener: it too journaled no label cut,
+ *  and its replacement listener starts only on a sealed label stream. */
+export function recordEarlierReleaseDegradedLabelSeal(lock: MaintenanceLock, expected: LabelSealFor): RestoreDegradedRecord {
+  const record = currentJournal(lock);
+  if (record.state !== "degraded" || record.launch.displayLabelCut !== undefined || record.managerCommit !== undefined || record.activeAt !== undefined)
+    maintenanceError("invalid-transition", "a label seal is recorded for a degraded restore only when it never committed and recorded none", { root: lock.root });
+  return writeEarlierReleaseLabelSeal(lock, record, expected, record.launch);
+}
+
+/** An earlier release's restore whose live listener is adopted keeps serving its store, which may hold no
+ *  sealed label stream. The journal records that the store still owes its seal until a cold start seals it. */
+export function recordLabelSealOwed(lock: MaintenanceLock): CommitIntentRecord | RestoreManagerCommittedRecord | RestoreDegradedRecord {
+  const record = currentJournal(lock);
+  if ((record.state !== "commit-intent" && record.state !== "manager-committed" && record.state !== "degraded") || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "a label seal is owed only by an interrupted restore that recorded none", { root: lock.root });
+  if (record.launch.displayLabelSealOwed === true) return record;
+  return writeJournal(lock, record, { ...record, launch: { ...record.launch, displayLabelSealOwed: true } }) as CommitIntentRecord | RestoreManagerCommittedRecord | RestoreDegradedRecord;
+}
+
+/** The owed seal was made, proved cold and is recorded as an earlier release's restore records it. */
+export function recordOwedLabelSealDone(lock: MaintenanceLock, expected: LabelSealFor): RestoreActiveRecord {
+  const record = currentJournal(lock);
+  if (record.state !== "active" || record.launch.displayLabelSealOwed !== true || record.launch.displayLabelCut !== undefined)
+    maintenanceError("invalid-transition", "an owed label seal is recorded done only for an active restore that owes one", { root: lock.root });
+  return writeEarlierReleaseLabelSeal(lock, record, expected, record.launch);
 }
 
 /** A follow-up hint for failures whose signature is stale on-disk broker state: streams/durable

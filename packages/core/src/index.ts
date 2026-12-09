@@ -17,6 +17,11 @@ export * from "./registry-contract.js";
 export * from "./agent-endpoint.js";
 export * from "./agent-command-list.js";
 export * from "./registry-client.js";
+export * from "./display-label-client.js";
+export * from "./display-label-contract.js";
+export { clearDisplayLabels, inspectDisplayLabelStream, openDisplayLabelBucket, preflightDisplayLabelPurge, readDisplayLabels, writeDisplayLabels } from "./display-label-kv.js";
+export { DISPLAY_LABEL_KIND, DISPLAY_LABEL_LIMIT, displayLabelCaller, displayLabelChannel, nextLabels,
+  type DisplayLabelEdit, type DisplayLabelTarget } from "./display-label-record.js";
 export type { RegistryService, RegistryServiceHandle, RegistryServiceInputs } from "./registry-service.js";
 export * from "./endpoint-envelope.js";
 export {

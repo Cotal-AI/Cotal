@@ -77,7 +77,6 @@ import {
   type ListenerProof,
   readBrokerPolicy,
   verifyIdentityPin,
-  processesNaming,
   recordOperationSpace,
   recordOperationWarning,
   NATS_PIDFILE,
@@ -129,14 +128,18 @@ import {
   restoreArtifactPath,
   restoreLaunch,
   preservedSourceState,
-  rehydratePreparedRestore,
+  resumeInterruptedRestore,
+  completeRestoreLabelRecovery,
+  LabelRecoveryRefusal,
+  assertActiveRestoreLabels,
+  deferRestoreLabelSeal,
   journaledMaxFileStore,
   rearmUnboundRestore,
   replacePreparedDeadRestoreListener,
   type PreparedRestore,
   type RestoreFlags,
 } from "../lib/restore.js";
-import { freezeSmokeRestoreListener, spawnMarkedListener, unreadableUnboundRestoreRefusal } from "../lib/restore-listener-spawn.js";
+import { assertRestoreStoreOpenable, freezeSmokeRestoreListener, spawnMarkedListener } from "../lib/restore-listener-spawn.js";
 import { attemptProcessesGone } from "../lib/isolated-broker.js";
 import { assertEndpointUnreachable } from "../lib/endpoint-cut.js";
 import { freshStackServer, legacyUpRetry, retryRecordedStackAddress, retryStackAddress, serverWithFreePort } from "../lib/up-broker-address.js";
@@ -718,7 +721,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           return;
         }
       } else if (journal && (journal.state === "commit-intent" || journal.state === "manager-committed" || journal.state === "degraded")) {
-        recoveredRestore = rehydratePreparedRestore(root, journal);
+        recoveredRestore = resumeInterruptedRestore(root, journal);
         pendingRestores.set(recoveredRestore.attemptId, recoveredRestore);
       } else if (journal?.state === "active") {
         if (!isManagerCommittedRestore(journal))
@@ -942,7 +945,7 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
           }, lock);
         } catch (error) {
           // The nested `up` released the inherited lock on its way out, so this takes its own.
-          markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
+          if (!(error instanceof LabelRecoveryRefusal)) markPendingResumeDegraded(recoveredRestore.attemptId, error instanceof Error ? error.message : String(error));
           throw error;
         }
         return;
@@ -1374,39 +1377,17 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     if (interrupted)
       throw new CommandFailure("refused", "CONFLICT", `the broker this folder started for "${interrupted.space}" still runs at ${interrupted.server} (pid ${interrupted.pid}), and no space is registered for it because the start that launched it did not finish; nothing was started`, { target: { root: cotalRoot(), space: interrupted.space, server: interrupted.server, pid: interrupted.pid }, remedy: "stop it with `cotal down`, then repeat your startup command with the same options from this folder" });
     const restoredAttempt = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
-    if (restoredAttempt?.reentry) {
-      if (!restoredAttempt.listenerProof)
-        throw new Error(`restore attempt ${resumeAttempt} re-entry has no bound listener proof; preserving recovery state`);
-      const ownerStatus = localProcessOwnerStatus(restoredAttempt.listenerProof.processOwner);
-      if (ownerStatus === "alive") {
+    if (restoredAttempt) {
+      if (await assertRestoreStoreOpenable(restoredAttempt) === "adopt") {
         await provePreparedRestoreListener(restoredAttempt);
+        deferRestoreLabelSeal(restoredAttempt, startupLock!);
         await adoptProvenListener(restoredAttempt, restoredAttempt.targetPath, "proven restore listener", startupLock);
+        if (!restoreSinks.has(restoredAttempt.attemptId)) printRestoreReceipt(restoredAttempt, values.__invokedRoot);
         return;
       }
-      if (ownerStatus === "unknown")
-        throw new Error(`restore attempt ${resumeAttempt} listener ownership is ambiguous; refusing replacement`);
-      if (restoredAttempt.managerCommit)
-        throw new Error(`restore attempt ${resumeAttempt} is manager-committed but its bound listener is dead; preserving the commit token and retained suppression`);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
-      replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
-    } else if (restoredAttempt) {
-      // No listener is bound. An interrupted spawn may still be opening the restored store, so a
-      // process naming the attempt must be gone. When command lines cannot be read, the attempt's
-      // spawn mark and the published pid's creation-time pin decide. A recorded spawn with no
-      // published pid refuses. A pin that does not match is a reused pid and does not block.
-      const naming = process.env.COTAL_SMOKE_UNREADABLE_PROCESSES === "1"
-        ? { kind: "unreadable" as const, why: "process command lines were not read" }
-        : processesNaming(restoredAttempt.attemptId);
-      if (naming.kind === "unreadable") {
-        const refusal = unreadableUnboundRestoreRefusal(restoredAttempt.root, restoredAttempt.attemptId, restoredAttempt.serverName, naming.why);
-        if (refusal) throw new Error(refusal);
-      }
-      if (naming.kind === "pids" && naming.pids.length)
-        throw new Error(`restore attempt ${resumeAttempt} re-entry has no bound listener proof, and process ${naming.pids.join(", ")} started for it still runs; stop it, then run \`${displayCmd()} up\` again; preserving recovery state`);
-      if (await isReachable(restoredAttempt.server))
-        throw new Error(`restore attempt ${resumeAttempt} refuses the occupied foreign listener at ${restoredAttempt.server}`);
-      rearmUnboundRestore(restoredAttempt, startupLock);
+      await completeRestoreLabelRecovery(restoredAttempt, startupLock);
+      if (restoredAttempt.reentry) replacePreparedDeadRestoreListener(restoredAttempt, startupLock);
+      else rearmUnboundRestore(restoredAttempt, startupLock);
     }
     const ordinaryAttempt = resumeAttempt ? pendingOrdinaryResumes.get(resumeAttempt) : undefined;
     if (ordinaryAttempt?.adoptProof) {
@@ -1816,6 +1797,9 @@ async function runUp(args: ParsedArgs, invokedFrom: string, inheritedLock?: Main
     else refuseMissingNamedStore(resolve(values["store-dir"]));
     checkStartStore(values["store-dir"], values.space ?? folderSpace());
   }
+  // Cold start of a store a restore left active: every check above showed that nothing else holds it.
+  const activeRestore = resumeAttempt ? undefined : readMaintenanceJournal(cotalRoot());
+  if (activeRestore?.state === "active") await assertActiveRestoreLabels(cotalRoot(), activeRestore, startupLock!);
   const restored = resumeAttempt ? pendingRestores.get(resumeAttempt) : undefined;
   const quietRestore = restored !== undefined && restoreSinks.has(restored.attemptId);
   const boundListener: DetachOpts["boundListener"] = restored ? {

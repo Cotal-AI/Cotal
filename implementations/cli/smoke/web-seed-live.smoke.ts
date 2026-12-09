@@ -116,7 +116,8 @@ try {
   ok("admin connection cred CANNOT purge (why web pre-mints a channel-purger cred)", adminBlocked);
 
   // The pre-minted CHANNEL-PURGER cred purges the channel — web's delete path works after the seed-drop.
-  const result = await clearChannel({ servers: server, space, channel: "ops", creds: purgeCreds });
+  const staticLabelCreds = await mintCreds(auth, newIdentity(), "static-label-purger");
+  const result = await clearChannel({ servers: server, space, channel: "ops", creds: purgeCreds, staticLabelCreds });
   ok(
     "pre-minted channel-purger cred purges the channel (web delete works post-seed-drop)",
     result !== undefined && (result.purged ?? 0) >= 1,
@@ -128,7 +129,7 @@ try {
   const purgerCreds = await mintCreds(auth, newIdentity(), "purger");
   let refusal: unknown;
   try {
-    await clearChannel({ servers: server, space, channel: "fix", creds: purgerCreds });
+    await clearChannel({ servers: server, space, channel: "fix", creds: purgerCreds, staticLabelCreds });
   } catch (error) {
     refusal = error;
   }

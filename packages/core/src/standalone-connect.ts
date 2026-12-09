@@ -2,7 +2,7 @@ import { ConnectionError, tokenAuthenticator } from "@nats-io/transport-node";
 import { idFromCreds } from "./identity.js";
 import { nativeCredsAuthenticator } from "./creds-authenticator.js";
 import { decodeBearerPrincipal, dialerFor } from "./endpoint-dial.js";
-import { userInboxConnId } from "./subject-grammar.js";
+import { assertUserInboxConnId, userInboxConnId } from "./subject-grammar.js";
 import { oneLine } from "./one-line.js";
 
 /** Auth material for a STANDALONE helper connection: a static/raw creds file, OR the user-mode
@@ -13,6 +13,8 @@ export interface StandaloneAuth {
    *  long-lived connection presents its owner's current credential instead of the one it dialed with. */
   creds?: string | (() => string);
   bearer?: string;
+  /** Preselected principal-bound name when the caller needs its accepted issuance row. */
+  userConnId?: string;
   sentinelCreds?: string;
   /** Whether this connection must REQUIRE TLS rather than merely tolerate it.
    *
@@ -84,7 +86,7 @@ export function standaloneConnectOpts(auth: StandaloneAuth): Record<string, unkn
       throw new Error("user-mode standalone connect requires sentinelCreds alongside the bearer");
     if (auth.creds) throw new Error("standalone connect takes creds OR bearer+sentinelCreds, never both");
     const { owner, actor } = decodeBearerPrincipal(auth.bearer);
-    const connId = userInboxConnId(owner, actor);
+    const connId = auth.userConnId === undefined ? userInboxConnId(owner, actor) : assertUserInboxConnId(auth.userConnId, owner, actor);
     return {
       name: connId,
       inboxPrefix: `_INBOX_${connId}`,

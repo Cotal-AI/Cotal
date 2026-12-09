@@ -244,6 +244,57 @@ only, so a command whose closure spans several documents refuses. The generated 
 The host's bundler must resolve this entry from where it writes the module. Neither the module nor
 the interpreter generates code at runtime.
 
+### Channel labels from a browser [#channel-labels-from-a-browser]
+
+At build time, pass `[authBrowserContractSource()]` from `@cotal-ai/auth` to
+`generateBrowserContracts`. Bundle the generated `contracts` export. Regenerate it when the auth
+cluster changes.
+
+From your backend, send `POST /exchange` to the stock public Auth endpoint with `Content-Type:
+application/json` and a JSON body such as `{ "idpToken": "<person's IdP proof>", "actor": "web" }`.
+Use the actor granted to the person and omit `view`. The exchange rejects `Origin`; leave that header
+out. The loopback endpoint also requires its local exchange capability. The person's IdP proof
+is required on either endpoint.
+
+Return the exchange's `token`, `owner` and `exp` to the page. Use `act.actor` and `act.lifecycleUid`
+from the bearer claims as `actor` and `uid`. Open the broker WebSocket with the person's bearer
+and the space's callout sentinel credential.
+Derive `connId` with `userInboxConnId(owner, actor)`. Set the NATS connection `name` to `connId`
+and `inboxPrefix` to `_INBOX_${connId}`.
+Call `openBrowserEndpointCaller({ nc, space, endpoint: "auth", route: "class", caller, listing, contracts })`.
+Pass the session's `{ owner, actor, uid }` as `caller` and `{ connId, exp }` as `listing`, using the
+connection name and the bearer expiry in Unix seconds. The caller checks the served cluster and reads
+the accepted generation through that connection. The class queue may deliver a command to a different
+responder. The request names the instance and epoch that answered describe, and a different
+incarnation refuses before running the command.
+
+The Auth endpoint lists these commands to any caller that can describe it; being listed is not permission; in this release only a person’s own signed-in session can use them.
+
+Invoke `label-list` with `{ channel }` or `label-list-many` with `{ channels }`. The batch takes 1 to
+50 distinct channel names and returns `{ channels: [{ channel, labelVersion, labels }, ...] }` in input
+order, omitting unreadable or absent channels. A batch that exceeds the reply limit returns
+`resource-exhausted` without any rows. Invoke `label-add`, `label-remove` or `label-set` with
+`{ channel, tag }`. The session needs the `tags` grant and read access to that channel. If the broker
+refuses the command, `invoke` throws `permission-denied` with outcome `not-executed`. A service
+refusal of channel read before execution returns `error-reply` with `reply.error.code` set to
+`permission-denied` and `reply.error.outcome` set to `not-executed`. If read access is withdrawn
+after an edit commits, the same error code can carry `executed`. For an `error-reply`, read
+`reply.error.outcome`. If no reply arrives by the deadline, `invoke` throws `deadline-exceeded`
+with `outcome: "unknown"` on the exception. If either form reports `unknown`, list the channel's
+current labels before deciding what to do. Do not resend the edit blindly. The top-level
+`refused-before-effect` is specific to a verified instance/epoch bind refusal. A cluster mismatch
+throws `unsupported-version` before any command is sent. An older Auth service without display
+labels throws `unimplemented`; update the Auth service.
+
+`label-purge` takes `{ channel }` and returns `{ channel, result }`. It requires a signed-in caller
+with the live `admin` purge grant. The reply gives no label content, count or version. `result` is
+`cleared`, `restored-empty` or `lost`. The second value confirms that the sealed store needed no write. The third means the broker reports lost messages in the label store, nothing was written and the labels were not cleared. A restored non-empty set is refused with `failed-precondition`
+and `not-executed`.
+
+On a restored mesh, both reads return `reply.data.restore` once at the top level of the result,
+including an empty batch. The browser caller exposes its type as `DisplayLabelRestore`. An edit in
+that state returns `failed-precondition` with outcome `not-executed` after the access checks.
+
 ### Selected Manager caller
 
 `openBrowserManagerCaller` opens a Manager caller for ONE instance the person selected; there is no
@@ -265,6 +316,28 @@ lists every owner's. A person's own view that carries `spawn` also carries
 operator's view carries. Operator reads such as `slots` come only with `admin`, and the broker refuses a
 command the view does not carry. The connection never reconnects
 on its own; `reopen` acquires again and re-checks every pin.
+
+### Channel display labels
+
+Only a person’s own signed-in web or terminal session can use these commands in this release.
+Started agents and connected chats cannot use these commands in this release.
+
+Use the signed-in person's own user-auth exchange bearer, the space's sentinel credential, and
+the registered broker and TLS settings. With that connection, use `resolveDisplayLabelCall` from
+`@cotal-ai/core` to discover `auth` and bind one call to the issued generation. The `tags` grant
+and channel read must still hold when the service handles the call. A user ID in the body cannot
+supply attribution. If an edit's outcome is unknown, offer a fresh list on the same channel.
+
+For a view of several channels, discover `auth` and invoke `label-list-many` on the same issued
+connection. Pass 1 to 50 unique concrete names as `channels`. The reply keeps the request order
+and gives each visible channel the same labels and version as `label-list`. An omitted name may
+be absent or unreadable. If the service refuses the batch with `ai.cotal.tags.channel-label-batch-limit`,
+ask for fewer names.
+
+Successful reads omit `restore` before a space has been restored. In a restored space, `restore`
+contains `restored: true`, `readOnly: true`, `history` (`snapshot` or `empty`), and `cut` (a UTC
+timestamp with milliseconds or `null`). A null cut means either the snapshot cut was not recorded
+or history started empty, as indicated by `history`. The values are current in the restored space.
 
 ### Goal outcomes
 
