@@ -16,6 +16,7 @@ import { joinedDefectCells } from "./_channel-tag-joined-defects.js";
 import { joinedProofCells, witnessStandInSelfCheck } from "./_channel-tag-joined-proof.js";
 import { joinedCoverageCells } from "./_channel-tag-joined-coverage.js";
 import { joinedRestoreCells } from "./_channel-tag-joined-restore.js";
+import { joinedHandoffCells } from "./_channel-tag-joined-handoff.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -521,11 +522,12 @@ async function main() {
       ...joinedProofCells(broker, account),
       ...joinedCoverageCells(broker, account),
       ...joinedRestoreCells(broker, account),
+      ...joinedHandoffCells(broker, account),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 59 behavior cells plus this count check", suite.passed() + suite.failed() === 59);
+    suite.check("cell count: 60 behavior cells plus this count check", suite.passed() + suite.failed() === 60);
   } finally {
     await broker.close();
     suite.finish();
