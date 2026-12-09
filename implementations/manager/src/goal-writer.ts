@@ -25,7 +25,6 @@ export interface GoalWriterDeps {
   noticeSeatTurns: (...args: Parameters<Manager["noticeSeatTurns"]>) => ReturnType<Manager["noticeSeatTurns"]>;
   renewRemoteBeforeRedial: (...args: Parameters<Manager["renewRemoteBeforeRedial"]>) => ReturnType<Manager["renewRemoteBeforeRedial"]>;
   retireConnection: (...args: Parameters<Manager["retireConnection"]>) => ReturnType<Manager["retireConnection"]>;
-  withEndpointServeExecutor: <T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>) => Promise<T>;
   /** One instance's liveness lease row: a row when the read completed and found one, `undefined` when
    *  it completed and found none, a throw when it could not be completed. */
   readInstanceLease: (instanceId: string) => Promise<{ revision: number } | undefined>;
@@ -43,7 +42,6 @@ export function goalWriterDeps(m: Manager): GoalWriterDeps {
     noticeSeatTurns: (...args) => m["noticeSeatTurns"](...args),
     renewRemoteBeforeRedial: (...args) => m["renewRemoteBeforeRedial"](...args),
     retireConnection: (...args) => m["retireConnection"](...args),
-    withEndpointServeExecutor: (fn) => m["withEndpointServeExecutor"](fn),
     readInstanceLease: (instanceId) => m["ep"].readOwnManagerLease(instanceId),
   };
 }
@@ -94,7 +92,6 @@ export class GoalWriter {
   private noticeSeatTurns(...args: Parameters<Manager["noticeSeatTurns"]>): ReturnType<Manager["noticeSeatTurns"]> { return this.deps.noticeSeatTurns(...args); }
   private renewRemoteBeforeRedial(...args: Parameters<Manager["renewRemoteBeforeRedial"]>): ReturnType<Manager["renewRemoteBeforeRedial"]> { return this.deps.renewRemoteBeforeRedial(...args); }
   private retireConnection(...args: Parameters<Manager["retireConnection"]>): ReturnType<Manager["retireConnection"]> { return this.deps.retireConnection(...args); }
-  private withEndpointServeExecutor<T>(fn: (kvs: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>): Promise<T> { return this.deps.withEndpointServeExecutor(fn); }
 
   /** Mint the standing `goal-writer` credential and STAGE it into this
    *  instance's §13.1 revocation family (`epcred.<e>.<iid>`), over the passed executor's `authKv`

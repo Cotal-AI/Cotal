@@ -21,7 +21,7 @@ export async function managerBrokerStep(
 /** The gate coordinate a start's registration committed, which its standing mints are fenced on. */
 export type CommittedGate = { processEpoch: number; registrationRevision: number };
 
-/** Refuse a start's standing mint when the gate no longer stands at the coordinate the start committed: a later
+/** Refuse a start's standing mint when the gate does not stand at the coordinate the start committed: a later
  *  barrier reopened it for a successor, and this start lost. A renewal passes no coordinate and is unaffected. */
 export function assertCommittedGate(observed: Pick<EpGateState, "state" | "processEpoch" | "registrationRevision">, committed: CommittedGate | undefined, what: string): void {
   if (!committed) return;
