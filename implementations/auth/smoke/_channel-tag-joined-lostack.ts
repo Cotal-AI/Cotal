@@ -242,7 +242,10 @@ async function recoverLosingCleanup(s: Staged) {
     }
     return ack;
   };
-  try { return { lost, ...await recoverCounted(s) }; } finally { nc.request = request; }
+  try {
+    const round = await recoverCounted(s);
+    return { lost, ...round };
+  } finally { nc.request = request; }
 }
 
 // The cleanup record lands and its acknowledgement is lost, with the proof present throughout. Setup A: the retry reconciles from the stored record and
@@ -275,6 +278,7 @@ async function lostCleanupAck(broker: HostedAuthFixture, account: HostedAuthAcco
     let retry;
     try { retry = await recoverCounted(b); } finally { b.f.placementAuthority.witness.refuseReads = false; }
     const observed = { loss, retry };
+    assert.equal(loss.lost, 1, say(observed));
     assert.equal(retry.answer, "owed", say(observed));
     assert.deepEqual(retry.attempts, {}, say(observed));
     assert.deepEqual(retry.retired, [], say(observed));
