@@ -506,7 +506,16 @@ const A = await driver(RUN_A, TK_A);
   const inflight = "run-revoked-inflight";
   const inTakeover = newTakeoverId();
   const I = await driver(inflight, inTakeover);
-  const inHost = createRunWaitHost(I.hostPlanes, createRunScopeAuthority(I.hostPlanes, inflight, lease(inTakeover, 1)), admissionOf(I.hostPlanes, inflight));
+  // The ordering witness: each admission read the host makes, in order. The open and the read
+  // before the poll must find the run admitted, and the refusal must come from a third read, the
+  // one after the poll returned a message; a slow run refused by its pre-poll read proves nothing.
+  const inReads: string[] = [];
+  const witnessed = () => { const read = admissionOf(I.hostPlanes, inflight); return async () => {
+    const view = await read();
+    inReads.push(view.revoked === undefined ? "admitted" : "revoked");
+    return view;
+  }; };
+  const inHost = createRunWaitHost(I.hostPlanes, createRunScopeAuthority(I.hostPlanes, inflight, lease(inTakeover, 1)), witnessed());
   let inflightOutcome = "";
   I.handler.wait = async (_req, ctx) => {
     await ctx.bind({ waitChannel: CHANNEL });
@@ -525,7 +534,8 @@ const A = await driver(RUN_A, TK_A);
     kv: runRecordView(I.kv, createRunRecordHost(I.hostPlanes, EP, inflight), S),
     lease: lease(inTakeover, 1), handler: I.handler,
   });
-  c("a wait in flight at the marker returns no bytes posted after it", inflightOutcome === "revoked", inflightOutcome);
+  c("a wait in flight at the marker returns no bytes posted after it",
+    inflightOutcome === "revoked" && inReads.join(",") === "admitted,admitted,revoked", { inflightOutcome, inReads });
   // The read after the poll refuses on its own failure too: an admission store that answers the
   // open and the pre-poll read and then cannot be read hands the run nothing the poll brought.
   const unreadable = "run-unreadable-after-poll";
