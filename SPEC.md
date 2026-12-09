@@ -2060,7 +2060,9 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
   that exact row by retained evidence (a credential whose digest is the row's `credentialId`). A
   key is never derived from `holderPrincipal`. A row expired more than 60 s ago is skipped; any
   other unbound row refuses, the gate stays frozen, and the refusal names when the last such row
-  expires.
+  expires. Once the broker has answered the update that revokes a recovered key, the step records
+  that key and its JWT's `iat` on the row, so a later takeover reads a keyed row whose key is
+  already revoked. A row that already records another key refuses and is not overwritten.
 - Eviction and its verification key on the user key (CONNZ `authorized_user`), not the
   principal, because a successor shares the principal. The repair cursor then also binds the
   sorted superseded key set (`userKeys`) and records `revokedKeys`, `verifiedKeys` and any
