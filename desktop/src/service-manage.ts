@@ -1,5 +1,5 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
- *  A failure is one sentence and one button. */
+ *  A failure has one sentence and a button when there is a step to take. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
 import { progressCopy } from "./action-progress";
 
@@ -82,7 +82,8 @@ export function servicePortraitCopy(portrait: ServicePortrait): { line: string; 
   return { line, agents: portrait.agents.length ? "Agents running now:" : "No agents are running.", names: portrait.agents, fix: null };
 }
 
-export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix } {
+export function serviceFix(native: string | undefined): { label: string; fix: ServiceFix | null } {
+  if (native === "RESTART_ADMISSION_UNSUPPORTED") return { label: "", fix: null };
   if (native === "AGENTS_UNREADABLE" || native === "LIFECYCLE_BLOCKED") return { label: "Check again", fix: "check" };
   if (native === "RESTART_STOPPED") return { label: "Start service", fix: "start" };
   if (native === "SERVICE_ABSENT") return { label: "Set up again", fix: "setup" };
@@ -176,8 +177,8 @@ function paint(): void {
     listed.replaceChildren(...review.lines.map((line) => Object.assign(document.createElement("li"), { textContent: line.label })));
   }
   const busy = deps?.busy() === true;
-  node<HTMLButtonElement>("restart-service").hidden = asking || fix !== null;
-  node<HTMLButtonElement>("remove-service").hidden = asking || fix !== null;
+  node<HTMLButtonElement>("restart-service").hidden = asking || outcome !== undefined || fix !== null;
+  node<HTMLButtonElement>("remove-service").hidden = asking || outcome !== undefined || fix !== null;
   node<HTMLButtonElement>("restart-service").disabled = busy;
   node<HTMLButtonElement>("remove-service").disabled = busy;
   const action = node<HTMLButtonElement>("service-manage-action");
@@ -192,7 +193,7 @@ function paint(): void {
 
 /** Stop and Start for this panel. Undefined until the portrait has been read. */
 export function servicePowerShown(): { stop: boolean; start: boolean } | undefined {
-  if (!portrait || review || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
+  if (!portrait || review || outcome || offeredFix()) return portrait ? { stop: false, start: false } : undefined;
   const manageable = portrait.own && portrait.kind !== null && portrait.identityKnown !== false && (portrait.availability === "running" || portrait.availability === "stopped");
   return { stop: manageable && portrait.availability === "running", start: manageable && portrait.availability === "stopped" };
 }
@@ -286,7 +287,11 @@ export function clearServiceReview(): void {
 
 export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false): void {
   if (!document.getElementById("service-portrait")) return;
-  if (!settingsOpen) { shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; return; }
+  if (!settingsOpen) {
+    if (outcome?.fix === null) outcome = undefined;
+    shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false;
+    return;
+  }
   const snapshot = serviceInventorySnapshot(status);
   if (inventorySnapshot !== undefined && inventorySnapshot !== snapshot) {
     shown = false;

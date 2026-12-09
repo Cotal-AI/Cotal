@@ -281,6 +281,8 @@ if (process.platform !== "linux") {
     let addAgentAfter = 0;
     let lateAgent = false;
     let admissionHeld = false;
+    let admissionError: { code: string; message: string } | undefined;
+    let reportedVersion: string | undefined = "0.185.3";
     server = createServer((socket: Socket) => {
       let buffer = "";
       socket.on("data", (chunk) => {
@@ -290,11 +292,15 @@ if (process.platform !== "linux") {
         const request = JSON.parse(buffer.slice(0, end)) as { id?: string; op?: string };
         buffer = buffer.slice(end + 1);
         if (request.op === "service-hold-admission") {
+          if (admissionError) {
+            socket.write(`${JSON.stringify({ v: 1, id: request.id, ok: false, error: admissionError })}\n`);
+            return;
+          }
           admissionHeld = true;
           socket.once("close", () => { admissionHeld = false; });
         }
         const result = {
-          state: "ready", protocol: 1, version: "0.185.3", pid: process.pid, startedAt: "t", uptimeMs: 1,
+          state: "ready", protocol: 1, version: reportedVersion, pid: process.pid, startedAt: "t", uptimeMs: 1,
           managers: liveGone ? [] : [{ space: "s", state: "starting" }, { space: "twin", state: "starting" }, { space: "ghost", state: "starting" }],
           agents: [{ space: "s", state: inventoryState, observedAt: "t", agents: liveGone ? [] : [
             { name: "ada", lifecycleUid: "ada-1", application: "app", cwd: "/", startedAt: "t", state: "running" },
@@ -326,6 +332,24 @@ if (process.platform !== "linux") {
       && JSON.stringify(held.frame.result.agents) === JSON.stringify(shown)
       && JSON.stringify(held.frame.result.lines?.map((line) => line.id)) === JSON.stringify(ids)
       && !operations().slice(asked).some((op) => op === "disable" || op === "stop" || op === "start" || op === "restart"), held.frame ?? held.stderr);
+    const unknownOp = 'unknown op "service-hold-admission"';
+    for (const [version, code, native, message] of [
+      ["0.189.0", "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version (0.189.0) that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running."],
+      [undefined, "UNKNOWN_OP", "RESTART_ADMISSION_UNSUPPORTED", "The background service is on an older version that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running."],
+      ["0.189.0", "DEPENDENCY_UNAVAILABLE", "AGENTS_UNREADABLE", "Cotal couldn't check which agents would stop, so the background service wasn't changed."],
+    ] as const) {
+      reportedVersion = version;
+      admissionError = { code, message: unknownOp };
+      const before = operations().length;
+      const refused = await desktopLive({ op: "restart", confirm: true, agents: ids });
+      const steps = operations().slice(before);
+      check(`restart refuses a ${code} hold reply with status version ${version ?? "unknown"} before any service change`,
+        refused.frame?.ok === false && refused.frame.error?.code === "LIFECYCLE_BLOCKED"
+        && refused.frame.error.native?.code === native && refused.frame.error.message === message
+        && !steps.some(op => ["enable", "disable", "start", "stop", "restart"].includes(op)), { frame: refused.frame, steps, stderr: refused.stderr });
+    }
+    reportedVersion = "0.185.3";
+    admissionError = undefined;
     const beforeSwap = operations().length;
     const swapped = await desktopLive({ op: "restart", confirm: true, agents: ["host:twin", "host:s", "host:ghost", "agent:s:ada-1"] });
     check("confirming two same-named hosts in the other order does not restart", swapped.frame?.ok === true && swapped.frame.result?.state === "needs-confirm"

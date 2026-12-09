@@ -135,14 +135,14 @@ export async function runningAgentNames(paths: DaemonPaths, opts: Peer, home?: s
 
 /** Hold the replying daemon and its Managers through the native action. An old daemon that
  * cannot hold admission cannot authorize a window operation. */
-export async function holdServiceAgents(paths: DaemonPaths, opts: Peer, home?: string): Promise<{ lines: ServiceLine[]; running: boolean; release(): void }> {
+export async function holdServiceAgents(paths: DaemonPaths, opts: Peer, home?: string, restart?: { runningVersion: string | null }): Promise<{ lines: ServiceLine[]; running: boolean; release(): void }> {
   const release = tryServiceAdmission(paths);
   if (!release) throw serviceBusy();
-  try { return await readHeldServiceAgents(paths, opts, home, release); }
+  try { return await readHeldServiceAgents(paths, opts, home, release, restart); }
   catch (error) { release(); throw error; }
 }
 
-async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: string | undefined, release: () => void) {
+async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: string | undefined, release: () => void, restart?: { runningVersion: string | null }) {
   let socket: Awaited<ReturnType<typeof openVerified>>;
   try { socket = await openVerified({ paths, ...opts }); }
   catch (error) {
@@ -158,12 +158,18 @@ async function readHeldServiceAgents(paths: DaemonPaths, opts: Peer, home: strin
     socket.write(encode({ v: DAEMON_PROTOCOL_VERSION, id, op: "service-hold-admission" }));
     const response = JSON.parse(await readLine(socket, 30_000)) as DaemonResponse;
     socket.on("error", () => {});
-    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id || !response.ok || !("result" in response) || !("agents" in response.result) || !Array.isArray(response.result.agents)) throw serviceBusy();
+    if (response.v !== DAEMON_PROTOCOL_VERSION || response.id !== id) throw serviceBusy();
+    if (restart && response.ok === false && response.error?.code === "UNKNOWN_OP") {
+      const version = restart.runningVersion ? ` (${restart.runningVersion})` : "";
+      throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `The background service is on an older version${version} that this app can't restart without stopping its agents. Nothing was changed, and its agents keep running.`, { native: { code: "RESTART_ADMISSION_UNSUPPORTED" } });
+    }
+    if (!response.ok || !("result" in response) || !("agents" in response.result) || !Array.isArray(response.result.agents)) throw serviceBusy();
     const lines = listedAgents(response.result as StatusBody);
     if (lines === null) throw serviceBusy();
     return { lines, running: true, release: () => { socket.destroy(); release(); } };
   } catch (error) {
     socket.destroy();
+    if (error instanceof CommandFailure && error.native?.code === "RESTART_ADMISSION_UNSUPPORTED") throw error;
     throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", "Cotal couldn't check which agents would stop, so the background service wasn't changed.", { native: { code: "AGENTS_UNREADABLE" }, cause: error });
   }
 }
@@ -213,23 +219,26 @@ function portraitOf(identity: Identity, availability: ServicePortrait["availabil
 }
 
 /** The version, runtime location, availability, and agents of the recorded installation. */
-export async function servicePortrait(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait> {
+async function readServicePortrait(paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ portrait: ServicePortrait; runningVersion: string | null }> {
   const identity = claimedIdentity(paths, home);
-  if (identity === "absent") return ABSENT;
-  if (identity === "busy") return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, busy: true };
-  if (identity === "unread") return { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null };
+  if (identity === "absent") return { portrait: ABSENT, runningVersion: null };
+  if (identity === "busy" || identity === "unread") return {
+    portrait: { availability: "unknown", version: null, kind: null, own: false, identityKnown: false, agents: null, lines: null, ...(identity === "busy" ? { busy: true } : {}) },
+    runningVersion: null,
+  };
   const installed = packageVersion(identity.installedEntry);
   try {
     const reply = await queryDaemon({ paths, peerUid: opts.peerUid, peerPid: opts.peerPid });
-    if (!reply.ok) return portraitOf(identity, "unknown", installed, null);
+    if (!reply.ok) return { portrait: portraitOf(identity, "unknown", installed, null), runningVersion: null };
     const lines = listedAgents(reply.result);
-    return portraitOf(identity, "running", versionOf(reply.result.version) ?? installed, lines);
+    const runningVersion = versionOf(reply.result.version);
+    return { portrait: portraitOf(identity, "running", runningVersion ?? installed, lines), runningVersion };
   } catch (error) {
     if (error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) {
       const lines = await readAgentLines(paths, opts, home);
-      return portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null);
+      return { portrait: portraitOf(identity, lines === undefined ? "unknown" : "stopped", installed, lines ?? null), runningVersion: null };
     }
-    return portraitOf(identity, "unknown", installed, null);
+    return { portrait: portraitOf(identity, "unknown", installed, null), runningVersion: null };
   }
 }
 
@@ -417,7 +426,7 @@ async function withServiceLock<T>(paths: DaemonPaths, run: () => Promise<T>): Pr
 
 /** Stop the recorded service and start it again. A running list is named first and is not restarted until those same ids are confirmed. */
 export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<Listed | { state: "restarted"; unit: string }> {
-  const portrait = await servicePortrait(paths, home, opts);
+  const { portrait, runningVersion } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") throw new CommandFailure("refused", "TARGET_NOT_FOUND", "No background service is set up.", { native: { code: "SERVICE_ABSENT" } });
   if (!portrait.identityKnown) throw identityUnread();
@@ -425,11 +434,11 @@ export async function restartDesktopService(req: Confirmed, paths: DaemonPaths, 
   if (portrait.availability === "unknown" || portrait.lines === null) throw unread("restarted");
   const lines = portrait.lines;
   if (req.confirm !== true || !sameIds(lines, req.agents ?? [])) return listed(lines);
-  return withAppMutation(paths, () => withServiceLock(paths, () => restartLocked(paths, home, opts, req.agents ?? [])));
+  return withAppMutation(paths, () => withServiceLock(paths, () => restartLocked(paths, home, opts, req.agents ?? [], runningVersion)));
 }
 
-async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[]): Promise<Listed | { state: "restarted"; unit: string }> {
-  const held = await holdServiceAgents(paths, opts, home);
+async function restartLocked(paths: DaemonPaths, home: string | undefined, opts: Peer, expected: readonly string[], runningVersion: string | null): Promise<Listed | { state: "restarted"; unit: string }> {
+  const held = await holdServiceAgents(paths, opts, home, { runningVersion });
   try {
     if (!sameIds(held.lines, expected)) return listed(held.lines);
     return await restartChecked(paths, home, held.running);
@@ -466,7 +475,7 @@ async function removeForInstaller(paths: DaemonPaths, home: string | undefined):
 
 /** Remove this installation's service after the window has shown what stops and what stays. */
 async function removeDesktopService(agents: readonly string[], paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<{ state: "absent" | "kept" | "removed" | "needs-confirm"; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  const portrait = await servicePortrait(paths, home, opts);
+  const { portrait } = await readServicePortrait(paths, home, opts);
   if (portrait.busy) throw serviceBusy();
   if (portrait.availability === "absent") return { state: "absent" };
   if (!portrait.identityKnown) throw identityUnread();
@@ -492,14 +501,14 @@ async function removeChecked(paths: DaemonPaths, home: string | undefined, opts:
     const removed = await applyUninstall(paths, home, true);
     return { state: removed.state, unit: removed.unit };
   } catch (error) {
-    const after = await servicePortrait(paths, home, opts);
+    const { portrait: after } = await readServicePortrait(paths, home, opts);
     if (after.availability === "absent" && !pendingServiceRemoval(paths)) return { state: "removed" as const };
     throw new CommandFailure("unknown", "OPERATION_UNKNOWN", "The background service could not be removed.", { native: { code: "REMOVE_FAILED" }, cause: error });
   }
 }
 
 export async function manageDesktopService(req: { readonly op: "service" } | ({ readonly op: "restart" | "remove-service" } & Confirmed), paths: DaemonPaths, home: string | undefined, opts: Peer): Promise<ServicePortrait | { state: string; unit?: string; agents?: readonly string[]; lines?: readonly ServiceLine[] }> {
-  if (req.op === "service") return servicePortrait(paths, home, opts);
+  if (req.op === "service") return (await readServicePortrait(paths, home, opts)).portrait;
   if (req.op === "restart") return restartDesktopService(req, paths, home, opts);
   if (req.confirm !== true && (process.platform === "linux" || process.platform === "darwin")) {
     const identity = claimedIdentity(paths, home);
