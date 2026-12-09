@@ -1066,34 +1066,84 @@ jobs:
           fi
           attached=" "
           final=false
+          failed_passes=0
+          jobs_url="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs"
+          # A read that fails is not an answer. It is never taken as "no build is running", "Linux has not ended" or "no such
+          # artifact": the pass that had one decides nothing about the end, and the loop reads again on its next pass. A run of
+          # twenty such passes, ten minutes at one pass per thirty seconds, stops the job with the calls that failed.
           while :; do
+            failed=()
+            native_ok=false
+            linux_ok=false
+            linux_ended=false
+            running=1
             # Read the jobs before the artifacts: a build that has ended has already staged what it will stage.
-            running=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
-              -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name' | wc -l)
+            if native=$(gh api "$jobs_url" --paginate \
+              -q '.jobs[] | select((.name | startswith("native-build")) and .status != "completed") | .name'); then
+              native_ok=true
+              running=$(grep -c . <<< "$native" || true)
+            else
+              failed+=("the read of the native builds")
+            fi
             # Linux is several jobs, and a job that waits for the others is not listed until they have ended. Its stage job
             # stages the artifact, so Linux has ended when that job has completed, or when any Linux job has completed with
             # a conclusion other than success: the stage job then never runs, listed or not.
-            linux=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs" --paginate \
-              -q '.jobs[] | select(.name | startswith("linux-")) | "\(.name) \(.status) \(.conclusion // "-")"')
-            linux_ended=false
-            if grep -qE '^linux-stage completed ' <<< "$linux" || awk '$2 == "completed" && $3 != "success" { found = 1 } END { exit !found }' <<< "$linux"; then linux_ended=true; fi
-            [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
+            if linux=$(gh api "$jobs_url" --paginate \
+              -q '.jobs[] | select(.name | startswith("linux-")) | "\(.name) \(.status) \(.conclusion // "-")"'); then
+              linux_ok=true
+              if grep -qE '^linux-stage completed ' <<< "$linux" || awk '$2 == "completed" && $3 != "success" { found = 1 } END { exit !found }' <<< "$linux"; then linux_ended=true; fi
+            else
+              failed+=("the read of the Linux jobs")
+            fi
+            [ "$native_ok" = true ] && [ "$linux_ok" = true ] && [ "$running" -eq 0 ] && [ "$linux_ended" = true ] && final=true
             for name in "${expected[@]}"; do
               [[ "$attached" == *" $name "* ]] && continue
-              id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty')
+              if ! id=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts?name=$name" -q '[.artifacts[] | select(.expired | not)] | max_by(.created_at) | .id // empty'); then
+                failed+=("the artifact lookup for $name")
+                continue
+              fi
               [ -n "$id" ] || continue
               rm -rf "installers/$name" && mkdir -p "installers/$name"
-              curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o "installers/$name.zip" "https://api.github.com/repos/$GH_REPO/actions/artifacts/$id/zip"
-              unzip -q "installers/$name.zip" -d "installers/$name"
+              if ! curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -o "installers/$name.zip" "https://api.github.com/repos/$GH_REPO/actions/artifacts/$id/zip" \
+                || ! unzip -q "installers/$name.zip" -d "installers/$name"; then
+                failed+=("the download of $name")
+                continue
+              fi
               mapfile -d '' packages < <(find "installers/$name" -type f -print0)
               test "${#packages[@]}" -gt 0
-              gh release upload "$TAG" --clobber "${packages[@]}"
+              # The upload replaces a file of the same name, so repeating it is safe. Three tries, thirty seconds apart. gh exits 1
+              # for every failure and words a refusal and a server failure alike (a 4xx or a 5xx with a body that is not JSON reads
+              # "non-200 OK status code", a dropped connection has no status), so the step does not guess which it was: it shows what
+              # gh said after every try and in the error that ends the job.
+              tries=0
+              until upload_out=$(gh release upload "$TAG" --clobber "${packages[@]}" 2>&1); do
+                echo "$upload_out"
+                tries=$((tries + 1))
+                if [ "$tries" -ge 3 ]; then
+                  echo "::error::the upload of the installers from $name failed $tries times in a row, so the release is not complete. gh said: $(tr '\n' ' ' <<< "$upload_out")"
+                  exit 1
+                fi
+                sleep 30
+              done
               attached+="$name "
               echo "Attached ${#packages[@]} installers from $name."
             done
+            # What this loop has attached itself is known whatever a read did, so nothing missing ends the wait.
             missing=()
             for name in "${expected[@]}"; do [[ "$attached" == *" $name "* ]] || missing+=("$name"); done
             [ "${#missing[@]}" -eq 0 ] && { echo "All ${#expected[@]} platforms attached."; break; }
+            if [ "${#failed[@]}" -gt 0 ]; then
+              failed_passes=$((failed_passes + 1))
+              reasons=$(printf '%s; ' "${failed[@]}")
+              echo "A read of the run failed, so this pass decides nothing (${failed_passes} in a row): ${reasons%; }"
+              if [ "$failed_passes" -ge 20 ]; then
+                echo "::error::A call failed in 20 passes in a row, so the release stops waiting: ${reasons%; }"
+                exit 1
+              fi
+              sleep 30
+              continue
+            fi
+            failed_passes=0
             $final && { echo "::error::Builds ended without installers for: ${missing[*]}"; exit 1; }
             sleep 30
           done
