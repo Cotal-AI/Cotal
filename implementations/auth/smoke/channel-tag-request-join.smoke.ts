@@ -22,6 +22,7 @@ import { joinedFullBoundCells } from "./_channel-tag-joined-fullbound.js";
 import { joinedCleanupCells } from "./_channel-tag-joined-cleanup.js";
 import { joinedPriorCells } from "./_channel-tag-joined-prior.js";
 import { joinedScopedCells } from "./_channel-tag-joined-scoped.js";
+import { joinedContractCells } from "./_channel-tag-joined-contract.js";
 
 const previousRevision = "9007199254740992";
 const nextRevision = "9007199254740994";
@@ -533,11 +534,12 @@ async function main() {
       ...joinedFullBoundCells(broker, account),
       ...joinedCleanupCells(broker, account),
       ...joinedScopedCells(broker, account),
+      ...joinedContractCells(broker, account),
     ] as const) {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 70 behavior cells plus this count check", suite.passed() + suite.failed() === 70);
+    suite.check("cell count: 72 behavior cells plus this count check", suite.passed() + suite.failed() === 72);
   } finally {
     await broker.close();
     suite.finish();
