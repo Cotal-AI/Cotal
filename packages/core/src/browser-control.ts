@@ -17,22 +17,25 @@
  * read back, so an accepted goal is followed and reconciled and never submitted again.
  */
 import { credsAuthenticator, tokenAuthenticator, wsconnect, type NatsConnection } from "@nats-io/nats-core";
+import { DISPLAY_LABEL_SERVICE_UPDATE } from "./display-label-commands.js";
+import type { DisplayLabelBatchData, DisplayLabelListData } from "./display-label-contract.js";
 import { describeEndpoint, goalFollowRefusal, invokeCommand, type ResolvedCommand, type ResolvedService } from "./endpoint-caller.js";
-import type { EpAttributedReply, EpVerbTarget } from "./endpoint-call.js";
+import { assertDeadline, type EpAttributedReply, type EpVerbTarget } from "./endpoint-call.js";
 import { EpEnvelopeError, replyRefusedBeforeEffect } from "./endpoint-error.js";
-import type { EpCaller } from "./endpoint-subjects.js";
+import { AUTH_ENDPOINT, type EpCaller } from "./endpoint-subjects.js";
 import type { CompiledContract } from "./schema-profile.js";
 import type { GoalRef, GoalResultFact } from "./endpoint-action.js";
 import { submitAndFollowGoalWith } from "./endpoint-goal-follow.js";
 import { assertGoalResultFactShape, goalOutcomeDigestMismatch } from "./goal-result-fact.js";
 import { DIGEST_PREFIX, canonicalJson } from "./canonical-json.js";
-import { issuedCallerOfToken } from "./issued-accepted.js";
+import { issuedCallerOfToken, listingAcceptedMaterial } from "./issued-accepted.js";
 import { managerCallerBinding } from "./manager-caller.js";
 import { userInboxConnId } from "./subjects.js";
 
 // The stock classifiers, from THIS entry's own module instance: a host that imported them from the
 // package root would hold a second EpEnvelopeError class, and `instanceof` would miss every error.
 export { EpEnvelopeError, unansweredRequest, replyRefusedBeforeEffect } from "./endpoint-error.js";
+export type { DisplayLabelBatchData, DisplayLabelListData, DisplayLabelRestore } from "./display-label-contract.js";
 
 /** One validator prepared from a build-time checked schema closure. */
 export type BrowserValidator = import("./contract-validator.js").ContractValidator;
@@ -50,18 +53,31 @@ export interface BrowserContractSet {
   readonly clusters: Readonly<Record<string, BrowserCluster>>;
 }
 
-export interface BrowserEndpointCallerOptions {
+interface BrowserCallerOptions {
   /** The host's own connection, opened with its current credentials. */
   nc: NatsConnection;
   space: string;
   endpoint: string;
-  /** The caller the host was issued for this connection. */
+  /** The caller on the describe rail. For listing issuance, pass the caller's ordinary triple. */
   caller: EpCaller;
-  /** The instance the host selected. Required: there is no implicit selection. */
-  instanceId: string;
   contracts: BrowserContractSet;
   deadlineMs?: number;
   signal?: AbortSignal;
+}
+
+/** Route the describe and calls to the selected instance. */
+export interface BrowserEndpointCallerOptions extends BrowserCallerOptions {
+  route?: "instance";
+  instanceId: string;
+  listing?: never;
+}
+
+/** Describe over the class rail; send only to the class queue, bound to the describing responder. */
+export interface BrowserClassCallerOptions extends BrowserCallerOptions {
+  route: "class";
+  instanceId?: never;
+  /** The current connection's name and the bearer expiry in Unix seconds. */
+  listing: { connId: string; exp: number };
 }
 
 export interface BrowserInvokeOptions {
@@ -74,25 +90,37 @@ export interface BrowserInvokeOptions {
 
 /**
  * What one invoke established. `replied` means the pinned responder answered ok; it is not a
- * completed domain goal. `refused-before-effect` is a refusal the stock envelope proves ran nothing.
- * `error-reply` is any other error reply. A request that got no answer throws the stock unanswered
+ * completed domain goal. `refused-before-effect` is a verified instance/epoch bind refusal.
+ * `error-reply` is any other error reply; its nested `reply.error.outcome` records the effect.
+ * A request that got no answer throws the stock unanswered
  * error (`unansweredRequest`): its effect is unknown and this entry never repeats it.
  */
 export type BrowserInvokeOutcome = "replied" | "refused-before-effect" | "error-reply";
 
 export interface BrowserEndpointCaller {
+  /** The selected instance, or the responder to class describe. */
   readonly instanceId: string;
+  /** The caller attached to commands, including the accepted generation where required. */
   readonly caller: EpCaller;
   /** The described surface with host contracts, pinned to `instanceId` and its describe epoch. */
   readonly service: ResolvedService;
   invoke(command: string, args?: Record<string, unknown>, opts?: BrowserInvokeOptions): Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome }>;
 }
 
+export interface BrowserAuthCaller extends BrowserEndpointCaller {
+  invoke(command: "label-list", args: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome; reply: { data?: DisplayLabelListData } }>;
+  invoke(command: "label-list-many", args: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome; reply: { data?: DisplayLabelBatchData } }>;
+  invoke(command: string, args?: Record<string, unknown>, opts?: BrowserInvokeOptions):
+    Promise<EpAttributedReply & { outcome: BrowserInvokeOutcome }>;
+}
+
 /** The host validator for one closure digest, or `unsupported-version` when the host has none. */
 function contractOf(set: BrowserContractSet, closureDigest: string): CompiledContract {
   const validate = Object.hasOwn(set.validators, closureDigest) ? set.validators[closureDigest] : undefined;
   if (typeof validate !== "function")
-    throw new EpEnvelopeError("unsupported-version", `schema closure ${closureDigest} has no host-generated validator; regenerate the host's contracts for this endpoint (SPEC 13.7)`);
+    throw new EpEnvelopeError("unsupported-version", `schema closure ${closureDigest} has no host-generated validator; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
   return { validate, closureDigest } as unknown as CompiledContract;
 }
 
@@ -103,11 +131,14 @@ function contractOf(set: BrowserContractSet, closureDigest: string): CompiledCon
  * name. Any cluster or closure the host did not generate refuses the WHOLE surface.
  */
 export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ digest: string; commands: readonly string[] }> }, set: BrowserContractSet): Map<string, ResolvedCommand> {
-  const visible = new Set(descriptor.clusters.flatMap((cl) => cl.commands));
   const surface = new Map<string, ResolvedCommand>();
   for (const cl of descriptor.clusters) {
     const doc = Object.hasOwn(set.clusters, cl.digest) ? set.clusters[cl.digest] : undefined;
-    if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`);
+    if (!doc) throw new EpEnvelopeError("unsupported-version", `cluster document ${cl.digest} has no host-generated contracts; regenerate the host's contracts for this endpoint (SPEC 13.7)`, undefined, "not-executed");
+    const visible = new Set(cl.commands);
+    const absent = cl.commands.find(name => !doc.commands.some(cmd => cmd.name === name));
+    if (absent !== undefined)
+      throw new EpEnvelopeError("failed-precondition", `describe lists command "${absent}" but its registered cluster ${cl.digest} does not declare it (SPEC 13.7)`, undefined, "not-executed");
     for (const cmd of doc.commands) {
       if (!visible.has(cmd.name)) continue;
       surface.set(cmd.name, {
@@ -121,25 +152,42 @@ export function browserServiceSurface(descriptor: { clusters: ReadonlyArray<{ di
   return surface;
 }
 
-/** Describe the endpoint on the selected instance and return a caller bound to that answer. */
-export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions): Promise<BrowserEndpointCaller> {
+/** Describe the endpoint on the requested route and return a caller bound to the answering instance and epoch. */
+export function openBrowserEndpointCaller(opts: (BrowserEndpointCallerOptions | BrowserClassCallerOptions) & { endpoint: typeof AUTH_ENDPOINT }): Promise<BrowserAuthCaller>;
+export function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller>;
+export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptions | BrowserClassCallerOptions): Promise<BrowserEndpointCaller> {
+  const started = performance.now();
   opts.signal?.throwIfAborted();
-  const deadlineMs = opts.deadlineMs ?? 10_000;
-  const { answer, responder } = await describeEndpoint(opts.nc, opts.space, opts.endpoint, opts.caller, {
-    instanceId: opts.instanceId, deadlineMs, ...(opts.signal ? { signal: opts.signal } : {}),
+  const { nc, space, caller, endpoint, instanceId, listing, route, signal } = opts;
+  const classRoute = route === "class";
+  const validRoute = classRoute ? instanceId === undefined && !!listing
+    : (route === undefined || route === "instance") && typeof instanceId === "string" && !!instanceId && listing === undefined;
+  if (!validRoute)
+    throw new EpEnvelopeError("bad-request", "use an instance id for instance routing or connection coordinates for class routing", undefined, "not-executed");
+  const material = classRoute ? listingAcceptedMaterial(listing.connId, listing.exp) : undefined;
+  const deadlineMs = classRoute ? assertDeadline(opts.deadlineMs ?? 10_000) : opts.deadlineMs ?? 10_000;
+  const { answer, responder } = await describeEndpoint(nc, space, endpoint, caller, {
+    ...(instanceId !== undefined ? { instanceId } : {}), deadlineMs, ...(signal ? { signal } : {}),
   });
-  if (responder.instanceId !== opts.instanceId)
-    throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${opts.instanceId}; refused`);
+  if (instanceId !== undefined && responder.instanceId !== instanceId)
+    throw new EpEnvelopeError("failed-precondition", `instance ${responder.instanceId} answered a describe pinned to ${instanceId}; refused`);
+  if (endpoint === AUTH_ENDPOINT && answer.public && answer.descriptor.clusters.some(({ document }) =>
+    document?.urn === "ai.cotal.auth" && document.revision === 1))
+    throw new EpEnvelopeError("unimplemented", DISPLAY_LABEL_SERVICE_UPDATE, undefined, "not-executed");
   const service: ResolvedService = {
-    endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller: opts.caller, responder,
-    commands: browserServiceSurface(answer.descriptor, opts.contracts), pinnedInstanceId: opts.instanceId,
+    endpoint: answer.descriptor.endpoint, owner: answer.descriptor.owner, caller, responder,
+    commands: browserServiceSurface(answer.descriptor, opts.contracts), ...(instanceId !== undefined ? { pinnedInstanceId: instanceId } : {}),
   };
+  const issued = material === undefined ? undefined
+    : await openListingCaller(nc, space, caller, material, started + deadlineMs, signal);
+  signal?.throwIfAborted();
   return {
-    instanceId: opts.instanceId,
-    caller: opts.caller,
+    instanceId: responder.instanceId,
+    caller: issued ?? caller,
     service,
     async invoke(command, args, o = {}) {
-      const result = await invokeCommand(opts.nc, opts.space, service, command, args, {
+      const result = await invokeCommand(nc, space, service, command, args, {
+        ...(issued ? { caller: issued, noInstanceRepair: true } : {}),
         ...(o.target ? { target: o.target } : {}), deadlineMs: o.deadlineMs ?? deadlineMs,
         ...(o.signal ? { signal: o.signal } : {}), ...(o.id !== undefined ? { id: o.id } : {}),
       });
@@ -148,6 +196,41 @@ export async function openBrowserEndpointCaller(opts: BrowserEndpointCallerOptio
       return { ...result, outcome };
     },
   };
+}
+
+async function openListingCaller(nc: NatsConnection, space: string, caller: EpCaller, material: string, deadline: number, signal?: AbortSignal) {
+  const expired = () => new EpEnvelopeError("deadline-exceeded", "no open budget left to read the accepted listing row", undefined, "not-executed");
+  const remaining = () => {
+    signal?.throwIfAborted();
+    const ms = Math.floor(deadline - performance.now());
+    if (ms <= 0) throw expired();
+    return ms;
+  };
+  const budget = remaining();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  const stopped = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(expired()), budget);
+    cancel = () => reject(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+  const lookup = async () => {
+    const token = (await sha256Hex(material)).slice(0, 32);
+    // Crypto cannot be cancelled. A late digest may not start I/O; an outstanding NATS read is
+    // independently bounded by its own timeout even when this open stops awaiting it.
+    const issued = await issuedCallerOfToken(nc, space, token, caller, Math.min(3000, remaining()));
+    remaining();
+    return issued;
+  };
+  try {
+    return await Promise.race([stopped, lookup()]);
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    if (cancel) signal?.removeEventListener("abort", cancel);
+  }
 }
 
 /** The stock Manager endpoint (`BASELINE_LIFECYCLE_ENDPOINT`). */

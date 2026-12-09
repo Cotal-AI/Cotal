@@ -348,6 +348,7 @@ export const cotalAuthProvider: AuthProvider = {
     try {
       res = await fetch(`${info.url}/exchange`, {
         method: "POST",
+        redirect: "manual",
         headers: { "content-type": "application/json", authorization: `Bearer ${info.cap}` },
         body: exchangeBody(idpJwt, request),
         signal: AbortSignal.timeout(15_000),
@@ -358,6 +359,8 @@ export const cotalAuthProvider: AuthProvider = {
         `the user-auth service for space "${space}" did not answer at ${info.url} (${e instanceof Error ? e.message : String(e)}) - restart it with \`cotal up\``,
       );
     }
+    if (res.status >= 300 && res.status < 400)
+      throw credentialFailure("refused", `the auth service's exchange at ${info.url}/exchange answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (!res.ok) {
       const body = (await readAuthResponseJson(res, `the auth service's exchange at ${info.url}/exchange`)) as { error?: string };
       const limited = exchangeRateLimit(res.status, body, actor);
@@ -901,7 +904,7 @@ const conversationAccount: ConversationAccount = {
   async request(key, input) { return sendConversationIdentity(input, key); },
 };
 
-async function sendConversationIdentity({ url, idpUrl, method, body }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
+async function sendConversationIdentity({ url, idpUrl, method, body, signal }: Parameters<NonNullable<AuthProvider["requestConversationIdentity"]>>[0], key?: string) {
   const endpoint = new URL(url);
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash)
     throw new Error("conversation identity authority must use HTTPS without userinfo or a fragment");
@@ -917,7 +920,7 @@ async function sendConversationIdentity({ url, idpUrl, method, body }: Parameter
       headers: { authorization: `Bearer ${session.token}`, ...(body ? { "content-type": "application/json" } : {}),
         ...(method === "POST" ? { "Cotal-Conversation-Refusals": "1" } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {}),
-      signal: AbortSignal.timeout(30_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
     });
   } catch {
     throw new Error("conversation identity request outcome is unknown; retain its saved request and retry that same lifecycle");
@@ -1275,6 +1278,7 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
     try {
       res = await fetch(exchangeUrl, {
         method: "POST",
+        redirect: "manual",
         // The public face is capless: the proof in the body is the whole credential.
         headers: { "content-type": "application/json" },
         body: exchangeBody(idpJwt, request),
@@ -1289,6 +1293,8 @@ async function remoteUserCredentials(request: UserCredentialsRequest): Promise<U
       }
       res = undefined;
     }
+    if (res && res.status >= 300 && res.status < 400)
+      throw credentialFailure("refused", `the exchange at ${exchangeUrl} answered ${res.status} with redirect Location ${JSON.stringify(res.headers.get("location") ?? "")} - redirects are refused so the login proof cannot be walked onto another host`);
     if (res && deadline === undefined && isGatewayOutage(res.status)) {
       await res.body?.cancel().catch(() => {});
       throw credentialFailure("unavailable", `the credential exchange for space "${space}" answered HTTP ${res.status}`, "check the space's auth service and gateway, then retry once the exchange is available");

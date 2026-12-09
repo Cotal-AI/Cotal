@@ -12,6 +12,7 @@
  *
  * Run: pnpm smoke:delivery-store-boundary
  */
+import "@cotal-ai/smoke-kit";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";

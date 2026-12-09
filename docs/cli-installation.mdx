@@ -212,9 +212,9 @@ schedule. If no daemon answers, it names `cotal daemon install` and `cotal daemo
 If a daemon answers at the socket but does not own the lock for this Cotal home, the command
 reports the saved preference and says the schedule could not be checked. It sends no request to
 that daemon.
-An answering daemon without an active automatic schedule is reported separately, including one
-paused by an unreadable update-attempt record with no next attempt. The preference stays saved;
+An answering daemon without an active automatic schedule is reported separately. The preference stays saved;
 the command installs and starts nothing.
+The scheduler preserves a damaged attempt record in `update-attempt.json.corrupt.<id>` and schedules a retry.
 After a failed installation, automatic updates wait before trying again. After two failures
 for the same release, automatic installation waits for a newer release or a manual update.
 `cotal update --auto` and `cotal daemon status` show why there is no scheduled attempt.
@@ -225,6 +225,10 @@ steps `stage-install`, `stage-verify`, `stage-retain`, `stage-preinstall` and `s
 `replacement-prep`, `snapshot`, `install`, `reconcile`, `activation`, `cleanup` and `rollback`. A step the
 update did not reach is 0. It is written after the update saves its own result, on success and on failure, and
 a failure to write it never fails the update.
+The record also holds `partsMs`, the milliseconds spent in named pieces of two steps: `archives-view` and `archives-cache` inside
+`archives` (the target release's check; the check of the release being left is not timed), and `reconcile-seed`, `reconcile-verify`, `reconcile-refresh` and `reconcile-replay` inside `reconcile`. A piece can lie
+inside another, so they are not summed. `reconcile-verify` runs inside `reconcile-seed`. `reconcile-replay` is the operator extension update on every platform: on Windows it runs before the connector refresh, and elsewhere after it.
+`snapshotEntries` counts the paths the snapshot copy visited, when the update took a snapshot.
 `cotal update --notify off` silences notices independently, and `--notify on` enables them.
 Both preferences can be read or changed even if the extension manifest is corrupt.
 Both `--auto` and `--notify` refuse `--on`, even with an empty value, without changing preferences.
@@ -252,6 +256,7 @@ or stops sending data for 30 seconds, choose **Retry download**. Once Cotal veri
 choose **Restart to update**. These buttons also work with **Install updates automatically** off.
 Automatic updates still run with all windows hidden. Sign-in, setup and connection operations hold
 that work back. If you opened Cotal from a Mac disk image, choose **Move to Applications** in Settings before updating.
+On Windows, if running agents block an automatic update, Cotal tries again once the last agent has ended and all windows are hidden.
 The app relaunches after replacement. It shows **Restarting the background service**, then names
 the spaces that are starting. The update continues on its own. If a space fails to start, choose
 **Repair** to check what failed. Linux deb/rpm builds still use the [package installer](computers.mdx).
@@ -525,6 +530,40 @@ run in separate systemd user services on Linux, LaunchAgents on macOS, and per-u
 tasks on Windows. They keep their agents and mesh connections when the background service updates
 or recovers from a crash. Status marks these Managers as retained
 and reports the version they started with. Managers launched after activation use the new version.
+
+A retained Manager on an older version moves to the installed version by itself, on Linux, macOS and
+Windows alike. This applies to the installed background service, the one the system's service manager
+starts, which is the one that hosts Managers in separate units. A daemon you started in a terminal
+does not move its Managers. The background service checks each retained Manager every few seconds. Once it has hosted nothing on every
+check for 60 seconds, the service confirms that the replacement can start, stops the Manager from taking
+new work, reads its work again, and only then stops it and starts the installed version. Status shows
+the new version and a higher restart count. The Manager keeps its instance id.
+
+The service asks each Manager for its status at most once at a time, so its own checks do not make the
+Manager look busy. A request from outside the service at the moment the service reads makes the Manager
+look busy, and the 60 seconds start again. A caller that asks the Manager for its status about once a
+second can delay the move this way, and one that keeps requests in flight most of the time can keep it
+from happening while it does.
+
+The move never touches a Manager that hosts an agent, a pending start, a workflow run or a sleeping
+agent, or whose work the service cannot read. Such a Manager stays as it is and is checked again later.
+If the connector check finds a mismatch, or any other check before the stop fails, the old Manager
+keeps answering and its status next step says why. The service tries again after five minutes.
+
+An agent start sent to the Manager while it is fenced is refused as not executed, and nothing ran.
+After the old Manager has left and before the new one has registered, a start pinned to its instance
+id is refused before anything is sent, either at the sign-in exchange with the message that the manager
+instance is not registered, or at the connection. Send either one again after a few seconds. Once the new Manager answers, it refuses new agent starts
+for a short time with the message that it is still reconciling accepted goals at boot, and nothing ran.
+The sign-in exchange allows 30 refused pinned requests per signed-in person in a rolling minute. A caller
+that retries faster than that during a move is told to wait a minute, and the Manager's own status read
+waits with it.
+A request to the background service to start the Manager, such as setup, waits for the move for up to
+60 seconds and then goes on as usual, so it finds the Manager that is answering. If the move takes
+longer, the request answers `starting`, with the reason that the Manager is moving to the installed
+version and the next step that it starts again by itself. The move cannot be undone once the old Manager has stopped. If the new Manager then
+fails to start, the service retries it once, and then refuses with the reason in status and the usual
+next step. While the Manager moves, the window can show its usual starting state for a few seconds.
 On Linux, Cotal copies the running Node executable into private storage when it retains the
 background service or a hosted Manager. Setup from an installed CLI works when another account
 owns its Node executable or when the executable is writable by other users. Installations with
@@ -691,6 +730,14 @@ From 0.167.1, an npm `ETARGET` that names a date bound stops the update immediat
 exit code 1. The diagnostic names `min-release-age` and `before`: adjust the setting that
 excludes the release, then run `cotal update --self` again. Cotal leaves the npm configuration
 and installed version unchanged instead of waiting for registry propagation.
+Each npm call of the release archive check also has a time limit, as a backstop for an npm process that stops
+answering: 60 seconds for a package's metadata and 10 minutes for a group of archives. When it comes, Cotal stops
+the check's npm processes, removes the check's private cache, leaves the installation unchanged, names what npm was
+reading and exits with status 1. Run `cotal update --self` again.
+This limit applies on Linux and macOS. On Windows the check can still wait without end.
+On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
+If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
 Entry version verification allows up to five minutes for a busy or slow machine. A verification
 timeout is reported separately from a wrong version or an entry that exits unsuccessfully.
 Cotal then installs the exact version it validated, resolves and verifies that
@@ -709,9 +756,11 @@ used. A missing or redirected global bin link, a conflicting `npm_config_prefix`
 root that disagrees with that prefix refuses before installation. Local/npx copies and source
 checkouts still install a separate global copy; Windows keeps npm's configured global root.
 
-On Windows, your account must own the connector retention directory. Other ordinary accounts
-must be unable to write it, delete its contents, or replace its parent directories. The path
-check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
+On Windows, your account must own the connector retention directory, or Administrators or the
+system must: a first run from an administrator session leaves a folder owned by Administrators,
+and that is accepted for Cotal's private folders and files. TrustedInstaller is not accepted as
+their owner. Other ordinary accounts must be unable to write it, delete its contents, or replace
+its parent directories. The path check refuses a drive root owned by Network Service. If connector reconciliation refuses, the
 npm updater attempts to restore the previous version.
 The CLI checks Windows extension staging and rollback scratch paths under the global config
 folder with the same drive-root ownership and access rules. The separate `COTAL_HOME` write

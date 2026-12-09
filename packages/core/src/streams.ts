@@ -24,6 +24,8 @@ import {
   chatStream,
   chatSubject,
   chatWildcard,
+  displayLabelStream,
+  assertValidChannel,
   isConcreteChannel,
   dmStream,
   dmDurable,
@@ -66,6 +68,11 @@ import {
   type StoredHistoryLimitStream,
 } from "./backup-config.js";
 import { connectOperation, standaloneConnectOpts } from "./standalone-connect.js";
+import { clearDisplayLabels, openDisplayLabelBucket, preflightDisplayLabelPurge } from "./display-label-kv.js";
+import { ChannelLabelPurgeError, labelReadback, purgeDisplayLabelsOnAuth } from "./display-label-client.js";
+import { EpEnvelopeError } from "./endpoint-error.js";
+import { decodeBearerPrincipal } from "./endpoint-dial.js";
+import { userInboxConnId } from "./subject-grammar.js";
 
 export { standaloneConnectOpts, type StandaloneAuth } from "./standalone-connect.js";
 export {
@@ -273,13 +280,24 @@ export async function createSpaceStreams(
   space: string,
   pluginChannels = false,
 ): Promise<void> {
+  await createSpaceStreamsReading(jsm, space, pluginChannels);
+}
+
+/** {@link createSpaceStreams}, answering the config of each stream it found already there. A stream
+ *  it added is absent from the answer, so a caller that wants its config reads it. */
+async function createSpaceStreamsReading(
+  jsm: JetStreamManager,
+  space: string,
+  pluginChannels: boolean,
+): Promise<Map<string, StreamConfig>> {
+  const found = new Map<string, StreamConfig>();
   for (const definition of spaceMessageStreamConfigs(space, pluginChannels)) {
     // The history limit of CHAT, INBOX, DLV and DM is the operator's (`cotal history limit`), so an
     // existing one of them is left as it is: an add over a different limit would refuse, and this
     // also runs on every open-mode connect. `setupSpaceStreams` checks their other settings.
     if (historyLimitStreamOf(space, definition.name) || definition.name === eventPayloadStream(space)) {
       try {
-        await jsm.streams.info(definition.name);
+        found.set(definition.name, (await jsm.streams.info(definition.name)).config);
         continue;
       } catch (e) {
         if (!isStreamNotFound(e)) throw e;
@@ -287,6 +305,7 @@ export async function createSpaceStreams(
     }
     await jsm.streams.add(definition);
   }
+  return found;
 }
 
 /** A history limit change the broker acknowledged and reported back. */
@@ -327,10 +346,11 @@ export function formatChatAge(ms: number): string {
 }
 
 /** The config of `space`'s `stream`, refused unless every field but the history limit is canonical
- *  and the limit is one the stream may hold. */
-async function readHistoryStreamConfig(jsm: JetStreamManager, space: string, stream: StoredHistoryLimitStream): Promise<StreamConfig> {
+ *  and the limit is one the stream may hold. `read` is a config the caller has just read from the
+ *  broker; without it the stream is read here. */
+async function readHistoryStreamConfig(jsm: JetStreamManager, space: string, stream: StoredHistoryLimitStream, read?: StreamConfig): Promise<StreamConfig> {
   const name = historyLimitStreamName(space, stream);
-  const { config } = await jsm.streams.info(name);
+  const config = read ?? (await jsm.streams.info(name)).config;
   validateCanonicalBackupStreamConfig(space, name, config as unknown as Record<string, unknown>);
   return config;
 }
@@ -851,8 +871,11 @@ export async function ensureArtifactStore(nc: NatsConnection, space: string): Pr
   const definition = artifactStoreDefinition(space);
   const bucket = definition.bucket;
   const stream = objectStoreStream(bucket);
-  const jsm = await jetstreamManager(nc);
-  await new Objm(jetstream(nc)).create(bucket, definition.createOptions);
+  // `checkAPI: false`: the account check is the caller's. `setupSpaceStreams` and the restore in
+  // `implementations/cli/src/lib/restore-streams.ts` each run `jetstreamManager(nc)` on this same
+  // connection before they reach here, so a repeat here only adds a request to a call that answers it.
+  const jsm = await jetstreamManager(nc, { checkAPI: false });
+  await new Objm(jetstream(nc, { checkAPI: false })).create(bucket, definition.createOptions);
   let { config } = await jsm.streams.info(stream);
   // LEGACY RECONCILE, and only the legacy value. A store created by the code that set a 4 GiB cap is
   // still holding 4 GiB of the broker's `max_file_store` reserved against it, so leaving it alone
@@ -963,19 +986,23 @@ export async function setupSpaceStreams(opts: {
     requireBrokerFloor(nc);
     const jsm = await jetstreamManager(nc);
     if (opts.pluginChannels && !opts.creds) throw new Error("plugin channel storage requires an authenticated space");
-    await createSpaceStreams(jsm, opts.space, opts.pluginChannels);
+    // The account check above is the one this call makes. The KV and object clients below would each
+    // repeat it before their first request, so they are built from a client that does not.
+    const js = jetstream(nc, { checkAPI: false });
+    const found = await createSpaceStreamsReading(jsm, opts.space, opts.pluginChannels ?? false);
     // An existing CHAT, INBOX, DLV or DM stream keeps the history limit it holds, so the create above
     // skips it. Every other setting of it must still be canonical (SPEC §8), or setup refuses.
-    for (const stream of ["chat", "inbox", "dlv", "dm"] as const) await readHistoryStreamConfig(jsm, opts.space, stream);
+    for (const stream of ["chat", "inbox", "dlv", "dm"] as const)
+      await readHistoryStreamConfig(jsm, opts.space, stream, found.get(historyLimitStreamName(opts.space, stream)));
     if (opts.pluginChannels) for (const stream of spacePluginStreams(opts.space)) {
-      const { config } = await jsm.streams.info(stream);
+      const config = found.get(stream) ?? (await jsm.streams.info(stream)).config;
       validateCanonicalBackupStreamConfig(opts.space, stream, config as unknown as Record<string, unknown>);
     }
     // KV buckets are streams too — pre-create them so agents (denied KV stream-create) can open
     // them. Idempotent. The TTL'd ones come from `ttlBuckets` and ONLY from there, so a new one
     // cannot be created on this path without also being reconciled on the upgrade path; the
     // channel/members/acl registries below are durable config and carry no TTL.
-    const kvm = new Kvm(nc);
+    const kvm = new Kvm(js);
     for (const [bucket, ttl, storage] of ttlBuckets(opts.space)) await kvm.create(bucket, { ttl, storage });
     // The channel, durable-membership and read-ACL registries are privileged-write durable
     // config without TTL. Agents cannot create them; delivery re-auths against the read-ACL rows.
@@ -999,7 +1026,6 @@ export async function setupSpaceStreams(opts: {
     // stale leases. Reconcile the three TTL'd buckets' `max_age` here (STREAM.UPDATE), idempotently.
     // Same list as `reconcileSpaceTtls`, from one source: two copies would let a fourth TTL'd bucket
     // be added to the create path and silently miss the upgrade path, which is this defect exactly.
-    const js = jetstream(nc);
     await Promise.all(
       ttlBuckets(opts.space).map(([bucket, ttl]) => reconcileBucketTtl(jsm, js, `KV_${bucket}`, bucket, ttl)),
     );
@@ -1062,17 +1088,66 @@ async function purgePluginHistoryFilter(jsm: JetStreamManager, space: string, fi
   return reply.purged;
 }
 
+/** Which display label clearing of a user-auth purge ran before a removal failed. Only the clearing
+ *  before the removals can have run when a removal fails: the one after them follows both. */
+export type LabelClearingRan = "before-removal";
+const LABELS_CLEARED_BEFORE = "Display labels: cleared before the removal; the clearing after it did not run.";
+
 /** {@link clearChannel} purged the channel's history but did not remove its registry entry: the
  *  registry read or delete was refused or failed, so the channel may still be listed. `purged` is
- *  the count the purge already removed, and `cause` is the registry step's error. */
+ *  the count the purge already removed, and `cause` is the registry step's error. When the labels were
+ *  cleared first the message is the whole outcome the command line, the console and the dashboard print. */
 export class ChannelRegistryRemovalFailed extends Error {
   readonly channel: string;
   readonly purged: number;
-  constructor(channel: string, purged: number, cause: unknown) {
-    super(`purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  constructor(channel: string, purged: number, cause: unknown, readonly labelsCleared?: LabelClearingRan) {
+    super(labelsCleared ? `${LABELS_CLEARED_BEFORE} History: ${purged} retained messages purged. Channel metadata removal was not confirmed.`
+      : `purged ${purged} message(s) from #${channel}, but its registry entry was not removed: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
     this.channel = channel;
     this.purged = purged;
   }
+}
+
+export class ChannelHistoryRemovalFailed extends Error {
+  readonly labelsCleared: LabelClearingRan = "before-removal";
+  constructor(cause: unknown) {
+    super(`${LABELS_CLEARED_BEFORE} History removal was not confirmed. Channel metadata was not removed.`, { cause });
+  }
+}
+
+/** The history and registry steps finished, but the display label fence was not confirmed. */
+export class ChannelLabelCleanupUnconfirmed extends Error {
+  constructor(readonly channel: string, readonly purged: number, readonly removed: boolean, cause: unknown,
+    message = `The purge reported ${purged} messages removed, but display label cleanup was not confirmed.`, readonly readback?: string,
+    readonly labelStore?: "lost") {
+    super(message, { cause });
+  }
+}
+
+/** The required label store could not be checked before the purge. */
+export class ChannelLabelStoreUnavailable extends Error {
+  constructor(cause: unknown, channel?: string) {
+    super(channel === undefined ? "The display label store could not be checked. Nothing was removed."
+      : `The display label record for #${channel} could not be read. Nothing was removed.`, { cause });
+  }
+}
+
+/** A supplied credentials file with no signing material cannot clear a display label store, so the purge was refused. */
+export class ChannelLabelStoreRefused extends Error {
+  constructor(readonly reason: "store-exists" | "cannot-check", message: string, cause?: unknown) {
+    super(`${message} Nothing was removed.`, { cause });
+  }
+}
+
+async function requireNoLabelStore(jsm: JetStreamManager, space: string): Promise<"absent"> {
+  const exists = await jsm.streams.info(displayLabelStream(space)).then(() => true, (error: unknown) => {
+    if (isStreamNotFound(error)) return false;
+    if (isPublishPermissionDenied(error))
+      throw new ChannelLabelStoreRefused("cannot-check", "This credential cannot check the display label store. Mint a new channel-purger credential.", error);
+    throw new ChannelLabelStoreUnavailable(error);
+  });
+  if (exists) throw new ChannelLabelStoreRefused("store-exists", "This space has a display label store, so a credentials file alone cannot purge this channel. Delete the channel signed in, or on a space with no Auth service run the purge with the space's signing material.");
+  return "absent";
 }
 
 /** Delete one channel and its content: purge every retained message on the channel (across
@@ -1083,7 +1158,8 @@ export class ChannelRegistryRemovalFailed extends Error {
  *  has no retained messages, so the purge count is 0 and the registry entry is still removed.
  *  A missing channel registry bucket/key is a no-op. Any other
  *  failure of the registry step throws {@link ChannelRegistryRemovalFailed}, because the purge has
- *  already happened. `removed` says whether this call deleted the channel's registry entry. */
+ *  already happened. `removed` says whether this call deleted the channel's registry entry.
+ *  The Auth service fences a user-auth channel's labels before either deletion and again after both. */
 export async function clearChannel(opts: {
   servers: string;
   space: string;
@@ -1095,26 +1171,51 @@ export async function clearChannel(opts: {
   /** User mode: a `channel-purger`-view bearer + the space's sentinel creds (instead of a creds file). */
   bearer?: string;
   sentinelCreds?: string;
-}): Promise<{ channel: string; purged: number; removed: boolean }> {
-  if (!isConcreteChannel(opts.channel))
+  /** The signed-in session that discovers whether the Auth service can issue a purge caller. Required on a user-auth space. */
+  labelDiscoveryBearer?: string;
+  /** Separate direct label-store credential minted from the static space's local trust. */
+  staticLabelCreds?: string;
+  /** Discovery found no card or history. Avoid creating a fence if all three stores are empty. */
+  absentFromDiscovery?: boolean;
+}): Promise<{ channel: string; purged: number; removed: boolean; displayLabels: "cleared" | "not-present" | "checked" | "restored-empty" }> {
+  if (!isConcreteChannel(assertValidChannel(opts.channel)))
     throw new Error(`"${opts.channel}" is a wildcard, not a deletable channel`);
   const route = opts.pluginChannels ? channelRoute(opts.space, "*", "*", opts.channel, "isolated") : undefined;
-  const nc = await connectOperation(opts.servers, opts);
+  const principal = opts.bearer && decodeBearerPrincipal(opts.bearer);
+  const userConnId = principal ? userInboxConnId(principal.owner, principal.actor) : undefined;
+  const nc = await connectOperation(opts.servers, { ...opts, userConnId });
+  let staticLabels: NatsConnection | undefined;
   try {
     const jsm = await jetstreamManager(nc);
     if (route?.rail.kind === PLUGIN_CHANNEL_ROOT) {
       const purged = await purgePluginHistoryFilter(jsm, opts.space, route.subject);
       // Plugin names are not stored in the ordinary registry. Leave any legacy card untouched.
-      return { channel: opts.channel, purged, removed: false };
+      return { channel: opts.channel, purged, removed: false, displayLabels: "not-present" };
     }
+    const servicePurge = opts.bearer !== undefined && userConnId !== undefined;
+    if (!servicePurge && opts.staticLabelCreds) staticLabels = await connectOperation(opts.servers, { ...opts, creds: opts.staticLabelCreds });
+    const labelConn = staticLabels ?? nc;
+    const labels = opts.bearer !== undefined && userConnId !== undefined
+      ? await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer }, userConnId).catch(error => {
+          if (error instanceof ChannelLabelPurgeError && error.code === "not-found" && !opts.absentFromDiscovery) return "absent" as const;
+          throw error;
+        })
+      : opts.creds !== undefined && !opts.staticLabelCreds ? await requireNoLabelStore(jsm, opts.space)
+      : await preflightDisplayLabelPurge(labelConn, opts.space, opts.channel).catch(error => {
+          if (!(error instanceof EpEnvelopeError)) throw new ChannelLabelStoreUnavailable(error);
+          throw new ChannelLabelPurgeError("not-executed", error.code, error.message, error);
+        });
     // A missing chat stream holds no retained messages. The registry entry is still removed.
     let purged = 0;
     try {
-      ({ purged } = await jsm.streams.purge(chatStream(opts.space), {
+      const reply = await jsm.streams.purge(chatStream(opts.space), {
         filter: chatSubject(opts.space, "*", "*", opts.channel),
-      }));
+      });
+      if (reply.success !== true || !Number.isSafeInteger(reply.purged) || reply.purged < 0)
+        throw new Error(`unconfirmed history purge on ${chatStream(opts.space)}`);
+      purged = reply.purged;
     } catch (error) {
-      if (!isStreamNotFound(error)) throw error;
+      if (!isStreamNotFound(error)) throw labels === "cleared" ? new ChannelHistoryRemovalFailed(error) : error;
     }
     let removed = false;
     try {
@@ -1126,10 +1227,30 @@ export async function clearChannel(opts: {
     } catch (e) {
       // Only a missing registry bucket is a no-op; a refused or failed read or delete leaves the
       // channel listed, so it must not read as a removal that found nothing to remove.
-      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e);
+      if (!isStreamNotFound(e)) throw new ChannelRegistryRemovalFailed(opts.channel, purged, e, labels === "cleared" ? "before-removal" : undefined);
     }
-    return { channel: opts.channel, purged, removed };
+    if (labels === "lost")
+      throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, undefined,
+        "History and any saved channel metadata were removed. The display labels could not be read because the broker reports lost messages in the label store, and they were not cleared.", undefined, "lost");
+    const existingOnly = opts.absentFromDiscovery === true && purged === 0 && !removed;
+    // An edit admitted between the first fence and the deletions can still commit. Nothing was there to
+    // edit when discovery found no card and no history, so that purge has no window to close.
+    if (labels === "cleared" && !existingOnly && servicePurge)
+      await purgeDisplayLabelsOnAuth(nc, { ...opts, bearer: opts.bearer! }, userConnId!).catch(error => {
+        throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error,
+          "History and any saved channel metadata were removed. The final display label clearing was not confirmed.", labelReadback(opts.space, opts.channel));
+      });
+    if (labels === "restored-empty") return { channel: opts.channel, purged, removed, displayLabels: labels };
+    if (labels === "cleared") return { channel: opts.channel, purged, removed, displayLabels: labels };
+    if (labels === "absent") return { channel: opts.channel, purged, removed, displayLabels: "not-present" };
+    const displayLabels = await (async () => {
+      const store = await openDisplayLabelBucket(labelConn, opts.space, false);
+      await clearDisplayLabels(store, opts.space, opts.channel, existingOnly);
+      return existingOnly ? "checked" as const : "cleared" as const;
+    })().catch(error => { throw new ChannelLabelCleanupUnconfirmed(opts.channel, purged, removed, error); });
+    return { channel: opts.channel, purged, removed, displayLabels };
   } finally {
-    await drainAndClose(nc);
+    try { if (staticLabels) await drainAndClose(staticLabels); }
+    finally { await drainAndClose(nc); }
   }
 }

@@ -1,5 +1,95 @@
 # @cotal-ai/auth
 
+## 0.199.7
+
+### Patch Changes
+
+- Updated dependencies [a368b45]
+- Updated dependencies [859632f]
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/lang@0.199.7
+  - @cotal-ai/core@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- 2c7b014: The sign-in exchange no longer follows redirects. When the auth service or the pinned exchange answers with a redirect, sign-in stops and names the address it was sent to, and nothing is sent there. Every other answer is handled as before.
+- 2c7b014: Signing in, refreshing a sign-in proof and retiring an actor's lifecycle no longer follow redirects from the provider or the auth service. A redirect from the provider's token or device routes stops the request and names the status and the address it was given, and so does one from the retirement request, which reports its outcome as unknown. Every other answer is handled as before.
+- Updated dependencies [5af2e10]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/lang@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- b9a2ed0: A seat's sign-in exchange survives the auth service holding its first request for about 15 seconds, for example while a backend restarts. `cotal agent-bearer` sends the same request once more to the same address when the first attempt times out, after a pause of one to two seconds, or when it is answered 503 with a `Retry-After` of 1 to 10 whole seconds, after that pause. That is one retry in all, and the two attempts and the pause take at most 28 seconds, inside the 30 seconds its callers allow. A refused connection, any other answer, including a rate limit, a 502 and a 503 without a usable `Retry-After`, and a malformed answer still fail on the first attempt as before.
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/lang@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+  - @cotal-ai/lang@0.199.4
+  - @cotal-ai/workspace@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- e375c43: The auth service now refuses a Manager prepare request for an instance that has been retired.
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/lang@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- 7567943: The auth service now refuses a Manager prepare request for an instance registered by another member.
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/lang@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/lang@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
+## 0.199.0
+
+### Patch Changes
+
+- ffcbab5: Retry a busy local catalog cache save once without repeating the provider request or registry update. If the file remains busy, report the failed save instead of an unknown command outcome.
+- 57a3296: Auth records the original parent grant and the delegation ceiling for eligible hosted starts, and an admitted start can create only one attested grant. Starts without usable evidence keep their existing grant format.
+- c12b8d9: Cotal refuses connections that rely on a permanent agent link it cannot verify.
+- eafa6c1: Auth refuses legacy bearer exchanges for grants that carry a permanent agent link before creating a root credential.
+- f103cb0: Cotal retries ending saved conversations before sign-out and checks pending cleanup the next time you sign in to the same account.
+- ffcbab5: When no catalog refresh succeeds, print a runnable sync retry that keeps the selected account and output format.
+- Updated dependencies [285794c]
+- Updated dependencies [82d5a36]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [64f885c]
+- Updated dependencies [301e213]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/lang@0.199.0
+
 ## 0.198.0
 
 ### Patch Changes

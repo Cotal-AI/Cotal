@@ -1,5 +1,138 @@
 # @cotal-ai/cli
 
+## 0.199.7
+
+### Patch Changes
+
+- 185e230: `cotal ext add` and `cotal ext remove` now start the npm call that looks up npm's global configuration under the same umask as the rest of their npm calls, with group and other write removed, instead of under the shell's own umask. The lookup ran before the install, so a shell umask of 002 reached it.
+- Updated dependencies [a368b45]
+  - @cotal-ai/workspace@0.199.7
+  - @cotal-ai/core@0.199.7
+  - @cotal-ai/owner-session@0.199.7
+  - @cotal-ai/seat@0.199.7
+
+## 0.199.6
+
+### Patch Changes
+
+- 5af2e10: `cotal ext seed` at an unchanged version answers without loading the manager, delivery, workflow, auth, daemon, mcp, docs and renderer surfaces it does not use. Every other `ext` command, and a seed that has work to do, still loads the whole surface first, so `ext add` keeps refusing a name a built-in already holds.
+- Updated dependencies [5af2e10]
+- Updated dependencies [b6152ec]
+  - @cotal-ai/workspace@0.199.6
+  - @cotal-ai/core@0.199.6
+  - @cotal-ai/owner-session@0.199.6
+  - @cotal-ai/seat@0.199.6
+
+## 0.199.5
+
+### Patch Changes
+
+- Updated dependencies [57e13bb]
+- Updated dependencies [dd49032]
+- Updated dependencies [c6c41ed]
+  - @cotal-ai/workspace@0.199.5
+  - @cotal-ai/core@0.199.5
+  - @cotal-ai/owner-session@0.199.5
+  - @cotal-ai/seat@0.199.5
+
+## 0.199.4
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.4
+  - @cotal-ai/owner-session@0.199.4
+  - @cotal-ai/seat@0.199.4
+  - @cotal-ai/workspace@0.199.4
+
+## 0.199.3
+
+### Patch Changes
+
+- @cotal-ai/core@0.199.3
+  - @cotal-ai/owner-session@0.199.3
+  - @cotal-ai/seat@0.199.3
+  - @cotal-ai/workspace@0.199.3
+
+## 0.199.2
+
+### Patch Changes
+
+- 72caf00: `cotal sync` and other commands with a JSON output, such as `cotal ps` and `cotal history`, now refuse with `DEPENDENCY_UNAVAILABLE` (exit 2) before they do anything when another process holds the space catalog sync for more than 30 seconds. They used to exit 3 with `OPERATION_UNKNOWN`. With `--json` the refusal is a `refused` envelope. Other commands, such as `cotal chat`, still exit 1. Their line now says what is in the way, and the next step follows on its own line.
+  
+  The next step depends on what holds the lock. When the process in the way still has the start token its lock record holds, the step is to retry once it finishes, or, if it is wedged, to stop it first and then remove the lock file only if it remains. When the token cannot be read or does not match, as is always the case on Windows, no process is named to stop. For a process that is clearing a stale lock, the file to remove is its `.reclaim` file. A `.reclaim` file left by an interrupted reclaim, which no running process holds, now stops these commands the same way. It used to exit 3 too.
+  
+  Telemetry records `DEPENDENCY_UNAVAILABLE` for these stops, with fixed text and no stack, for both kinds of command. The process ID and the lock file stay local. `cotal app-identity` keeps its previous error text, and `cotal login` and the daemon are unchanged.
+  
+  `@cotal-ai/core` exports two new error classes from its main entry and from `@cotal-ai/core/advisory-lock`. A lock wait that runs out throws `LockTimeoutError`, and an interrupted reclaim throws `LockReclaimError`. Their messages are unchanged, their `name` stays `Error`, and their fields are not enumerable, so they print and serialize as before.
+- Updated dependencies [72caf00]
+  - @cotal-ai/core@0.199.2
+  - @cotal-ai/owner-session@0.199.2
+  - @cotal-ai/workspace@0.199.2
+  - @cotal-ai/seat@0.199.2
+
+## 0.199.1
+
+### Patch Changes
+
+- 793e9cf: `cotal channel members`, `channel set`, `channel remove` and `channel defaults` on a user-auth space now report a refused, signed-out or unanswered view exchange as a classified refusal (`PERMISSION_DENIED`, `AUTH_REQUIRED` or `DEPENDENCY_UNAVAILABLE`). The exit code changes from 1 to 2. With `--json`, stdout now carries the failure envelope. Without it, stderr shows the standard failure report, with the same sentence, its code and the space, in place of the single `✗` line. Telemetry records the code. Before, the command printed the sentence and exited 1 with no code, unless `channel members` ran with `--follow --json`. When a space's user-auth service refuses a credential exchange, telemetry now sends a fixed diagnostic in its existing `errorMessage` field in place of the service's reason, which can name the owner and print the whole grant row.
+- e6bc222: `cotal history` refusals for a channel the credential or identity may not read now send regular telemetry fixed text instead of the space, channel and grant names. The local refusal and its code are unchanged.
+- b484e95: Regular telemetry now masks a Manager instance ID, or any other lifecycle ID, in error text as `<id>`. Before, `models --on`, `attach --on`, `run start` and other commands sent the full ID when a pinned Manager did not answer or was refused. The local message keeps the ID.
+- 34b3971: `cotal up` refusals and degraded starts that exit 1 now give regular telemetry a typed code and fixed text instead of an error with no code. Exit codes and printed output are unchanged.
+- 0c00634: On Linux and macOS, `cotal update --self` refuses the release archive check if an npm call exceeds 60 seconds for a package's metadata or 10 minutes for a group of archives, leaves the installation unchanged and asks you to run the update again. Cotal also stops checking the release being left if the target's check refuses or defers. On Windows the check can still wait without end.
+- @cotal-ai/core@0.199.1
+  - @cotal-ai/owner-session@0.199.1
+  - @cotal-ai/seat@0.199.1
+  - @cotal-ai/workspace@0.199.1
+
+## 0.199.0
+
+### Minor Changes
+
+- 285794c: `cotal artifacts store` shows where a space's artifacts are stored: the binding, a direct store's
+  settings when it is installed, its last bind proof, material kept from an earlier binding, and what
+  the delivery daemon reports. `cotal artifacts store unbind` moves the space back to the default store,
+  and refuses while the store being left holds live artifacts or while nothing can say what it holds.
+
+### Patch Changes
+
+- ffcbab5: Use a runnable roster lookup when all answering Managers confirm that a named agent is absent, even without a global CLI.
+- 8d5e715: An ACP client that starts `cotal acp` on a computer without Cotal's ACP extension now gets an answer it can show, instead of an agent that never starts. The client sees a sign-in that adds the extension and then signs in, and each new thread says the extension is not installed. Run in a terminal without `--auth`, `cotal acp` still prints its refusal.
+- dfa0607: The agent that `cotal acp` offers when it cannot load its extension no longer stops answering when a client sends a line that is only `null`. It ignores that line and answers the next request.
+- ffcbab5: Preserve a classified command's exit code when stderr cannot accept its text failure report. Do not write the report to stdout.
+- 0e3a25b: `cotal clean store` and `cotal clean all` warn when `--dry-run` overrides `--force`.
+- ffcbab5: Identify an incomplete Manager roster in regular telemetry for named agent status. Keep the requested name and Manager details local, and leave the partial result and its exit code unchanged.
+- 78a439c: The background service and its hosted Manager load fewer command modules when they start.
+- ffcbab5: Use a runnable CLI command for the single-manager retry in a partial seat or slot roster.
+- 45c1c42: Let CLI commands exit without waiting for telemetry requests.
+- 7f5c051: Older conversation identities are now retired after their space's local registration moves, so the same name can be used again.
+- f103cb0: Cotal retries ending saved conversations before sign-out and checks pending cleanup the next time you sign in to the same account.
+- ffcbab5: Use a runnable CLI launcher in the retry shown for an unscripted simulation step. The retry keeps the original workflow file, results file and output format.
+- ffcbab5: Make the suggested `ps` or `ps --slots` retry runnable without a global CLI when the Manager registry read times out.
+- ffcbab5: Use a runnable launcher for the command list suggested when help cannot find a command. Keep typo and synonym suggestions unchanged.
+- a0704c7: When a recorded stack is stopped, `send` prints the same runnable restart command as `history`.
+- ffcbab5: Identify an unreadable local process record in regular telemetry for a partial service inventory without sending names or paths.
+- ffcbab5: The Next commands in `cotal space` now use the CLI's own launcher, as the listing's other steps do: `login`, `setup`, `space add`, `use`, `space show` and `space create`, and the empty listing's sign-in hint. Before, they always printed bare `cotal`, which fails without a global install. That includes after you follow the inventory command an unknown `--space` refusal suggests.
+- ffcbab5: Identify an unreadable mesh registry in component status telemetry without sending the record path or space name.
+- ffcbab5: Report partial infrastructure status when a filesystem read prevents identifying the folder's runtime space. Keep the process list unknown instead of reporting a complete inventory.
+- ffcbab5: When no catalog refresh succeeds, print a runnable sync retry that keeps the selected account and output format.
+- 64f885c: The archive check at the start of `cotal update --self` now reads and downloads the release's packages with up to four npm processes at once instead of three at a time and then six at a time in turn. Where the update also checks the release it is leaving, that check starts beside the target's and shares the same limit of four, instead of running after it. npm still verifies every archive's integrity, the same packages are checked, and the same refusals are reported.
+- ffcbab5: Identify a missing npm executable in self-update telemetry without sending local paths.
+- 64f885c: The update timing record now splits the archive check and the connector reconciliation into their parts, so a slow Windows update can be traced inside those two steps. `partsMs` adds the two archive reads, the connector seed set, its verification children, the connector refresh and the operator extension update, and `snapshotEntries` counts what the recovery snapshot copied. Recording the parts changes nothing about how an update runs.
+- ffcbab5: When a recorded stack is stopped, `watch` prints the same runnable restart command as `history` in its text and JSON output.
+- ffcbab5: Use a runnable inspection command in the JSON identity report for an unchecked registration, even when the CLI is not on PATH.
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+- Updated dependencies [285794c]
+- Updated dependencies [82d5a36]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [f103cb0]
+- Updated dependencies [ffcbab5]
+- Updated dependencies [64f885c]
+- Updated dependencies [301e213]
+  - @cotal-ai/core@0.199.0
+  - @cotal-ai/workspace@0.199.0
+  - @cotal-ai/owner-session@0.199.0
+  - @cotal-ai/seat@0.199.0
+
 ## 0.198.0
 
 ### Patch Changes

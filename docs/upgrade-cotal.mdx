@@ -462,7 +462,7 @@ empty hosted-Manager admission and reconciles the restored closure before cleari
 computer keeps its service credentials and identity. `cotal daemon uninstall` is not needed and
 would remove them. An incomplete rollback still requires guarded snapshot restoration.
 Before replacing the global binary, `cotal update --self` checks the release's first-party
-package archives through npm. Metadata reads run in bounded parallel batches and npm verifies each archive's integrity.
+package archives through npm. Metadata reads and archive downloads run with at most four npm processes at once, counting the check of the release being left that runs beside it where there is no staged install, and npm verifies each archive's integrity.
 The extension dependency check resolves Cotal peers at the selected release's exact version.
 Reconciliation links those peers to the installed CLI's copies.
 On Linux, `cotal update --self` checks the bundled extensions' peer links even when the CLI is at the latest version. It repairs links to a removed installation without reinstalling intact extensions.
@@ -481,6 +481,13 @@ Missing CLI release archives and missing target versions of installed first-part
 a ten-minute wait. If an installed extension's target version is still missing at the end, the
 command names it, exits with status 1 and leaves the installation unchanged. Try the update again
 after that version reaches the registry.
+Each npm call of the release archive check is also stopped if it runs for more than 60 seconds (a package's
+metadata) or 10 minutes (a group of archives). The command then names what npm was reading, leaves the installation
+unchanged and exits with status 1. Run it again.
+This limit applies on Linux and macOS. On Windows the check can still wait without end.
+On Linux and macOS, Cotal also stops checking the release being left if the target's check refuses or defers.
+The same limits apply during rollback and interrupted-update recovery. A timeout pauses recovery.
+If Cotal cannot confirm that the npm processes stopped, it refuses the update and retains the private cache for later cleanup.
 If npm's install reports `ETARGET` for the selected latest `cotal-ai` version, the command
 reports that the release is still arriving and exits 0 without replacing packages or rolling back.
 This is a deferred update, not confirmation that the new version was installed. The next automatic

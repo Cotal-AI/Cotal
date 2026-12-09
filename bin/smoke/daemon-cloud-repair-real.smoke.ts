@@ -57,7 +57,7 @@ import { tmpdir, userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { saveIdpSession } from "@cotal-ai/auth";
-import { killAndAwaitExit, skipSuite } from "@cotal-ai/smoke-kit";
+import { assertSmokeSandboxDown, killAndAwaitExit, recordSmokeSandbox, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 import { spaceSegment } from "@cotal-ai/workspace";
 import { daemonPathsFor, ensureStateDir } from "../daemon/endpoint.js";
 import { managerViaDaemon, queryDaemon } from "../daemon/client.js";
@@ -181,7 +181,7 @@ const keepLog = () => { if (existsSync(daemonLog)) seenLines.push(...readFileSyn
 const childEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("COTAL_"))), HOME: home, XDG_CONFIG_HOME: config, XDG_RUNTIME_DIR: runtime, PATH: process.env.PATH, COTAL_HOME: process.env.COTAL_HOME, COTAL_SKIP_CONNECTOR_SEED: "1", DO_NOT_TRACK: "1" };
 let daemon: ChildProcess | undefined;
 const serve = async (extra: Record<string, string> = {}) => {
-  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: { ...childEnv, ...extra }, cwd: root, stdio: "ignore" });
+  daemon = spawn(process.execPath, [nativeEntry, "daemon", "serve", "--daemon-home", machineHome], { env: smokeTelemetryEnv({ ...childEnv, ...extra }), cwd: root, stdio: "ignore" });
   for (let i = 0; ; i++) {
     try { if ((await queryDaemon({ paths })).ok) break; } catch { /* starting */ }
     assert.ok(i < 2400, "the service answers");
@@ -435,7 +435,7 @@ try {
     // so once started it stops on the same failure and arms its own retry: a live agent host of another account.
     intend("other", false); intend("third", false); userAuthSpace("other", origins.b);
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -474,7 +474,7 @@ try {
     for (const space of ["other", "third"]) record(space, "before the apply");
     const before = { other: recordOf("other"), third: recordOf("third") };
     const seedEnv = { ...childEnv, COTAL_ALLOW_CHECKOUT_SEED: "1" };
-    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: seedEnv, cwd: root, encoding: "utf8", timeout: 600_000 });
+    const seeded = spawnSync(process.execPath, [join(repo, "bin/dist/cotal.js"), "ext", "seed"], { env: smokeTelemetryEnv(seedEnv), cwd: root, encoding: "utf8", timeout: 600_000 });
     assert.equal(seeded.status, 0, `the fixture's connectors are seeded first: ${seeded.stderr.trim().split("\n").at(-1)}`);
     writeFileSync(seedFile("reconcile.cursor.json"), JSON.stringify({ nonce: "fixture", package: "claude", phase: "add" }), { mode: 0o600 });
     await serve({ COTAL_ALLOW_CHECKOUT_SEED: "1" });
@@ -509,7 +509,7 @@ try {
     rmSync(unitPath, { force: true }); rmSync(join(paths.state, "service-unit.json"), { force: true });
     intend("team", true); userAuthSpace("team"); intend("other", false);
     const cli = (args: string[], env: NodeJS.ProcessEnv, cwd = root) => {
-      const r = spawnSync(process.execPath, [cliEntry, ...args], { env, cwd, encoding: "utf8", timeout: 600_000 });
+      const r = spawnSync(process.execPath, [cliEntry, ...args], { env: smokeTelemetryEnv(env), cwd, encoding: "utf8", timeout: 600_000 });
       let doc: { result?: Record<string, unknown> } | undefined; try { doc = JSON.parse(r.stdout); } catch { doc = undefined; }
       return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`, doc };
     };
@@ -523,6 +523,7 @@ try {
     const stack = join(root, "stack"), stackHome = join(root, "stack-home"), reports = join(root, "seat-reports"), src = join(root, "seat-connector");
     for (const dir of [stack, stackHome, reports, join(src, "dist")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
     const stackEnv = { ...childEnv, COTAL_HOME: stackHome, PATH: `${dirname(process.execPath)}:/usr/bin:/bin:${process.env.HOME}/.local/bin`, NO_COLOR: "1" };
+    const stackAnchor = recordSmokeSandbox({ root: stack, cotalHome: stackHome, xdgConfigHome: config });
     writeFileSync(join(src, "package.json"), JSON.stringify({ name: "repair-seat-connector", version: "1.0.0", type: "module", main: "dist/index.js", peerDependencies: { "@cotal-ai/core": ">=0.1.0" } }));
     writeFileSync(join(src, "dist/seat.mjs"), "import {readFileSync,writeFileSync} from 'node:fs';import {fileURLToPath} from 'node:url';const me=fileURLToPath(import.meta.url);setInterval(()=>{let ok;try{readFileSync(me);ok=true}catch{ok=false}writeFileSync(process.env.SEAT_REPORT,JSON.stringify({entry:me,ok,t:Date.now()}))},300);process.on('SIGTERM',()=>process.exit(0));");
     writeFileSync(join(src, "dist/index.js"), `import {registry} from '@cotal-ai/core';import {fileURLToPath} from 'node:url';const SEAT=fileURLToPath(new URL('./seat.mjs',import.meta.url));registry.register({kind:'connector',name:'repair-seat',requires:['node'],buildLaunch:o=>({command:process.execPath,args:[SEAT],env:{PATH:process.env.PATH,HOME:process.env.HOME,SEAT_REPORT:${JSON.stringify(reports)}+'/'+o.name+'.json'}})});`);
@@ -587,7 +588,9 @@ try {
       assert.equal(report()?.ok, true, "the seat still reads its own files");
       assert.ok(managerPid && managerAfter === managerPid, "the Manager kept running");
     } finally {
-      cli(["down", "--yes", "--json"], stackEnv, stack);
+      const down = ["down", "--yes", "--json"];
+      assertSmokeSandboxDown(stackAnchor, down, { cwd: stack, env: stackEnv });
+      cli(down, stackEnv, stack);
     }
   });
   else console.log("SKIP R12: set COTAL_REPAIR_REAL_INSTALLED to an installed cotal-ai root (a source checkout keeps one connector copy)");

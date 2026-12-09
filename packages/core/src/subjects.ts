@@ -658,6 +658,11 @@ export function channelBucket(space: string): string {
   return `cotal_channels_${token(space)}`;
 }
 
+/** Display label history is held separately from channel settings. */
+export const displayLabelBucket = (space: string): string => `cotal_display_labels_${space}`;
+export const displayLabelStream = (space: string): string => `KV_${displayLabelBucket(space)}`;
+export const DISPLAY_LABEL_KEY_PREFIX = "channel.";
+
 /** Reserved registry key for the space-wide channel defaults. `=` is a valid KV-key
  *  character (`/^[-/=.\w]+$/`) but one `token()` can never produce (it maps every char
  *  outside `[A-Za-z0-9_-]` to `_`), so this key can never collide with a real channel. */

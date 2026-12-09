@@ -253,6 +253,8 @@ try {
     if (boundary) {
       let observations = 0;
       let closeFlight: Promise<void> | undefined;
+      let heldClaim = undefined as { claimId: string; generation: number } | undefined;
+      const lateToken = boundary === "close" ? (await post("/exchange", { idpToken, actor: "caller" })).token as string : undefined;
       beforeObserver = async () => {
         if (++observations !== 2) return;
         if (boundary === "withdrawal") {
@@ -264,6 +266,7 @@ try {
           await new Promise(r => setTimeout(r, 150));
           const claim = JSON.parse(new TextDecoder().decode((await authKv.get("plane"))!.value));
           c.check("shutdown owns in-flight payload verification before plane claim release", !ended && claim.state === "held");
+          heldClaim = { claimId: claim.claimId, generation: claim.generation };
         } else {
           const revision = (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))!.revision;
           const revoked = await host({ v: 1, kind: "service-endpoint-host", requestId: rid(), operation: "caller-revoke", granter: { kind: "owner", owner }, input: { grantee, grantId, expectedPolicyRevision: revision } });
@@ -272,7 +275,24 @@ try {
       };
       let refused = false; try { await invoke("caller", callerRow.lifecycleUid!); } catch { refused = true; }
       await closeFlight;
-      c.check(`${boundary} during final actual SYS observation denies native JWT release`, observations >= 2 && refused && runs === expectedRuns);
+      if (boundary === "close") {
+        // The drain answers a connect it admitted. The claim state at the instant of release is not read here: a
+        // released JWT follows assertHeld("after") and readPlaneClaim in the payload verifier, which refuse a claim
+        // this open does not hold, so the invoke succeeding is the evidence.
+        c.check("close during the final observation answers the admitted connect", observations >= 2 && !refused && runs === expectedRuns + 1);
+        const finalClaim = JSON.parse(new TextDecoder().decode((await authKv.get("plane"))!.value));
+        c.check("the claim held during the observation is the one close released",
+          heldClaim !== undefined && finalClaim.state === "released" && finalClaim.claimId === heldClaim.claimId && finalClaim.generation === heldClaim.generation);
+        // The refusal the broker gives for a callout nobody answers depends on its version and is not pinned: it
+        // may refuse the connect or leave it to the client timeout. Either way no connection resolves.
+        let lateNc: NatsConnection | undefined; const nonce = rid();
+        try {
+          lateNc = await connect({ servers: fx.servers, name: nonce, inboxPrefix: `_INBOX_${nonce}`, maxReconnectAttempts: 0, timeout: 4000,
+            authenticator: [credsAuthenticator(enc.encode(a.sentinelCreds)), tokenAuthenticator(lateToken!)] });
+          connections.push(lateNc);
+        } catch { /* expected: no JWT is released after close */ }
+        c.check("a new connect after close gets no JWT from this service", lateNc === undefined && runs === expectedRuns + 1);
+      } else c.check(`${boundary} during final actual SYS observation denies native JWT release`, observations >= 2 && refused && runs === expectedRuns);
     } else {
     const revision = (await authKv.get(`servicepolicy.${grantee.lifecycleUid}`))!.revision;
     const revoked = cli ? (await ownerCli(["revoke", grantId], { to: `${owner}.caller`, lifecycle: grantee.lifecycleUid })).answer

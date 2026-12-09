@@ -1,5 +1,70 @@
 # @cotal-ai/core
 
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+### Patch Changes
+
+- b6152ec: Keep CAS-loss handling in one place, with no behavior change.
+
+## 0.199.5
+
+### Patch Changes
+
+- dd49032: A membership watch now delivers again within a few seconds of a broker restart. The endpoint re-arms its membership watches when the transport reconnects, so it no longer waits for the JetStream client to miss two idle heartbeats and recreate its ordered consumer. A reconnect check that finds the watch's consumer on the broker, on the same stream, changes nothing; a watch whose consumer is being recreated by the client library is left to the library for up to 30 seconds, and is replaced after that or when the library gives up. A replacement replays every current key with `update: false` and ends with a `replayed` change, as a new watch does. One loop per watch does the re-arming. A re-arm that fails keeps the watch's current consumer and is retried until it succeeds or the watch or endpoint stops, a reconnect during the pause between attempts starts the next attempt at once, and a delete of a retired consumer that fails never stops an arm. A failure is reported through the `warning` event once for a run of failures, and again when its kind changes. A re-arm that keeps being refused, because the watcher's grant was revoked or the membership store is gone for good, is retried for the life of the endpoint: the caller is not told that the watch ended. A consumer that a profile without the delete grant cannot delete is left to the broker's inactive threshold. Two behaviours differ from before: a rebuild whose re-arm fails no longer fails when the endpoint has no `error` listener, and the watch's consumer and retired-consumer requests are sent without the account-information request that the client otherwise sends first (`$JS.API.INFO`), so a credential without that grant can use them. Nothing on the wire changes.
+- c6c41ed: Setting up a space that already exists now sends 45 JetStream requests instead of 67. `setupSpaceStreams` no longer repeats the account check before every bucket it opens, and the stream and bucket checks reuse the read they already made instead of reading the same config again. Every check and every reconcile still runs, and a space that is drifted or partly missing ends in the state it ended in before.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+No changes in this release.
+
+## 0.199.2
+
+### Patch Changes
+
+- 72caf00: `cotal sync` and other commands with a JSON output, such as `cotal ps` and `cotal history`, now refuse with `DEPENDENCY_UNAVAILABLE` (exit 2) before they do anything when another process holds the space catalog sync for more than 30 seconds. They used to exit 3 with `OPERATION_UNKNOWN`. With `--json` the refusal is a `refused` envelope. Other commands, such as `cotal chat`, still exit 1. Their line now says what is in the way, and the next step follows on its own line.
+  
+  The next step depends on what holds the lock. When the process in the way still has the start token its lock record holds, the step is to retry once it finishes, or, if it is wedged, to stop it first and then remove the lock file only if it remains. When the token cannot be read or does not match, as is always the case on Windows, no process is named to stop. For a process that is clearing a stale lock, the file to remove is its `.reclaim` file. A `.reclaim` file left by an interrupted reclaim, which no running process holds, now stops these commands the same way. It used to exit 3 too.
+  
+  Telemetry records `DEPENDENCY_UNAVAILABLE` for these stops, with fixed text and no stack, for both kinds of command. The process ID and the lock file stay local. `cotal app-identity` keeps its previous error text, and `cotal login` and the daemon are unchanged.
+  
+  `@cotal-ai/core` exports two new error classes from its main entry and from `@cotal-ai/core/advisory-lock`. A lock wait that runs out throws `LockTimeoutError`, and an interrupted reclaim throws `LockReclaimError`. Their messages are unchanged, their `name` stays `Error`, and their fields are not enumerable, so they print and serialize as before.
+
+## 0.199.1
+
+No changes in this release.
+
+## 0.199.0
+
+### Minor Changes
+
+- 285794c: Artifacts can live in a store that takes the bytes itself, so no artifact byte passes through the
+  delivery daemon or the broker. The `artifacts` endpoint moves to revision 3: `put-begin` and
+  `fetch-chunk` hand a client a short-lived link for one upload or one byte range, and `put-commit`
+  asks the store for its own full-object SHA-256 and length before anything is kept. The daemon keeps
+  every authorization decision, the digest index, the sweep and the storage generations.
+  
+  Core adds the direct facet to the store contract (`ArtifactStore.direct`, `materialKinds`, `inspect`)
+  and the client's direct leg in `putArtifact` and `fetchArtifact`; a revision 2 client gets a refusal
+  that says so. Workspace adds a direct store's material, kept per store under its own key builder
+  (`artifactStoreMaterialKey`), and the bind record that vouches for it (`writeArtifactStoreBound`). The
+  daemon serves a direct store only when that record names the bound store, its material kinds, the
+  location and the exact bytes. The delivery daemon refuses a binding that would leave live artifacts
+  unreachable, moves the index to a new store only once nothing is live, and answers `artifactHolders`
+  for what the index holds.
+
+### Patch Changes
+
+- ffcbab5: State what to check before retrying an unknown goal outcome, stale reply, or split unpinned handle without naming CLI verbs.
+- f103cb0: Cotal retries ending saved conversations before sign-out and checks pending cleanup the next time you sign in to the same account.
+
 ## 0.198.0
 
 ### Minor Changes

@@ -5253,11 +5253,17 @@ Output schema:
 
 ## auth
 
-Cluster `ai.cotal.auth`, revision 1. 1 commands.
+Cluster `ai.cotal.auth`, revision 5. 7 commands.
 
 | Command                                      | Capability   | Class     | Target modes |
 | -------------------------------------------- | ------------ | --------- | ------------ |
 | [`retire-lifecycle`](#auth-retire-lifecycle) | `auth.admin` | ephemeral | exact        |
+| [`label-add`](#auth-label-add)               | `tags`       | ephemeral | untargeted   |
+| [`label-remove`](#auth-label-remove)         | `tags`       | ephemeral | untargeted   |
+| [`label-set`](#auth-label-set)               | `tags`       | ephemeral | untargeted   |
+| [`label-list`](#auth-label-list)             | `tags`       | ephemeral | untargeted   |
+| [`label-list-many`](#auth-label-list-many)   | `tags`       | ephemeral | untargeted   |
+| [`label-purge`](#auth-label-purge)           | `admin`      | ephemeral | untargeted   |
 
 ### auth retire-lifecycle
 
@@ -5338,6 +5344,639 @@ Output schema:
   }
 }
 ```
+
+### auth label-add
+
+Registered declaration:
+
+```json
+{
+  "name": "label-add",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-remove
+
+Registered declaration:
+
+```json
+{
+  "name": "label-remove",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bd2429bce821021bc0d98799652062dcea8ea732a1fd899c64b8128fd53e83c5",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "string",
+          "maxLength": 129,
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      ]
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-set
+
+Registered declaration:
+
+```json
+{
+  "name": "label-set",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:45bfd2d8be4bc13ea57fa0765552d0dee2ee99b89e244f4f4e2aef73fe1e0a81",
+  "outputDigest": "sha256:ebb747b87adcdc3bed8652b36bb835f324c9ef494d0a91c4096f2487c8813743"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "tag"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "tag": {
+      "type": "string",
+      "maxLength": 129,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "status"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "stored",
+        "unchanged"
+      ]
+    }
+  }
+}
+```
+
+After the ordinary access checks, a restored space refuses this edit with `failed-precondition` and outcome `not-executed`.
+
+### auth label-list
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:67243f90b0c4e31c726d1c2bee55b3a9ef844ce5b868e46e8234000a8f013d15"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "labelVersion",
+    "labels"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "labelVersion": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "labels": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 64,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          },
+          {
+            "type": "string",
+            "maxLength": 129,
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        ]
+      },
+      "maxItems": 64,
+      "uniqueItems": true
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
+
+### auth label-list-many
+
+Registered declaration:
+
+```json
+{
+  "name": "label-list-many",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "tags",
+  "inputDigest": "sha256:bcb5d8300944c477fac278c1f73bcd712e9c3709863ab12147592123d1d1c751",
+  "outputDigest": "sha256:3a1dabd211d1601e913bce2675b69a9c78d408e2db9a8f43263175f5641f5349"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 4096,
+        "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+        "not": {
+          "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+        }
+      },
+      "minItems": 1,
+      "maxItems": 50,
+      "uniqueItems": true
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channels"
+  ],
+  "properties": {
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "labelVersion",
+          "labels"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+            "not": {
+              "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+            }
+          },
+          "labelVersion": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                },
+                {
+                  "type": "string",
+                  "maxLength": 129,
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}:[a-z0-9][a-z0-9_-]{0,63}$"
+                }
+              ]
+            },
+            "maxItems": 64,
+            "uniqueItems": true
+          }
+        }
+      },
+      "maxItems": 50
+    },
+    "restore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "restored",
+        "readOnly",
+        "history",
+        "cut"
+      ],
+      "properties": {
+        "restored": {
+          "const": true
+        },
+        "readOnly": {
+          "const": true
+        },
+        "history": {
+          "enum": [
+            "snapshot",
+            "empty"
+          ]
+        },
+        "cut": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^(?:[0-9]{4}|[+-][0-9]{6})-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            }
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "history": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "cut": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+A successful read in a restored space carries one top-level `restore` member. The member records read-only status and the backup cut when known. A batch includes it even when no channels are visible.
+
+### auth label-purge
+
+Registered declaration:
+
+```json
+{
+  "name": "label-purge",
+  "class": "ephemeral",
+  "targeted": false,
+  "capability": "admin",
+  "inputDigest": "sha256:4b34f9e134cf8a0c59486bee5e3fd719ea834578b46ce754fa758e5f7deacf60",
+  "outputDigest": "sha256:2fddba62c198a50615480d170c53f28d74664704cd4665e2bd59d3c06d2a7579"
+}
+```
+
+Input schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    }
+  }
+}
+```
+
+Output schema:
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "channel",
+    "result"
+  ],
+  "properties": {
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[A-Za-z0-9_-][A-Za-z0-9_.-]*$",
+      "not": {
+        "pattern": "^[A-Za-z0-9_.-]*\\.(?:\\.|$)"
+      }
+    },
+    "result": {
+      "enum": [
+        "cleared",
+        "restored-empty",
+        "lost"
+      ]
+    }
+  }
+}
+```
+
+The Auth service checks the signed-in caller’s live `admin` purge grant. A restored store with saved labels refuses before any change. The success reply member `result` is `cleared`, `restored-empty` or `lost`.
 
 ## registry
 

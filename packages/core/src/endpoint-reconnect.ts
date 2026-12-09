@@ -183,17 +183,19 @@ export class EndpointReconnect {
     }
   }
 
-  /** Capped exponential pause between membership retries. stop() ends it early, so a loop waiting
+  /** Capped exponential pause between membership retries, or `ms` when given. stop() ends it early, as does `signal`, so a loop waiting
    *  on an absent delivery daemon never holds a stopped endpoint's process open for the delay. */
-  membershipPause(attempt: number): Promise<void> {
-    if (this.lifecycle.stopped) return Promise.resolve();
+  membershipPause(attempt: number, signal?: AbortSignal, ms?: number): Promise<void> {
+    if (this.lifecycle.stopped || signal?.aborted) return Promise.resolve();
     return new Promise<void>((resolve) => {
       const wake = (): void => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", wake);
         this.lifecycle.membershipPauses.delete(wake);
         resolve();
       };
-      const timer = setTimeout(wake, Math.min(30_000, 1000 * 2 ** attempt));
+      const timer = setTimeout(wake, ms ?? Math.min(30_000, 1000 * 2 ** attempt));
+      signal?.addEventListener("abort", wake, { once: true });
       this.lifecycle.membershipPauses.add(wake);
     });
   }

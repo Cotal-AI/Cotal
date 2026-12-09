@@ -1,7 +1,7 @@
 import { WITHDRAWAL_NEEDED } from "../../bin/daemon/account-state.js";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[] };
+export type Request = { op: string; candidate?: string; holder?: string; space?: string; idp?: string; stopAgents?: boolean; fixPermissions?: boolean; localOnly?: boolean; refresh?: boolean; enabled?: boolean; name?: string; auto?: boolean; notify?: boolean; version?: string; lifecycleUid?: string; digest?: string; consent?: string[]; confirm?: true; agents?: readonly string[]; handover?: { target: string; until: number } };
 export const COTAL_CLOUD_IDP = "https://cotal.cloud/api/auth";
 /** One sentence family for a Mac copy that runs from a temporary place: setup's refusal and the update
  *  path both name the same place and the same fix, the one Move to Applications command. */
@@ -10,10 +10,27 @@ export function isCotalCloudIdp(provider: string | undefined): boolean {
   return provider === COTAL_CLOUD_IDP || provider === "https://cloud.cotal.ai/api/auth";
 }
 export interface SetupProgress { step: "install" | "sign-in" | "discover" | "manager" | "applications" | "register" | "connect"; outcome: string; detail: string; applications?: readonly string[] }
-export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; changed?: readonly { kind: string; idp: string; cleared?: boolean; revoked?: boolean }[]; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
+export interface Frame { v: 1; event: "result" | "login-prompt" | "setup-progress" | "repair-progress" | "logout-cleanup" | "status"; watchMode?: string; progress?: SetupProgress; line?: string; ok?: boolean; result?: Record<string, unknown>; prompt?: Record<string, unknown>; error?: { code: string; message?: string; remedy?: string; changed?: readonly { kind: string; idp: string; cleared?: boolean; revoked?: boolean }[]; agents?: readonly { space: string; name: string; application: string }[]; native?: { code: string; detail?: Record<string, unknown> }; detail?: Record<string, unknown> }; code?: string; message?: string }
 
 export class DaemonRefusal extends Error {
   constructor(readonly code: string, message: string, readonly native?: string, readonly remedy?: string, readonly detail?: Record<string, unknown>, readonly result?: Record<string, unknown>, readonly agents?: readonly { space: string; name: string; application: string }[], readonly changed?: NonNullable<Frame["error"]>["changed"]) { super(message); }
+}
+
+export function reportReadFailure<T>(error: unknown, report: (error: unknown) => T): T | undefined {
+  if (!(error instanceof DaemonRefusal && error.code === "APP_READ_CANCELLED")) return report(error);
+}
+
+export function cancelledWatchRecovery(restart: () => void) {
+  let cancelled = false;
+  const resume = (applying: boolean) => {
+    if (!cancelled || applying) return;
+    cancelled = false;
+    restart();
+  };
+  return {
+    cancelled(applying: boolean) { cancelled = true; resume(applying); },
+    applyFinished() { resume(false); },
+  };
 }
 
 export function launchReady(manager: unknown): boolean {
@@ -39,7 +56,7 @@ export function machinesUrl(provider: string, spaceId: string, instanceId: strin
   return url.href;
 }
 
-export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string } }
+export interface ComputerSpace { space: string; desired: boolean; observed: string; machineService?: string; lastRefusal?: string; removal?: { state: "running" | "failed" }; removalNeedsRepair?: true; withdrawalNeeded?: true; hostingNeedsRepair?: true; serviceIdentityNeedsRepair?: "lost" | "damaged" | "unconfirmed"; windowsActivationDeferred?: true; custodyRecovery?: { holder: string; candidate: string }; exitsInARow?: number }
 const SPAWN_SCOPE_REFUSAL = "The broker refused the Manager status request. This account can host the Manager, but the space owner must grant its CLI actor the spawn scope to read status.";
 /** States a space passes through without anyone acting. A space that was just turned on reports `not-requested` while its Manager boots. */
 const PASSING_SPACE_STATE: Record<string, string> = {
@@ -109,6 +126,12 @@ export function spaceConnectionRefused(row: ComputerSpace | undefined): boolean 
   return Boolean(row?.lastRefusal) && row !== undefined && !(row.observed === "connected" && closedApproval(row));
 }
 const KEEPS_TRYING = "Cotal keeps trying by itself.";
+const STARTING_SPACE = `Starting this space. ${KEEPS_TRYING}`;
+const KEEPS_STOPPING = `This space's agent host keeps stopping while it starts. ${KEEPS_TRYING}`;
+/** The service is already trying again, so this row offers nothing to check. A lost connection names itself instead. */
+function keepsStopping(row: ComputerSpace): boolean {
+  return (row.exitsInARow ?? 0) >= 2 && row.desired && row.observed !== "removed on this computer" && !networkState(row.observed);
+}
 const REMOVAL_COPY = {
   running: "Removing this space…",
   failed: { text: "Removing this space from this computer didn't finish. Choose Repair to finish it.", action: "repair", label: "Repair" },
@@ -133,7 +156,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
   if (saved.startsWith("The local space connection is held by ")) return { text: "This space is set up under another sign-in on this computer.", action: "remove", label: "Remove" };
   if (saved === "no available application") return { text: "No agent app is installed.", action: "apps", label: "Set up agent apps" };
   if (["not-signed-in", "credential-expired", "not-user-auth"].includes(saved)) return { text: "Sign in again to use this space.", action: "sign-in", label: "Sign in" };
-  if (saved === "Manager is not answering") return check(`Starting this space. ${KEEPS_TRYING}`);
+  if (saved === "Manager is not answering") return keepsStopping(row) ? { text: KEEPS_STOPPING, action: "remove", label: "Remove" } : check(STARTING_SPACE);
   if (["unreachable", "account space is currently unavailable"].includes(saved)) return check(`Can't reach this space. ${KEEPS_TRYING}`);
   if (saved.startsWith("disconnect refused")) return check(`Couldn't remove this space from this computer. ${KEEPS_TRYING}`);
   if (saved.startsWith("local removal could not stop")) return check("Couldn't remove this space from this computer.");
@@ -143,6 +166,7 @@ export function spaceRowRefusal(row: ComputerSpace): SpaceRowRefusal {
 export function computerSpaceState(row: ComputerSpace, ready = false): string {
   if (row.removal?.state === "running") return REMOVAL_COPY.running;
   if (row.lastRefusal || row.removalNeedsRepair || row.withdrawalNeeded || row.hostingNeedsRepair || row.serviceIdentityNeedsRepair || row.removal?.state === "failed" || row.windowsActivationDeferred === true || (row.observed === "local-state-error" && !row.desired)) return spaceRowRefusal(row).text;
+  if (keepsStopping(row)) return KEEPS_STOPPING;
   if (row.observed === "connected" && row.machineService === "approval-pending") return `${AGENTS_KEEP_RUNNING} ${APPROVAL_REQUESTED}`;
   if (row.observed === "approval-pending" || row.machineService === "approval-pending") return APPROVAL_REQUESTED;
   if (row.observed === "connected") return ready ? "Connected" : "Starting";
@@ -189,6 +213,11 @@ export function surfaceInputs(frame: SurfaceFrame | undefined, rows: readonly Co
     repairNeeded: frame?.recovery !== undefined && frame?.recovery !== null,
   };
 }
+/** Points the headline's description at the rows below that ask for a registration repair. Only a row with no saved refusal counts: one with a refusal takes the Can't connect path before this. */
+function repairRowsNote(rows: readonly ComputerSpace[]): string | undefined {
+  const count = rows.filter(row => row.serviceIdentityNeedsRepair && !spaceConnectionRefused(row)).length;
+  return count === 0 ? undefined : count === 1 ? "One space below needs a repair." : `${count} spaces below need a repair.`;
+}
 export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnected: boolean; readySpaces?: ReadonlySet<string>; verified?: boolean; accountKnown?: boolean; managerStarting?: boolean; signedOut?: boolean; signInRequired?: boolean; computerRemoved?: boolean; service?: "stopped" | "not-set-up"; updating?: boolean; diskFull?: boolean; repairNeeded?: boolean }): SurfaceState {
   const desired = input.rows.filter(row => row.desired && row.observed !== "removed on this computer");
   const lost = desired.some(row => row.observed === "offline") ? "offline" : desired.some(row => row.observed === "unreachable") ? "unreachable" : undefined;
@@ -199,17 +228,34 @@ export function surfaceState(input: { rows: readonly ComputerSpace[]; anyConnect
   if (input.service === "stopped") return { word: "Service stopped", dot: "problem", title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again." };
   if (input.service === "not-set-up") return { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   if (input.updating) return { word: "Updating", dot: "waiting", title: "Cotal is updating", description: "It finishes by itself. Agents keep running." };
-  const refused = (row: ComputerSpace) => spaceConnectionRefused(row) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed);
-  if (desired.some(refused) || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) return { word: "Can't connect", dot: "problem", title: "Can't connect to your spaces", description: "Cotal reconnects by itself when the space answers again." };
+  // A row the list words as starting is starting here too, so the headline and the row cannot disagree.
+  const starting = (row: ComputerSpace) => spaceConnectionRefused(row) && [STARTING_SPACE, KEEPS_STOPPING].includes(spaceRowRefusal(row).text);
+  const refused = desired.filter(row => (spaceConnectionRefused(row) && !starting(row)) || Object.hasOwn(SETTLED_SPACE_STATE, row.observed));
+  if (refused.length || input.rows.some(row => row.desired && row.observed === "removed on this computer" && (row.lastRefusal || row.custodyRecovery))) {
+    // With a space connected, the headline says how many are not; "your spaces" would deny the rows under it.
+    const working = refused.length > 0 && desired.some(row => row.observed === "connected" && !spaceConnectionRefused(row));
+    const title = !working ? "Can't connect to your spaces" : refused.length === 1 ? "Can't connect to one of your spaces" : `Can't connect to ${refused.length} of your spaces`;
+    return { word: "Can't connect", dot: "problem", title, description: "Each space below shows what happened." };
+  }
   if (input.repairNeeded) return { word: "Repair needed", dot: "problem", title: "This computer needs a repair", description: "Repair it to use it from your spaces again." };
-  if (desired.some(row => row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
-  if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: "Your spaces can use the agent applications on this computer." };
+  if (desired.some(row => starting(row) || row.observed !== "connected" || !input.anyConnected || input.readySpaces?.has(row.space) === false)) return { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." };
+  if (input.anyConnected) return { word: "Connected", dot: "ok", title: "This computer is connected", description: repairRowsNote(desired) ?? "Your spaces can use the agent applications on this computer." };
   if (input.signedOut && !input.verified) return { word: "Not set up", dot: "waiting", title: "You signed out", description: "Sign in to use this computer from your spaces again." };
   // No account and no verified Manager. A Manager that is starting stays Starting. Anything else was never set up.
   if (!input.verified && !input.accountKnown && !input.rows.length) return input.managerStarting
     ? { word: "Starting", dot: "waiting", title: "This computer is starting", description: "It connects by itself once the spaces are ready." }
     : { word: "Not set up", dot: "waiting", title: "This computer is not set up", description: "Set it up to use it from your spaces." };
   return { word: "Connected", dot: "ok", title: input.verified ? "This computer is connected" : input.rows.length ? "No space is using this computer" : "This computer is connected to your account", description: input.verified ? "Your spaces can use the agent applications on this computer." : "Turn on the spaces that can use it in the dashboard." };
+}
+/** The row with the count of exits at start in a row that the service reports for that space's agent host, when it reports one. */
+export function withExitsInARow(row: ComputerSpace, managers: readonly { space?: unknown; exitsInARow?: unknown }[]): ComputerSpace {
+  const exitsInARow = managers.find(manager => manager.space === row.space)?.exitsInARow;
+  return typeof exitsInARow === "number" ? { ...row, exitsInARow } : row;
+}
+/** The row with the registration repair that the window found for it. The headline reads the service's own rows, which do not carry it. */
+export function withRepairFlag(row: ComputerSpace, shown: ReadonlyMap<string, ComputerSpace>): ComputerSpace {
+  const serviceIdentityNeedsRepair = shown.get(row.space)?.serviceIdentityNeedsRepair;
+  return serviceIdentityNeedsRepair ? { ...row, serviceIdentityNeedsRepair } : row;
 }
 export function computerSpaces(account: { spaces: ComputerSpace[] }): ComputerSpace[] {
   return account.spaces.filter(row => row.desired || row.removal || row.removalNeedsRepair || row.observed === "connected" || row.observed === "removed on this computer");
@@ -299,10 +345,13 @@ export function localOnlyLogoutNotice(result: Record<string, unknown>): string {
   return `Signed out on this computer. Your provider session was not revoked.${uncertain ? " Cotal couldn't confirm that all saved conversations ended." : ""}`;
 }
 
-export function conversationLogoutNotice(result: Record<string, unknown>): string {
+export function conversationLogoutNotice(result: Record<string, unknown>, provider?: string): string {
   const count = result.unconfirmedConversationCount;
   const ownersCanHelp = result.unconfirmedConversationsAllMemberSpaces === true;
-  const left = typeof count === "number" && Number.isSafeInteger(count) && count > 0
+  const knownCount = typeof count === "number" && Number.isSafeInteger(count) && count > 0;
+  const left = knownCount && provider && result.conversationCleanupRetried === true
+    ? `Cotal couldn't confirm yet that ${count} saved conversation${count === 1 ? "" : "s"} ended. It checks again the next time you sign in to ${provider}.${ownersCanHelp ? count === 1 ? " Its space owner can end it." : " Their space owners can end them." : ""}`
+    : knownCount
     ? count === 1
       ? `Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.${ownersCanHelp ? " Its space owner can end it." : ""}`
       : `Cotal couldn't confirm that ${count} saved conversations ended, so they may still be able to use their spaces.${ownersCanHelp ? " Their space owners can end them." : ""}`
@@ -492,6 +541,15 @@ export function initialSpace(spaces: readonly AccountSpace[], requested?: string
   return spaces.find(item => item.kind === "personal")?.space ?? (spaces.length === 1 ? spaces[0].space : undefined);
 }
 
+/** What a link to a space this account cannot reach says. With another space selected it names that space.
+ *  Where the space list cannot be refreshed from the screen, the sentence ends with opening the link again. */
+export function unavailableLinkNotice(spaces: readonly AccountSpace[], requested: string | undefined, selected: AccountSpace | undefined, refreshable = true): string | undefined {
+  if (!requested || spaces.some(item => item.space === requested || item.catalogId === requested)) return undefined;
+  if (!refreshable) return "The requested space is not available to this account. Ask its owner for access, then open the link again.";
+  if (!selected) return "The requested space is not available to this account. Ask its owner for access, then refresh spaces.";
+  return `The requested space is not available to this account, so ${shownSpaceLabel(selected.label, selected.space)} is selected instead. Ask the requested space's owner for access, then open the link again.`;
+}
+
 export function connectionView(state: string): { title: string; description: string; connected: boolean } {
   switch (state) {
     case "launch-ready": return { title: "This computer is connected", description: "Manage the spaces that can launch agent applications on this computer.", connected: true };
@@ -528,6 +586,8 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SIGN_IN_UNREACHABLE": return { title: "The sign-in service isn't answering.", description: "Try signing in again.", action: "login", label: "Try again" };
     case "NO_AVAILABLE_CONNECTOR": return { title: "No agent app is installed", description: `Set up ${applications.length ? new Intl.ListFormat("en", { type: "disjunction" }).format(applications) : "an agent app"}. Cotal checks again when you return.`, action: "apps", label: "Set up agent apps" };
     case "SERVICE_MANAGER_SILENT": return { title: "The agent host can't start yet", description: "This computer's service manager didn't answer in time, so the agent host for this space can't start yet.", action: "refresh", label: "Check again" };
+    // The daemon refused an explicit Manager start because Cotal was still starting up. The start never began, so nothing needs fixing.
+    case "MANAGER_START_NOT_ADMITTED": return { title: "The agent host can't start yet", description: "Cotal was still starting up, so the agent host for this space was not started.", action: "refresh", label: "Check again" };
     case "SEATS_ACTIVE": return { title: "Agent sessions are still running", description: "The connection cannot be updated while agent applications are using it. Stop those sessions, then check again.", action: "connect", label: "Check again" };
     case "DENIED": return { title: "Sign-in was declined", description: "This computer was not approved in your browser. You can try again when you are ready.", action: "login", label: "Try sign-in again" };
     case "EXPIRED": return { title: "Your code has expired", description: "This code can no longer approve your sign-in. Get a new code to continue in your browser.", action: "login", label: "Get a new code" };
@@ -536,8 +596,11 @@ export function refusalView(code: string, applications: readonly string[] = []):
     case "SETUP_INTERRUPTED": return { title: "Setup was interrupted", description: "This copy of Cotal did not finish installing. Download the installer and run it again.", action: "installer", label: "Download installer" };
     // Setup is running now (a window opened during an update): nothing is broken, and setup finishes by itself.
     case "SETUP_RUNNING": return { title: "Cotal is being updated", description: "Setup is still replacing Cotal's files. Check again once it finishes.", action: "refresh", label: "Check again" };
+    // Repair was refused because an update is handing the service over: nothing is broken and nothing was changed.
+    case "HANDOVER_PENDING": return { title: "Cotal is being updated", description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.", action: "refresh", label: "Check again" };
     case "NOT_RUNNING": return { title: "The background service is not running", description: "Start it again to continue.", action: "install", label: "Start service" };
     case "SERVICE_STOPPED": return { title: "The background service is stopped", description: "You stopped the background service. Start it to run agents on this computer again.", action: "start", label: "Start service" };
+    case "TASK_REGISTRATION_REFUSED": return { title: "The background service couldn't be set up again", description: "Its scheduled task is missing and Windows refused to add it back, so the service can't start. Nothing else was changed. If this keeps happening, something on this PC is stopping Cotal from adding scheduled tasks.", action: "start", label: "Try again" };
     case "DISK_FULL": return { title: "Your disk is full", description: "Free up space on this computer. Cotal continues by itself once there is room.", action: "disk", label: "Check again" };
     case "TRANSIENT_LOCATION": return { title: "Move Cotal to Applications", description: `${TEMPORARY_COPY} Move it to Applications to set it up. Its background service was not registered.`, action: "move", label: "Move to Applications" };
     // The move's own failures. Each offers the one step this app can take, or none when only the

@@ -239,7 +239,10 @@ public static class CensusProcess {
           throw "Cannot identify $($row.Name) process $($row.ProcessId), parent $($row.ParentProcessId), created $created (GetProcessTimes error $err). Close it before running setup again."
         }
         $birth = $creationTime.ToString()
-        if ($finalImagePath.StartsWith($finalRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
+        # The retained Manager runtime is account data, outside the files this installer replaces.
+        # Use the handle-resolved path so aliases cannot exempt an executable in the app runtime.
+        $retainedManagerRoot = $finalRoot+'\daemon\mr\'
+        if ($finalImagePath.StartsWith($finalRoot+'\',[StringComparison]::OrdinalIgnoreCase) -and !$finalImagePath.StartsWith($retainedManagerRoot,[StringComparison]::OrdinalIgnoreCase)) {
           # The service launcher is the installed app started with its --daemon argument; setup never ends it.
           $daemonLauncher = [bool]([string]$row.CommandLine -match '(^|\s)--daemon(\s|$)')
           $owned += @{ pid=[int]$row.ProcessId; parentPid=[int]$row.ParentProcessId; name=[string]$row.Name; path=($root + $finalImagePath.Substring($finalRoot.Length)); birth=$birth; daemon=$daemonLauncher }
@@ -379,9 +382,13 @@ public static class HeldFiles {
       }
     } catch { $damaged=$true }
     if (!$damaged -and $state.phase -eq 'ready') {
-      Write-SetupStep 'handover-remove-ready'
-      Remove-Item -LiteralPath $statePath
-      'none'; Write-SetupStep 'return'; exit 0
+      if ($state.installed -and (!$owned -or $owned.foreign -or $owned.receiptDigest -cne $state.receiptDigest)) { throw 'The owned task changed during interrupted setup.' }
+      $restorePending=$state.installed -and (($state.taskEnabled -and !$owned.task.Enabled) -or ($state.running -and $owned.task.GetInstances(0).Count -eq 0))
+      if (!$restorePending) {
+        Write-SetupStep 'handover-remove-ready'
+        Remove-Item -LiteralPath $statePath
+        'none'; Write-SetupStep 'return'; exit 0
+      }
     }
     if (!$damaged -and $state.phase -eq 'preparing' -and $state.oldPid) {
       Write-SetupStep 'old-process-read'

@@ -291,8 +291,10 @@ OpenCode's own dialog stays open. The first reply wins.
   gates, with the tool's name and input as the call started, so a client can show the command or
   the edit. Its text says what the call would touch. On 1.x, Allow always allows the ask's
   patterns for the rest of the OpenCode session. On 2.x it saves an allow rule for the project. A
-  note on Reject reaches the model as OpenCode's rejection message. An ask whose input is too large
-  to show leaves the input out and offers only Reject.
+  note on Reject reaches the model as OpenCode's rejection message. Reject without a note sends
+  `The user declined this tool call`, because OpenCode ends the turn on a rejection with no message.
+  Either way the agent can answer in the same turn. An ask whose input is too large to show leaves
+  the input out and offers only Reject.
 - **A question** from OpenCode's question tool opens a form with one field per question. A
   question's listed choices are offered as a choice, and typing an answer of your own works only
   in OpenCode's dialog. Dismiss rejects the question. A 2.x form with a field the form profile has
@@ -327,7 +329,12 @@ cotal models --harness opencode            # ids + variants, from the manager
 cotal models --harness opencode --refresh  # 1.x: refresh the provider cache first
 ```
 
-On 1.x the catalog comes from `opencode models --pure --verbose`. On 2.x it comes from
+The connector allows up to 5 seconds for `opencode --version` and up to 10 seconds for the 1.x
+catalog command, `opencode models --pure --verbose`. Both run without blocking the Manager. If
+either exceeds its limit, the connector stops the child and reports a read error. A shorter
+Manager request budget can report the error before the connector reaches its own limit.
+
+On 2.x the catalog comes from
 `opencode serve --stdio GET /api/model`. The connector starts a private OpenCode server on loopback
 and stops it with its process group when the read ends. OpenCode answers the model list empty or
 partial until its plugins load, so the connector waits until `GET /api/plugin` lists them, as

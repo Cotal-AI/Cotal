@@ -23,6 +23,8 @@ import type { AgentAppRequest, AgentAppResult } from "./desktop-agent-apps.js";
 import type { ManagerStartFailureCode } from "./manager-start-failure.js";
 
 const DAEMON_OPS = ["agent-apps", "agent-app-install", "agent-app-sign-in", "update-settings", "update-check", "name", "daemon-stop", "restore-lifetime", "service-hold-admission", "space-recover", "space-intent", "agent-stop", "agent-terminal", "status", "status-watch", "spaces", "manager-start", "manager-status", "manager-repair-cleanup", "managers-stop", "managers-prepare-restart", "managers-abort-restart", "connectors-repair", "login-start", "login-cancel", "logout", "connect-check", "register", "register-again", "service-connect", "service-disconnect", "service-status"] as const;
+
+export const DAEMON_MANAGER_START_READ_TIMEOUT_MS = 730_000;
 type DaemonOp = (typeof DAEMON_OPS)[number];
 
 /** The prefix of a hosted Manager's `reason` when its connector setup failed. Repair matches it. */
@@ -54,7 +56,7 @@ const OP_FIELDS: Record<DaemonOp, { readonly required: readonly string[]; readon
   "connectors-repair": { required: [], optional: ["spaces"] },
   spaces: { required: [], optional: ["refresh"] },
   "login-start": { required: ["idp"], optional: ["clientId", "discoveryPins"] },
-  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly"] },
+  logout: { required: ["idp"], optional: ["local", "stopAgents", "fixPermissions", "localOnly", "cleanupProgress"] },
   "login-cancel": { required: ["attempt"], optional: [] },
   "connect-check": { required: ["space"], optional: [] },
   register: { required: ["space"], optional: ["repair"] },
@@ -86,7 +88,7 @@ export const isAgentLifecycleUid = (value: unknown): value is string => typeof v
 export type DaemonRequest =
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly appVersion: string } & AgentAppRequest)
   | ({ readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string } & AgentRowRequest)
-  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean }
+  | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "logout"; readonly idp: string; readonly local?: boolean; readonly stopAgents?: boolean; readonly fixPermissions?: boolean; readonly localOnly?: boolean; readonly cleanupProgress?: true }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-settings"; readonly auto?: boolean; readonly notify?: boolean }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "update-check" }
   | { readonly v: typeof DAEMON_PROTOCOL_VERSION; readonly id: string; readonly op: "name"; readonly name?: string }
@@ -118,7 +120,7 @@ export type DaemonRequest =
 
 type ProtocolErrorCode =
   | "BAD_JSON" | "NOT_OBJECT" | "BAD_VERSION" | "UNKNOWN_FIELD" | "BAD_ID" | "UNKNOWN_OP" | "LINE_TOO_LONG"
-  | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL"
+  | "SCHEMA_INVALID" | "OPERATION_UNKNOWN" | "OPERATION_PARTIAL" | "MANAGER_START_NOT_ADMITTED"
   | "BAD_FIELD" | "LOGIN_IN_PROGRESS" | "TOO_MANY_REQUESTS" | "DEPENDENCY_UNAVAILABLE" | "SPACES_UNAVAILABLE" | "MANAGER_UNAVAILABLE" | "SEATS_ACTIVE" | "AGENTS_RUNNING" | "GENERATION_PENDING";
 
 export interface DaemonUpdateStatus {
@@ -137,10 +139,11 @@ export interface DaemonUpdateStatus {
 }
 
 export interface DaemonStatus {
+  readonly logoutCleanupProgress?: true;
   readonly serviceIdentityRepair?: readonly { readonly space: string; readonly damaged?: true; readonly unconfirmed?: true }[];
   readonly hostedHandoff?: true;
   readonly runtimeNotice?: string;
-  readonly vitals?: import("@cotal-ai/manager").ComputerVitals;
+  readonly vitals?: import("@cotal-ai/manager/vitals").ComputerVitals;
   readonly vitalsError?: string;
   readonly computer?: string;
   readonly computerNameWarning?: string;
@@ -176,7 +179,9 @@ export interface HostedAgent {
 
 export type HostedAgents = { readonly space: string; readonly observedAt: string } & (
   | { readonly state: "read"; readonly agents: readonly HostedAgent[] }
-  | { readonly state: "unreadable"; readonly message: string }
+  | { readonly state: "unreadable"; readonly message: string;
+      /** The agent host is not running yet and the service is starting it again, so there is nothing to read. Absent when a running host did not answer. */
+      readonly starting?: true }
 );
 
 /** A hosted Manager whose connection to its space is down. `offline`: this computer cannot look up the
@@ -201,6 +206,8 @@ export interface HostedManager {
   readonly hostingIntent?: boolean;
   readonly pid?: number;
   readonly restarts: number;
+  /** How many times in a row the agent host exited at start since it last answered. Present only while it is starting or restarting. */
+  readonly exitsInARow?: number;
   readonly startup?: { readonly elapsedSeconds: number; readonly progress: number; readonly lastLine?: string };
   readonly startupPhase?: { readonly kind: "connector-repair"; readonly startedAt: string };
   readonly reason?: string;
@@ -211,7 +218,8 @@ export interface HostedManager {
   readonly lastExit?: string;
   readonly logError?: string;
   readonly connection?: ManagerConnection;
-  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs. */
+  /** Why this Manager has not started, as the stable code the account report also carries. Absent while it runs.
+   *  While it is starting or restarting it is present only when every exit counted in `exitsInARow` had this code. */
   readonly startupFailure?: ManagerStartFailureCode;
   /** Local recovery guidance only, never part of the Cloud failure report. */
   readonly windowsActivationDeferred?: true;
@@ -299,6 +307,7 @@ export type DaemonResponse =
   | (Envelope & { readonly ok: true; readonly event: "login-prompt"; readonly attempt: string; readonly prompt: LoginPrompt })
   | (Envelope & { readonly ok: true; readonly event: "login-result"; readonly attempt: string; readonly result: LoginResult })
   | (Envelope & { readonly ok: true; readonly event: "agent-app-progress"; readonly line: string })
+  | (Envelope & { readonly ok: true; readonly event: "logout-cleanup" })
   | (Envelope & { readonly ok: true; readonly event: "status"; readonly result: DaemonStatus });
 
 const ENVELOPE_KEYS = new Set(["v", "id", "op"]);
@@ -419,6 +428,7 @@ export function parseRequest(line: string): ParsedRequest {
     return bad(id, "idp must be an HTTPS auth URL, or an HTTP loopback IP URL, without embedded credentials, a query or a fragment");
   }
   if (op === "logout") {
+    if (obj.cleanupProgress !== undefined && obj.cleanupProgress !== true) return bad(id, "cleanupProgress must be true when supplied");
     if ([obj.local, obj.stopAgents, obj.fixPermissions, obj.localOnly].some(value => value !== undefined && typeof value !== "boolean")) return bad(id, "local, stopAgents, fixPermissions, and localOnly must be booleans");
     return {
       ok: true,
@@ -431,6 +441,7 @@ export function parseRequest(line: string): ParsedRequest {
         ...(obj.stopAgents !== undefined ? { stopAgents: obj.stopAgents as boolean } : {}),
         ...(obj.fixPermissions !== undefined ? { fixPermissions: obj.fixPermissions as boolean } : {}),
         ...(obj.localOnly !== undefined ? { localOnly: obj.localOnly as boolean } : {}),
+        ...(obj.cleanupProgress === true ? { cleanupProgress: true as const } : {}),
       },
     };
   }

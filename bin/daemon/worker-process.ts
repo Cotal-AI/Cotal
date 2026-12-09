@@ -6,7 +6,7 @@ import { createDiskFullState } from "./disk-state.js";
 import { reconcileHostedConnectors } from "./generation.js";
 import { createDaemonWorker } from "./worker.js";
 import { workerCalls, workerChannel } from "./worker-channel.js";
-import { DAEMON_WORKER_PROTOCOLS, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
+import { DAEMON_WORKER_PROTOCOLS, MANAGER_START_ADMISSION_PROTOCOL, negotiateDaemonWorkerProtocol, workerProtocolVersions, workerRequestMutates, workerSocketPath, type OwnerToWorker, type WorkerLaunchTicket, type WorkerToOwner } from "./worker-protocol.js";
 import type { DaemonResponse, RegisterResult, ServiceConnectionResult } from "./protocol.js";
 import type { ServeOptions, ServerCounters } from "./server.js";
 import type { ServiceConnections } from "./service.js";
@@ -41,7 +41,8 @@ function serviceProxy(home: string, call: ReturnType<typeof workerCalls>["call"]
 type Worker = Awaited<ReturnType<typeof createDaemonWorker>>;
 type Request = Extract<OwnerToWorker, { kind: "request" }>;
 
-function dispatchRequest(worker: Worker, message: Request, send: (frame: WorkerToOwner) => void, settled: () => void): void {
+export function dispatchRequest(worker: Pick<Worker, "handle">, message: Request, send: (frame: WorkerToOwner) => void, settled: () => void,
+  requestAdmission?: (id: number) => Promise<boolean>): void {
   const { id, version, request } = message;
   const work: Promise<unknown>[] = [];
   let login = false;
@@ -56,6 +57,13 @@ function dispatchRequest(worker: Worker, message: Request, send: (frame: WorkerT
     loginStarted: attempt => { login = true; send({ kind: "login-started", version, id, attempt }); },
     loginFinished: attempt => { login = false; send({ kind: "login-finished", version, id, attempt }); },
     restartOwner: () => { if (!message.restartOwner) throw new Error("Restart owner process identity is unavailable"); return message.restartOwner; },
+    ...(request.op === "manager-start" && version >= MANAGER_START_ADMISSION_PROTOCOL && requestAdmission ? {
+      async admitManagerStart() {
+        const granted = await requestAdmission(id);
+        if (!granted) replied = true; // The owner handles the refusal, or its channel is gone.
+        return granted;
+      },
+    } : {}),
   });
   if (login) {
     settled();
@@ -65,6 +73,32 @@ function dispatchRequest(worker: Worker, message: Request, send: (frame: WorkerT
     if (!replied) await write({ v: DAEMON_PROTOCOL_VERSION, id: request.id, ok: false, error: { code: "OPERATION_UNKNOWN", outcome: "unknown", message: "the daemon worker could not confirm the request outcome" } });
     settled();
   });
+}
+
+export function managerStartAdmissions(send: (frame: WorkerToOwner) => boolean, version: number) {
+  const pending = new Map<number, (granted: boolean) => void>();
+  return {
+    request(id: number): Promise<boolean> {
+      let resolve!: (granted: boolean) => void;
+      const promise = new Promise<boolean>(done => { resolve = done; });
+      pending.set(id, resolve);
+      if (!send({ kind: "manager-start-at-head", version, id })) {
+        pending.delete(id);
+        resolve(false);
+      }
+      return promise;
+    },
+    receive({ id, granted }: Extract<OwnerToWorker, { kind: "manager-start-admission" }>): void {
+      if (typeof granted !== "boolean" || !pending.has(id)) throw new Error("Unexpected Manager start admission response");
+      const resolve = pending.get(id)!;
+      pending.delete(id);
+      resolve(granted);
+    },
+    close(): void {
+      for (const resolve of pending.values()) resolve(false);
+      pending.clear();
+    },
+  };
 }
 
 function workerControl(worker: Worker, version: string, startUpdates: () => void, pauseUpdates: () => Promise<void>, setToken: (token: string | undefined) => void, writes: ReadonlySet<Promise<void>>) {
@@ -117,6 +151,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
     let chosen: number | undefined;
     let token: string | undefined;
     let invoke: ReturnType<typeof workerControl> | undefined;
+    let admissions: ReturnType<typeof managerStartAdmissions> | undefined;
     let offered: readonly number[] | undefined;
     let closing = false;
     let inFlight = 0;
@@ -128,6 +163,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
       if (!offered || message.version !== chosen || calls) throw new Error("Invalid daemon owner protocol selection");
       clearTimeout(timer);
       calls = workerCalls(channel.send, message.version);
+      admissions = managerStartAdmissions(channel.send, message.version);
       const call = calls.call;
       const verifyOwner = async () => await call("owned", []) === true;
       proxy = serviceProxy(home, (method, args) => call(method, [token, ...args]), message.services);
@@ -156,6 +192,7 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
       else if (message.kind === "reject") socket.destroy(new Error(message.error));
       else if (!("version" in message) || message.version !== chosen || !worker || !calls || !invoke) throw new Error("Unexpected daemon owner frame");
       else if (message.kind === "service-state") proxy!.update(message.services);
+      else if (message.kind === "manager-start-admission") admissions!.receive(message);
       else if (message.kind === "request") {
         if (++inFlight > 256) throw new Error("Too many daemon worker requests");
         let done!: () => void;
@@ -164,13 +201,14 @@ export async function serveWorkerProcess(opts: ServeOptions, home: string, ticke
         dispatchRequest(worker, message, send, () => {
           done(); writes.delete(work); inFlight--;
           send({ kind: "request-settled", version: message.version, id: message.id });
-        });
+        }, admissions!.request);
       } else calls.receive(raw, (method, args) => {
         if (method === "close") closing = true;
         return invoke!(method, args);
       });
     }, error => {
       clearTimeout(timer);
+      admissions?.close();
       calls?.close(error);
       if (closing) resolve();
       else reject(error ?? new Error("Daemon worker lost its authenticated owner channel"));

@@ -12,6 +12,7 @@
  * emits it on a faster-than-interval poll this client never sends; the handling is code-reviewed.
  * Loopback HTTP only; broker-free. Run: pnpm smoke:auth-login
  */
+import "@cotal-ai/smoke-kit";
 import { exec, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer } from "node:http";
@@ -39,7 +40,9 @@ import {
   establishIdpSession,
   fetchIdpJwt,
   generateSigningKey,
+  IdpDeviceAuthorizationRefusedError,
   IdpLoginCancelled,
+  IdpTokenServerError,
   IdpUnreachableError,
   loadIdpSession,
   normalizeIdpUrl,
@@ -462,6 +465,11 @@ console.log("C2) advertised space catalog cache");
     }
     res.writeHead(404).end();
   });
+  // The forced 100-space refresh below can block this process's event loop for longer than the
+  // default 5 s keep-alive timeout on a loaded machine. The next request then reuses a pooled socket
+  // just as the server's overdue timer closes it (ECONNRESET). This fixture keeps idle sockets open;
+  // `close()` still closes them.
+  catalog.keepAliveTimeout = 0;
   await new Promise<void>((r) => catalog.listen(0, "127.0.0.1", r));
   catalogBase = `http://127.0.0.1:${(catalog.address() as AddressInfo).port}`;
   const catalogIdp = `${catalogBase}/api/auth`;
@@ -1468,6 +1476,82 @@ console.log("H) /token is posted once per (IdP, session) within the hold, never 
       && verdict.message.includes("did not return a usable Ed25519 signing key"), verdict);
   }
   pinned.close();
+  elsewhere.close();
+}
+
+// The provider's token and device routes carry the saved session token, the client id and the
+// device code, so none of them follows a redirect, and the place a redirect points to gets no request.
+// Each site is its own block of cells, so a failure at one does not hide the others.
+console.log("Z) the token and device routes refuse a redirect");
+{
+  type Route = "token" | "code" | "poll";
+  const first: Record<Route, number> = { token: 0, code: 0, poll: 0 };
+  const second = { hits: 0, methods: [] as string[], bytes: [] as number[], withDeviceCode: 0, withClientId: 0, withAuthorization: 0 };
+  let redirect: { route: Route; status: number } | undefined;
+  const elsewhere = createServer(async (req, res) => {
+    let raw = ""; for await (const chunk of req) raw += chunk;
+    second.hits++; second.methods.push(req.method ?? ""); second.bytes.push(raw.length);
+    if (raw.includes("fixture-device-code")) second.withDeviceCode++;
+    if (raw.includes(CLIENT_ID)) second.withClientId++;
+    if (req.headers.authorization !== undefined) second.withAuthorization++;
+    res.writeHead(404, { "content-type": "application/json" }).end("{}");
+  });
+  await new Promise<void>((r) => elsewhere.listen(0, "127.0.0.1", r));
+  const elsewhereBase = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`;
+  const paths: Record<string, Route> = { "/api/auth/token": "token", "/api/auth/device/code": "code", "/api/auth/device/token": "poll" };
+  const idp = createServer((req, res) => {
+    req.resume();
+    const path = new URL(req.url!, "http://x").pathname;
+    const route = paths[path];
+    if (!route) return void res.writeHead(404).end();
+    first[route]++;
+    if (redirect?.route === route) return void res.writeHead(redirect.status, { location: `${elsewhereBase}${path}` }).end();
+    const json = (body: unknown) => void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+    if (route === "token") return json({ token: "fixture-redirect-proof" });
+    if (route === "code") return json({ device_code: "fixture-device-code", user_code: "u", verification_uri: "v", verification_uri_complete: "vc", expires_in: 30, interval: 1 });
+    json({ access_token: "opaque-redirect-session", expires_in: 3600 });
+  });
+  await new Promise<void>((r) => idp.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
+  const attempt = async (site: string, route: Route, status: number | undefined, act: () => Promise<unknown>) => {
+    first.token = first.code = first.poll = 0;
+    second.hits = 0; second.methods = []; second.bytes = []; second.withDeviceCode = 0; second.withClientId = 0; second.withAuthorization = 0;
+    redirect = status === undefined ? undefined : { route, status };
+    const outcome = await act().then((value) => ({ value, error: undefined as unknown }), (error: unknown) => ({ value: undefined as unknown, error }));
+    redirect = undefined;
+    console.log(`  ${site} answered ${status ?? 200}: first listener ${first[route]} request(s), second listener ${second.hits} request(s) (methods ${second.methods.join(",") || "-"}, body bytes ${second.bytes.join(",") || "-"}, bodies carrying the device code ${second.withDeviceCode}, the client id ${second.withClientId}, requests with an authorization header ${second.withAuthorization})`);
+    return outcome;
+  };
+  const refusal = (error: unknown, status: number, path: string): error is Error =>
+    error instanceof Error && error.message.includes(`${path} answered ${status} with redirect Location`) && error.message.includes("redirects are refused");
+
+  const proof = await attempt("session token route", "token", undefined, () => fetchIdpJwt(base, "sess-control"));
+  check("the token route control still returns the proof and reaches nothing else", proof.value === "fixture-redirect-proof" && first.token === 1 && second.hits === 0, { first, second });
+  const signIn = await attempt("device sign-in", "poll", undefined, () => deviceLogin({ idpUrl: base, clientId: CLIENT_ID, onPrompt: () => {} }));
+  check("the device sign-in control still returns the session and reaches nothing else",
+    (signIn.value as { token?: string } | undefined)?.token === "opaque-redirect-session" && first.code === 1 && first.poll === 1 && second.hits === 0, { first, second });
+
+  for (const status of [307, 308, 302]) {
+    const token = await attempt("session token route", "token", status, () => fetchIdpJwt(base, `sess-${status}`));
+    check(`token route ${status}: the route is reached once`, first.token === 1, first);
+    check(`token route ${status}: the redirect's target gets no request`, second.hits === 0, second);
+    check(`token route ${status}: refused by name, as neither an outage nor a retry`, refusal(token.error, status, "/token") &&
+      !(token.error instanceof IdpTokenServerError) && !(token.error instanceof IdpUnreachableError) && (token.error as { httpStatus?: number }).httpStatus === status, String(token.error));
+  }
+  for (const status of [307, 308, 302]) {
+    const code = await attempt("device code route", "code", status, () => deviceLogin({ idpUrl: base, clientId: CLIENT_ID, onPrompt: () => {} }));
+    check(`device code route ${status}: the route is reached once`, first.code === 1, first);
+    check(`device code route ${status}: the redirect's target gets no request`, second.hits === 0, second);
+    check(`device code route ${status}: refused by name, as a refused device authorization`, refusal(code.error, status, "/device/code") &&
+      code.error instanceof IdpDeviceAuthorizationRefusedError && first.poll === 0, String(code.error));
+  }
+  for (const status of [307, 308, 302]) {
+    const poll = await attempt("device token route", "poll", status, () => deviceLogin({ idpUrl: base, clientId: CLIENT_ID, onPrompt: () => {} }));
+    check(`device token route ${status}: the route is reached once, and the poll stops there`, first.poll === 1 && first.code === 1, first);
+    check(`device token route ${status}: the redirect's target gets no request`, second.hits === 0, second);
+    check(`device token route ${status}: refused by name`, refusal(poll.error, status, "/device/token") && !(poll.error instanceof IdpUnreachableError), String(poll.error));
+  }
+  idp.close();
   elsewhere.close();
 }
 

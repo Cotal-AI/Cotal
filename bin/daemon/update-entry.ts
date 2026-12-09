@@ -18,7 +18,9 @@ import { isDaemonStatusInterrupted, legacyMachineConnectionNotice, legacyMachine
 import { cleanupExecutionStore } from "../execution-store.js";
 import { repairExecutionInstallModes } from "../execution-transaction.js";
 import { prepareExecutionUpdate, preflightExecutionUpdate, recoverExecutionUpdate, executionInstallRoot } from "./execution-update.js";
+import { reportIndependentUpdateService } from "./update-service-owner.js";
 import type { ExecutionPreinstallReceipt } from "./execution-preinstall-client.js";
+import { independentServiceAdmissionReason } from "./execution-preinstall.js";
 import { connectorConfigDir, findMesh, isWorkflowUpdateWait, logicalExecutionEntry, pruneRetainedConnectorConfig, retainConnectorConfig, shellPath, spaceFromSegment } from "@cotal-ai/workspace";
 import { hasUnreadMappedUpdateManager, reportRunningManagers } from "@cotal-ai/cli/update";
 import { adoptAutomaticUpdateChild } from "./update-scope.js";
@@ -135,6 +137,22 @@ async function reconcileDaemonStatus(paths: DaemonPaths, expected = false, deadl
       await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, deadline - Date.now()))));
       if (Date.now() >= deadline) throw interruption ?? error;
     }
+  }
+}
+
+/** Give an observed Linux daemon time to answer after a restart without starting its unit. */
+async function postUpdateLinuxDaemonStatus(paths: DaemonPaths): Promise<Extract<Awaited<ReturnType<typeof queryDaemon>>, { ok: true }> | undefined> {
+  const deadline = performance.now() + 120_000;
+  while (performance.now() < deadline) {
+    // The endpoint connection and its reply each have a timeout.
+    const timeoutMs = Math.max(1, Math.min(20_000, Math.floor((deadline - performance.now()) / 2)));
+    try {
+      const current = await queryDaemon({ paths, timeoutMs });
+      if (current.ok) return current;
+    } catch (error) {
+      if (!(error instanceof EndpointRefusal && ["NOT_RUNNING", "PEER_NOT_LOCK_OWNER"].includes(error.code)) && !isDaemonStatusInterrupted(error)) throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(250, deadline - performance.now()))));
   }
 }
 
@@ -990,6 +1008,14 @@ const composed: Command = { ...command, async run(args) {
   // The daemon started this update and restarts itself once this process has exited. A restart
   // asked for from here would stop this process with the rest of the service.
   if (admission?.disposition === "deferred") {
+    // The verified staged publishing parent reports this custody outcome after reconciliation.
+    if (admission === inheritedAdmission && recoveryAdmission?.execution && recoveryAdmission.phase !== "restoring"
+      && process.env.COTAL_UPDATE_PARENT === String(process.ppid) && process.env.COTAL_UPDATE_PARENT_WAITS === "1"
+      && process.env.COTAL_AUTO_UPDATE !== "1" && !linuxUpdateStopConsent(args.values["stop-agents"])
+      && admission.reason === independentServiceAdmissionReason) return;
+    if (recoveryAdmission?.phase !== "restoring" && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"])
+      && !process.env.COTAL_UPDATE_PARENT && process.env.COTAL_AUTO_UPDATE !== "1" && targetReceipt?.daemon && replacementVersion
+      && await reportIndependentUpdateService(logicalExecutionEntry()!, replacementVersion, targetReceipt.daemon)) return;
     if (recoveryAdmission?.phase !== "restoring") finishDeferredUpdate(admission.reason, args.values["stop-agents"], systemdActivationDeferred());
     return;
   }
@@ -997,6 +1023,7 @@ const composed: Command = { ...command, async run(args) {
   // Only an explicitly deferred activation needs a Manager census. Keep the guarded service start.
   if (packageCheck === "current") {
     const entry = logicalExecutionEntry();
+    if (staged && entry && args.values.self === true && !linuxUpdateStopConsent(args.values["stop-agents"]) && !process.env.COTAL_UPDATE_PARENT && await reportIndependentUpdateService(entry, updateRuntime.version())) return;
     if (staged && entry && !process.env.COTAL_UPDATE_PARENT && await activateDeferredUpdate(entry, updateRuntime.version(), args.values, plan => { admission = plan; return consumeAdmission(args.values); }, args.values.self !== true)) return;
     const state = join(homeCotalDir(), "daemon");
     if (daemonObserved || !existsSync(unitReceiptFile({ state })) || await observeUpdateDaemon()) return;
@@ -1014,8 +1041,9 @@ const composed: Command = { ...command, async run(args) {
     return;
   }
   const paths = daemonPaths();
-  const current = standaloneReconcile ? await reconcileDaemonStatus(paths, true) : await queryDaemon({ paths });
-  if (!current.ok) throw new Error("the installed daemon did not answer after update");
+  const current = standaloneReconcile ? await reconcileDaemonStatus(paths, true)
+    : process.platform === "linux" && args.values.self === true ? await postUpdateLinuxDaemonStatus(paths) : await queryDaemon({ paths });
+  if (!current?.ok) throw new Error("the installed daemon did not answer after update");
   if (!existsSync(unitReceiptFile(paths))) {
     console.log(`machine daemon: PID ${current.result.pid} runs Cotal ${current.result.version}; no recorded user service, left running`);
     return;

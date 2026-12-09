@@ -1,3 +1,4 @@
+import "@cotal-ai/smoke-kit";
 import "./update-isolation.js";
 import strictAssert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";

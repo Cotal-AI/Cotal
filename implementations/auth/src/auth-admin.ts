@@ -50,7 +50,7 @@
 import { Kvm } from "@nats-io/kv";
 import {
   AUTH_ENDPOINT,
-  EP_CMD_RETIRE_LIFECYCLE,
+  displayLabelRows, EP_CMD_RETIRE_LIFECYCLE,
   EpEnvelopeError,
   epAuthBucket,
   epServeGrantRows,
@@ -84,7 +84,7 @@ export function authAdminListenerGrants(
     endpoint: AUTH_ENDPOINT,
     instanceId: responder.instanceId,
     epoch: responder.epoch,
-    ephemeralCommands: [EP_CMD_RETIRE_LIFECYCLE],
+    ephemeralCommands: [EP_CMD_RETIRE_LIFECYCLE, ...displayLabelRows.map(row => row.name)],
   });
   return {
     publish: [
@@ -158,6 +158,7 @@ export async function openAuthAdminListener(opts: {
   reg: LifecycleRegistry;
   retirement: RetirementDeps;
   barrierFlight: RetirementFlights;
+  labels: Omit<AuthServiceHandlers, "retireLifecycle">;
   /** The plane's #399 M2-registered instance id and current process epoch (`authServeGrant.epoch`)
    *  — the SAME instance/epoch the registration ceremony fenced. The gate's process-epoch reader is
    *  the fence now; there is no separate fixed responder identity to mint. */
@@ -212,6 +213,7 @@ export async function openAuthAdminListener(opts: {
   };
 
   const handlers: AuthServiceHandlers = {
+    ...opts.labels,
     retireLifecycle: async (ctx: EpServeContext) => {
       // The TARGET comes from the subject (`exact` mode, arity 3) — broker-enforced and
       // grant-pinned, not a claim the caller can vary independently of what it may publish.
@@ -304,6 +306,8 @@ export async function openAuthAdminListener(opts: {
   const handle: import("@cotal-ai/core").EpServeHandle = serveEndpoint(
     client.nc, space, opts.grant, authCommandDefs(handlers), { public: true }, { resolveTarget },
   );
+  try { await handle.bound(); }
+  catch (error) { await handle.stop(); await client.close(); throw error; }
 
   return {
     close: async () => {

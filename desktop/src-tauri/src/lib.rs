@@ -8,6 +8,8 @@ pub mod app;
 mod native_presence;
 #[cfg(feature = "desktop")]
 pub mod updater;
+#[cfg(any(test, feature = "desktop"))]
+mod update_view;
 pub mod linux_package;
 #[cfg(any(test, all(feature = "desktop", cotal_updater, not(target_os = "linux"))))]
 mod update_check_time;
@@ -47,7 +49,10 @@ pub enum DesktopRequest {
         notify: Option<bool>,
     },
     #[serde(rename = "about")]
-    About {},
+    About {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ownership: Option<bool>,
+    },
     /// On Linux, point the shell installer's own `cotal` launcher at this app's command.
     #[serde(rename = "command-line")]
     CommandLine {},
@@ -147,6 +152,8 @@ pub enum DesktopRequest {
     RepairPlan {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
     },
     #[serde(rename = "repair-apply")]
     RepairApply {
@@ -154,7 +161,17 @@ pub enum DesktopRequest {
         consent: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handover: Option<Handover>,
     },
+}
+
+/// The version an installed update hands the background service over to, and the deadline (epoch ms) the session set.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Handover {
+    pub target: String,
+    pub until: u64,
 }
 
 // Omission means no option was sent. An explicit null is not a boolean.
@@ -166,6 +183,48 @@ where
 }
 
 impl DesktopRequest {
+    #[cfg(all(feature = "updater-e2e", any(test, feature = "desktop")))]
+    fn operation_name(&self) -> &'static str {
+        match self {
+            Self::UpdatePolicy { .. } => "update-policy",
+            Self::UpdateRelease { .. } => "update-release",
+            Self::UpdateLatest {} => "update-latest",
+            Self::UpdateSettings { .. } => "update-settings",
+            Self::About { .. } => "about",
+            Self::CommandLine {} => "command-line",
+            Self::Status {} => "status",
+            Self::StatusWatch {} => "status-watch",
+            Self::Log {} => "log",
+            Self::Install {} => "install",
+            Self::Start {} => "start",
+            Self::Service {} => "service",
+            Self::Restart { .. } => "restart",
+            Self::RemoveService { .. } => "remove-service",
+            Self::Stop { .. } => "stop",
+            Self::Name { .. } => "name",
+            Self::Spaces { .. } => "spaces",
+            Self::Login { .. } => "login",
+            Self::Logout { .. } => "logout",
+            Self::Setup { .. } => "setup",
+            Self::SpaceRecover { .. } => "space-recover",
+            Self::SpaceIntent { .. } => "space-intent",
+            Self::AgentStop { .. } => "agent-stop",
+            Self::AgentTerminal { .. } => "agent-terminal",
+            Self::ConnectCheck { .. } => "connect-check",
+            Self::Register { .. } => "register",
+            Self::RegisterAgain { .. } => "register-again",
+            Self::Connect { .. } => "service-connect",
+            Self::Disconnect { .. } => "service-disconnect",
+            Self::ServiceStatus { .. } => "service-status",
+            Self::ManagerStart { .. } => "manager-start",
+            Self::AgentApps { .. } => "agent-apps",
+            Self::AgentAppInstall { .. } => "agent-app-install",
+            Self::AgentAppSignIn { .. } => "agent-app-sign-in",
+            Self::RepairPlan { .. } => "repair-plan",
+            Self::RepairApply { .. } => "repair-apply",
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Stop { confirm, agents } | Self::Restart { confirm, agents } => match (confirm, agents) {
@@ -199,7 +258,7 @@ impl DesktopRequest {
                     return Err("A provider URL cannot contain a query or fragment.".into());
                 }
             }
-            Self::RepairPlan { space: Some(space) } | Self::RepairApply { space: Some(space), .. } => {
+            Self::RepairPlan { space: Some(space), .. } | Self::RepairApply { space: Some(space), .. } => {
                 Self::ConnectCheck { space: space.clone() }.validate()?;
             }
             Self::SpaceIntent { space, .. }
@@ -256,6 +315,11 @@ impl DesktopRequest {
 
     pub fn is_watch(&self) -> bool {
         matches!(self, Self::StatusWatch {})
+    }
+
+    #[cfg(any(test, feature = "desktop"))]
+    pub(crate) fn is_ownership_observation(&self) -> bool {
+        matches!(self, Self::About { ownership: Some(true) })
     }
 
     pub fn timeout_seconds(&self) -> u64 {
@@ -424,13 +488,16 @@ mod tests {
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","path":"/foreign"}"#).is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"team"}"#).unwrap().validate().is_ok());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","space":"/foreign"}"#).unwrap().validate().is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1800000000000}}"#).unwrap().validate().is_ok());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":1,"path":"/foreign"}}"#).is_err());
+        assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"repair-plan","handover":{"target":"0.198.0","until":-1}}"#).is_err());
         let digest = "a".repeat(64);
         for (consent, valid) in [(vec![], true), (vec!["takeover"], true), (vec!["takeover", "start-stopped"], true), (vec!["remove-old-registration"], true), (vec!["replace-service-registration"], true), (vec!["uninstall"], false), (vec!["takeover"; 5], false)] {
-            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None };
+            let request = DesktopRequest::RepairApply { digest: digest.clone(), consent: consent.iter().map(|item| item.to_string()).collect(), space: None, handover: None };
             assert_eq!(request.validate().is_ok(), valid, "{consent:?}");
         }
-        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None }.validate().is_err());
-        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "A".repeat(64), consent: vec![], space: None, handover: None }.validate().is_err());
+        assert!(DesktopRequest::RepairApply { digest: "a".repeat(63), consent: vec![], space: None, handover: None }.validate().is_err());
         assert!(serde_json::from_str::<DesktopRequest>(r#"{"op":"agent-apps","refresh":true}"#).unwrap().validate().is_ok());
         let replace = serde_json::json!({"op": "agent-app-install", "name": "codex", "replace": true});
         let request: DesktopRequest = serde_json::from_value(replace.clone()).unwrap();

@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { recordMesh } from "@cotal-ai/workspace";
-import { emitSentinel, skipSuite } from "@cotal-ai/smoke-kit";
+import { emitSentinel, skipSuite, smokeTelemetryEnv } from "@cotal-ai/smoke-kit";
 
 if (process.platform !== "linux") skipSuite("daemon-login-signals smoke: Linux only");
 const keep = process.env.COTAL_DAEMON_SMOKE_KEEP === "1";
@@ -55,7 +55,7 @@ await new Promise<void>((resolve) => idp.listen(0, "127.0.0.1", resolve));
 const url = `http://127.0.0.1:${(idp.address() as AddressInfo).port}/api/auth`;
 const children = new Set<ChildProcess>();
 function run(args: string[]) {
-  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [cli, "daemon", ...args, "--daemon-home", daemonHome], { cwd: root, env: smokeTelemetryEnv(env), stdio: ["ignore", "pipe", "pipe"] });
   children.add(child);
   let out = "", err = "";
   child.stdout.on("data", (b) => { out += String(b); });

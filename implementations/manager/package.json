@@ -1,7 +1,7 @@
 {
   "name": "@cotal-ai/manager",
   "description": "Cotal agent supervisor: spawns and manages mesh nodes via a pluggable runtime (pty/tmux/cmux/orca/herdr).",
-  "version": "0.198.0",
+  "version": "0.199.7",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -12,6 +12,14 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
+    "./vitals": {
+      "types": "./dist/vitals.d.ts",
+      "import": "./dist/vitals.js"
+    },
+    "./remote-authority": {
+      "types": "./dist/remote-authority.d.ts",
+      "import": "./dist/remote-authority.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

@@ -197,6 +197,7 @@ async function checkRestoreTelemetry(root: string, env: NodeJS.ProcessEnv, cases
       const child = spawn(tsx, [cliPath, ...args], { cwd: root, stdio: "ignore", timeout: 30_000,
         env: { ...env, DO_NOT_TRACK: undefined, COTAL_TELEMETRY: "regular", COTAL_TELEMETRY_URL: intake.url } });
       const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      await intake.waitForCommand(before);
       const events = intake.received.slice(before).filter(body => body.event === "command");
       assert.deepEqual([exit, events.map(body => [body.command, body.errorCode, body.errorMessage === null, body.errorStack === null])], [status, [[args[0], code, true, true]]]);
     }
@@ -318,7 +319,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     }
     assert.ok(existsSync(join(artifact, "manifest.json")));
     const fullManifest = JSON.parse(readFileSync(join(artifact, "manifest.json"), "utf8")) as BackupManifest;
-    assert.equal(fullManifest.format, "cotal-space-backup/v3");
+    assert.equal(fullManifest.format, "cotal-space-backup/v4");
     assert.equal(fullManifest.streams.find((entry) => entry.stream === eventPayloadStream(space))?.state.messages, 1);
     const registryManifest = JSON.parse(readFileSync(join(registryArtifact, "manifest.json"), "utf8")) as BackupManifest;
     assert.ok(!registryManifest.streams.some((entry) => entry.stream === eventPayloadStream(space)));
@@ -544,7 +545,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     const restoreArtifact = mode === "open" ? registryArtifact : artifact;
     if (mode === "open") await checkOpenFullRestore(root, server, artifact, dmCheckpoint, run);
     // Adapt real CLI snapshots to the precise v2 inventory. This is not an old-producer artifact.
-    // A v3 with that missing stream must refuse; the same bytes declared as v2 must restore.
+    // A v4 with that missing stream must refuse; the same bytes declared as v2 must restore.
     if (mode === "auth") {
       const legacyArtifact = join(root, "legacy-v2-backup");
       cpSync(artifact, legacyArtifact, { recursive: true });
@@ -560,6 +561,8 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
       assert.match(missingPayload.stdout + missingPayload.stderr, /stream inventory does not match its selection/);
       assert.equal(readMaintenanceJournal(root)?.state, "ready");
       legacy.format = "cotal-space-backup/v2";
+      delete legacy.displayLabels;
+      delete legacy.sourceCutAt;
       writeFileSync(join(legacyArtifact, "manifest.json"), `${JSON.stringify(legacy, null, 2)}\n`);
       must("verify adapted v2 artifact", run("backup", "verify", legacyArtifact));
       must("restore adapted v2 artifact", run("backup", "restore", legacyArtifact));
@@ -606,7 +609,7 @@ async function scenario(mode: "open" | "auth"): Promise<void> {
     } else {
       assert.doesNotMatch(restored.stdout, /history start empty/);
       const previous = active.restore.previousSource?.identity.path;
-      assert.ok(previous && restored.stdout.includes("Later changes to channel settings, access grants, membership, history limits, message history, and workflow runs are not restored.") && restored.stdout.includes(`The previous store at ${previous} holds the only copy of the ${leftOut}.`), `${mode} full restore of an older artifact names the newer state it left out\n${restored.stdout}`);
+      assert.ok(previous && restored.stdout.includes("Later changes to channel settings, display labels, access grants, membership, history limits, message history, and workflow runs are not restored.") && restored.stdout.includes(`The previous store at ${previous} holds the only copy of the ${leftOut}.`), `${mode} full restore of an older artifact names the newer state it left out\n${restored.stdout}`);
     }
     // `up -f` boots a fresh mesh, so it refuses while the restore is active and names the way out.
     const manifest = join(root, "cotal.yaml");
@@ -2482,10 +2485,11 @@ require('node:module').syncBuiltinESMExports();
     must(["up", "--detach", "--server", server, "--space", space]);
     must(["down", "--preserve-state"]);
     must(["backup", "create", artifact, "--plain"]);
-    const first = restore("same-cut", 0, 2);
+    // The artifact omits labels, so the prior store is inspected before waiving discard consent.
+    const first = restore("same-cut", 1, 4);
     must(["backup", "cleanup-fallback", first, "--yes"]);
     must(["down", "--preserve-state"]);
-    restore("newer-cut", 1, 3);
+    restore("newer-cut", 1, 4);
   } finally {
     run(["down", "--yes"]);
     rmSync(root, { recursive: true, force: true });
@@ -2494,45 +2498,53 @@ require('node:module').syncBuiltinESMExports();
 }
 // END authenticated restore resource parity cell
 
-await authenticatedRestoreResourceParity();
+/** One line when a scenario starts and one when it ends, so a run cut by its limit shows where it was. */
+async function timed(name: string, run: () => Promise<unknown>): Promise<void> {
+  const started = Date.now();
+  console.log(`scenario start: ${name}`);
+  await run();
+  console.log(`scenario end: ${name} (${Math.round((Date.now() - started) / 1000)}s)`);
+}
+
+await timed("authenticatedRestoreResourceParity()", () => authenticatedRestoreResourceParity());
 if (process.argv.includes("--restore-resource-parity-only")) process.exit(0);
-await pluginHistoryScenario();
-await legacyMissingRecordsScenario();
+await timed("pluginHistoryScenario()", () => pluginHistoryScenario());
+await timed("legacyMissingRecordsScenario()", () => legacyMissingRecordsScenario());
 if (process.argv.includes("--plugin-history-only")) process.exit(0);
 preparedBackupGuidance();
-await missingPidfileListenerScenario();
-await undisplayableBackupRetryScenario();
-await linkedStoreScenario();
-await missingCustomSourceScenario();
-await missingRegistrySourceGuidanceScenario();
-await restoredStoreRestartScenario();
-await preservationCommitCrashScenario();
-await preservationStopCrashRecoveryScenario();
-await restoreClaimRaceScenario();
-await backupRestoreCycleScenario();
-await emptyNewerCutScenario();
-await rolledBackRunsScenario();
-await otherAccountScenario();
-await scenario("open");
-await scenario("auth");
-await occupiedRestoreScenario();
-await restoreReentryScenario(true);
-await restoreReentryScenario(false);
-await restoreReentryScenario(true, true);
-await restoreReentryScenario(true, false, "resume-preserved");
-await restoreReentryScenario(true, false, "resume-commit");
-await restoreReentryScenario(true, false, "resume-finalize");
-await ordinaryResumeReentryScenario("resume-commit");
-await ordinaryResumeReentryScenario("resume-finalize");
-await deadBoundListenerReplacementScenario();
-await unboundRestoreReentryScenario(true);
-await unboundRestoreReentryScenario(false);
-await uninterruptedUnreadableRestore();
-await firstUnreadableRestoreScenario("match");
-await firstUnreadableRestoreScenario("mismatch");
-await unpublishedUnreadableRestoreScenario();
-await unpublishedUnreadableRestoreScenario("rearm");
-await unpublishedUnreadableRestoreScenario("replace");
-await oldJournalUnreadableRestoreScenario();
-await boundForeignListenerScenario();
+await timed("missingPidfileListenerScenario()", () => missingPidfileListenerScenario());
+await timed("undisplayableBackupRetryScenario()", () => undisplayableBackupRetryScenario());
+await timed("linkedStoreScenario()", () => linkedStoreScenario());
+await timed("missingCustomSourceScenario()", () => missingCustomSourceScenario());
+await timed("missingRegistrySourceGuidanceScenario()", () => missingRegistrySourceGuidanceScenario());
+await timed("restoredStoreRestartScenario()", () => restoredStoreRestartScenario());
+await timed("preservationCommitCrashScenario()", () => preservationCommitCrashScenario());
+await timed("preservationStopCrashRecoveryScenario()", () => preservationStopCrashRecoveryScenario());
+await timed("restoreClaimRaceScenario()", () => restoreClaimRaceScenario());
+await timed("backupRestoreCycleScenario()", () => backupRestoreCycleScenario());
+await timed("emptyNewerCutScenario()", () => emptyNewerCutScenario());
+await timed("rolledBackRunsScenario()", () => rolledBackRunsScenario());
+await timed("otherAccountScenario()", () => otherAccountScenario());
+await timed("scenario(\"open\")", () => scenario("open"));
+await timed("scenario(\"auth\")", () => scenario("auth"));
+await timed("occupiedRestoreScenario()", () => occupiedRestoreScenario());
+await timed("restoreReentryScenario(true)", () => restoreReentryScenario(true));
+await timed("restoreReentryScenario(false)", () => restoreReentryScenario(false));
+await timed("restoreReentryScenario(true, true)", () => restoreReentryScenario(true, true));
+await timed("restoreReentryScenario(true, false, \"resume-preserved\")", () => restoreReentryScenario(true, false, "resume-preserved"));
+await timed("restoreReentryScenario(true, false, \"resume-commit\")", () => restoreReentryScenario(true, false, "resume-commit"));
+await timed("restoreReentryScenario(true, false, \"resume-finalize\")", () => restoreReentryScenario(true, false, "resume-finalize"));
+await timed("ordinaryResumeReentryScenario(\"resume-commit\")", () => ordinaryResumeReentryScenario("resume-commit"));
+await timed("ordinaryResumeReentryScenario(\"resume-finalize\")", () => ordinaryResumeReentryScenario("resume-finalize"));
+await timed("deadBoundListenerReplacementScenario()", () => deadBoundListenerReplacementScenario());
+await timed("unboundRestoreReentryScenario(true)", () => unboundRestoreReentryScenario(true));
+await timed("unboundRestoreReentryScenario(false)", () => unboundRestoreReentryScenario(false));
+await timed("uninterruptedUnreadableRestore()", () => uninterruptedUnreadableRestore());
+await timed("firstUnreadableRestoreScenario(\"match\")", () => firstUnreadableRestoreScenario("match"));
+await timed("firstUnreadableRestoreScenario(\"mismatch\")", () => firstUnreadableRestoreScenario("mismatch"));
+await timed("unpublishedUnreadableRestoreScenario()", () => unpublishedUnreadableRestoreScenario());
+await timed("unpublishedUnreadableRestoreScenario(\"rearm\")", () => unpublishedUnreadableRestoreScenario("rearm"));
+await timed("unpublishedUnreadableRestoreScenario(\"replace\")", () => unpublishedUnreadableRestoreScenario("replace"));
+await timed("oldJournalUnreadableRestoreScenario()", () => oldJournalUnreadableRestoreScenario());
+await timed("boundForeignListenerScenario()", () => boundForeignListenerScenario());
 console.log("backup/restore live smoke: ok");

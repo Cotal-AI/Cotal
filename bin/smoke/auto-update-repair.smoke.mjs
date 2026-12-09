@@ -1,3 +1,4 @@
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import strictAssert from 'node:assert/strict';
 import { countedAssert, emitSentinel } from './sentinel.mjs';
 const { assert, cells } = countedAssert(strictAssert);
@@ -101,16 +102,24 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
   }
  }
  let origin, missing = false, arriving = notarget, armed = false, latest = first;
- const fetchedArchives = [];
+ const fetchedArchives = [], requestsBy = {};
  const server = createServer((req, res) => {
   if (closure && decodeURIComponent(req.url ?? '').includes('@cotal-ai/')) return res.writeHead(404).end(JSON.stringify({ error: 'Not found' }));
   if (req.url?.endsWith('.tgz')) {
    const version = req.url.slice(1, -4);
    fetchedArchives.push(version);
    if (scenario === 'preflight' && version === '99.0.0') return res.writeHead(503).end();
-   if (armed && arriving && version === previous) missing = true;
    return res.end(archives[version]);
   }
+  // The release vanishes at the first packument read that npm install sends, which only the global install makes in
+  // these scenarios: the two release checks run side by side, so no archive fetch orders them against that install.
+  // npm-registry-fetch documents the header (https://github.com/npm/npm-registry-fetch#opts-npmCommand): "If provided,
+  // it will be sent in the `npm-command` header. This header is used by the npm registry to identify the npm command
+  // that caused this request to be made." If npm stops sending it, the cells say so by name; the in-process cell
+  // in command-kernel.smoke.ts owns the sentence, and these two cells go.
+  const via = String(req.headers['npm-command'] ?? 'none');
+  requestsBy[via] = (requestsBy[via] ?? 0) + 1;
+  if (armed && arriving && via === 'install') missing = true;
   const versions = Object.fromEntries(Object.entries(archives).map(([version, bytes]) => [version, { name: 'cotal-ai', version, ...(terminal ? { deprecated: 'terminal warning fixture' } : {}), bin: { cotal: 'dist/cotal.js' }, dist: { tarball: `${origin}/${version}.tgz`, integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64') } }]));
   if (missing) delete versions['99.0.0'];
   res.end(JSON.stringify({ name: 'cotal-ai', 'dist-tags': { latest }, versions }));
@@ -118,14 +127,18 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
  origin = 'http://127.0.0.1:' + server.address().port;
  const env = { ...Object.fromEntries(Object.entries(originalEnv).filter(([key]) => !key.startsWith('COTAL_'))), HOME: home, XDG_CONFIG_HOME: join(root, 'config'), COTAL_HOME: home, npm_config_prefix: prefix, npm_config_cache: join(root, 'cache'), npm_config_registry: origin, npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false', COTAL_SKIP_CONNECTOR_SEED: '1', COTAL_TELEMETRY: 'off' };
- async function run(file, args) {
+ async function run(file, args, limitMs) {
   const child = spawn(file, args, { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
+  let output = '', timedOut = false;
   child.stdout.on('data', bytes => output += bytes);
   child.stderr.on('data', bytes => output += bytes);
+  const timer = limitMs === undefined ? undefined : setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, limitMs);
   const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
-  return { code, output };
+  clearTimeout(timer);
+  return { code, output, timedOut };
  }
+ const deferralSentence = `cotal-ai@${first} is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced.`;
+ const installRead = () => assert.ok((requestsBy.install ?? 0) >= 1, `the registry saw no packument read with npm-command install (saw ${JSON.stringify(requestsBy)}), so the release never vanished: npm no longer sends the header this cell keys on, or the update never reached its global install`);
  const command = () => run(process.execPath, [join(repo, 'bin/dist/cotal.js'), 'update', '--self']);
  const installedVersion = () => JSON.parse(readFileSync(join(prefix, 'lib/node_modules/cotal-ai/package.json'), 'utf8')).version;
  const recovery = () => JSON.parse(readFileSync(join(home, 'update-recovery.json'), 'utf8'));
@@ -175,7 +188,7 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
       const state = JSON.parse(readFileSync(attempt, 'utf8'));
       if (!updater.updating() && (releaseHold ? state.version === version : true) && state.result.includes(expected)) return state;
      }
-     throw new Error(`scheduler did not settle: ${readFileSync(attempt, 'utf8')}`);
+     throw new Error(`scheduler did not settle: ${readFileSync(attempt, 'utf8')} (registry requests by npm-command: ${JSON.stringify(requestsBy)})`);
     }
     if (releaseHold) {
      assert.equal((await updater.check()).latest, first);
@@ -224,7 +237,8 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
      assert.match(manual.output, /No global install was attempted\./);
      continue;
     }
-    assert.match(deferred.result, /release is still arriving.*next update check/);
+    installRead();
+    assert.equal(deferred.result, deferralSentence);
     assert.ok(deferred.next > Date.now());
     assert.equal(updater.status().automatic, true);
     assert.equal(installedVersion(), previous);
@@ -241,10 +255,12 @@ for (const scenario of terminal ? ['terminal'] : process.argv.includes('--releas
     assert.equal(installedVersion(), '99.0.0');
     assert.equal(recovery(), null);
    } else {
-    const deferred = await command();
+    const deferred = await run(process.execPath, [join(repo, 'bin/dist/cotal.js'), 'update', '--self'], 120_000);
     console.log('MANUAL DEFERRED:', deferred.code, deferred.output.trim());
+    assert.equal(deferred.timedOut, false, `the update was still running after 120 s, so it took the 600 s release wait (registry requests ${JSON.stringify(requestsBy)}):\n${deferred.output}`);
+    installRead();
     assert.equal(deferred.code, 0, deferred.output);
-    assert.match(deferred.output, /not available yet.*release is still arriving.*next update check/);
+    assert.ok(deferred.output.includes(deferralSentence), deferred.output);
     assert.doesNotMatch(deferred.output, /install failed|Update failed|Restoring verified/);
     assert.equal(installedVersion(), previous);
     assert.equal(readFileSync(installedPath, 'utf8'), before);

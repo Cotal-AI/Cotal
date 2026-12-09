@@ -586,6 +586,7 @@
     "smoke:signing-key-rotation": { "seconds": 5.1, "shard": 1 },
     "smoke:space-auth-store": { "seconds": 2.5, "shard": 3 },
     "smoke:space-segmentation": { "seconds": 4.9, "shard": 1 },
+    "smoke:space-setup-existing": { "seconds": 15, "shard": 2 },
     "smoke:sparse-history-walk": { "seconds": 2.1, "shard": 2 },
     "smoke:spawn-args": { "seconds": 1.5, "shard": 3 },
     "smoke:spawn-env-config": { "seconds": 1, "shard": 1 },

@@ -85,17 +85,20 @@ manager pin, `spawn` also keeps the message and stack local. Session IDs, candid
 host names in those diagnostics are not sent. When a JSON watch stream reports a typed setup failure, its command
 event records the code without collecting the stream message or stack. If `up` refuses to convert a
 legacy membership store, the local error target names the space; the reported message omits its name.
+When `up` refuses a change to a running broker or manager, or finds the requested broker address in use, it still exits 1. Regular telemetry records the refusal's code with fixed text. A start that leaves the user-auth service or the control plane down records `OPERATION_PARTIAL` with fixed text. The space, roots, address and flag values stay local.
 When a startup mode conflicts with the space's existing user authentication, the CLI names the state directory locally. The command event reports `CONFLICT` without the message or stack.
 When `run validate`, `run plan` or `run simulate` rejects an invalid cotal-lang program, the command event reports `refused` and, at the regular level, `SCHEMA_INVALID`. The source path and validation findings stay in the local report.
 When `doctor auth` reports a credential finding with `OPERATION_FAILED`, regular telemetry records the code. The finding, renewal owner and local report stay on the machine.
 When a subscription falls outside `allowSubscribe`, the local diagnostic names the channels. The event
 reports the mismatch without the subscription or the allowed channels.
+When `history` refuses a channel the credential or identity may not read, the local refusal names the space, the channel and the credential's grant. The event reports `PERMISSION_DENIED` with fixed text that names none of them.
 When a service preset has never started, its refusal names the space locally. Telemetry records the
 code without the message or stack, including when `manager logs` names a missing log file.
 If a service exits before readiness and the CLI quotes its last log line, the event keeps the outcome and error code but omits the message and stack. This also applies when a restart reports the failed replacement.
 The space and PID also stay local when a service command cannot control a process started by `up` or `supervise`.
 When a separately started service blocks `up`, its name, PID and instance ID stay in the local refusal. When a saved service blocks shutdown of a legacy stack, its name, instance ID and process details also stay local. The command event keeps the refusal code.
 When another operation holds the stack's maintenance lock, the CLI shows its PID locally. The command event omits the diagnostic message and stack when the holder is known.
+When `cotal sync`, or a command that prepares the space catalog before it runs, stops on the catalog sync lock, regular telemetry records `DEPENDENCY_UNAVAILABLE` with fixed text and no stack, also for a command that exits 1. The process ID and the lock file stay local.
 If `--on` names an unregistered Manager instance, the local refusal identifies the requested instance and any running Managers. The command event keeps the error code but omits the message and stack.
 If cleanup would delete the only retained history, its refusal shows the previous store path locally. If a restored broker is still running, the startup refusal shows the restore attempt and PID locally. Both command events keep the error code and omit the message and stack. Restore also keeps the requested store path local if the directory already exists or its parent is missing. When a file that Cotal did not write blocks restore or cleanup, its name stays in the local refusal.
 When `backup inspect` or `backup verify` finds no artifact at the requested path, or finds an incomplete artifact without its manifest, the path and recovery advice stay local. If inspection, verification or restore refuses an artifact because of a file read or integrity fault, the affected file name stays local too. The event carries the refusal code without the message or stack.
@@ -133,6 +136,7 @@ When `daemon serve` refuses an occupied endpoint or a held lifetime lock, the ev
 When `daemon service-status` or `daemon service-connect` refuses an unregistered space, the event reports `TARGET_NOT_FOUND` without the space name, diagnostic text or stack.
 If a `login` device code expires before approval, the event reports `AUTH_REQUIRED`. An explicit device approval denial reports `PERMISSION_DENIED`. Both use fixed diagnostics; the provider URL, approval details and stack stay local.
 If the provider refuses to start device authorization, the `login` event reports `OPERATION_FAILED` with fixed text. The provider URL, response details and stack stay local.
+When a space's user-auth service refuses a credential exchange, the event keeps the refusal code with a fixed diagnostic. The service's reason, which can name the owner and the whole grant row, and the stack stay local.
 If `endpoint check` cannot open its local contract file because of permissions or a refused link, the local diagnostic names the path. The event carries `PERMISSION_DENIED` without the message or stack.
 If `setup` rejects a destination, an unknown runtime, or a scripted project path that is not a directory, its diagnostic stays local. The command event still reports `USAGE_INVALID`.
 Cancelling a guided prompt with Ctrl-C or Esc exits 130. The command event records `a guided prompt was cancelled` at `regular` level without sending prompt content or a stack.
@@ -182,8 +186,9 @@ overlap share the same daily record. `cotal docs` leaves that event for another 
 can run without reading the extension inventory. If another process is still creating the install
 ID, the command runs without sending telemetry. Each event
 is one `POST` of JSON, `content-type: application/json`, to `https://cotal.ai/v1/telemetry`. The
-command and install posts share one 1.5 second send deadline, with no retry. Send failures are
-ignored and do not change the command's exit code; the exit hook waits at most 1.5 seconds for delivery.
+command hands the events to a short-lived sender as it exits, without waiting for the network.
+The posts share one 1.5 second send deadline, with no retry. Oversized events and failed sends are
+discarded without changing the command's output or exit code.
 `COTAL_TELEMETRY_URL` points to a self-hosted intake. An invalid value refuses with `USAGE_INVALID`
 when a command would send events, when `cotal telemetry` reports an active level, or when you set
 a sending level without an environment opt-out. `cotal telemetry off` and reports of `off` still
@@ -223,7 +228,7 @@ At `regular` the event also carries:
 | `subcommand` | string or `null` | The registered subcommand the first positional names (`ext add`, `daemon status`), never a user value. |
 | `flags` | string array, at most 32 | Flag names as typed (`--json`, `-j`, `--server`), values stripped. Unknown flags count by name except on `send` and `run`. |
 | `errorCode` | string or `null` | The typed code of a refusal or failure (`USAGE_INVALID`, `AUTH_REQUIRED`, `OPERATION_PARTIAL`); `null` on success or when the exit carried no code. |
-| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` (including a single folder after `~` or a drive letter, such as `~/notes`) and any run of 32 or more token characters `<token>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
+| `errorMessage` | string or `null`, at most 500 characters | A fixed diagnostic or the failure's message after masking: quoted words become `<value>`, URLs `<url>`, email addresses `<email>`, IPv4 addresses `<ip>`, paths `<path>` (including a single folder after `~` or a drive letter, such as `~/notes`) any run of 32 or more token characters `<token>`, and a lifecycle ID such as a Manager instance ID (26 to 31 lowercase letters and digits) `<id>`. When the failure identifies a project root, the CLI masks the full root, including spaces. `null` on success or when the diagnostic is omitted. |
 | `errorStack` | string or `null`, at most 2000 characters | At most 12 frames of the failure's stack, each file path cut down to its part inside `node_modules` (the installed package and file, never the directory it is installed under); a frame outside one reads `<path>`. `null` on success, when the failure had no stack, or for a `spawn` failure with a native cause. |
 | `interactive` | boolean | Whether stdout is a terminal. |
 | `shell` | string or `null` | The basename of `SHELL`. |

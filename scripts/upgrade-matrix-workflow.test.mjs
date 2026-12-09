@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync, copyFileSync, mkdirSync, mkdtempSync, rmSy
 import { Buffer } from 'node:buffer';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { parse } from 'yaml';
@@ -113,6 +113,7 @@ test('durable events run without privileged PR execution, and only a replaced pu
   assert(workflow.jobs['release-pack'].steps.some(s => s.with?.path === 'product' && s.with.ref.includes('needs.select.outputs.source')));
   assert(workflow.jobs['release-summary'].if.includes('always()'));
   assert.equal(workflow.jobs['release-cells'].strategy['fail-fast'], false);
+  assert.equal(workflow.jobs['release-cells']['timeout-minutes'], "${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}");
 });
 const censusRoots = new Set();
 test.after(() => {
@@ -1029,4 +1030,106 @@ test('the census grades the ACL rollback cell on its own rows and not on the dri
   assert.equal(grade(acl, driveRows), false, 'drive-root rows do not satisfy the ACL cell');
   for (const missing of aclRows) assert.equal(grade(acl, aclRows.filter(name => name !== missing)), false, `the ACL cell needs: ${missing}`);
   assert.equal(grade({ windowsRollbackAcl: true }, aclRows), false, 'only a rollback cell can pass');
+});
+
+test('the aged cell reads its target desktop digest in its own step and the product step never holds the token', () => {
+  const steps = workflow.jobs['release-cells'].steps;
+  const read = steps.findIndex(step => step.name === 'Read published desktop release digest');
+  const run = steps.findIndex(step => step.name === 'Run one real product upgrade coordinate');
+  assert(read >= 0 && read < run, 'the digest read comes before the cell runs');
+  assert.equal(steps[read].if, "matrix.scenario == 'aged-state' && needs.select.outputs.phase == 'published'");
+  assert.equal(steps[read].env.GH_TOKEN, '${{ github.token }}');
+  assert(steps[read].run.includes('set -euo pipefail'));
+  assert(!/\$\{?GH_TOKEN|github\.token/.test(steps[read].run), 'the token is read by gh from its environment, not placed on a command line');
+  assert.deepEqual(Object.keys(steps[run].env).sort(), ['AGED_DESKTOP_DIGEST', 'CELL', 'PHASE']);
+  assert.equal(steps[run].env.AGED_DESKTOP_DIGEST, '${{ steps.desktop-digest.outputs.sha256 }}');
+  assert(!/GH_TOKEN|github\.token|secrets\./.test(JSON.stringify(steps[run])));
+  assert(steps[run].run.includes("if (cell.scenario === 'aged-state' && process.env.PHASE === 'published') {"));
+  assert(steps[run].run.includes("assert.match(process.env.AGED_DESKTOP_DIGEST ?? '', /^[a-f0-9]{64}$/, 'the digest step must hand over a sha256 digest');"));
+  assert(steps[run].run.includes("args.push(`--desktop-${cell.targetVersion}-digest`, process.env.AGED_DESKTOP_DIGEST);"));
+  assert.equal(steps[run].run.split('-digest`').length, 2, 'only the aged published cell hands over a digest');
+  assert(steps[read].run.includes('[[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {'), 'an empty or malformed digest fails in the step itself');
+  assert(!JSON.stringify(workflow.permissions ?? {}).includes('write'));
+});
+
+// The digest step's own shell runs against a stand-in gh that answers one line of the plan per call (the last
+// line repeats) and a stand-in sleep that only records its argument, so no run waits. It needs bash and jq.
+const digestStep = workflow.jobs['release-cells'].steps.find(step => step.name === 'Read published desktop release digest');
+const DIGEST_HEX = 'a'.repeat(64);
+const STAND_IN_TOKEN = 'token-for-the-stand-in';
+const ghStandIn = `#!/usr/bin/env node
+const fs = require('node:fs');
+const root = process.env.STUB_ROOT;
+fs.appendFileSync(root + '/gh-args', process.argv.slice(2).join(' ') + '\\n');
+const calls = fs.readFileSync(root + '/gh-args', 'utf8').trim().split('\\n').length;
+const plan = fs.readFileSync(root + '/plan', 'utf8').trim().split('\\n');
+const answer = plan[Math.min(calls, plan.length) - 1];
+const asset = 'Cotal_' + process.env.TARGET_VERSION + '_amd64.deb';
+const release = assets => process.stdout.write(JSON.stringify({ assets }));
+if (answer === 'none') release([{ name: 'Cotal_x_aarch64.dmg', digest: 'sha256:' + 'b'.repeat(64) }]);
+else if (answer === 'null') release([{ name: asset, digest: null }]);
+else if (answer.startsWith('digest ')) release([{ name: asset, digest: answer.slice(7) }]);
+else { process.stderr.write('gh: ' + answer.slice(5) + '\\n'); process.exit(1); }
+`;
+const lines = file => { try { return readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+function runDigestStep(plan) {
+  const root = mkdtempSync(join(tmpdir(), 'digest-step-'));
+  try {
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(root, 'plan'), plan.join('\n') + '\n');
+    writeFileSync(join(bin, 'gh'), ghStandIn, { mode: 0o755 });
+    writeFileSync(join(bin, 'sleep'), '#!/usr/bin/env bash\necho "$*" >> "$STUB_ROOT/sleeps"\n', { mode: 0o755 });
+    writeFileSync(join(root, 'step.sh'), digestStep.run);
+    const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', join(root, 'step.sh')], {
+      encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: root, RUNNER_TEMP: root, STUB_ROOT: root, GH_TOKEN: STAND_IN_TOKEN, TARGET_VERSION: '0.199.6', GITHUB_REPOSITORY: 'owner/repo', GITHUB_OUTPUT: join(root, 'output') },
+    });
+    return { status: result.status, stderr: result.stderr, calls: lines(join(root, 'gh-args')), sleeps: lines(join(root, 'sleeps')), output: lines(join(root, 'output')) };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+const noDigest = /release v0\.199\.6 has no sha256 digest for Cotal_0\.199\.6_amd64\.deb/;
+
+test('the desktop digest step waits until the release lists the package digest', () => {
+  const late = [['no asset yet', ['none', 'none', 'none']], ['release not found yet', ['fail Not Found (HTTP 404)', 'fail Not Found (HTTP 404)']], ['digest not set yet', ['null']]];
+  for (const [label, before] of late) {
+    const run = runDigestStep([...before, `digest sha256:${DIGEST_HEX}`]);
+    assert.equal(run.status, 0, `${label}: ${run.stderr}`);
+    assert.equal(run.calls.length, before.length + 1, label);
+    assert.deepEqual(run.sleeps, before.map(() => '30'), label);
+    assert.deepEqual(run.output, [`sha256=${DIGEST_HEX}`], label);
+    assert(run.calls.every(args => args.startsWith('api repos/owner/repo/releases/tags/v0.199.6') && !args.includes(STAND_IN_TOKEN)), `${label}: the token is not on a command line`);
+  }
+});
+
+test('the desktop digest step fails with its sentence and the wait when the digest never appears', () => {
+  const run = runDigestStep(['none']);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, noDigest);
+  assert.match(run.stderr, /after waiting 2070s/);
+  assert.equal(run.calls.length, 70);
+  assert.equal(run.sleeps.length, 69);
+  assert(run.sleeps.every(seconds => seconds === '30'));
+  assert.deepEqual(run.output, [], 'a missing digest hands nothing on');
+});
+
+test('the desktop digest step keeps a failing read a failure and names its last error', () => {
+  const run = runDigestStep(['fail HTTP 401 Bad credentials']);
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, noDigest);
+  assert.match(run.stderr, /HTTP 401 Bad credentials/);
+  assert.match(run.stderr, /after waiting 2070s/);
+  assert.equal(run.calls.length, 70);
+  assert.deepEqual(run.output, []);
+});
+
+test('the desktop digest step refuses a malformed digest at once, without waiting', () => {
+  for (const digest of ['sha256:abc', `sha512:${DIGEST_HEX}`, `sha256:${'A'.repeat(64)}`, DIGEST_HEX]) {
+    const run = runDigestStep([`digest ${digest}`]);
+    assert.equal(run.status, 1, digest);
+    assert.match(run.stderr, noDigest, digest);
+    assert.equal(run.calls.length, 1, digest);
+    assert.deepEqual(run.sleeps, [], digest);
+    assert.deepEqual(run.output, [], digest);
+  }
 });

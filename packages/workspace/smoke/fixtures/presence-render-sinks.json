@@ -1,10 +1,10 @@
 {
   "expected": {
-    "total": 1238,
+    "total": 1249,
     "honest-text": 77,
     "presence-only-glyph/count": 143,
     "command-ack": 25,
-    "non-render/control": 993
+    "non-render/control": 1004
   },
   "classRationales": {
     "non-render/control": "This candidate handles presence state without making a human work-progress claim. Status tokens, routing, component inputs and presentation metadata are control data; exceptions that report a different kind of status carry an entry-specific reason."
@@ -4972,6 +4972,20 @@
       "rationale": "Attach picker control flow: returns the chosen attach target to the caller; nothing is rendered."
     },
     {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": "ould not be loaded\");\n  process.exit(status);\n}\n\n/** An ACP client t",
+      "class": "non-render/control",
+      "rationale": "Exits with the status of the ACP load-failure answer after recording a fixed telemetry class; an exit status is not peer presence."
+    },
+    {
+      "path": "implementations/cli/src/command.ts",
+      "kind": "derived-output",
+      "anchor": " (status !== undefined) process.exit(status);\n}\n\nasync function runS",
+      "class": "non-render/control",
+      "rationale": "Exits with the status the ACP missing-extension answer returned; a process exit code, not peer presence."
+    },
+    {
       "path": "implementations/cli/src/commands/backup-read.ts",
       "kind": "status-token",
       "anchor": "t: \"not checked\", tone: \"waiting\" }], [\"Restoration\", { t",
@@ -6402,6 +6416,41 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
+      "anchor": "trust(mergedOriginal)",
+      "class": "non-render/control",
+      "rationale": "Hashes the original registration merged with the discovered pins and adopts it only when it matches saved trust; an authority comparison that renders nothing."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "spaceSegment(space)",
+      "class": "non-render/control",
+      "rationale": "Derives the space's folder name under the auth directory to look for the original sentinel credentials; a path segment, not display output."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "join(canonicalStateDir, leaf)",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "nonicalStateDir, leaf), join(canonicalStateDir, \"sentinel.creds\"));\n                }\n   ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
+      "anchor": "sentinelCandidates.push(join(canonicalStateDir, \"sentinel.creds\"));\n              }\n     ",
+      "class": "non-render/control",
+      "rationale": "Builds a candidate path for the original sentinel credentials in the canonical state directory; a path, not presence text."
+    },
+    {
+      "path": "implementations/cli/src/lib/app-user-identity.ts",
+      "kind": "derived-output",
       "anchor": "ord.retirementTarget && trust(target) !== record.trust)\n     ",
       "class": "non-render/control",
       "rationale": "Guards retirement by comparing explicit retirement pins with the saved trust hash and refuses a mismatch before sending; it does not render presence."
@@ -6416,7 +6465,7 @@
     {
       "path": "implementations/cli/src/lib/app-user-identity.ts",
       "kind": "derived-output",
-      "anchor": "try { authority = await discoverConversationAuthority(target); }\n        catch (error",
+      "anchor": "discoverConversationAuthority(target, signal)",
       "class": "non-render/control",
       "rationale": "Discovers the retirement authority and marks it unavailable on failure so credentials stay recoverable; the call renders no peer status."
     },
@@ -7771,6 +7820,13 @@
     {
       "path": "implementations/cli/src/commands/update.ts",
       "kind": "derived-output",
+      "anchor": "return status;",
+      "class": "non-render/control",
+      "rationale": "Returns the exit status of settling the recovery archive check as the update's exit code, not an agent presence state."
+    },
+    {
+      "path": "implementations/cli/src/commands/update.ts",
+      "kind": "derived-output",
       "anchor": "rt.claimGlobalUpdate(root, () => rt.out(\"Waiting for another updater to release npm's global root\"))",
       "class": "non-render/control",
       "rationale": "Global installation custody is acquired before a package replacement begins, not peer presence."
@@ -7970,6 +8026,20 @@
       "anchor": "`npm terminated by ${closed.signal}`",
       "class": "non-render/control",
       "rationale": "This command diagnostic reports operational state and recovery, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "`extension set npm install failed: ${npmInstallFailure(result.output, result.scrub, reason)}`",
+      "class": "non-render/control",
+      "rationale": "Wraps an npm install failure in the extension set error; the text reports an npm child outcome, not peer work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/ext.ts",
+      "kind": "derived-output",
+      "anchor": "npmInstallFailure(result.output, result.scrub, reason)",
+      "class": "non-render/control",
+      "rationale": "Formats the npm install output and registry reason for a diagnostic; it reports a child process outcome, not peer presence."
     },
     {
       "path": "implementations/cli/src/commands/down-preserve.ts",
@@ -8524,7 +8594,7 @@
     {
       "path": "extensions/connector-core/src/tool-specs.ts",
       "kind": "derived-output",
-      "anchor": "`Sent to ${who}.${unrostered}${offline}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
+      "anchor": "`Sent to ${who}.${unrostered}${offline}${unobserved}${asleep ? ` ${asleep}` : \"\"} Other agents can't read it. If others could use it, post it on the task's channel.${dup}`",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
     },
@@ -8781,6 +8851,13 @@
       "anchor": "sleepingDmNotice(peer.status)",
       "class": "command-ack",
       "rationale": "A direct-message storage receipt does not confirm delivery or report the recipient's work progress."
+    },
+    {
+      "path": "implementations/cli/src/commands/tags.ts",
+      "kind": "derived-output",
+      "anchor": "`Display labels ${result.status === \"unchanged\" ? \"unchanged\" : \"saved\"} for #${channel} (label version ${labelVersion}).`",
+      "class": "non-render/control",
+      "rationale": "The status is the outcome of a display label write, saved or unchanged, not a peer's presence or work progress."
     }
   ]
 }

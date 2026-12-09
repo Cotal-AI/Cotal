@@ -53,7 +53,7 @@ import {
   connectUserControlOrThrow,
   userViewAuth,
   recordOperationWarning,
-  restoreLeftOut,
+  restoreLeftOutParts,
   NATS_PIDFILE,
   type ControlAuth,
 } from "@cotal-ai/workspace";
@@ -91,6 +91,8 @@ import {
   journaledRestoredStreams,
   leftOutNotes,
   restoreComposition,
+  displayLabelSealOwedNote,
+  restoreDisplayLabelReceipt,
   restoreHistory,
   restoreNextStep,
   type PreparedRestore,
@@ -108,17 +110,25 @@ import type { RestoreStartupResult } from "./up.js";
 /** The human receipt for a completed `up --restore`. `backup restore` prints its own receipt. */
 export function printRestoreReceipt(restored: PreparedRestore, invokedRoot?: string): void {
   console.log(c.green(`✓ restored the backup ${restored.selection === "registry" ? "registry" : "in full"} as restore attempt ${restored.attemptId}`));
-  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode);
+  const { displayLabels, warning } = restoreDisplayLabelReceipt(restored.root, restored.attemptId, restored.selection);
+  if (warning) console.log(c.yellow(warning.message));
+  const composition = restoreComposition(restored.space, restored.restoredStreams, restored.mode, displayLabels !== undefined);
   console.log(c.dim(`restored: ${composition.restoredWords}; recreated empty: ${composition.emptyWords}`));
   if (composition.note) console.log(c.yellow(composition.note));
+  for (const note of displayLabels?.notes ?? []) console.log(c.yellow(note));
+  const owedNote = displayLabelSealOwedNote(restored.root, restored.attemptId);
+  if (owedNote) console.log(c.yellow(owedNote));
   const cleanupRoot = invokedRoot && invokedRoot !== canonicalRoot(restored.root) ? restored.root : undefined;
   const cmd = displayCmd();
-  const { onlyCopy, emptyNote } = restoreHistory(restored.root, restored.attemptId);
+  const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(restored.root, restored.attemptId);
+  if (historyWarning) console.log(c.yellow(historyWarning.message));
   if (emptyNote) console.log(c.dim(emptyNote));
   for (const line of leftOutNotes(restored.attemptId, restored.selection, onlyCopy, cleanupRoot, cmd)) console.log(c.yellow(line));
-  const journal = readMaintenanceJournal(restored.root);
-  if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
-    console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, journal, { cleanupRoot, cmd })}`));
+  try {
+    const journal = readMaintenanceJournal(restored.root);
+    if (journal && "restore" in journal && journal.restore.attemptId === restored.attemptId)
+      console.log(c.dim(`next: ${restoreNextStep(journal.state, restored.attemptId, journal, { cleanupRoot, cmd })}`));
+  } catch { /* the history warning above already says the journal could not be read */ }
 }
 
 /** The address of a prepared stack that neither a journal nor a registration records, as after a
@@ -148,9 +158,9 @@ export function restoredBrokerRuns(root: string, attempt: string, pid: number, m
 
 /** The cleanup that retires an active restore. If its previous store holds data the restore left
  *  out, cleanup deletes that store only with `--discard-history`. */
-function retireRestore(attempt: string, leftOut: string | undefined): string {
-  return leftOut
-    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard the ${leftOut} held only in the previous store (deletion requires --discard-history)`
+function retireRestore(attempt: string, parts: ReturnType<typeof restoreLeftOutParts> | undefined): string {
+  return parts && (parts.sure || parts.maybe)
+    ? `\`cotal backup cleanup-fallback ${attempt}\` only if you choose to discard ${[...(parts.sure ? [`the ${parts.sure} held only in the previous store`] : []), ...(parts.maybe ? [parts.known ? "the previous store's display label stream, which was written to and may hold the only copy of its display label history" : "any display label history, of which the previous store may hold the only copy"] : [])].join(", and ")} (deletion requires --discard-history)`
     : `\`cotal backup cleanup-fallback ${attempt} --yes\``;
 }
 
@@ -159,7 +169,7 @@ export function assertOrdinaryUpAllowed(root: string, storeDir?: string, manifes
   const maintenance = readMaintenanceJournal(root);
   if (!maintenance) return storeDir;
   if (maintenance.state === "active") {
-    const attempt = maintenance.restore.attemptId, retire = retireRestore(attempt, maintenance.restore.previousSource ? restoreLeftOut(maintenance) : undefined);
+    const attempt = maintenance.restore.attemptId, retire = retireRestore(attempt, maintenance.restore.previousSource ? restoreLeftOutParts(maintenance) : undefined);
     if (!isManagerCommittedRestore(maintenance))
       throw new Error(`restore attempt ${attempt} is active without durable manager commit evidence`);
     if (!maintenance.listenerProof)
@@ -500,12 +510,13 @@ export async function resumeControllerStack(lock: MaintenanceLock, root: string,
       restoredStreams: journaledRestoredStreams(restored.launch, space, restored.mode),
       targetPath, runtime: launch.runtime, brokerPid: broker.pid, delivery: has("delivery"), authService: has("auth"), controlPlane: true, manager: true,
     };
-    const composition = restoreComposition(space, result.restoredStreams, result.mode);
-    const { onlyCopy, emptyNote } = restoreHistory(root, attemptId);
+    const { displayLabels, warning } = restoreDisplayLabelReceipt(root, attemptId);
+    const composition = restoreComposition(space, result.restoredStreams, result.mode, displayLabels !== undefined);
+    const { onlyCopy, emptyNote, warning: historyWarning } = restoreHistory(root, attemptId);
     if (restoreSink) restoreSink(result);
-    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
+    else writeResult(presentationOf(values), { command: "up", target: { root, space, server: launch.server }, warnings: [...(warning ? [warning] : []), ...(historyWarning ? [historyWarning] : [])], result: { kind: "controller-stack-restore", root, space, server: launch.server, attemptId, targetPath, selection: result.selection, restored: composition.restored, recreatedEmpty: composition.recreatedEmpty, ...(displayLabels ? { displayLabels } : {}), retiredBrokerRemoved: attempt.brokerRequired } }, (row) => ({ sections: [{ title: "Controller stack restored", blocks: [
       { kind: "fields", rows: [["Space", row.space], ["Root", row.root], ["Broker", row.server], ["Attempt", row.attemptId], ["Store", row.targetPath], ["Selection", row.selection], ["Restored", composition.restoredWords], ["Recreated empty", composition.emptyWords]] },
-      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt. Agents that resumed kept their original principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
+      { kind: "lines", lines: ["Each recorded member was started or adopted for this attempt. Agents that resumed kept their original principals. The restore journal stays active until its fallback is cleaned up. This is not agent or task readiness.", ...(composition.note ? [composition.note] : []), ...(displayLabels?.notes ?? []), ...(emptyNote ? [emptyNote] : []), ...leftOutNotes(attemptId, result.selection, onlyCopy)] },
     ] }] }));
     return values.foreground === true && !restoreSink;
   }

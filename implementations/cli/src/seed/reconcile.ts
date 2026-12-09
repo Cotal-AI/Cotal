@@ -40,6 +40,7 @@ import { displayCmd, selfArgv, verifiedCotalExecutables } from "../lib/self-exec
 import { claimExtensionMutation } from "../lib/ext-mutation.js";
 import { recoverExtensionPromotion } from "../lib/extension-stage.js";
 import { exitInterrupted, handOverStartupNotice, INTERRUPT_SIGNALS, type InterruptSignal } from "../lib/interrupt-notice.js";
+import { completeSurface } from "../lib/surface-completion.js";
 import { assertReleasedSeedWriter, entryScript, extensionsInventoryMissing, isValidSemver, parseSemver, SEED_BUILTINS, seedDir, seedGeneration, seedStoreDir, seedStorePath, seedWriterKind, stampPath, writeJsonAtomic } from "./paths.js";
 import {
   acquireReconcileLock,
@@ -234,6 +235,7 @@ async function reconcileUnderClosure(mode: Mode, automatic: boolean, resumeFirst
   // The steady state returns before any write, so an ordinary command never copies the connectors. A write runs on
   // its own working copy, which new launches switch to only when it finishes: running agents keep theirs.
   if (mode === "auto" && steadyState(generation)) return NOOP;
+  await completeSurface();
   return withConnectorWrite(() => reconcileWriting(mode, generation, automatic, resumeFirstSeed, selfUpdate, retryFailed));
 }
 
@@ -245,6 +247,7 @@ function newerSeedGeneration(generation: string): string | undefined {
 }
 
 async function reconcileDowngradedSeed(previous: string, generation: string, selfUpdate: boolean): Promise<ReconcileResult> {
+  await completeSurface();
   const release = claimUpdateClosureAccess();
   try {
     const result = await withConnectorWrite(async () => {

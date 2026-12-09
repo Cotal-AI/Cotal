@@ -1,6 +1,7 @@
 /** Settings copy for what the background service is running, and for Restart and Remove.
  *  A failure is one sentence and one button. */
 import { DaemonRefusal, forTerminal, type Request } from "./model";
+import { progressCopy } from "./action-progress";
 
 export interface ServiceLine {
   readonly id: string;
@@ -118,8 +119,8 @@ function shownLines(current: ServicePortrait): ServiceLine[] {
 }
 
 type Deps = {
-  request: (body: Request) => Promise<Record<string, unknown>>;
-  action: (fn: () => Promise<void>) => Promise<void>;
+  request: (body: Request, background?: boolean) => Promise<Record<string, unknown>>;
+  action: (message: string, fn: () => Promise<void>) => Promise<void>;
   busy: () => boolean;
   start: () => Promise<void>;
   setup: () => Promise<void>;
@@ -136,6 +137,8 @@ let outcome: { sentence: string; label: string; fix: ServiceFix | null } | undef
 let loading = false;
 let shown = false;
 let agentRechecked = false;
+let inventorySnapshot: string | undefined;
+let reloadInventory = false;
 
 const node = <T extends HTMLElement>(id: string): T => {
   const found = document.getElementById(id);
@@ -206,18 +209,22 @@ function syncPowerButtons(): void {
   start.hidden = unknown || retrying || !shown.start;
 }
 
-async function load(): Promise<void> {
+async function load(background = false): Promise<void> {
   if (!deps || loading) return;
   loading = true;
   paint();
   try {
-    portrait = readPortrait(await deps.request({ op: "service" }));
+    portrait = readPortrait(await deps.request({ op: "service" }, background));
     if (portrait.agents !== null || portrait.busy === true) agentRechecked = false;
     shown = true;
   } catch (error) {
     portrait = undefined;
     outcome = { sentence: serviceSentence(error, "The background service could not be read."), label: "Repair", fix: "repair" };
-  } finally { loading = false; paint(); }
+  } finally {
+    loading = false;
+    if (reloadInventory) { reloadInventory = false; void load(true); }
+    else paint();
+  }
 }
 
 function acceptedLines(result: Record<string, unknown>): ServiceLine[] | undefined {
@@ -239,7 +246,8 @@ async function perform(fix: ServiceFix): Promise<void> {
 async function submit(op: "restart" | "remove-service", lines?: readonly ServiceLine[]): Promise<void> {
   if (!deps) return;
   deps.clearStop();
-  await deps.action(async () => {
+  let reload = false;
+  await deps.action(op === "restart" ? progressCopy.restartService : progressCopy.removeService, async () => {
     const body: Request = lines ? { op, confirm: true, agents: lines.map((line) => line.id) } : { op };
     let result: Record<string, unknown>;
     try { result = await deps!.request(body); }
@@ -266,8 +274,9 @@ async function submit(op: "restart" | "remove-service", lines?: readonly Service
     } else if (result?.state === "kept") outcome = { sentence: "Another copy of Cotal runs the background service, so it was not removed.", label: "Repair", fix: "repair" };
     else outcome = undefined;
     shown = false;
-    await load();
+    reload = true;
   });
+  if (reload) void load();
 }
 
 export function clearServiceReview(): void {
@@ -275,11 +284,28 @@ export function clearServiceReview(): void {
   if (document.getElementById("service-portrait")) paint();
 }
 
-export function renderServiceManagement(settingsOpen: boolean): void {
+export function renderServiceManagement(settingsOpen: boolean, status?: Record<string, unknown>, skipLoad = false): void {
   if (!document.getElementById("service-portrait")) return;
-  if (!settingsOpen) { shown = false; review = undefined; return; }
+  if (!settingsOpen) { shown = false; review = undefined; inventorySnapshot = undefined; reloadInventory = false; return; }
+  const snapshot = serviceInventorySnapshot(status);
+  if (inventorySnapshot !== undefined && inventorySnapshot !== snapshot) {
+    shown = false;
+    if (loading) reloadInventory = true;
+  }
+  inventorySnapshot = snapshot;
   paint();
-  if (!shown && !loading) void load();
+  if (!shown && !loading && !skipLoad) void load(true);
+}
+
+/** Ignore timestamps and other observations that cannot change the service's running list. */
+function serviceInventorySnapshot(status: Record<string, unknown> | undefined): string {
+  const starting = Array.isArray(status?.managers) ? status.managers.filter(row => row?.state === "starting").map(row => row.space) : [];
+  const agents = Array.isArray(status?.agents) ? status.agents.map(row => {
+    const inventory: { state?: string; name?: string; lifecycleUid?: string }[] = Array.isArray(row?.agents) ? row.agents : [];
+    const running = inventory.filter(agent => agent?.state === "running").map(agent => [agent.name, agent.lifecycleUid]);
+    return [row?.space, row?.state, running];
+  }) : [];
+  return JSON.stringify([starting, agents]);
 }
 
 /** A space row has no agent census of its own. Ask the service to name the current agents. */
@@ -307,10 +333,10 @@ export function bindServiceManagement(next: Deps): void {
   node("service-manage-cancel").addEventListener("click", () => { review = undefined; paint(); node("restart-service").focus(); });
   node("service-manage-action").addEventListener("click", () => {
     const fix = offeredFix();
-    if (fix) void next.action(() => perform(fix));
+    if (fix) void next.action(fix === "check" ? progressCopy.readService : fix === "start" ? progressCopy.startService : fix === "setup" ? progressCopy.installService : progressCopy.planRepair, () => perform(fix));
   });
   document.getElementById("start-service")?.addEventListener("click", () => {
     if (next.busy()) return;
-    void next.action(() => perform("start"));
+    void next.action(progressCopy.startService, () => perform("start"));
   });
 }

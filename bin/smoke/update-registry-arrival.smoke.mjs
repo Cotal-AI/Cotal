@@ -1,3 +1,4 @@
+import '../../packages/smoke-kit/src/telemetry-env.mjs';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';

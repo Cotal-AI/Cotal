@@ -29,10 +29,15 @@
  * Run: pnpm smoke:eps-grant-sweep   (broker-free; part of smoke:ci).
  */
 import {
-  permissionsFor, epServeGrantRows, epsSubject, CREDENTIAL_LIFETIMES, DEV_OWNER,
+  permissionsFor, epsSubject, CREDENTIAL_LIFETIMES,
+  acceptedReadGrant, epCallerReplyFilter, epRequestGrantRows, mintGeneration, DISPLAY_LABEL_PURGE,
+  calloutReaderId, createSpaceAuth, credsClaims, mintCreds, newIdentity, DEV_OWNER,
   artifactBucket, objectStoreStream, artifactIndexBuckets, artifactIndexStreamNames,
   type Profile,
 } from "@cotal-ai/core";
+import {
+  PROFILE_MINTS, SWEEP_ENDPOINT, SWEEP_EPOCH, SWEEP_FOREIGN, SWEEP_MINE, SWEEP_PRINCIPAL, SWEEP_SPACE, SWEEP_UID,
+} from "./_profile-permissions.js";
 import { readFileSync, writeSync } from "node:fs";
 
 const recording = process.argv.includes("--record-off-channel-permissions");
@@ -50,16 +55,7 @@ function wholeRows(name: string, permissions: object): string[] {
 let ok = 0, fail = 0;
 const c = (n: string, v: boolean, extra?: unknown) => { if (v) { ok++; console.log(`  ✓ ${n}`); } else { fail++; console.log("  ✗ FAIL:", n, extra !== undefined ? JSON.stringify(extra) : ""); } };
 
-const SPACE = "epssweep";
-const EP = "manager";
-const EPOCH = 7;
-const MINE = "s".repeat(26);    // the one session a per-session credential is minted for
-const FOREIGN = "f".repeat(26); // a DIFFERENT live session on the same endpoint + epoch
-const UID = "u".repeat(26);
-const IID = "i".repeat(26);
-// The holder's incarnation uid rides the MINT PRINCIPAL (not the opts): the agent baseline and the
-// operator instruments carry lifecycle-keyed ep caller rows, and their mint refuses without it.
-const pr = { owner: DEV_OWNER, actor: "sweep", connId: "conn0123456789abcdef", lifecycleUid: UID };
+const SPACE = SWEEP_SPACE, EP = SWEEP_ENDPOINT, EPOCH = SWEEP_EPOCH, MINE = SWEEP_MINE, FOREIGN = SWEEP_FOREIGN, UID = SWEEP_UID, pr = SWEEP_PRINCIPAL;
 
 /** NATS subject matching: `*` matches exactly one token, `>` matches one-or-more trailing tokens. */
 function subjectMatches(pattern: string, subject: string): boolean {
@@ -85,83 +81,16 @@ const rowsOf = (perm: unknown): string[] => {
   const p = perm as { pub?: { allow?: string[] }; sub?: { allow?: string[] } };
   return [...(p.pub?.allow ?? []), ...(p.sub?.allow ?? [])];
 };
-const via = (profile: Profile, opts: Record<string, unknown> = {}) => (): string[] =>
-  wholeRows(profile, permissionsFor(profile, SPACE, pr, { ...opts, pluginChannelsEnabled: false }));
-const viaEnvironment = (profile: Profile, actor: string) => (): string[] => {
-  const owner = `u_${"a".repeat(26)}`;
-  return wholeRows(profile, permissionsFor(profile, SPACE, { ...pr, owner, actor }, {
-    pluginChannelsEnabled: false,
-    environmentManager: { owner, instanceId: IID, lifecycleUid: UID,
-      authorityEndpoint: "test.example.environment", authorityInstanceId: IID,
-      expiresAt: Math.floor(Date.now() / 1000) + 240 },
-  }));
-};
-
 /**
- * How each profile's rows are produced. Keyed `Record<Profile, …>` so the profile union drives it.
- * Every entry is a REPRESENTATIVE mint: the per-session profiles are pinned to `MINE`, so a row
- * that reaches `FOREIGN` is a genuine cross-session leak and not an artifact of the fixture.
+ * How each profile's rows are produced: the shared table of permission objects (`_profile-permissions.ts`,
+ * keyed `Record<Profile, …>` so the profile union drives it). Every entry is a REPRESENTATIVE mint: the
+ * per-session profiles are pinned to `MINE`, so a row that reaches `FOREIGN` is a genuine cross-session
+ * leak and not an artifact of the fixture.
  */
-const PRODUCERS: Record<Profile, () => string[]> = {
-  agent: via("agent", { allowSubscribe: ["general", "ops.>", ["ext", "linear", "inbox"].join(".")], allowPublish: ["general", ["ext", "linear", "inbox"].join(".")] }),
-  observer: via("observer"),
-  admin: via("admin"),
-  supervisor: via("supervisor"),
-  "manager-caller": via("manager-caller", { managerInstanceId: IID, capabilities: ["spawn", "run", "admin"] }),
-  "remote-manager": () => [`manager_${IID}`, `manager_exec_${IID}`].flatMap((actor) =>
-    wholeRows(actor, permissionsFor("remote-manager", SPACE,
-      { ...pr, actor }, { remoteManager: { instanceId: IID, owner: DEV_OWNER, actor }, pluginChannelsEnabled: false }))),
-  "environment-bootstrap": viaEnvironment("environment-bootstrap", `manager_bootstrap_${IID}`),
-  "environment-manager-supervisor": viaEnvironment("environment-manager-supervisor", `manager_${IID}`),
-  "environment-manager-executor": viaEnvironment("environment-manager-executor", `manager_exec_${IID}`),
-  "environment-manager-goal-writer": viaEnvironment("environment-manager-goal-writer", `manager_goal_${IID}`),
-  provisioner: via("provisioner"),
-  deprovisioner: via("deprovisioner", { deprovisionTarget: { principal: `${DEV_OWNER}.worker`, lifecycleUid: UID } }),
-  "retirement-requester": via("retirement-requester", { retirementRequester: { owner: DEV_OWNER, actor: "manager", uid: UID, target: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID } } }),
-  "presence-keeper": via("presence-keeper", { presenceKeeper: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID } }),
-  "lifecycle-executor": via("lifecycle-executor", { lifecycleExecutor: { owner: DEV_OWNER, actor: "worker", lifecycleUid: UID, alias: "worker" } }),
-  "endpoint-serve-executor": via("endpoint-serve-executor", { endpointServeExecutor: { endpoint: EP, instanceId: IID } }),
-  operator: via("operator"),
-  purger: via("purger"),
-  backup: via("backup", { backup: { operation: "inspect", selection: "full" } }),
-  restore: via("restore", { restore: { operation: "initiate", stream: `CHAT_${SPACE}` } }),
-  delivery: via("delivery"),
-  "membership-rw": via("membership-rw"),
-  "space-quiescence-reader": via("space-quiescence-reader"),
-  probe: via("probe"),
-  "channel-writer": via("channel-writer"),
-  "channel-purger": via("channel-purger"),
-  teardown: via("teardown"),
-  "membership-store-recreate": via("membership-store-recreate"),
-  "issued-store-recreate": via("issued-store-recreate"),
-  "control-caller-privileged": via("control-caller-privileged"),
-  "control-caller-admin": via("control-caller-admin"),
-  deployer: via("deployer"),
-  "agent-caller": via("agent-caller"),
-  // `permissionsFor` refuses this one BY DESIGN (serve rows are emitted only by mintCreds behind
-  // the §13.1 fence), so it is covered through the row builder the mint itself calls — covered,
-  // never skipped.
-  "endpoint-serve": () => {
-    const g = epServeGrantRows(SPACE, { endpoint: EP, instanceId: IID, epoch: EPOCH, ephemeralCommands: ["ps", "attach"] });
-    return [...g.pub, ...g.sub];
-  },
-  "goal-writer": via("goal-writer", { goalWriter: { endpoint: EP } }),
-  "session-caller": via("session-caller", { sessionCaller: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
-  "dm-reader": via("dm-reader"),
-  "session-ledger": via("session-ledger"),
-  "session-serving": via("session-serving", { sessionServing: { endpoint: EP, sessionId: MINE, epoch: EPOCH } }),
-  "run-driver": via("run-driver", { runDriver: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000001", instanceId: IID, epoch: EPOCH } }),
-  "run-mediator": via("run-mediator", { runMediator: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000003", instanceId: IID, epoch: EPOCH } }),
-  "run-operator": via("run-operator", { runOperator: { endpoint: EP, runId: "run-sweep", takeoverId: "tk000002" } }),
-  "endpoint-evictor": via("endpoint-evictor"),
-  issuer: via("issuer"),
-  "registry-reader": via("registry-reader"),
-  "run-admitter": via("run-admitter", { runAdmitter: { endpoint: EP, runId: "run-sweep" } }),
-  "transfer-writer": via("transfer-writer", { transferWriter: { instanceId: IID, hex: "0".repeat(64) } }),
-  "transfer-reader": via("transfer-reader", { transferReader: { instanceId: IID } }),
-  "artifact-data": via("artifact-data"),
-  "artifact-sweeper": via("artifact-sweeper"),
-};
+const PRODUCERS = Object.fromEntries(Object.entries(PROFILE_MINTS).map(([profile, mint]) => [
+  profile,
+  () => mint().flatMap((m) => (m.recorded ? wholeRows(m.name, m.permissions) : rowsOf(m.permissions))),
+])) as Record<Profile, () => string[]>;
 
 // ── exhaustiveness: the table's key set IS the profile set, proven at runtime ──────────────────
 console.log("A. exhaustiveness: every mint profile is swept, none skipped");
@@ -275,6 +204,50 @@ console.log("E. only the artifacts service's two credentials reach the artifact 
     leaks.length === 0, leaks);
   c("the two owners DO reach the stores (the check is not vacuous)",
     PRODUCERS["artifact-data"]().some(reaches) && PRODUCERS["artifact-sweeper"]().some(reaches));
+}
+
+console.log("F. a user-view channel-purger holds exactly the accepted-row read, label-purge and the reply filter");
+{
+  const listing = { generation: mintGeneration(Math.floor(Date.now() / 1000) + 3600), acceptedToken: "a".repeat(32) };
+  const issued = { owner: pr.owner, actor: pr.actor, uid: UID, generation: listing.generation };
+  const perm = permissionsFor("channel-purger", SPACE, pr, { listing, pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const registry = `KV_cotal_channels_${SPACE}`;
+  const purgeRows = epRequestGrantRows(SPACE, { endpoint: "auth", command: DISPLAY_LABEL_PURGE }, issued);
+  const expected = {
+    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`,
+      `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`,
+      `$JS.API.STREAM.PURGE.CHAT_${SPACE}`, acceptedReadGrant(SPACE, listing.acceptedToken), ...purgeRows],
+    sub: [`_INBOX_${pr.connId}.>`, epCallerReplyFilter(SPACE, issued)],
+  };
+  c("the user-view purger's exact request rows are the accepted-row read and one label-purge row on its own generation", purgeRows.length === 1 && purgeRows[0]!.includes(`.auth.label-purge.`) && purgeRows[0]!.includes(listing.generation), purgeRows);
+  const plain = permissionsFor("channel-purger", SPACE, pr, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c("the credentials-file purger (no listing) holds the one INFO row on the label stream and no listing rows", JSON.stringify({ pub: plain.pub.allow, sub: plain.sub.allow }) === JSON.stringify({
+    pub: ["$JS.API.INFO", `$KV.cotal_channels_${SPACE}.>`, `$JS.API.STREAM.INFO.${registry}`, `$JS.API.STREAM.INFO.KV_cotal_display_labels_${SPACE}`,
+      `$JS.API.STREAM.MSG.GET.${registry}`, `$JS.API.DIRECT.GET.${registry}.>`, `$JS.API.STREAM.PURGE.CHAT_${SPACE}`], sub: [`_INBOX_${pr.connId}.>`] }), plain);
+  c("the user-view purger's exact rows (the list below is the whole credential)", JSON.stringify({ pub: perm.pub.allow, sub: perm.sub.allow }) === JSON.stringify(expected), { got: { pub: perm.pub.allow, sub: perm.sub.allow }, expected });
+
+  // The three purgers the label stream can see: the callout's with and without a listing, and one a static mint makes.
+  const LABELS = `cotal_display_labels_${SPACE}`, LABEL_STREAM = `KV_${LABELS}`;
+  const labelRows = (p: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }) => rowsOf(p).filter((r) => r.includes(LABELS));
+  const reachesLabels = (p: { pub?: { allow?: string[] }; sub?: { allow?: string[] } }) => rowsOf(p).filter((r) =>
+    [`$JS.API.STREAM.INFO.${LABEL_STREAM}`, `$JS.API.STREAM.MSG.GET.${LABEL_STREAM}`, `$JS.API.DIRECT.GET.${LABEL_STREAM}.x`,
+      `$JS.API.STREAM.PURGE.${LABEL_STREAM}`, `$JS.API.CONSUMER.CREATE.${LABEL_STREAM}.x`, `$KV.${LABELS}.x`].some((subject) => subjectMatches(r, subject)));
+  const callout = { ...pr, readerId: calloutReaderId(`N${"A".repeat(55)}`, 1) };
+  const calloutPlain = permissionsFor("channel-purger", SPACE, callout, { pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c(`the purger the callout mints without a listing holds no row on the label stream (looked at ${rowsOf(calloutPlain).length} rows)`,
+    rowsOf(calloutPlain).length === 7 && labelRows(calloutPlain).length === 0 && reachesLabels(calloutPlain).length === 0, { rows: rowsOf(calloutPlain), labelRows: labelRows(calloutPlain) });
+  const calloutListed = permissionsFor("channel-purger", SPACE, callout, { listing, pluginChannelsEnabled: false }) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  c(`the purger the callout mints with a listing holds no row on the label stream (looked at ${rowsOf(calloutListed).length} rows)`,
+    rowsOf(calloutListed).length === 10 && labelRows(calloutListed).length === 0 && reachesLabels(calloutListed).length === 0, { rows: rowsOf(calloutListed), labelRows: labelRows(calloutListed) });
+  const staticAuth = await createSpaceAuth(SPACE), staticId = newIdentity();
+  const staticCreds = await mintCreds(staticAuth, staticId, "channel-purger", { expiresInSeconds: 300 });
+  const claimed = credsClaims(staticCreds).nats as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const built = permissionsFor("channel-purger", SPACE, { owner: DEV_OWNER, actor: staticId.id, connId: staticId.id }, {}) as { pub: { allow: string[] }; sub: { allow: string[] } };
+  const only = [`$JS.API.STREAM.INFO.${LABEL_STREAM}`];
+  c(`a purger minted from signing material holds exactly the one INFO row on the label stream, in the credential and in the builder (looked at ${rowsOf(claimed).length} and ${rowsOf(built).length} rows)`,
+    rowsOf(claimed).length === 8 && rowsOf(built).length === 8 && JSON.stringify(labelRows(claimed)) === JSON.stringify(only) && JSON.stringify(labelRows(built)) === JSON.stringify(only)
+      && JSON.stringify(reachesLabels(claimed)) === JSON.stringify(only) && JSON.stringify(reachesLabels(built)) === JSON.stringify(only),
+    { claimed: rowsOf(claimed), built: rowsOf(built) });
 }
 
 if (recording) for (const [name, rows] of Object.entries(observedBytes)) writeSync(1, `OFF_CHANNEL_PROFILE=${JSON.stringify([name, rows])}\n`);

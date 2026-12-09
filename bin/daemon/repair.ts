@@ -34,6 +34,7 @@ import type { DaemonStatus, HostedManager } from "./protocol.js";
 import { withAppMutation } from "./agent-app-admission.js";
 import { StaleCleanupRefusal, type StaleCleanupOutcome, type StaleCleanupReason } from "./manager-stale-cleanup.js";
 import { finishLogoutCleanup, pendingLogoutCleanups } from "./logout-cleanup.js";
+import { readDesktopHandover } from "./desktop-handover.js";
 
 /** Which Cotal copy runs the background service. Only its kind is public, never its path. */
 export type ServiceOwner = ReturnType<typeof installationOwner>;
@@ -103,6 +104,24 @@ export interface RepairOptions {
   readonly report?: (line: string) => void;
   readonly onlyHostedRegistrations?: boolean;
   readonly repairSpace?: string;
+  /** The app's report that an installed update is handing the service over: the version, and the deadline (epoch ms) its native code set. */
+  readonly handover?: RepairHandover;
+}
+
+export interface RepairHandover { readonly target: string; readonly until: number }
+export const HANDOVER_PENDING_WORDS = "Cotal is finishing an update and restarts the background service itself. Repair leaves the service alone until the update is done.";
+
+/** Whether Repair must leave the service alone: the app reported a hand-over to this version, its deadline has not
+ *  come, and the service does not yet answer on that version. The deadline is the app's; no number is kept here. A
+ *  missing or unusable deadline never holds Repair back. */
+export function handoverPending(handover: RepairHandover | undefined, version: string, status: DaemonStatus | undefined, now: number): boolean {
+  if (!handover || handover.target !== version || !Number.isSafeInteger(handover.until) || handover.until <= 0) return false;
+  return status?.version !== version && now < handover.until;
+}
+
+/** Apply refuses on the same fact the plan shows. */
+export function handoverRefusal(probe: RepairProbe): "HANDOVER_PENDING" | undefined {
+  return probe.handoverPending ? "HANDOVER_PENDING" : undefined;
 }
 
 const APPLICATIONS: Record<string, string> = { claude: "Claude Code", codex: "Codex", hermes: "Hermes", jcode: "Jcode", opencode: "OpenCode", pi: "pi" };
@@ -112,6 +131,8 @@ export interface RepairProbe {
   readonly status: DaemonStatus | undefined;
   /** A service may be running but its status could not be read, so the agents it runs are unknown. */
   readonly statusUnknown: boolean;
+  /** An installed update is handing the service over to this version; see `handoverPending`. */
+  readonly handoverPending?: true;
   readonly service:
     | { readonly kind: "none" }
     | { readonly kind: "this" }
@@ -161,8 +182,12 @@ export function probeFailure(error: unknown): RepairProbe | undefined {
 
 /** Read this computer for planning. Changes nothing. */
 export async function probeRepair(opts: RepairOptions): Promise<RepairProbe> {
-  try { return await readProbe(opts); }
-  catch (error) { const probe = probeFailure(error); if (probe) return probe; throw error; }
+  let probe: RepairProbe;
+  try { probe = await readProbe(opts); }
+  catch (error) { const failure = probeFailure(error); if (!failure) throw error; probe = failure; }
+  const now = Date.now();
+  const disk = opts.daemonHome === undefined ? readDesktopHandover(now) : undefined;
+  return [opts.handover, disk].some(fact => handoverPending(fact, opts.version, probe.status, now)) ? { ...probe, handoverPending: true } : probe;
 }
 
 async function readProbe(opts: RepairOptions): Promise<RepairProbe> {
@@ -418,6 +443,10 @@ export function scopePlan(plan: RepairPlan, scope: RepairScope): RepairPlan {
 
 /** The plan for what `probeRepair` read, for `version`, this installation's version. */
 export function planFrom(probe: RepairProbe, version: string, onlyHostedRegistrations = false): RepairPlan {
+  if (probe.handoverPending) {
+    const waiting: RepairStep = { step: "service-running", outcome: "unchecked", found: HANDOVER_PENDING_WORDS };
+    return { digest: digestOf([waiting]), steps: [waiting] };
+  }
   const { status } = probe;
   const owner = ownerStep(probe, version);
   if (probe.service.kind === "record" || probe.service.kind === "source-edit" || probe.service.kind === "lifetime" || probe.service.kind === "service-removal" || probe.service.kind === "service-install") return { digest: digestOf([owner], probe.service.digest), steps: [owner] };
@@ -444,6 +473,7 @@ export async function planRepair(opts: RepairOptions): Promise<RepairPlan> {
 
 function repairPlanFor(opts: RepairOptions, probe: RepairProbe): RepairPlan {
   const plan = planFrom(probe, opts.version, opts.onlyHostedRegistrations);
+  if (probe.handoverPending) return plan;
   if (opts.repairSpace === undefined) {
     const cleanup = pendingLogoutCleanups(opts.daemonHome ?? homeCotalDir()).map((space): RepairStep => ({
       step: "sign-out-cleanup", outcome: "fix", space,
@@ -540,6 +570,7 @@ export async function applyRepair(opts: RepairOptions & { readonly digest: strin
     await managerViaDaemon(opts, { op: "manager-status", space: pending.space, afterRemoval: true });
     probe = await probeRepair(opts);
   }
+  if (handoverRefusal(probe)) throw new CommandFailure("refused", "LIFECYCLE_BLOCKED", `${HANDOVER_PENDING_WORDS} Nothing was changed.`, { native: { code: "HANDOVER_PENDING" } });
   const plan = scoped(repairPlanFor(opts, probe));
   if (plan.digest !== opts.digest) throw new CommandFailure("refused", "CONFLICT", "this computer changed since Repair checked it; nothing was changed", { native: { code: "PLAN_CHANGED" } });
   const missing = plan.steps.find(step => step.outcome === "fix" && step.consent && !opts.consent.includes(step.consent));
@@ -620,7 +651,7 @@ async function fix(opts: RepairOptions, step: RepairStep, service: RepairProbe["
     lstatSync(unitReceiptFile(opts.paths));
     const { status } = await readStatus(opts);
     if (!status) {
-      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line));
+      await startInstalled(opts.paths, opts.daemonHome, opts.version, line => opts.report?.(line), step.consent === "start-stopped", undefined, undefined, step.consent === "start-stopped");
       await answeringAt(opts.paths, opts.version, 60_000);
       return "The background service was started.";
     }

@@ -375,7 +375,9 @@ jobs:
     if: always() && needs.select.result == 'success' && needs.select.outputs.applicable == 'true' && needs.release-pack.result == 'success' && needs.release-next.result == 'success'
     name: upgrade-${{ matrix.id }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # The Windows project-trust-migration cells take 23 to 26 minutes when they pass.
+    # The aged-state cell on a published phase can wait up to 34.5 minutes for the desktop package digest.
+    timeout-minutes: ${{ matrix.platform == 'win32' && startsWith(matrix.scenario, 'project-trust-migration') && 45 || matrix.scenario == 'aged-state' && 60 || 30 }}
     strategy:
       fail-fast: false
       max-parallel: 56
@@ -519,11 +521,44 @@ jobs:
           node --input-type=module -e "import {statfsSync} from 'node:fs'; const d=statfsSync('.'); if(d.bavail*d.bsize<20*1024**3) throw Error('Less than 20 GiB before fixture build');"
           pnpm --filter @cotal-ai/auth... --workspace-concurrency 3 build
           if [[ '${{ matrix.deadUpdater }}' == 'true' ]]; then pnpm exec tsc --noEmit -p tsconfig.dead-updater-smoke.json; fi
+      - name: Read published desktop release digest
+        id: desktop-digest
+        if: matrix.scenario == 'aged-state' && needs.select.outputs.phase == 'published'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_VERSION: ${{ matrix.targetVersion }}
+        run: |
+          set -euo pipefail
+          name="Cotal_${TARGET_VERSION}_amd64.deb"
+          # The desktop build attaches this package after the release is cut. Wait for it: 70 reads, 30 seconds apart.
+          limit=70
+          interval=30
+          errors=$(mktemp)
+          trap 'rm -f "$errors"' EXIT
+          for ((attempt = 1; ; attempt++)); do
+            digest=""
+            last=""
+            if release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$TARGET_VERSION" 2>"$errors"); then
+              digest=$(jq -r --arg name "$name" '[(.assets // [])[] | select(.name == $name) | .digest] | first // ""' <<< "$release")
+            else
+              last=$(tr '\n' ' ' < "$errors")
+            fi
+            [[ -z "$digest" ]] || break
+            if (( attempt >= limit )); then
+              echo "release v$TARGET_VERSION has no sha256 digest for $name after waiting $(( (limit - 1) * interval ))s${last:+ (last gh error: $last)}" >&2
+              exit 1
+            fi
+            sleep "$interval"
+          done
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "release v$TARGET_VERSION has no sha256 digest for $name" >&2; exit 1; }
+          echo "sha256=${digest#sha256:}" >> "$GITHUB_OUTPUT"
       - name: Run one real product upgrade coordinate
         shell: bash
         env:
           CELL: ${{ toJSON(matrix) }}
           PHASE: ${{ needs.select.outputs.phase }}
+          AGED_DESKTOP_DIGEST: ${{ steps.desktop-digest.outputs.sha256 }}
         run: |
           node --import tsx --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
@@ -578,6 +613,10 @@ jobs:
           if (cell.scenario === 'agent-stop-consent') args.push('--daemon-hosted-manager', 'true');
           if (['foreign-config-recovery', 'candidate-next-foreign-config-recovery'].includes(cell.scenario)) args.push('--foreign-config-snapshot', 'true');
           if (cell.scenario === 'container-manager') args.push('--container-manager', 'true');
+          if (cell.scenario === 'aged-state' && process.env.PHASE === 'published') {
+            assert.match(process.env.AGED_DESKTOP_DIGEST ?? '', /^[a-f0-9]{64}$/, 'the digest step must hand over a sha256 digest');
+            args.push(`--desktop-${cell.targetVersion}-digest`, process.env.AGED_DESKTOP_DIGEST);
+          }
           if (cell.scenario === 'interrupted-snapshot-copy') args.push('--interrupt-snapshot-copy', 'true');
           if (['project-trust-migration', 'project-trust-migration-0.182.1'].includes(cell.scenario)) args.push('--project-trust-migration', 'true');
           if (cell.scenario === 'windows-rollback-0.182.1') args.push('--windows-rollback', 'true');

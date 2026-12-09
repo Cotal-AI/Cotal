@@ -32,6 +32,7 @@ import {
   DURABLE_COMMIT_TOKEN,
   type JsonValue,
   type ListenerProof,
+  LABELS_ONLY_JOURNAL_VERSION,
   MAINTENANCE_JOURNAL_VERSION,
   MAINTENANCE_RESUME_DOCUMENT_VERSION,
   WIDE_MAINTENANCE_RESUME_DOCUMENT_VERSION,
@@ -1037,11 +1038,17 @@ function validateOrdinaryResume(record: OrdinaryResumeRecord, path: string): voi
     maintenanceError("journal-corrupt", "retired ordinary resume is invalid", { paths: [path] });
 }
 
+/** Version 2 is exactly a journal that records a restore keeping its previous store only for display label history. */
+function journalVersion(record: unknown): number {
+  const launch = (record as { launch?: { labelsOnlyReason?: unknown } }).launch;
+  return launch?.labelsOnlyReason === true ? LABELS_ONLY_JOURNAL_VERSION : MAINTENANCE_JOURNAL_VERSION;
+}
+
 function validateJournal(value: unknown, path: string): MaintenanceJournal {
   const record = value as MaintenanceJournal;
   if (!record || typeof record !== "object")
     maintenanceError("journal-corrupt", "maintenance journal is not an object", { paths: [path] });
-  if ((record as { version?: unknown }).version !== MAINTENANCE_JOURNAL_VERSION)
+  if ((record as { version?: unknown }).version !== journalVersion(record))
     maintenanceError("journal-version", "unsupported maintenance journal version", { paths: [path] });
   if (!Number.isInteger(record.revision) || record.revision <= 0 || typeof record.updatedAt !== "string" ||
       !Number.isFinite(Date.parse(record.updatedAt)) ||
@@ -1210,7 +1217,7 @@ export function writeJournal<T extends Omit<MaintenanceJournal, "version" | "rev
   ensureLayout(paths);
   const record = {
     ...next,
-    version: MAINTENANCE_JOURNAL_VERSION,
+    version: journalVersion(next),
     revision: (previous?.revision ?? 0) + 1,
     updatedAt: new Date().toISOString(),
   } as MaintenanceJournal;

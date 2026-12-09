@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { accountPickerLabels, conversationLogoutNotice } from "../src/model.ts";
-import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome } from "../src/model.ts";
+import { COTAL_CLOUD_IDP, isCotalCloudIdp, initialSpace, unavailableLinkNotice, approvalUrl, connectionView, refusalView, silentManagerRefusal, requireResult, onboardingLink, launchReady, machinesUrl, keptCredentialsNotice, shownSpaceLabel, shownSpaceKind, shownAccountLabel, surfaceState, DaemonRefusal, stopOutcomeView, sameProvider, disconnectSpacesForProvider, isSignedOutComputerAccount, activeComputerAccount, localOnlyLogoutConfirmationCopy, logoutConfirmationCopy, logoutFailureOutcome, type Frame } from "../src/model.ts";
 
 test("the account picker distinguishes two unlabeled providers on one host", () => {
   const accounts = ["first", "second"].map(path => ({ provider: `https://provider.example/${path}`, host: "provider.example" }));
@@ -14,6 +14,8 @@ test("sign-out identifies one or several unconfirmed conversations and an unavai
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, unconfirmedConversationsAllMemberSpaces: true }), "Cotal couldn't confirm that 2 saved conversations ended, so they may still be able to use their spaces. Their space owners can end them.");
   assert.equal(conversationLogoutNotice({ conversationCheck: "unavailable" }), "Cotal couldn't check all saved conversations, so some may still be able to use their spaces.");
   assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1 }), "Cotal couldn't confirm that a saved conversation ended, so it may still be able to use its space.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 1, conversationCleanupRetried: true, unconfirmedConversationsAllMemberSpaces: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 1 saved conversation ended. It checks again the next time you sign in to Cotal Cloud. Its space owner can end it.");
+  assert.equal(conversationLogoutNotice({ unconfirmedConversationCount: 2, conversationCleanupRetried: true }, "Cotal Cloud"), "Cotal couldn't confirm yet that 2 saved conversations ended. It checks again the next time you sign in to Cotal Cloud.");
   assert.equal(conversationLogoutNotice({}), "");
 });
 
@@ -48,6 +50,25 @@ test("Cloud identity recognizes only the canonical and legacy auth URLs", () => 
   for (const provider of [undefined, "https://cotal.cloud/other", "https://cloud.cotal.ai/other", "http://cotal.cloud/api/auth", "https://cotal.cloud.evil.test/api/auth", "https://example.com/api/auth"]) {
     assert.equal(isCotalCloudIdp(provider), false);
   }
+});
+
+test("a link to a space the account cannot reach says so, and names the space selected instead", () => {
+  const personal = { space: "mine", catalogId: "sp_mine", label: "My space", kind: "personal" };
+  const team = { space: "team", catalogId: "sp_team", label: "Team", kind: "team" };
+  const bare = { space: "bare", label: " " };
+  assert.equal(unavailableLinkNotice([team], undefined, team), undefined, "no link, no notice");
+  assert.equal(unavailableLinkNotice([team, personal], "sp_team", team), undefined, "a reachable linked space, by catalog id");
+  assert.equal(unavailableLinkNotice([team], "team", team), undefined, "a reachable linked space, by name");
+  assert.equal(unavailableLinkNotice([team, { ...team, space: "other" }], "sp_gone", undefined),
+    "The requested space is not available to this account. Ask its owner for access, then refresh spaces.");
+  assert.equal(unavailableLinkNotice([team], "sp_gone", team),
+    "The requested space is not available to this account, so Team is selected instead. Ask the requested space's owner for access, then open the link again.");
+  assert.equal(unavailableLinkNotice([personal, team], "sp_gone", personal),
+    "The requested space is not available to this account, so My space is selected instead. Ask the requested space's owner for access, then open the link again.");
+  assert.match(unavailableLinkNotice([bare], "sp_gone", bare)!, /, so bare is selected instead\./, "a space with no label shows its id");
+  assert.equal(unavailableLinkNotice([team], "sp_gone", team, false),
+    "The requested space is not available to this account. Ask its owner for access, then open the link again.", "a screen with no refresh button never names a selected space");
+  assert.equal(unavailableLinkNotice([team], "sp_team", team, false), undefined, "a reachable linked space says nothing there either");
 });
 
 test("account targeting prefers the link, personal space, only space, then asks", () => {
@@ -166,6 +187,26 @@ test("the version mismatch says what happened, what the button does and what it 
   });
 });
 
+test("a Manager start that was never admitted is Cotal still starting, with Check again and no Repair", () => {
+  const expected = {
+    title: "The agent host can't start yet",
+    description: "Cotal was still starting up, so the agent host for this space was not started.",
+    action: "refresh",
+    label: "Check again",
+  };
+  assert.deepEqual(refusalView("MANAGER_START_NOT_ADMITTED"), expected);
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").action, "repair");
+  assert.notEqual(refusalView("MANAGER_START_NOT_ADMITTED").title, refusalView("SOME_UNKNOWN_CODE").title, "not the default screen");
+});
+
+test("the not-admitted code is read from the top-level code and from the native field", () => {
+  const frame = (error: { code: string; native?: { code: string } }): Frame => ({ v: 1, event: "result", ok: false, error: { message: "Cotal was still starting up, so the Manager was not started. Try again once Cotal has finished starting.", ...error } });
+  const top = (() => { try { requireResult(frame({ code: "MANAGER_START_NOT_ADMITTED" })); } catch (error) { return error as DaemonRefusal; } })();
+  const native = (() => { try { requireResult(frame({ code: "LIFECYCLE_BLOCKED", native: { code: "MANAGER_START_NOT_ADMITTED" } })); } catch (error) { return error as DaemonRefusal; } })();
+  assert.equal(top?.native ?? top?.code, "MANAGER_START_NOT_ADMITTED");
+  assert.equal(native?.native ?? native?.code, "MANAGER_START_NOT_ADMITTED");
+});
+
 test("a Manager that could not start because the service manager was silent offers Check again with a fixed sentence", () => {
   const view = refusalView("SERVICE_MANAGER_SILENT");
   assert.deepEqual(view, {
@@ -191,6 +232,12 @@ test("expired credentials and pending approval refusals map to their recovery ac
     description: "Your saved sign-in has expired. Approve this computer in your browser to reconnect.",
     action: "login",
     label: "Sign in again",
+  });
+  assert.deepEqual(refusalView("HANDOVER_PENDING"), {
+    title: "Cotal is being updated",
+    description: "Cotal is finishing an update and restarts the background service itself, so Repair changed nothing. Check again once the update is done.",
+    action: "refresh",
+    label: "Check again",
   });
   assert.deepEqual(refusalView("NOT_RUNNING"), {
     title: "The background service is not running",

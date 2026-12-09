@@ -3,13 +3,14 @@ import { updateScrollThumb } from "./scrollbars";
 
 /** Pure view model for the daemon's local, public agent observations. */
 export interface LocalAgent { name: string; lifecycleUid?: string; application: string; model?: string; space: string; cwd: string; startedAt: string; state: "running" | "exited" }
-export interface AgentInventory { agents: LocalAgent[]; unreadable: string[]; available: boolean }
+/** `starting` names the unreadable spaces whose agent host is not running yet, so there is nothing to read. */
+export interface AgentInventory { agents: LocalAgent[]; unreadable: string[]; starting: string[]; available: boolean }
 export function agentInventory(status: Record<string, unknown>): AgentInventory {
-  if (!Array.isArray(status.agents)) return { agents: [], unreadable: [], available: false };
-  const agents: LocalAgent[] = [], unreadable: string[] = [];
+  if (!Array.isArray(status.agents)) return { agents: [], unreadable: [], starting: [], available: false };
+  const agents: LocalAgent[] = [], unreadable: string[] = [], starting: string[] = [];
   for (const raw of status.agents) {
     if (!raw || typeof raw !== "object" || typeof raw.space !== "string") throw new Error("Unsupported agent inventory.");
-    if (raw.state === "unreadable") { unreadable.push(raw.space); continue; }
+    if (raw.state === "unreadable") { unreadable.push(raw.space); if (raw.starting === true) starting.push(raw.space); continue; }
     if (raw.state !== "read" || !Array.isArray(raw.agents)) throw new Error("Unsupported agent inventory.");
     for (const a of raw.agents) {
       if (!a || ["name", "application", "cwd", "startedAt"].some(key => typeof a[key] !== "string") || !Number.isFinite(Date.parse(a.startedAt)) || !["running", "exited"].includes(a.state)) throw new Error("Unsupported agent inventory.");
@@ -17,26 +18,28 @@ export function agentInventory(status: Record<string, unknown>): AgentInventory 
     }
   }
   agents.sort((a, b) => a.space.localeCompare(b.space) || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  return { agents, unreadable, available: true };
+  return { agents, unreadable, starting, available: true };
 }
 export type AgentAction = "agent-stop" | "agent-terminal";
 export function renderAgents(status: Record<string, unknown>, root: HTMLElement, controls?: { pending: ReadonlyMap<string, AgentAction>; act: (agent: LocalAgent, op: AgentAction) => void }): void {
   const account = status.account as (ComputerAccount & { accounts?: ComputerAccount[] }) | undefined;
-  const removing = new Set((account?.accounts ?? (account ? [account] : [])).flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
+  const removing = new Set((account?.accounts ?? (account ? [account] : [])).filter(item => item.mode === "account").flatMap(item => item.spaces ?? []).filter(row => row.desired === false).map(row => row.space));
   const inventory = agentInventory({ ...status, agents: Array.isArray(status.agents) ? status.agents.filter(row => !removing.has(row?.space)) : status.agents });
   root.dataset.available = String(inventory.available);
   root.closest(".connection-card")?.classList.toggle("has-running-agents", inventory.agents.length > 0);
   const heading = root.querySelector("#agents-heading")!;
   let count = heading.querySelector<HTMLElement>(".agent-count");
   if (!count) { count = document.createElement("span"); count.className = "agent-count"; heading.replaceChildren(document.createTextNode("Running on this computer "), count); }
-  count.textContent = inventory.unreadable.length || !inventory.available ? "(could not read)" : `(${inventory.agents.length})`;
+  const unanswered = inventory.unreadable.filter(space => !inventory.starting.includes(space));
+  // A total is never claimed while a space is unknown: agents started before its host stopped may still be running.
+  count.textContent = unanswered.length || !inventory.available ? "(could not read)" : inventory.starting.length ? `(${inventory.agents.length || "none"} so far)` : `(${inventory.agents.length})`;
   const list = root.querySelector<HTMLElement>("#agent-list")!;
   list.classList.toggle("agent-list-with-controls", !!controls && (controls.pending.size > 0 || inventory.agents.some(agent => agent.lifecycleUid)));
   const empty = root.querySelector<HTMLElement>("#agents-empty")!;
   const warning = root.querySelector<HTMLElement>("#agents-unavailable")!;
   empty.hidden = inventory.agents.length > 0 || inventory.unreadable.length > 0 || !inventory.available;
   warning.hidden = inventory.available && !inventory.unreadable.length;
-  warning.textContent = inventory.available ? `Could not read agents in ${inventory.unreadable.join(", ")}.` : "Agent inventory is unavailable. Update the background service to read it.";
+  warning.textContent = inventory.available ? [unanswered.length ? `Could not read agents in ${unanswered.join(", ")}.` : "", ...inventory.starting.map(space => `Agents in ${space} show here once it has started.`)].filter(Boolean).join(" ") : "Agent inventory is unavailable. Update the background service to read it.";
   const keys = new Set<string>();
   if (inventory.agents.length > 6) list.tabIndex = 0;
   else list.removeAttribute("tabindex");
@@ -82,7 +85,7 @@ export function renderAgents(status: Record<string, unknown>, root: HTMLElement,
       const terminal = button.dataset.op === "agent-terminal";
       button.hidden = pending !== button.dataset.op && (agent.state !== "running" || terminal && status.agentTerminal !== true);
       button.disabled = pending !== undefined;
-      button.textContent = terminal ? pending === "agent-terminal" ? "Opening terminal…" : "Open in Terminal" : pending === "agent-stop" ? "Stopping…" : "Stop";
+      button.textContent = terminal ? "Open in Terminal" : "Stop";
       button.setAttribute("aria-label", `${button.textContent} ${shown}`);
     }
     if (agent.lifecycleUid) row.setAttribute("aria-busy", String(pending !== undefined));

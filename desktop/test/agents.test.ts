@@ -6,9 +6,22 @@ import { agentInventory, applicationName, renderAgents, runningAgentNamesInSpace
 const agent: { name: string; application: string; cwd: string; startedAt: string; state: string; model?: string } = { name: "writer", application: "codex", cwd: "/projects/cotal", startedAt: "2026-11-11T20:00:00.000Z", state: "running" };
 const read = (space: string, agents = [agent]) => ({ space, state: "read", agents });
 test("none and unavailable are distinct", () => {
-  assert.deepEqual(agentInventory({ agents: [] }), { agents: [], unreadable: [], available: true });
+  assert.deepEqual(agentInventory({ agents: [] }), { agents: [], unreadable: [], starting: [], available: true });
   assert.equal(agentInventory({}).available, false);
 });
+for (const mode of ["per-space", "account"]) {
+  test(`${mode} mode respects the meaning of undesired spaces in the agent list`, () => {
+    const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+    const prior = globalThis.document;
+    globalThis.document = dom.window.document;
+    try {
+      const root = dom.window.document.getElementById("running-agents")!;
+      renderAgents({ account: { mode, hostSupport: mode === "account" ? "supported" : "unsupported", spaces: [{ space: "team", desired: false, observed: "connected" }] }, agents: [read("team")] }, root);
+      assert.equal(root.querySelectorAll(".agent-row").length, mode === "account" ? 0 : 1);
+      assert.equal(root.querySelector(".agent-count")?.textContent, mode === "account" ? "(0)" : "(1)");
+    } finally { globalThis.document = prior; dom.window.close(); }
+  });
+}
 test("refresh keeps row nodes and unknown reads never claim a zero count", () => {
   const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
   const prior = globalThis.document;
@@ -127,4 +140,45 @@ test("running agent names filter by space, ignore exited agents, and refuse part
   const teamOnly = runningAgentNamesInSpaces(status, ["team"]);
   assert.equal(teamOnly?.length, 1);
   assert.deepEqual(teamOnly, ["writer (Codex)"]);
+});
+
+const mount = () => {
+  const dom = new JSDOM('<section class="connection-card"><section id="running-agents"><h2 id="agents-heading"></h2><p id="agents-empty"></p><p id="agents-unavailable"></p><ul id="agent-list"></ul></section></section>');
+  const prior = globalThis.document;
+  globalThis.document = dom.window.document;
+  return { root: dom.window.document.getElementById("running-agents")!, done: () => { globalThis.document = prior; dom.window.close(); } };
+};
+const startingRow = (space: string) => ({ space, state: "unreadable", starting: true });
+
+test("the inventory names the spaces whose agent host is starting beside the ones it could not read", () => {
+  const result = agentInventory({ agents: [read("team"), startingRow("slow"), { space: "offline", state: "unreadable" }] });
+  assert.deepEqual(result.unreadable, ["slow", "offline"], "a starting host is still not a read, so nothing claims a total");
+  assert.deepEqual(result.starting, ["slow"]);
+  assert.deepEqual(agentInventory({ agents: [{ space: "x", state: "unreadable", starting: "yes" }] }).starting, [], "only starting: true counts");
+});
+
+test("a space whose agent host is starting is told apart from one that did not answer, and never claims a zero count", () => {
+  // Each status renders into its own list: a second render that drops a row takes the animated removal path.
+  const shown = (agents: unknown[]) => {
+    const view = mount();
+    try {
+      renderAgents({ agents }, view.root);
+      const note = view.root.querySelector("#agents-unavailable");
+      return { heading: view.root.querySelector(".agent-count")!.textContent as string, noteHidden: note.hidden as boolean, note: note.textContent as string, emptyHidden: view.root.querySelector("#agents-empty").hidden as boolean };
+    } finally { view.done(); }
+  };
+  const two = shown([read("team", [agent, { ...agent, name: "second" }]), startingRow("slow")]);
+  assert.equal(two.heading, "(2 so far)");
+  assert.equal(two.noteHidden, false);
+  assert.equal(two.note, "Agents in slow show here once it has started.");
+  const none = shown([startingRow("slow")]);
+  assert.equal(none.heading, "(none so far)", "agents started before the host stopped may still be running");
+  assert.equal(none.emptyHidden, true, "no 'no agents' claim while a space is starting");
+  const unanswered = shown([read("team"), startingRow("slow"), { space: "offline", state: "unreadable" }]);
+  assert.match(unanswered.heading, /could not read/, "a running host that did not answer keeps the could-not-read count");
+  assert.match(unanswered.note, /Could not read agents in offline\./);
+  assert.match(unanswered.note, /Agents in slow show here once it has started\./);
+  const plain = shown([read("team")]);
+  assert.equal(plain.heading, "(1)", "once every space was read the count is the plain number");
+  assert.equal(plain.noteHidden, true);
 });

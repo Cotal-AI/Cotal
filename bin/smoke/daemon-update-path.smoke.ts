@@ -1,4 +1,5 @@
 /** Live shipped update against an owned daemon socket and recording native service. */
+import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
@@ -12,6 +13,8 @@ import { serveDaemon } from "../daemon/server.js";
 import { daemonStartedByOwnedService } from "../daemon/install.js";
 import { daemonPaths } from "../daemon/endpoint.js";
 import { generationOf, holdLifetime } from "../daemon/lifetime.js";
+import { observeUpdateDaemon } from "../daemon/update-lifetime.js";
+import { printsWaitLine } from "./_wait-line.js";
 
 if (process.platform !== "linux") skipSuite("daemon update path: Linux recording supervisor only");
 if (process.argv.includes("--fixture-occupied")) {
@@ -42,6 +45,26 @@ if (process.argv.includes("--fixture-occupied")) {
   await new Promise<void>(resolve => process.once("beforeExit", resolve));
   process.exit(0);
 }
+if (process.argv.includes("--fixture-status-unavailable")) {
+  const paths = daemonPaths(process.env, process.env.COTAL_HOME);
+  mkdirSync(paths.state, { recursive: true, mode: 0o700 });
+  mkdirSync(paths.dir!, { recursive: true, mode: 0o700 });
+  const lifetime = holdLifetime(paths.lock);
+  const daemon = createSocketServer(peer => {
+    peer.once("data", chunk => {
+      const { id, v } = JSON.parse(String(chunk));
+      peer.end(JSON.stringify({ id, v, ok: false, error: { code: "TARGET_UNAVAILABLE", message: "fixture status unavailable" } }) + "\n");
+    });
+  });
+  await new Promise<void>(resolve => daemon.listen(paths.socket, resolve));
+  const { chmodSync } = await import("node:fs");
+  chmodSync(paths.socket, 0o600);
+  lifetime.publishing(generationOf(paths.socket));
+  process.once("SIGTERM", () => daemon.close(() => lifetime.release()));
+  process.stdout.write("ready\n");
+  await new Promise<void>(resolve => process.once("beforeExit", resolve));
+  process.exit(0);
+}
 if (process.argv.includes("--fixture-old")) {
   const daemon = await serveDaemon({ paths: daemonPaths(process.env, process.env.COTAL_HOME), version: "0.0.0", sessionDir: process.env.COTAL_HOME! });
   process.once("SIGTERM", () => { void daemon.close(); });
@@ -50,6 +73,9 @@ if (process.argv.includes("--fixture-old")) {
   process.exit(0);
 }
 const repair = process.argv.includes("--missing-program");
+const staged = process.argv.find(arg => arg.startsWith("--staged-owner="))?.split("=")[1];
+if (staged) assert.ok(["app", "cli", "unrecorded", "app-status-unavailable", "app-current-service"].includes(staged));
+const stagedApp = staged === "app" || staged === "app-status-unavailable" || staged === "app-current-service";
 const refusal = process.argv.find(arg => ["--modified-unit", "--foreign-native", "--unreadable-native", "--occupied"].includes(arg));
 if (process.argv.length === 2) {
   const regression = spawnSync(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), "--missing-program", "--stopped", "--update-first"], { stdio: "inherit", timeout: 180_000 });
@@ -65,6 +91,24 @@ const env: NodeJS.ProcessEnv = {
   XDG_CACHE_HOME: join(root, "cache"), XDG_RUNTIME_DIR: runtime, TMPDIR: join(root, "tmp"),
   COTAL_HOME: home, COTAL_ALLOW_CHECKOUT_SEED: "1", COTAL_SKIP_CONNECTOR_SEED: "1", COTAL_TELEMETRY: "off", DO_NOT_TRACK: "1", NO_COLOR: "1",
 };
+const checkoutEntry = join(repo, "bin/dist/cotal.js");
+let updateEntry = checkoutEntry;
+const oldVersion = staged ? "0.151.2" : "0.0.0";
+const targetVersion = "0.151.3";
+const archives = process.env.COTAL_DAEMON_UPGRADE_FIXTURE;
+if (staged) {
+  assert.ok(archives, "staged owner cells require the private upgrade fixture");
+  const prefix = join(root, "updating-install");
+  env.npm_config_prefix = prefix;
+  env.npm_config_registry = "http://127.0.0.1:1";
+  env.npm_config_userconfig = join(root, "npmrc");
+  env.npm_config_globalconfig = join(root, "global-npmrc");
+  writeFileSync(env.npm_config_userconfig, "", { mode: 0o600 });
+  writeFileSync(env.npm_config_globalconfig, "", { mode: 0o600 });
+  const install = spawnSync("npm", ["install", "-g", "--prefix", prefix, "--offline", "--ignore-scripts", "--no-audit", "--no-fund", join(archives, `cotal-ai-${oldVersion}.tgz`)], { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+  assert.equal(install.status, 0, install.stderr);
+  updateEntry = join(prefix, "lib/node_modules/cotal-ai/dist/cotal.js");
+}
 // Setup must validate usage without the dispatcher's operator-global connector reconcile.
 const usageConfig = join(root, "usage-config");
 const usageEnv: NodeJS.ProcessEnv = { ...env, XDG_CONFIG_HOME: usageConfig };
@@ -107,12 +151,15 @@ if (process.argv.includes("--childless")) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   writeFileSync(join(directory, "manager-refusal.json"), JSON.stringify({ space: "refused", state: "refused", restarts: 0, reason: "sign-in missing" }), { mode: 0o600 });
 }
-const fixtureOld = repair ? spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), refusal === "--occupied" ? "--fixture-occupied" : "--fixture-old"], { cwd: root, env, stdio: ["ignore", "pipe", "inherit"] }) : undefined;
+const fixtureMode = staged === "app-status-unavailable" ? "--fixture-status-unavailable" : repair ? refusal === "--occupied" ? "--fixture-occupied" : "--fixture-old" : undefined;
+const fixtureOld = fixtureMode ? spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), fixtureMode], { cwd: root, env, stdio: ["ignore", "pipe", "inherit"] }) : undefined;
 if (fixtureOld) await new Promise<void>((resolve, reject) => {
   fixtureOld.stdout!.once("data", () => resolve());
   fixtureOld.once("exit", code => reject(new Error(`old daemon fixture exited with ${code}`)));
 });
-const old = fixtureOld ? { close: async () => { if (fixtureOld.exitCode === null && fixtureOld.signalCode === null) await killAndAwaitExit(fixtureOld, "SIGTERM"); } } : await serveDaemon({ paths, version: "0.0.0", sessionDir: home });
+const daemonVersion = staged === "app-current-service" ? targetVersion : stagedApp || staged === "cli" ? "0.189.0" : oldVersion;
+const old = fixtureOld ? { close: async () => { if (fixtureOld.exitCode === null && fixtureOld.signalCode === null) await killAndAwaitExit(fixtureOld, "SIGTERM"); } }
+  : await serveDaemon({ paths, version: daemonVersion, sessionDir: home });
 let replacement: ChildProcess | undefined;
 const oldPid = fixtureOld?.pid ?? process.pid;
 let mainPid = oldPid;
@@ -138,7 +185,7 @@ const control = createServer(async (request, response) => {
     if (request.url === "/stop") { await old.close(); mainPid = 0; }
     else if (request.url === "/start") {
       if (process.argv.includes("--start-fails")) { response.writeHead(500).end("owned native start denied"); return; }
-      replacement = spawn(process.execPath, [join(repo, "bin/dist/cotal.js"), "daemon", "serve"], { cwd: root, env, stdio: "ignore" });
+      replacement = spawn(process.execPath, [updateEntry, "daemon", "serve"], { cwd: root, env, stdio: "ignore" });
       mainPid = replacement.pid!;
       for (let i = 0; ; i++) {
         try { await status(); break; } catch { if (i >= 100) throw new Error("replacement not ready"); }
@@ -154,23 +201,35 @@ const control = createServer(async (request, response) => {
     response.end("ok");
   } catch (error) { response.writeHead(500).end(String(error)); }
 });
-const version = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
+const version = staged ? targetVersion : JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
 const seed = join(root, "config/cotal/seed");
 mkdirSync(seed, { recursive: true, mode: 0o700 });
 for (const file of ["authority.json", "authority.bak.json"]) writeFileSync(join(seed, file), JSON.stringify({ everSeeded: ["claude", "opencode", "codex", "hermes", "jcode", "pi", "web"] }));
 writeFileSync(join(seed, "witness.json"), JSON.stringify({ initialized: true, firstGeneration: version }));
 writeFileSync(join(seed, "stamp.json"), JSON.stringify({ generation: version }));
-const registry = createServer((_request, response) => response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version } } })));
+const archive = staged ? readFileSync(join(archives!, `cotal-ai-${version}.tgz`)) : undefined;
+const registry = createServer((request, response) => {
+  const archivePath = `/cotal-ai/-/cotal-ai-${version}.tgz`;
+  const path = new URL(request.url ?? "/", "http://localhost").pathname;
+  if (archive && path === archivePath) return void response.end(archive);
+  if (archive && path !== "/cotal-ai") return void response.writeHead(404).end();
+  const origin = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
+  response.setHeader("content-type", "application/json");
+  response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, versions: { [version]: { name: "cotal-ai", version,
+    ...(archive ? { dist: { tarball: `${origin}${archivePath}`, integrity: `sha512-${createHash("sha512").update(archive).digest("base64")}` } } : {}),
+  } } }));
+});
 await new Promise<void>(resolve => control.listen(0, "127.0.0.1", resolve));
 await new Promise<void>(resolve => registry.listen(0, "127.0.0.1", resolve));
 const port = (control.address() as AddressInfo).port;
 env.npm_config_registry = `http://127.0.0.1:${(registry.address() as AddressInfo).port}`;
 const unitStateFile = join(root, "unit-file-state.txt");
 writeFileSync(unitStateFile, "enabled\n", { mode: 0o600 });
-const foreign = process.argv.includes("--foreign");
+const foreign = stagedApp || staged === "cli" || process.argv.includes("--foreign");
 const otherEntry = join(root, "another-install/dist/cotal.js");
 if (foreign && !repair) { mkdirSync(dirname(otherEntry), { recursive: true }); writeFileSync(otherEntry, "// another installation\n"); }
-const bytes = `[Service]\n${repair ? "Environment=COTAL_DAEMON_NATIVE_SERVICE=1\n" : ""}ExecStart="${process.execPath}" "${foreign || repair ? otherEntry : join(repo, "bin/dist/cotal.js")}" daemon serve\nRestart=always\n`;
+if (stagedApp) writeFileSync(join(dirname(dirname(otherEntry)), "desktop-runtime.json"), "{}");
+const bytes = `[Service]\n${repair ? "Environment=COTAL_DAEMON_NATIVE_SERVICE=1\n" : ""}ExecStart="${process.execPath}" "${foreign || repair ? otherEntry : updateEntry}" daemon serve\nRestart=always\n`;
 const unitPath = join(root, "config", "systemd", "user", "cotal-daemon.service");
 writeFileSync(join(native, "systemctl"), `#!${process.execPath}
 const fs=require('node:fs');
@@ -210,7 +269,7 @@ fetch('http://127.0.0.1:${port}/show').then(r=>r.text()).then(pid=>{
 `, { mode: 0o700 });
 mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
 writeFileSync(unitPath, bytes, { mode: 0o600 });
-if (!process.argv.includes("--unrecorded")) writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(bytes).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
+if (staged !== "unrecorded" && !process.argv.includes("--unrecorded")) writeFileSync(join(paths.state, "service-unit.json"), JSON.stringify({ v: 1, unit: "cotal-daemon.service", unitPath, unitSha256: createHash("sha256").update(bytes).digest("hex"), installedAt: new Date().toISOString() }), { mode: 0o600 });
 if (refusal === "--modified-unit") writeFileSync(unitPath, bytes + "# edited after installation\n");
 if (process.argv.includes("--provenance")) {
   const argv = process.argv, execArgv = process.execArgv;
@@ -236,7 +295,69 @@ if (process.argv.includes("--provenance")) {
   }
 }
 try {
-  if (repair) {
+  if (staged) {
+    const run = async (...args: string[]) => {
+      const child = spawn(process.execPath, [updateEntry, ...args], { cwd: root, env, stdio: ["ignore", "pipe", "pipe"], timeout: 420_000, killSignal: "SIGKILL" });
+      let output = "";
+      child.stdout.on("data", chunk => { output += String(chunk); });
+      child.stderr.on("data", chunk => { output += String(chunk); });
+      const code = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
+      assert.equal(code, 0, output);
+      return output;
+    };
+    const before = await observeUpdateDaemon(paths);
+    assert.ok(before?.start && before.pid === oldPid, "the recording supervisor starts with a verified daemon lifetime");
+    const first = await run("update", "--self");
+    assert.equal((await run("--version")).split(/\r?\n/, 1)[0], `cotal-ai ${targetVersion}`, "the staged update publishes the target");
+    const afterFirst = await observeUpdateDaemon(paths);
+    const second = await run("update", "--self");
+    const afterSecond = await observeUpdateDaemon(paths);
+    assert.deepEqual(afterFirst, before, "the first run leaves the other daemon's PID and start intact");
+    assert.deepEqual(afterSecond, before, "the second run leaves the other daemon's PID and start intact");
+    assert.ok(!calls.includes("/stop") && !calls.includes("/start"), "an update never stops or starts a service it does not own");
+    if (staged === "app-status-unavailable") assert.equal((await status()).ok, false, "status is unavailable while the lifetime remains verified");
+    else assert.equal((await status()).result.version, daemonVersion);
+    const findings: Error[] = [];
+    const expect = (label: string, matches: boolean) => {
+      if (!matches) findings.push(new Error(label));
+    };
+    const versionLabel = staged === "app-status-unavailable" ? "" : ` (${daemonVersion})`;
+    const owner = stagedApp ? "the Cotal desktop app" : "another command-line copy of Cotal";
+    const remedy = staged === "app-current-service" || staged === "unrecorded" || stagedApp && process.platform === "linux" ? ""
+      : stagedApp ? "To update the service, update the desktop app." : "To update the service, update that copy.";
+    const service = staged === "unrecorded"
+      ? `A background service is running on this computer${versionLabel}, and Cotal has no record of which copy started it.`
+      : `The background service on this computer${versionLabel} belongs to ${owner} (${otherEntry})`;
+    const firstExpected = [
+      `Updated this command-line copy of Cotal to ${targetVersion}.`,
+      `${service}${staged === "unrecorded" ? "" : "."} This update did not start, stop or change it, and its agents keep running.`,
+      remedy,
+    ].filter(Boolean).join("\n");
+    const repeatExpected = [
+      `This command-line copy of Cotal is already the newest, ${targetVersion}.`,
+      staged === "unrecorded" ? `${service} This command does not change it.`
+        : `${service} and is not changed by this command.${remedy ? ` ${remedy}` : ""}`,
+    ].join("\n");
+    for (const [runName, output] of [["first", first], ["second", second]] as const) {
+      const lines = output.split(/\r?\n/);
+      const expected = (runName === "first" ? firstExpected : repeatExpected).split("\n");
+      expect(`${runName} run prints the ruled update notice`, lines.some((_, index) => expected.every((line, offset) => line === lines[index + offset])));
+      const notices = lines.filter(line => /machine daemon|background service|To update the service/i.test(line) && !line.includes("OOMPolicy"));
+      const banned = /\b(?:daemon|activation|Managers|deferred|waiting)\b|\bor\b(?! change it)|\brepair\b/i;
+      const offending = notices.flatMap(line => {
+        if (staged === "app-status-unavailable" && line.startsWith("Managers outside the machine daemon were not all read (")) return [];
+        const word = banned.exec(line)?.[0];
+        return word ? [{ word, text: line.replace(/(?:[A-Za-z]:[\\/]|\/)[^\s)"'`]+/g, "<path>") }] : [];
+      });
+      expect(`${runName} run omits internal or combined custody wording${offending.length ? `: ${JSON.stringify(offending)}` : ""}`, offending.length === 0);
+      if (staged === "app-status-unavailable") expect(`${runName} run omits the old custody sentence`,
+        !output.includes("the running daemon belongs to another installation or has no recorded service; it and its Managers were left running"));
+      if (!remedy) expect(`${runName} run omits service update instructions`, !notices.some(line => line.includes("To update the service")));
+      if (!versionLabel) expect(`${runName} run omits the unavailable service version`, !notices.some(line => /on this computer\s*\(/i.test(line)));
+    }
+    if (findings.length) throw new AggregateError(findings, `${staged} staged update diagnostics were incomplete`);
+    console.log(`PASS ${staged} staged update reports custody without changing update safety`);
+  } else if (repair) {
     const updateFirst = process.argv.includes("--update-first");
     const stopped = process.argv.includes("--stopped");
     const disabled = process.argv.includes("--disabled");
@@ -282,7 +403,7 @@ try {
   let output = "";
   let transition: Promise<void> | undefined;
   child.stdout.on("data", chunk => {
-    if (generationRace && String(chunk).includes("waiting up to 120s") && !transition) transition = (async () => {
+    if (generationRace && printsWaitLine(String(chunk)) && !transition) transition = (async () => {
       if (output.includes("Built-in connectors")) throw new Error("connector writes preceded generation readiness");
       await old.close();
       await new Promise(resolve => setTimeout(resolve, 1500));
@@ -461,9 +582,10 @@ try {
   if (replacement) await killAndAwaitExit(replacement, "SIGTERM");
   await Promise.all([control, registry].map(server => new Promise<void>(resolve => server.close(() => resolve()))));
   if (existsSync(paths.socket) || control.listening || registry.listening) throw new Error("owned update fixture did not close");
+  if (staged) rmSync(root, { recursive: true, force: true });
   console.log("PASS owned daemon and loopback listeners closed");
 }
-if (!repair) {
+if (!repair && !staged) {
   const noRuntime: NodeJS.ProcessEnv = { ...env, npm_config_offline: "true" };
   delete noRuntime.XDG_RUNTIME_DIR;
   delete noRuntime.COTAL_UPDATE_TARGET_VERSION;

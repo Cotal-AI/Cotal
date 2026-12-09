@@ -545,6 +545,17 @@ const NUMBER_CALLS: Readonly<Record<string, string>> = {
     await refusedAs('const b = await spawn("b"); await ask(b, { name: "q", schema: { x: undefined } });') === "L3041"
       && await logsOf('const b = await spawn("b"); await ask(b, { name: "q", schema: { x: undefined } });')
         .then(() => false, (e: Error) => e.message.includes("argument 2 of `ask`.schema.x")));
+  ok("an undefined message filter keeps the generic L3041 diagnostic",
+    await logsOf('await wait({ event: "message", channel: "name", matches: undefined });')
+      .then(() => false, (e: Error & { code?: string }) => e.code === "L3041" &&
+        e.message === 'L3041 argument 1 of `wait`.matches is undefined, which is not a value here. Use null when you mean "no value"'));
+  ok("an undefined message sender keeps the generic L3041 diagnostic when the channel is defined",
+    await logsOf('await wait({ event: "message", channel: "name", from: undefined });')
+      .then(() => false, (e: Error & { code?: string }) => e.code === "L3041" &&
+        e.message === 'L3041 argument 1 of `wait`.from is undefined, which is not a value here. Use null when you mean "no value"'));
+  ok("a message wait given a bare channel name is L3041 with the channel handle repair",
+    await logsOf('await wait(message("name"));')
+      .then(() => false, (e: Error & { code?: string }) => e.code === "L3041" && e.message.includes('channel("name")')));
   ok("a non-finite number inside an effect's argument is L3041",
     await refusedAs('const b = await spawn("b"); await ask(b, { name: "q", schema: { x: 1 / 0 } });') === "L3041");
   ok("a function inside an effect's argument is L3042",

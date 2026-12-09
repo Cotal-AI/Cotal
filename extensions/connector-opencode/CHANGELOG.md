@@ -1,5 +1,46 @@
 # @cotal-ai/connector-opencode
 
+## 0.199.7
+
+No changes in this release.
+
+## 0.199.6
+
+### Patch Changes
+
+- 6c881f4: An OpenCode agent now answers in the same turn when you reject its permission request without a note. OpenCode ends the turn on a rejection that carries no message, so the connector sends `The user declined this tool call` in its place, and the model reads it as the call's result, as it reads a note.
+
+## 0.199.5
+
+No changes in this release.
+
+## 0.199.4
+
+No changes in this release.
+
+## 0.199.3
+
+### Patch Changes
+
+- 70f3def: A forked OpenCode 2.x seat now publishes a start and an end for each of its turns. OpenCode's fork hook writes a notice message under a fixed id that sorts above every later message id, which left every later record of the session behind the connector's read position. The 2.x message source now skips that notice, and reads the copied messages of a fork in the order they were written, so a fork of a session with ten or more messages replays them in order. A seat that was forked and stuck before this release is not repaired: it keeps the position it saved on the notice, publishes nothing more after the upgrade, and now logs that its position is on the fork's notice and not on a removed message. A new fork of the same session starts clean. A fork of ten or more messages whose old seat was interrupted while it replayed the inherited history saved a position in the old string order, and under the new order it can publish some inherited records twice or skip some.
+
+## 0.199.2
+
+No changes in this release.
+
+## 0.199.1
+
+### Patch Changes
+
+- e057940: The Manager stays responsive when OpenCode stalls while listing models. The connector bounds the version check and the 1.x catalog command, stops the timed-out child, and reports the catalog as unreadable.
+
+## 0.199.0
+
+### Patch Changes
+
+- 536060d: OpenCode 2 agents receive their persona and shared briefing before the first turn. Cotal verifies the session instruction entry before starting the seat and reports a startup error if OpenCode cannot confirm it.
+- c819996: OpenCode terminal controls, Pi saved-session reads and ACP sign-in recovery now avoid opening extra console windows on Windows.
+
 ## 0.198.0
 
 No changes in this release.

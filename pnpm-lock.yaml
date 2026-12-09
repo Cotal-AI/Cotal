@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  '@changesets/cli@3.0.3': d4f20e400d1aedf5bf63f73fa94a783e2bd1db7d21cd9a4ffe239c7b66d74f3c
+  '@changesets/cli@3.0.3': c26cf8365b3f4345d5214fdac8ccd3d40c1a11a74a8077375dff7b8e44257434
 
 importers:
 
@@ -47,7 +47,7 @@ importers:
     devDependencies:
       '@changesets/cli':
         specifier: 3.0.3
-        version: 3.0.3(patch_hash=d4f20e400d1aedf5bf63f73fa94a783e2bd1db7d21cd9a4ffe239c7b66d74f3c)
+        version: 3.0.3(patch_hash=c26cf8365b3f4345d5214fdac8ccd3d40c1a11a74a8077375dff7b8e44257434)
       '@cotal-ai/docs-content':
         specifier: workspace:*
         version: link:tools/docs-content
@@ -7175,7 +7175,7 @@ snapshots:
     dependencies:
       '@changesets/types': 7.0.0
 
-  '@changesets/cli@3.0.3(patch_hash=d4f20e400d1aedf5bf63f73fa94a783e2bd1db7d21cd9a4ffe239c7b66d74f3c)':
+  '@changesets/cli@3.0.3(patch_hash=c26cf8365b3f4345d5214fdac8ccd3d40c1a11a74a8077375dff7b8e44257434)':
     dependencies:
       '@changesets/apply-release-plan': 8.1.1
       '@changesets/assemble-release-plan': 7.0.0

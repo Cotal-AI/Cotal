@@ -123,7 +123,8 @@ function identityRequests({ machineHome, services, counters, notifyStatusWatcher
     if (req.op === "logout") {
       if (loginActive || logoutActive) { void refuse(req.id, "LOGIN_IN_PROGRESS", "an account operation is already in progress on this daemon; wait for its result"); return; }
       logoutActive = true;
-      replyTask(runDaemonLogout({ home: machineHome, idp: req.idp, local: req.local, stopAgents: req.stopAgents, fixPermissions: req.fixPermissions, localOnly: req.localOnly, managers, services, reconciler, account, notifyStatusWatchers }).then(async (outcome) => {
+      const onConversationCleanup = req.cleanupProgress ? () => { void write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, event: "logout-cleanup" }); } : undefined;
+      replyTask(runDaemonLogout({ home: machineHome, idp: req.idp, local: req.local, stopAgents: req.stopAgents, fixPermissions: req.fixPermissions, localOnly: req.localOnly, managers, services, reconciler, account, notifyStatusWatchers, onConversationCleanup }).then(async (outcome) => {
         if (outcome.ok) { await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result: outcome.result }); return; }
         counters.requestsRefused++;
         await write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: false, error: outcome.error });
@@ -210,8 +211,9 @@ function workerRequests(deps: WorkerRequestDependencies) {
       return write({ v: DAEMON_PROTOCOL_VERSION, id, ok: false, error: { code, message } });
     };
     if ("appVersion" in req) { replyTask(answerAgentApp(req, opts, write)); return; }
-    const managerResult = (run: () => ManagerResult | Promise<ManagerResult>) => {
+    const managerResult = (run: () => ManagerResult | undefined | Promise<ManagerResult | undefined>) => {
       replyTask(Promise.resolve().then(run).then((result) => {
+        if (result === undefined) return;
         if (req.op !== "status") notifyStatusWatchers();
         return write({ v: DAEMON_PROTOCOL_VERSION, id: req.id, ok: true, result });
       }, (error: unknown) => {
@@ -221,7 +223,14 @@ function workerRequests(deps: WorkerRequestDependencies) {
       }));
     };
     if (req.op === "manager-start" || req.op === "manager-status" || req.op === "manager-repair-cleanup") {
-      managerResult(() => req.op === "manager-start" ? reconciler.serial(() => {
+      managerResult(() => req.op === "manager-start" ? reconciler.serial(async () => {
+        // The owner decides remote admission. An in-process request has no permit
+        // exchange, so check its socket as it reaches the same queue boundary.
+        const admitted = connection.admitManagerStart ? await connection.admitManagerStart() : !connection.disconnect?.closed();
+        if (!admitted) {
+          counters.requestsRefused++;
+          return;
+        }
         clearCompletedLocalWithdrawal(machineHome, req.space);
         return managers.start(req.space);
       }) : req.op === "manager-repair-cleanup" ? reconciler.repairRemoval(req.space, req.withdrawnOnly === true)
@@ -305,7 +314,7 @@ function workerRequests(deps: WorkerRequestDependencies) {
   };
 }
 
-export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals }: {
+export async function createDaemonWorker(ownerProtocols: readonly number[], { opts, machineHome, services, diskFull, counters, notifyStatusWatchers, control, deferWithdrawals, createManagers = createHostedManagers }: {
   opts: ServeOptions;
   machineHome: string;
   services: ServiceConnections;
@@ -314,6 +323,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
   notifyStatusWatchers: () => void;
   control?: ManagerControl;
   deferWithdrawals?: boolean;
+  createManagers?: typeof createHostedManagers;
 }) {
   negotiateDaemonWorkerProtocol(ownerProtocols, DAEMON_WORKER_PROTOCOLS);
   const log = opts.log ?? (() => {});
@@ -326,7 +336,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     if (isDiskFull(error)) observeDiskFull(error, writeDirectory(error, space === undefined ? records : join(records, spaceSegment(space))));
   };
   const login = opts.login ?? createLoginCoordinator({ sessionDir: machineHome });
-  const managers = createHostedManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
+  const managers = createManagers(machineHome, opts.version, opts.sessionDir, () => notifyStatusWatchers(), { failed: observeDiskFull, wrote: diskFull.wrote }, opts.independentManagerUnits ? paths : undefined, control);
   const reconciler = createAccountReconciler(machineHome, services, managers, observeDiskFull, notifyStatusWatchers);
   const account = createAccountComputer(machineHome, opts.version, reconciler, () => notifyStatusWatchers(), serviceCloudRepair({ paths: opts.paths, daemonHome: opts.sessionDir, version: opts.version }, log, () => account), observeDiskFull, log);
   const startedAt = new Date();
@@ -335,7 +345,7 @@ export async function createDaemonWorker(ownerProtocols: readonly number[], { op
     diskFull: diskFull.full(), update: opts.updateStatus, version: opts.version, startedAt, generation,
     vitals: account.vitals(), vitalsError: account.vitalsError(), computer: account.name(), computerNameWarning: account.nameWarning(),
     managers: managers.all(), account: account.status(),
-  }), ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
+  }), logoutCleanupProgress: true, ...serviceReconnectStatus(services), serviceIdentityRepair: serviceIdentityRepairSpaces(machineHome).filter(row => hasCheckableServiceRegistration(row.space, machineHome)).map(row => ({ ...row,
     ...(services.status(row.space).registrationRepairUnconfirmed ? { unconfirmed: true as const } : {}),
   })), ...(opts.runtimeNotice ? { runtimeNotice: opts.runtimeNotice } : opts.independentManagerUnits ? { hostedHandoff: true as const } : {}) });
   const snapshotStatus = async (cachedAgents: boolean): Promise<DaemonStatus> => {
