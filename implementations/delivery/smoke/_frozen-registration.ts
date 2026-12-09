@@ -49,8 +49,9 @@ export class Hold {
 }
 
 /** The root's own store, seen by one named caller; every hold in `holds` applies to it. Writes that a
- *  `failPut` names throw once. The view keeps the root's identity, so the store stays a root on disk. */
-export function heldView(store: SecretStore, who: string, holds: Hold[], failPut: Set<string>): SecretStore {
+ *  `failPut` names throw once. The view keeps the root's identity unless `identity` names another, so
+ *  the signer side stays a root on disk. */
+export function heldView(store: SecretStore, who: string, holds: Hold[], failPut: Set<string>, identity?: SecretStore["identity"]): SecretStore {
   const kindOf = (k: string) => k.includes(`/endpoints/${ARTIFACTS_ENDPOINT}/`) ? k.split("/").pop()! : "";
   return new Proxy(store, {
     get(target, prop, recv) {
@@ -61,6 +62,7 @@ export function heldView(store: SecretStore, who: string, holds: Hold[], failPut
         if (failPut.delete(tag)) throw new Error(`the store refused ${kindOf(k)} for ${who} (test fault)`);
         return target.put(k, v);
       };
+      if (prop === "identity" && identity !== undefined) return identity;
       const v = Reflect.get(target, prop, recv);
       return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
     },
@@ -128,9 +130,13 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
   const failPut = new Set<string>();
   const logs: string[] = [];
   let restarts = 0;
+  // A hosted daemon takes an injected store. It reads the root's own entries (the material keys are the
+  // same in both compositions), while the signer side below keeps the root identity, so a registration
+  // composes the broker step and attributes its freeze.
+  const daemonIdentity = { kind: "injected" as const, coordinate: `frh:${space}` };
   const startDaemon = () => startDeliveryService({
     context: { accountPublicKey: auth.account.pub, lifecycleUid: `frh-${restarts++}` },
-    space, servers, store: heldView(rootStore, "daemon", holds, failPut), storeIdentity: rootStore.identity!, stateDir: join(root, `state-${restarts}`), endpoints: [ARTIFACTS_ENDPOINT],
+    space, servers, store: heldView(rootStore, "daemon", holds, failPut, daemonIdentity), storeIdentity: daemonIdentity, stateDir: join(root, `state-${restarts}`), endpoints: [ARTIFACTS_ENDPOINT],
   });
   let daemon = await startDaemon();
   const target = (who: string, t = ttl) => ({ auth, servers, space, store: heldView(rootStore, who, holds, failPut), log: (l: string) => logs.push(`${who}: ${l}`), registrationExecutorTtlSec: t });
