@@ -71,7 +71,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
       });
     if (bound.store.epochProved?.() === false) {
       relinquish(cut.basis);
-      return { kind: "unresolved", application };
+      return { kind: "unresolved", application: { kind: "silent" } };
     }
     if (!terminal) {
       const acknowledged = cut.result === "landed" && application.kind === "silent" ? nonSaveReceipt(cut.chosen) : undefined;
