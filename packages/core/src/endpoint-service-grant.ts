@@ -656,6 +656,9 @@ export interface EpServeLedgerRow {
   sourceChain: readonly string[];
   state: "active" | "revoked";
   exp?: number;
+  /** The credential's issue time (JWT `iat`). With it, the durable row records `credentialKey` so a
+   *  barrier can revoke that key at the broker; without it the row keeps neither (SPEC 13.1). */
+  iat?: number;
   generation: number;
   processEpoch: number;
   registrationRevision: number;
@@ -763,6 +766,8 @@ export interface EpServeCredential {
   sourceChain: readonly string[];
   /** The credential's expiry (unix seconds), or `undefined` for a non-expiring credential. */
   exp?: number;
+  /** The credential's issue time (JWT `iat`, unix seconds), recorded on the ledger row with the key. */
+  iat?: number;
 }
 
 /** A §13.1 source-chain element, EXACT grammar: the `root` anchor, a handle-redemption step
@@ -865,6 +870,7 @@ export async function finalizeServeIssuance(gate: EpIssuanceGate, serve: EpServe
     sourceChain: Object.freeze([...credential.sourceChain]),
     state: "active",
     ...(credential.exp !== undefined ? { exp: credential.exp } : {}),
+    ...(credential.iat !== undefined ? { iat: credential.iat } : {}),
     generation: obs.generation,
     processEpoch: obs.processEpoch,
     registrationRevision: obs.registrationRevision,

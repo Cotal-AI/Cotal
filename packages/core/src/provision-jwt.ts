@@ -815,6 +815,8 @@ export async function mintCreds(
       // lineage is the root anchor (not owner/actor principal components).
       sourceChain: ["root"],
       ...(validDates.exp !== undefined ? { exp: validDates.exp } : {}),
+      // The issue time travels with the key, so the ledger row can name both for a broker revocation.
+      iat: credsClaims(creds).iat!,
     });
   }
   return creds;

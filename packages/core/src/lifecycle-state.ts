@@ -16,6 +16,7 @@ import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { LIFECYCLE_HEAD, UID_RESERVATION, recordAtomicKey, decodeRecordJson } from "./endpoint-records.js";
 import { assertLifecycleToken, endpointNameOf, endpointToken } from "./endpoint-subjects.js";
 import { parsePrincipalKey, isPrincipalOwnerToken } from "./subjects.js";
+import { isUserNkey } from "./identity.js";
 
 const isRec = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const uint = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -415,6 +416,12 @@ export interface CredentialLedgerRow {
   /** Monotonic: `active → revoked` only; a revoked row is never deleted. */
   state: "active" | "revoked";
   exp: number;
+  /** The user public key the credential authenticates as, recorded at issuance so a revocation can
+   *  name it at the broker. Absent on rows written before it was recorded; a key is never derived
+   *  from `holderPrincipal` (SPEC 13.1). */
+  credentialKey?: string;
+  /** The credential's issue time (JWT `iat`, Unix seconds), recorded with `credentialKey`. */
+  iat?: number;
 }
 
 /** Parse + validate a ledger row at its consuming boundary — closed schema, and the embedded
@@ -423,13 +430,15 @@ export interface CredentialLedgerRow {
 export function parseLedgerRow(raw: Uint8Array, key: string): CredentialLedgerRow {
   const o = decodeRecordJson(raw, key);
   if (!isRec(o)) throw new EpEnvelopeError("internal", `the credential-ledger row ${key} is not an object`);
-  const allowed = new Set(["credentialId", "holderPrincipal", "lifecycleUid", "endpoint", "serviceConnection", "sourceChain", "state", "exp"]);
+  const allowed = new Set(["credentialId", "holderPrincipal", "lifecycleUid", "endpoint", "serviceConnection", "sourceChain", "state", "exp", "credentialKey", "iat"]);
   for (const k of Object.keys(o)) if (!allowed.has(k)) throw new EpEnvelopeError("internal", `the credential-ledger row ${key} carries the unknown field "${k}" (closed schema, SPEC 13.1)`);
   if (
     typeof o.credentialId !== "string" || typeof o.holderPrincipal !== "string" || typeof o.lifecycleUid !== "string" ||
     (o.state !== "active" && o.state !== "revoked") || !uint(o.exp)
   )
     throw new EpEnvelopeError("internal", `the credential-ledger row ${key} does not validate (id/holder/uid/state/exp); a garbled row never authorizes (SPEC 13.1)`);
+  if ((o.credentialKey !== undefined && !isUserNkey(o.credentialKey)) || (o.iat !== undefined && !uint(o.iat)) || ((o.credentialKey === undefined) !== (o.iat === undefined)))
+    throw new EpEnvelopeError("internal", `the credential-ledger row ${key} carries a malformed credentialKey/iat (a user public key and its issue time, recorded together, SPEC 13.1)`);
   try {
     assertSourceChain(o.sourceChain, `row ${key} sourceChain`);
     assertCredentialIdTail(o.credentialId, `row ${key} credentialId`);

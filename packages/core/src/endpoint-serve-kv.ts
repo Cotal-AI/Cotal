@@ -145,6 +145,7 @@ export function serveIssuanceGateKv(kv: KV, space: string, args: { endpoint: str
         credentialId: row.credentialId, holderPrincipal: row.holderPrincipal,
         lifecycleUid: instanceId, endpoint, sourceChain: [...row.sourceChain], state: "active", exp: row.exp,
         ...(row.serviceConnection ? { serviceConnection: row.serviceConnection } : {}),
+        ...(row.iat !== undefined ? { credentialKey: row.credentialKey, iat: row.iat } : {}),
       };
       const rowKey = epcredRowKey(endpoint, instanceId, row.credentialId);
       // Round-trip the writer's own bytes through the consuming parser BEFORE the create: a row
@@ -473,7 +474,8 @@ export function endpointRegistrationBarrier(
         // nkey in serviceConnection. Gate coordinates below are placeholders, not fresh authority;
         // the barrier revokes by credentialId and evicts by holderPrincipal.
         rows.push({
-          credentialId: led.credentialId, credentialKey: led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+          credentialId: led.credentialId, credentialKey: led.credentialKey ?? led.serviceConnection?.userNkey ?? "", holderPrincipal: led.holderPrincipal,
+          ...(led.iat !== undefined ? { iat: led.iat } : {}),
           ...(led.serviceConnection ? { serviceConnection: led.serviceConnection } : {}),
           endpoint, lifecycleUid: instanceId, sourceChain: led.sourceChain, state: led.state, exp: led.exp,
           generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
