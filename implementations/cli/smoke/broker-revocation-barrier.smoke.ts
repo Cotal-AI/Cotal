@@ -28,7 +28,7 @@ import {
   type EpServeLedgerRow, type Identity, type SpaceAuth,
 } from "@cotal-ai/core";
 import { getSpaceAuth, putSpaceAuth, replaceSpaceAccountAuth, retainSystemSigningSeed, revokeUserKeysAtBroker, workspaceSecretStore } from "@cotal-ai/workspace";
-import { createSuite, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "../../../packages/core/smoke/_free-port.js";
 
 const EXPECTED_CELLS = 13;
@@ -84,6 +84,7 @@ async function stack(kind: "memory" | "full", label: string, extraAccounts: { pu
   const conf = join(root, "server.conf"), jwts = join(root, "jwts");
   mkdirSync(jwts, { recursive: true });
   let proc: ChildProcess | undefined;
+  let release: (() => void) | undefined;
   const start = async () => {
     const saved = (await getSpaceAuth(store, space))!;
     writeFileSync(conf, serverConfig(broker, [{ space, account: saved.account }], {
@@ -91,9 +92,10 @@ async function stack(kind: "memory" | "full", label: string, extraAccounts: { pu
       ...(kind === "full" ? { accountResolver: { kind: "full" as const, directory: jwts, limit: 1000, intervalMs: 60_000 } } : {}),
     }));
     proc = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
+    release = teardownOnSignal(proc, root);
     for (let i = 0; i < 50 && !(await isReachable(servers)); i++) await wait(100);
   };
-  const stop = async () => { proc?.kill(); await wait(400); };
+  const stop = async () => { release?.(); release = undefined; await wait(400); };
   await start();
   const target = { space, servers, store, observerCreds, log: () => {} };
   const loader = await connect({ servers, ...standaloneConnectOpts({ creds: await signedUser(auth, newIdentity(), { exp: now() + 3600, actor: "loader" }), tls: false }), maxReconnectAttempts: -1, reconnectTimeWait: 200 });
@@ -214,6 +216,7 @@ for (const kind of ["memory", "full"] as const) {
       transport: { kind: "plaintext" }, port: Number(new URL(s.servers).port), storeDir: join(s.root, "js"), extraAccounts: [{ pub: callout.account.pub, jwt: callout.account.jwt }],
     }));
     const proc = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
+    const releaseUser = teardownOnSignal(proc, s.root);
     try {
       for (let i = 0; i < 50 && !(await isReachable(s.servers)); i++) await wait(100);
       const serveId = newIdentity();
@@ -225,7 +228,7 @@ for (const kind of ["memory", "full"] as const) {
       check("user-auth space: the data-account serve JWT's live connection is closed and a fresh connect is refused after the takeover's step",
         res === "ok" && heldClosed && (await tryConnect(s.servers, serve)) === "refused", { res, heldClosed, fresh: await tryConnect(s.servers, serve) });
       await held.close().catch(() => {});
-    } finally { proc.kill(); await wait(400); }
+    } finally { releaseUser(); await wait(400); }
   } catch (e) {
     check("user-auth: the cell ran to completion", false, (e as Error).stack ?? String(e));
   } finally {

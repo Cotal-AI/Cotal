@@ -48,6 +48,7 @@ import {
   provisionEndpointGateOpen, serveIssuanceGateKv, endpointRegistrationBarrier,
   epgateKey, parseEndpointGate, evictDeniedPrincipal, evictDeniedPrincipals, observePrincipalLiveness, mintLifecycleUid,
   MEMBERSHIP_INBOX_PREFIX,
+  loadEndpointRepairCursor, addAccountRevocations, mintClaimsUpdaterCreds, pushAccountClaim,
 } from "@cotal-ai/core";
 import { holderLivenessFromReply } from "../src/holder-liveness.js";
 import { GateReconcileRefused, reconcileEndpointGate, type GateReconcileCondition, type HolderLiveness } from "../src/reconcile-gate.js";
@@ -483,6 +484,82 @@ try {
       r.ok === false && r.condition === "eviction-unverified", r);
     const still = parseEndpointGate((await kv.get(epgateKey(ENDPOINT, instanceId)))!.value, epgateKey(ENDPOINT, instanceId));
     check("REFUSAL 6: the gate stays frozen (the probe is a precondition ON TOP OF the barrier, not a replacement)", still.state === "frozen", still);
+  }
+
+  // ---------- KEYED REPAIR: more than one key batch, per-key progress, and the broker step on every attempt ----------
+  // One holder carries 300 superseded keys (more than one 256-key eviction batch). Three of them hold live
+  // connections, and one more connection under the same principal is on a key that is NOT superseded. The
+  // real evictor runs by key. The first attempt's step refuses after the cursor is bound; the second is a
+  // resumed attempt and must still run the step for the whole key set before any eviction.
+  {
+    const instanceId = mintLifecycleUid();
+    const actor = `h${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const principal = principalKey(DEV_OWNER, actor).key;
+    const kv = await execFor(instanceId);
+    await provisionEndpointGateOpen(kv, { endpoint: ENDPOINT, instanceId, principal });
+    const gate = serveIssuanceGateKv(kv, space, { endpoint: ENDPOINT, instanceId });
+    const ids = Array.from({ length: 300 }, () => newIdentity());
+    const now = Math.floor(Date.now() / 1000);
+    for (const id of ids)
+      await gate.stage({
+        credentialId: mintLifecycleUid(), credentialKey: id.id, iat: now, holderPrincipal: principal, endpoint: ENDPOINT, lifecycleUid: instanceId,
+        sourceChain: ["root"], state: "active", exp: now + 3600, generation: 0, processEpoch: 0, registrationRevision: 0, nameAuthorityRevision: 0,
+      });
+    const liveOn = async (id: ReturnType<typeof newIdentity>) => {
+      const creds = await mintCreds(auth, id, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: mintLifecycleUid() });
+      const nc = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds, tls: false }), maxReconnectAttempts: 0 });
+      holderConns.push(nc);
+      return nc;
+    };
+    const superseded = [await liveOn(ids[0]!), await liveOn(ids[150]!), await liveOn(ids[299]!)];
+    const successor = await liveOn(newIdentity());
+    const observed = (await gate.observe())!;
+    await endpointRegistrationBarrier(kv, space, { endpoint: ENDPOINT, instanceId, opId: mintLifecycleUid() }).freeze(observed.revision);
+    const evictNotes: unknown[] = [];
+    const keyedEvict = async (principals: readonly string[], userKeys?: readonly string[]): Promise<boolean[]> => {
+      const res = await evictDeniedPrincipals(observerNc!, evictorNc!, auth.account.pub, principals, { ...SWEEP, ...(userKeys ? { userKeys } : {}) });
+      evictNotes.push(res.map((r) => ({ kicked: r.kicked, note: r.note })));
+      return res.map((r) => r.verifiedGone);
+    };
+    const batches: number[] = [];
+    const stepCalls: number[] = [];
+    let claimJwt = auth.account.jwt;
+    let refuseStep = true;
+    // The freeze-holder must read gone for the repair to start; its key-less successor stays connected, so the
+    // probe is answered for the principal's superseded keys alone: the cell is about what the repair does next.
+    const base = {
+      kv, recordsKv, space, endpoint: ENDPOINT, instanceId, probeHolder: async () => ({ state: "gone" as const, detail: "cell" }), log: () => {},
+      evictHolders: async (h: readonly string[], k?: readonly string[]) => { batches.push(k?.length ?? -1); return keyedEvict(h, k); },
+      // A real broker revocation: the account claim re-signed with the keys, pushed with a one-shot $SYS user.
+      revokeAtBroker: async (keys: readonly { key: string; at: number }[]) => {
+        stepCalls.push(keys.length);
+        if (refuseStep) throw new Error("cell: the step refused");
+        claimJwt = await addAccountRevocations(auth.operator.seed, claimJwt, keys);
+        const pusher = newIdentity();
+        const pnc = await connect({ servers: SERVERS, authenticator: credsAuthenticator(enc(await mintClaimsUpdaterCreds({ pub: auth.sys.pub, signingSeed: auth.sys.signingSeed! }, auth.account.pub, pusher))), inboxPrefix: `_INBOX_${pusher.id}`, maxReconnectAttempts: 0 });
+        try { await pushAccountClaim(pnc, { accountJwt: claimJwt, expectedServerIds: [pnc.info!.server_id], maxWaitMs: 5_000 }); } finally { await pnc.close(); }
+      },
+    };
+    const first = await attempt(base);
+    const cursorAfterFirst = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
+    check("KEYED REPAIR: a refusing broker step refuses `broker-revocation-refused`, evicts nothing, and leaves the cursor bound to the 300 keys",
+      first.ok === false && first.condition === "broker-revocation-refused" && batches.length === 0 && superseded.every((c) => !c.isClosed())
+        && cursorAfterFirst?.cursor.userKeys?.length === 300 && (cursorAfterFirst.cursor.revokedKeys ?? []).length === 0, { first, batches, stepCalls });
+    refuseStep = false;
+    const second = await attempt(base);
+    // The broker step closes the superseded connections before any eviction runs; the client sees its close a
+    // little later, so wait for it rather than read it once.
+    for (let t = 0; t < 5_000 && !superseded.every((c) => c.isClosed()); t += 100) await wait(100);
+    const cursorAfterSecond = await loadEndpointRepairCursor(kv, ENDPOINT, instanceId);
+    check("KEYED REPAIR: the resumed attempt runs the broker step again for all 300 keys before evicting",
+      stepCalls.length === 2 && stepCalls[1] === 300, stepCalls);
+    check("KEYED REPAIR: eviction runs in key batches of at most 256 (256 then 44), closes every superseded connection and leaves the successor's key connected",
+      second.ok === true && JSON.stringify(batches) === JSON.stringify([256, 44]) && superseded.every((c) => c.isClosed()) && !successor.isClosed(),
+      { second: second.ok ? "ok" : second, batches, closed: superseded.map((c) => c.isClosed()), successorClosed: successor.isClosed(), cursor: cursorAfterSecond?.cursor.verifiedKeys?.length, evictNotes: JSON.stringify(evictNotes) });
+    const fresh = await connect({ servers: SERVERS, ...standaloneConnectOpts({ creds: await mintCreds(auth, ids[42]!, "agent", { principal: { owner: DEV_OWNER, actor }, lifecycleUid: mintLifecycleUid() }), tls: false }), maxReconnectAttempts: 0 })
+      .then(async (c) => { await c.close(); return "accepted"; }, (e: Error) => e.message);
+    check("KEYED REPAIR: a superseded key with no live connection is refused at connect after the repair", /Authorization Violation|revoked/i.test(fresh), fresh);
+    await successor.close();
   }
 
   // ---------- The probe is READ-ONLY: observing a live holder never disturbs it ----------

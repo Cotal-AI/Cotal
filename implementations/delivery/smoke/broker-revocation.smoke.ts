@@ -12,7 +12,12 @@
  *    the newest claim and every key is refused;
  *  - a stripped signer, a missing system seed and a clustered (unproven) topology each refuse and revoke nothing;
  *  - `auth revoke-credential`'s writer and the step write only the account record; the broker record is untouched;
- *  - another space's account is untouched.
+ *  - another space's account is untouched;
+ *  - a real unanswered push (the broker paused with SIGSTOP mid-publication) leaves the note, written before
+ *    the send, naming that run; the next revocation refuses; after a restart it publishes (8a);
+ *  - an injected store's note is durable in the store: a fresh process on the same broker run still refuses;
+ *  - a broker at the same address that this root's records do not own is not accepted as the replacement;
+ *  - an account with no live connection still has its single server proven.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,15 +26,15 @@ import { join } from "node:path";
 import { connect, type NatsConnection } from "@nats-io/transport-node";
 import {
   accountRevocations, createBrokerAuth, createSpaceAccountAuth, composeSpaceAuth, credsClaims, isReachable, mintCreds,
-  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, type SpaceAuth,
+  mintMembershipObserverCreds, newIdentity, serverConfig, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import {
-  BROKER_AUTH_KEY, authDir, getSpaceAuth, putSpaceAuth, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment, workspaceSecretStore,
+  BROKER_AUTH_KEY, authDir, getSpaceAuth, putSpaceAuth, recordMesh, retainSystemSigningSeed, revokeUserKeysAtBroker, spaceSegment, workspaceSecretStore,
 } from "@cotal-ai/workspace";
-import { createSuite, SMOKE_BROKER_TOKEN } from "@cotal-ai/smoke-kit";
+import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 27;
+const EXPECTED_CELLS = 33;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -64,16 +69,24 @@ async function stack(kind: "memory" | "full", label: string) {
     }));
   };
   let proc: ChildProcess | undefined;
+  let release: (() => void) | undefined;
   const start = async () => {
     await render();
     proc = spawn("nats-server", ["-c", conf], { stdio: "ignore" });
+    release = teardownOnSignal(proc, root);
     for (let i = 0; i < 50 && !(await isReachable(servers)); i++) await wait(100);
   };
-  const stop = async () => { proc?.kill(); await new Promise((r) => setTimeout(r, 400)); };
+  const stop = async () => { release?.(); release = undefined; await new Promise((r) => setTimeout(r, 400)); };
   await start();
+  // This root started this broker, as `cotal up` records it: what recovery after an unanswered push proves.
+  const own = () => recordMesh({ space, server: servers, root, mode: "auth", origin: "up", ts: new Date().toISOString() });
+  own();
   const target = { space, servers, store, observerCreds, log: () => {} };
-  return { root, servers, broker, auth, otherAuth, space, other, store, target, start, stop, cleanup: async () => { await stop(); rmSync(root, { recursive: true, force: true }); } };
+  return { root, servers, broker, auth, otherAuth, space, other, store, target, start, stop, own, proc: () => proc, cleanup: async () => { await stop(); rmSync(root, { recursive: true, force: true }); } };
 }
+
+// The machine registry this suite writes is its own, never the operator's.
+process.env.COTAL_HOME = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "brhome-"));
 
 for (const kind of ["memory", "full"] as const) {
   const s = await stack(kind, kind.slice(0, 1));
@@ -135,6 +148,92 @@ for (const kind of ["memory", "full"] as const) {
     check(`${kind}: a confirmed publication clears the note`, existsSync(notePath) && JSON.parse(readFileSync(notePath, "utf8")) === null);
   } catch (e) {
     check(`${kind}: the cells ran to completion`, false, (e as Error).stack ?? String(e));
+  } finally {
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// 8a, driven for real: the broker is paused mid-publication, so the push is never answered.
+{
+  const s = await stack("memory", "p");
+  const conns: NatsConnection[] = [];
+  try {
+    const bystander = await mintCreds(s.auth, newIdentity(), "delivery");
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: bystander, tls: false }), maxReconnectAttempts: -1, reconnectTimeWait: 200 });
+    conns.push(hold);
+    const runId = hold.info!.server_id;
+    const victim = await mintCreds(s.auth, newIdentity(), "delivery");
+    const notePath = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
+    // Pause the broker once the claim is saved and the note written, i.e. while the push is in flight. The note
+    // file appearing is the signal; the push then waits on a server that reads nothing.
+    let paused = false;
+    const watcher = (async () => {
+      for (let i = 0; i < 400 && !paused; i++) {
+        if (existsSync(notePath) && JSON.parse(readFileSync(notePath, "utf8")) !== null) { s.proc()!.kill("SIGSTOP"); paused = true; }
+        else await wait(5);
+      }
+    })();
+    const unanswered = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(victim).sub!, at: Math.floor(Date.now() / 1000) }]));
+    await watcher;
+    const note = existsSync(notePath) ? JSON.parse(readFileSync(notePath, "utf8")) as { serverId?: string } | null : null;
+    s.proc()!.kill("SIGCONT");
+    check("a real unanswered push refuses, and the note written before the send names this broker run",
+      paused && unanswered !== "ok" && note?.serverId === runId, { paused, unanswered, note });
+    await wait(500);
+    const again = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("while that run lasts, the next revocation refuses, naming cotal down / cotal up", /never answered/.test(again) && /cotal up/.test(again), again);
+    for (const c of conns.splice(0)) await c.close().catch(() => {});
+    await s.stop(); await s.start();
+    const back = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: bystander, tls: false }), maxReconnectAttempts: -1 });
+    conns.push(back);
+    const recovered = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(victim).sub!, at: Math.floor(Date.now() / 1000) }]));
+    await wait(300);
+    check("after the owned broker restarts, the next revocation publishes, the paused one's key is refused, and the note clears",
+      recovered === "ok" && (await tryConnect(s.servers, victim)) === "refused" && JSON.parse(readFileSync(notePath, "utf8")) === null, recovered);
+  } catch (e) {
+    check("8a: the cells ran to completion", false, (e as Error).stack ?? String(e));
+  } finally {
+    try { s.proc()?.kill("SIGCONT"); } catch { /* gone */ }
+    for (const c of conns) await c.close().catch(() => {});
+    await s.cleanup();
+  }
+}
+
+// The note is durable for an injected store too, and recovery needs the owned broker, not any broker.
+{
+  const s = await stack("memory", "i");
+  const conns: NatsConnection[] = [];
+  try {
+    const values = new Map<string, string>();
+    const injectedStore = (): SecretStore => ({
+      identity: { kind: "injected", coordinate: `memory:${s.space}` },
+      get: async (k) => values.get(k), put: async (k, v) => { values.set(k, v); },
+      create: async (k, v) => { if (values.has(k)) return false; values.set(k, v); return true; }, delete: async (k) => { values.delete(k); },
+    });
+    // No connection is held: an account with nothing connected still has its single server proven.
+    const k = await mintCreds(s.auth, newIdentity(), "delivery");
+    const idle = await refusal(revokeUserKeysAtBroker({ ...s.target, store: injectedStore(), auth: structuredClone(s.auth) }, [{ key: credsClaims(k).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("an account with no live connection still proves its single server and publishes (FULL-style push applies on MEMORY once loaded)",
+      !/not proven|named no server/.test(idle), idle);
+    const hold = await connect({ servers: s.servers, ...standaloneConnectOpts({ creds: await mintCreds(s.auth, newIdentity(), "delivery"), tls: false }), maxReconnectAttempts: -1 });
+    conns.push(hold);
+    values.set(`${spaceSegment(s.space)}/claims-unconfirmed.json`, JSON.stringify({ v: 1, serverId: hold.info!.server_id, servers: s.servers, pushKey: newIdentity().id, at: new Date().toISOString() }));
+    // A new process: a new store handle over the same backing values, nothing carried in memory.
+    const fresh = await refusal(revokeUserKeysAtBroker({ ...s.target, store: injectedStore(), auth: structuredClone(s.auth) }, [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("an injected store's note survives a new process on the same broker run: the revocation refuses", /never answered/.test(fresh), fresh);
+    // A different broker at the same address, which this root's records do not name: not the owned broker's restart.
+    const heldRun = hold.info!.server_id;
+    for (const c of conns.splice(0)) await c.close().catch(() => {});
+    writeFileSync(join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`), JSON.stringify({ v: 1, serverId: heldRun, servers: s.servers, pushKey: newIdentity().id, at: new Date().toISOString() }));
+    await s.stop();
+    process.env.COTAL_HOME = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "brhome-other-"));
+    await s.start();
+    const foreign = await refusal(revokeUserKeysAtBroker(s.target, [{ key: credsClaims(await mintCreds(s.auth, newIdentity(), "delivery")).sub!, at: Math.floor(Date.now() / 1000) }]));
+    check("a new server at the same address that this root's records do not own is refused as the replacement",
+      /not the one this root's stack controller started/.test(foreign), foreign);
+  } catch (e) {
+    check("injected/ownership: the cells ran to completion", false, (e as Error).stack ?? String(e));
   } finally {
     for (const c of conns) await c.close().catch(() => {});
     await s.cleanup();
