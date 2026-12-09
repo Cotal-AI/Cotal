@@ -330,6 +330,7 @@ async function checkRenamedManagerInstall(): Promise<void> {
           await checkDeletedDaemonManagerUpdate({ entry: own.entry, launch: stage("deleted-daemon"), root, env, server });
           await checkGoneDaemonVariants({ own, stage, root, env, server });
           await checkGoneDaemonPcShapes({ own, stage, root, env, server });
+          await checkGoneDaemonHandover({ stage, root, env, server });
         }
         const childEnv = mode === "node-options" ? { ...env, NODE_OPTIONS: "--no-warnings" } : env;
         const child = spawn(process.execPath, [entry, "supervise", "--space", space, "--server", server], { cwd: project, env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
@@ -913,25 +914,31 @@ function goneRefuses(cell: string, update: UpdateFixture, pid: number): void {
 
 /** What the suite does not drive, named so a run shows it. */
 function notCovered(): void {
-  console.log("NOT COVERED gone-home daemon the third sentence's route rule: it is left out when COTAL_UPDATE_PARENT is set, and no cell drives the handover route or the in-place route (`update --self` needs a newer release and an installed layout)");
+  console.log("NOT COVERED gone-home daemon the in-place route (`update --self` outside a staged layout) and the installed child that sets COTAL_UPDATE_PARENT: no cell drives either");
+  console.log("NOT COVERED handover note for update-managers.ts:269 (\"user unavailable\"): it needs a live same-user process whose /proc status cannot be read, which no ordinary process gives and a stand-in would only imitate");
+  console.log("NOT COVERED handover note for update-managers.ts:286 (\"verb supervise\"): it needs a live Manager whose command line, working folder or environment cannot be read; the only process the suite has for that is the dumpability stand-in binary, which is not a Manager");
   console.log("NOT COVERED gone-home daemon the \"(process {pid})\" form: it needs a start that cannot be read, and a real host always has a readable start token, so only a hand-built pin could produce it");
 }
 
 type GoneCause = "source" | "loader" | "path" | "sourcePath" | "loaderPath";
 
+function causeText(kind: GoneCause): string {
+  return {
+    source: "it was started from source code",
+    loader: "it was started with a custom code loader",
+    path: "it was started with its own module search path (NODE_PATH)",
+    sourcePath: "it was started from source code and with its own module search path (NODE_PATH)",
+    loaderPath: "it was started with a custom code loader and its own module search path (NODE_PATH)",
+  }[kind];
+}
+
 /** The refusal an otherwise admissible leftover gets for the one thing the update cannot bound. A
  *  function, never a module-level value: the cells run before the module reaches a later `const`. */
 function causeRefusal(pid: number, kind: GoneCause): RegExp {
-  const cause = {
-    source: "it was started from source code",
-    loader: "it was started with a custom code loader",
-    path: "it was started with its own module search path \\(NODE_PATH\\)",
-    sourcePath: "it was started from source code and with its own module search path \\(NODE_PATH\\)",
-    loaderPath: "it was started with a custom code loader and its own module search path \\(NODE_PATH\\)",
-  }[kind];
+  const cause = causeText(kind).replace(/[()]/g, "\\$&");
   return new RegExp(`An agent host is still running on this computer \\(process ${pid}, started [^)]+ ago\\)\\. ` +
     `The Cotal folder it was started with no longer exists and ${cause}, so this update cannot tell which files it uses\\. ` +
-    `No package or connector was installed or replaced\\. If you no longer need that process, stop it with kill -TERM ${pid}, then run the update again\\.`);
+    `If you no longer need that process, stop it with kill -TERM ${pid}, then run the update again\\.`);
 }
 
 /** A cell that must refuse with the sentence for its cause. Any other refusal, or the old sentence, is
@@ -949,9 +956,8 @@ function pinnedUnchanged(cell: string, update: UpdateFixture): void {
   goneCell(`${cell} keeps today's sentence`);
 }
 
-/** Cells arranged like the reported leftover, driven through plain `cotal update`, the one route the
- *  suite can reach: in-place `update --self` needs a newer release from npm, and the handover route needs
- *  an installed layout and a staged copy, so the third sentence's route rule is not driven here. */
+/** Cells arranged like the reported leftover, driven through plain `cotal update`. The staged
+ *  `update --self` parent is driven by checkGoneDaemonHandover; the in-place route is not driven. */
 async function checkGoneDaemonPcShapes({ own, stage, root, env, server }: {
   own: { entry: string; prefix: string; mapping: string }; stage: (name: string) => GoneLaunch;
   root: string; env: NodeJS.ProcessEnv; server: string;
@@ -1136,6 +1142,217 @@ async function checkGoneDaemonPcShapes({ own, stage, root, env, server }: {
       pinnedUnchanged("an open file in the updated home's state, with a loader and NODE_PATH also present", update);
     } finally { rmSync(daemon.heldReference, { force: true }); }
   });
+}
+
+type HandoverHost = { kind: "unbounded"; cause: GoneCause } | { kind: "unproven" } | { kind: "record"; path: string };
+interface HandoverRun { output: string; code: number | null; signal: NodeJS.Signals | null; requests: string[]; stray: string[] }
+
+/** One named line per check, so a red run says which of them the note fails. */
+function handoverCheck(cell: string, check: string, ok: boolean, detail: string): void {
+  if (ok) return goneCell(`${cell}: ${check}`);
+  goneReds.push(`${cell}: ${check}`);
+  console.log(`RED gone-home daemon ${cell} (${check}): ${detail}`);
+}
+
+/** What the staged `update --self` run printed around the retained-Manager note, then each check on the note. */
+function checkHandoverNote(cell: string, run: HandoverRun, host: HandoverHost, pid: number): void {
+  const lines = run.output.split("\n");
+  const at = lines.findIndex(line => line.startsWith("Managers outside the machine daemon were not all read ("));
+  const note = at >= 0 ? lines[at]! : undefined;
+  console.log(`OBSERVED gone-home daemon ${cell}: exit=${run.code ?? `signal ${run.signal}`} note=${note === undefined ? "none printed" : JSON.stringify(note)}`);
+  if (note === undefined) console.log(`OBSERVED gone-home daemon ${cell}: whole output=${JSON.stringify(run.output)}`);
+  else console.log(`OBSERVED gone-home daemon ${cell}: lines before=${JSON.stringify(lines.slice(Math.max(0, at - 4), at))} lines after=${JSON.stringify(lines.slice(at + 1, at + 5))}`);
+  console.log(`OBSERVED gone-home daemon ${cell}: registry requests=${JSON.stringify(run.requests)}`);
+  const refusing = lines.find(line => /✗|refused|cannot be established/.test(line));
+  handoverCheck(cell, "the note is printed", note !== undefined, `the run printed no note; first refusing line: ${JSON.stringify(refusing)}`);
+  handoverCheck(cell, "the update carried on: exit code 0", run.code === 0, `exit=${run.code} signal=${run.signal}`);
+  const next = lines.findIndex((line, index) => at >= 0 && index > at && line.includes("new version installed and verified"));
+  handoverCheck(cell, "the update carried on: the next step's line follows the note", next > at && at >= 0, "no \"new version installed and verified\" line after the note");
+  handoverCheck(cell, "only the fixture registry was used", run.stray.length === 0 && !/npmjs\.org/.test(run.output), `requests the fixture does not serve: ${JSON.stringify(run.stray)}`);
+  if (note === undefined) return;
+  for (const text of ["kill -TERM", "run the update again", "retry once it exits", "confirm this is still the named process", "No package or connector was installed or replaced",
+    "stop it through its original host", "inspect the named local process", "restore its identity record", "before retrying"])
+    handoverCheck(cell, `the note does not carry "${text}"`, !note.includes(text), "the note carries it");
+  const frame = "Managers outside the machine daemon were not all read (";
+  if (host.kind === "record") {
+    const wanted = `${frame}local Manager continuity cannot be established: unresolved process record ${host.path}); each keeps running the version it loaded`;
+    return handoverCheck(cell, "the note names the cause only", note === wanted, `wanted ${JSON.stringify(wanted)}`);
+  }
+  if (host.kind === "unproven") {
+    const wanted = new RegExp(`^${frame.replace("(", "\\(")}local Manager continuity cannot be established: Manager pid ${pid}, user ${process.getuid!()}, verb __daemon-manager has no proven CLI entry and may hold this installation's state; started [^;]+\\)\\); each keeps running the version it loaded$`);
+    return handoverCheck(cell, "the note ends at the start time", wanted.test(note), "the note is not the unproven host's cause cut before the advice");
+  }
+  const age = /process \d+, started ([^)]+) ago\)/.exec(note)?.[1];
+  const wanted = age === undefined ? undefined : `${frame}an agent host is still running (process ${pid}, started ${age} ago); the Cotal folder it was started with no longer exists and ${causeText(host.cause)}, so this update cannot tell which files it uses); each keeps running the version it loaded`;
+  handoverCheck(cell, "the note names the cause only", note === wanted, `wanted ${JSON.stringify(wanted)}`);
+}
+
+/** A registry on loopback that serves one release above the installed one, whose staged copy declares a
+ *  pre-install check that reports no daemon, so the real `update --self` parent reaches its Manager step.
+ *  It answers nothing else and lists what it was asked, so a request anywhere else is visible. */
+async function startHandoverRegistry(root: string, name: string, version: string) {
+  const { createHash } = await import("node:crypto");
+  const dir = join(root, `${name}-target`), pkg = join(dir, "package"), archive = join(root, `${name}-target.tgz`);
+  mkdirSync(join(pkg, "dist"), { recursive: true });
+  const entry = `#!/usr/bin/env node\nconsole.log('cotal-ai ${version}');\n`;
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "cotal-ai", version, bin: { cotal: "dist/cotal.js" }, cotalPreinstall: { v: 1, entry: "dist/preinstall.js" } }));
+  writeFileSync(join(pkg, "dist/cotal.js"), entry, { mode: 0o755 });
+  writeFileSync(join(pkg, "dist/cotal-program.js"), entry.replace(/^#!.*\n/, ""));
+  writeFileSync(join(pkg, "dist/preinstall.js"), `const { nonce, installedEntry } = JSON.parse(process.argv[2]); console.log('COTAL_PREINSTALL_RESULT ' + JSON.stringify({ v: 1, nonce, installedEntry, hostedSpaces: [], occupied: 0, admission: { disposition: 'restart-empty', occupied: 0, hostedSpaces: [] } }));\n`);
+  const packed = spawnSync("tar", ["-czf", archive, "-C", dir, "package"], { encoding: "utf8", timeout: 20_000 });
+  assert.equal(packed.status, 0, packed.stderr);
+  const bytes = readFileSync(archive), requests: string[] = [], stray: string[] = [];
+  let origin = "";
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent((request.url ?? "").split("?")[0]!);
+    requests.push(`${request.method} ${path}`);
+    if (path === `/${version}.tgz`) return void response.end(bytes);
+    if (path !== "/cotal-ai") { stray.push(`${request.method} ${path}`); return void response.writeHead(404).end("not served by the fixture"); }
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ name: "cotal-ai", "dist-tags": { latest: version }, time: { [version]: new Date().toISOString() }, versions: { [version]: {
+      name: "cotal-ai", version, bin: { cotal: "dist/cotal.js" }, cotalPreinstall: { v: 1, entry: "dist/preinstall.js" },
+      dist: { tarball: `${origin}/${version}.tgz`, integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}` } } } }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const close = async () => {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(archive, { force: true });
+  };
+  return { origin, requests, stray, close };
+}
+
+/** The staged `update --self` parent is the one process that prints the note about Managers outside the
+ *  machine daemon: it reads the census after it has installed the new version beside the running one and
+ *  before it switches to it. The cells run it for real, in an installed layout beside a leftover host,
+ *  against a loopback registry. */
+async function checkGoneDaemonHandover({ stage, root, env, server }: {
+  stage: (name: string) => GoneLaunch; root: string; env: NodeJS.ProcessEnv; server: string;
+}): Promise<void> {
+  if (!plainScope()) return skipGone("handover cells (loader, NODE_PATH, unproven host)");
+  const { copyFileSync, cpSync, existsSync, realpathSync, symlinkSync } = await import("node:fs");
+  const { dirname } = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const repo = join(import.meta.dirname, "../../..");
+  const installedVersion = JSON.parse(readFileSync(join(repo, "bin/package.json"), "utf8")).version as string;
+  const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(installedVersion);
+  assert.ok(parts, `the installed version ${installedVersion} is a plain release number`);
+  const target = `${parts[1]}.${parts[2]}.${Number(parts[3]) + 1}`;
+  const install = (name: string) => {
+    const prefix = join(root, `${name}-installed`), pkg = join(prefix, "lib/node_modules/cotal-ai");
+    cpSync(join(repo, "bin/dist"), join(pkg, "dist"), { recursive: true });
+    copyFileSync(join(repo, "bin/package.json"), join(pkg, "package.json"));
+    symlinkSync(join(repo, "bin/node_modules"), join(pkg, "node_modules"));
+    mkdirSync(join(prefix, "bin"));
+    symlinkSync("../lib/node_modules/cotal-ai/dist/cotal.js", join(prefix, "bin/cotal"));
+    return { prefix, entry: realpathSync(join(pkg, "dist/cotal.js")) };
+  };
+  const loaderFiles = (name: string) => {
+    const dir = join(root, `${name}-loader`), file = join(dir, "loader.mjs");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(file, "export {};\n");
+    return { dir, preload: ["--max-semi-space-size=1", "--import", pathToFileURL(file).href] };
+  };
+  const cell = async (name: string, label: string, host: HandoverHost, options: Partial<GoneDaemonOptions>,
+    arrange: (daemon: GoneDaemon) => Promise<void>, plainControl = false) => withGoneDaemon({ name, launch: stage(name), root, env, server, ...options }, async daemon => {
+    daemon.goneLaunch();
+    daemon.goneHome();
+    await arrange(daemon);
+    const { NODE_PATH: _hostOnly, ...updaterEnv } = daemon.peerEnv;
+    const installed = install(name), updateRoot = join(root, `${name}-update`);
+    const fixture = updateFixture(installed.entry, updateRoot, updaterEnv, daemon.space, daemon.pid);
+    if (plainControl && host.kind === "unbounded") {
+      plainRouteControl(label, fixture, daemon.pid, host.cause);
+      installerReconcileControl(label, fixture, installed.entry, daemon.pid, host.cause);
+    }
+    await handover(name, label, host, daemon.pid, installed, updateRoot, fixture, () => fixture.assertManagerStillRunning(label));
+  });
+  const handover = async (name: string, label: string, host: HandoverHost, pid: number, installed: { prefix: string; entry: string },
+    updateRoot: string, fixture: UpdateFixture, after: () => void) => {
+    const registry = await startHandoverRegistry(root, name, target);
+    const childEnv: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(fixture.updater).filter(([key]) => !/^npm_config_|^(?:https?_proxy|all_proxy|no_proxy)$/i.test(key))),
+      PATH: env.PATH, npm_config_registry: registry.origin, npm_config_cache: join(root, `${name}-npm-cache`), npm_config_prefix: installed.prefix,
+      npm_config_userconfig: join(root, `${name}-userconfig`), npm_config_globalconfig: join(root, `${name}-globalconfig`),
+      npm_config_update_notifier: "false", npm_config_audit: "false", npm_config_fund: "false",
+      HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" };
+    const child = spawn(process.execPath, [installed.entry, "update", "--self", "--plain"], { cwd: updateRoot, env: childEnv, stdio: ["ignore", "pipe", "pipe"], detached: true });
+    const cleanup = ownUpdateGroup(child, 240_000);
+    let output = "";
+    for (const pipe of [child.stdout, child.stderr]) pipe.on("data", chunk => { output += chunk; });
+    try {
+      const [code, signal] = await once(child, "close") as [number | null, NodeJS.Signals | null];
+      checkHandoverNote(label, { output, code, signal, requests: registry.requests, stray: registry.stray }, host, pid);
+      after();
+    } finally {
+      await cleanup();
+      await registry.close();
+      for (const path of [installed.prefix, join(root, `${name}-npm-cache`)]) rmSync(path, { recursive: true, force: true });
+    }
+  };
+  const loader = loaderFiles("gone-handover-loader");
+  await cell("gone-handover-loader", "handover, a custom code loader", { kind: "unbounded", cause: "loader" }, { preload: loader.preload }, async daemon => {
+    rmSync(loader.dir, { recursive: true });
+    assert.ok(readFileSync(`${daemon.proc}/cmdline`, "utf8").split("\0").includes("--import") && !existsSync(loader.dir), "the host runs behind a loader whose file no longer exists");
+  }, true);
+  const absent = join(root, "gone-handover-path-absent");
+  await cell("gone-handover-path", "handover, NODE_PATH", { kind: "unbounded", cause: "path" }, { extraEnv: { NODE_PATH: absent } }, async daemon => {
+    assert.ok(readFileSync(`${daemon.proc}/environ`, "utf8").split("\0").includes(`NODE_PATH=${absent}`), "the host has NODE_PATH set");
+  });
+  await cell("gone-handover-unproven", "handover, an unproven host", { kind: "unproven" }, {}, async daemon => {
+    const children = () => readFileSync(`${daemon.proc}/task/${daemon.pid}/children`, "utf8").trim();
+    daemon.control({ child: true });
+    await waitUntil("fixture daemon did not start a child", () => children() !== "");
+  });
+  // A registered space whose Manager record holds no process number: the census cannot resolve it
+  // (update-managers.ts blocked()). No host is involved; the record is the whole arrangement.
+  const { canonicalLocalProcessPath, MANAGER_PIDFILE } = await import("@cotal-ai/workspace");
+  const name = "gone-handover-record", project = join(root, `${name}-project`), space = `${name}-${process.pid}`;
+  mkdirSync(join(project, ".cotal"), { recursive: true, mode: 0o700 });
+  const pidfile = canonicalLocalProcessPath(MANAGER_PIDFILE, { root: project, space });
+  mkdirSync(dirname(pidfile), { recursive: true, mode: 0o700 });
+  writeFileSync(pidfile, "not-a-process-number\n", { mode: 0o600 });
+  const installed = install(name), updateRoot = join(root, `${name}-update`);
+  const fixture = updateFixture(installed.entry, updateRoot, env, space, process.pid);
+  const previousHome = process.env.COTAL_HOME;
+  process.env.COTAL_HOME = fixture.updater.COTAL_HOME;
+  try { recordMesh({ space, server, root: project, mode: "open", origin: "manual", ts: new Date().toISOString() }); }
+  finally { if (previousHome === undefined) delete process.env.COTAL_HOME; else process.env.COTAL_HOME = previousHome; }
+  await handover(name, "handover, an unresolved Manager record", { kind: "record", path: pidfile }, process.pid, installed, updateRoot, fixture, () => {});
+}
+
+/** The refusal for a leftover the update cannot bound: three sentences, none about what was installed. */
+function unboundedSentence(pid: number, age: string, cause: GoneCause): string {
+  return `An agent host is still running on this computer (process ${pid}, started ${age} ago). The Cotal folder it was started with no longer exists and ${causeText(cause)}, ` +
+    `so this update cannot tell which files it uses. If you no longer need that process, stop it with kill -TERM ${pid}, then run the update again.`;
+}
+
+/** Prints a refusing route's stderr, then checks it is the three-sentence text exactly and says nothing about what was installed. */
+function checkLeftoverRefusal(label: string, stderr: string, pid: number, cause: GoneCause): void {
+  console.log(`OBSERVED gone-home daemon ${label}: refusal=${JSON.stringify(stderr)}`);
+  const age = new RegExp(`An agent host is still running on this computer \\(process ${pid}, started ([^)]+) ago\\)\\. `).exec(stderr)?.[1];
+  const whole = age === undefined ? undefined : unboundedSentence(pid, age, cause);
+  handoverCheck(label, "the refusal is the three-sentence text exactly", whole !== undefined && stderr.includes(whole), `wanted ${JSON.stringify(whole)}`);
+  handoverCheck(label, "the refusal does not carry \"No package or connector was installed or replaced\"", !stderr.includes("No package or connector was installed or replaced"), "the refusal carries it");
+}
+
+/** The same leftover on the plain route still refuses, with the three-sentence text. */
+function plainRouteControl(label: string, fixture: UpdateFixture, pid: number, cause: GoneCause): void {
+  let stderr: string;
+  try { stderr = fixture.refusedRaw(`${label} on the plain route`); }
+  catch (error) { return handoverCheck(`${label}, plain route`, "the plain route still refuses", false, refusalLine(error)); }
+  checkLeftoverRefusal(`${label}, plain route`, stderr, pid, cause);
+}
+
+/** The command install.sh runs after it installs the package (install.sh:1668), run here directly. It is the
+ *  installer's reconcile command, not the installer: no package is installed and install.sh is not driven. */
+function installerReconcileControl(label: string, fixture: UpdateFixture, entry: string, pid: number, cause: GoneCause): void {
+  const result = spawnSync(process.execPath, [entry, "update"], { cwd: fixture.updater.HOME, encoding: "utf8", timeout: 60_000, env: { ...fixture.updater, COTAL_INSTALL_RECONCILE: "1" } });
+  const name = `${label}, the installer's reconcile command (COTAL_INSTALL_RECONCILE=1 cotal update), not install.sh`;
+  if (result.error || result.status !== 1) return handoverCheck(name, "the command refuses with exit 1", false, `status=${result.status} signal=${result.signal} error=${result.error?.message} output=${JSON.stringify(result.stdout + result.stderr)}`);
+  checkLeftoverRefusal(name, result.stderr, pid, cause);
+  fixture.assertManagerStillRunning(name);
 }
 
 async function checkDeletedServiceManagerUpdate({ entry, launch, root, env, server }: {

@@ -6,6 +6,7 @@ import { serviceDefinitionStore } from "./service-definitions.js";
 import { localServiceRecordSpaces, serviceInstances } from "./service-instances.js";
 import { localCustody, stateOverlap, updateWriteRoots } from "./update-manager-service-linux.js";
 import { startedAgo } from "./update-manager-age-linux.js";
+import { UpdateCensusRefusal } from "./update-census-refusal.js";
 import { readStateReferences, readSupervisorEnvironment, type StateReferences } from "./update-manager-state-linux.js";
 
 const code = (error: unknown) => (error as NodeJS.ErrnoException).code;
@@ -262,20 +263,19 @@ const CAUSES: Record<GoneCause, string> = {
   loaderPath: "it was started with a custom code loader and its own module search path (NODE_PATH)",
 };
 
-/** The refusal for a host whose loaded code the update cannot bound. The third sentence is left out on the
- *  handover route, where the new package is already installed, which the update's own child marks with
- *  its parent's process number. */
-export function unboundedHostRefusal(pin: ProcessIdentityRecord, cause: GoneCause): string {
+/** The refusal for a host whose loaded code the update cannot bound. Its message says nothing about what
+ *  the route around it installed. */
+function unboundedHostRefusal(pin: ProcessIdentityRecord, cause: GoneCause): UpdateCensusRefusal {
   const age = startedAgo(pin.token), who = age === undefined ? `process ${pin.pid}` : `process ${pin.pid}, started ${age} ago`;
-  const untouched = process.env.COTAL_UPDATE_PARENT ? "" : "No package or connector was installed or replaced. ";
-  return `An agent host is still running on this computer (${who}). The Cotal folder it was started with no longer exists and ${CAUSES[cause]}, ` +
-    `so this update cannot tell which files it uses. ${untouched}If you no longer need that process, stop it with kill -TERM ${pin.pid}, then run the update again.`;
+  const tail = `no longer exists and ${CAUSES[cause]}, so this update cannot tell which files it uses`;
+  return new UpdateCensusRefusal(`an agent host is still running (${who}); the Cotal folder it was started with ${tail}`,
+    `An agent host is still running on this computer (${who}). The Cotal folder it was started with ${tail}. If you no longer need that process, stop it with kill -TERM ${pin.pid}, then run the update again.`);
 }
 
 /** True for a host to skip; throws the cause sentence for one that is unbounded; false for any other refusal. */
 export function admitGoneDaemon(pin: ProcessIdentityRecord | { pid: number }, uid: number, argv: readonly string[],
   cwd: string | undefined, env: NodeJS.ProcessEnv, entry: string): boolean {
   const verdict = goneStandaloneDaemon(pin, uid, argv, cwd, env, entry);
-  if (verdict.kind === "unbounded" && "token" in pin) throw new Error(unboundedHostRefusal(pin, verdict.cause));
+  if (verdict.kind === "unbounded" && "token" in pin) throw unboundedHostRefusal(pin, verdict.cause);
   return verdict.kind === "admit";
 }

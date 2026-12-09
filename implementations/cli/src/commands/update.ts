@@ -110,6 +110,7 @@ export { hasUnreadMappedUpdateManager, isStoppedLocalMesh, reportRunningManagers
 
 export { parseNpmVersion, installedUpdatePrefix, verifyGlobalEntry } from "./update-process.js";
 export { localUpdateManagers } from "../lib/update-managers.js";
+export { UpdateCensusRefusal } from "../lib/update-census-refusal.js";
 export { managerPin as updateManagerPin } from "../lib/manager-choice.js";
 
 const UPDATE_TARGET_ENV = "COTAL_UPDATE_TARGET_VERSION";
