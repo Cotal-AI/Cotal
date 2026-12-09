@@ -7,7 +7,7 @@ import { eventHeader, retained } from "./_channel-tag-saved-request.js";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 
 // The registration expires while its controls are installed and the close append's acknowledgement is lost:
-// the staged caller hands the attempt to recovery, which must still retire the controls it owns.
+// the staged caller hands the attempt to recovery, which proves nothing about it and leaves its controls installed and the attempt owed.
 async function expiredWithHolds(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { controls, profile, rules, grants } = mixedInventory();
   const trace: Parameters<typeof pathAuthority>[0] = [];

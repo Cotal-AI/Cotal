@@ -14,7 +14,12 @@ type Duty = { f: Fixture; trace: Trace; paths: ReturnType<typeof pathAuthority>;
   basis: Awaited<ReturnType<typeof pin>>; from: number };
 
 const label = (intent: Intent) => `${intent.kind}:${intent.placement}`;
-const kinds = async (f: Fixture, from: number) => (await retained(f, from)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
+const entries = async (f: Fixture, from: number) => (await retained(f, from)).map(message => {
+  const [kind, , ref] = message.header?.get(eventHeader)?.split(":") ?? [];
+  return { kind, ref };
+});
+const kinds = async (f: Fixture, from: number) => (await entries(f, from)).map(({ kind }) => kind);
+const closedLog = ["recovery", "terminal", "cleanup"];
 const silentUnresolved = { kind: "unresolved", application: { kind: "silent" } } as const;
 
 // Stand-in: the fixture's installed-control Map answers who holds each control of the attempt.
@@ -24,11 +29,17 @@ async function holders({ f, paths, controls }: Duty) {
 }
 
 // Modelled on R5: the owner is lost after the controls are installed, so the staged caller hands the attempt over with its ticket.
-async function staged(broker: HostedAuthFixture, account: HostedAuthAccount, options: Options = {}) {
+// `unproved` names a placement whose inspected generation reads as missing once the decision has returned its ticket.
+async function staged(broker: HostedAuthFixture, account: HostedAuthAccount, options: Options = {}, unproved?: string) {
   const { controls, profile, rules, grants } = mixedInventory();
   const trace: Trace = [];
   const paths = pathAuthority(trace, { profiles: [profile], ...options });
-  const gate6 = { ...paths, beforeRevalidate: async () => { f.loseOwner(); } };
+  let armed = false;
+  const inspect = (cut: DecisionCut, intent: Intent) => {
+    const seen = paths.inspect(cut, intent);
+    return { ...seen, generation: armed && intent.placement === unproved ? null : seen.generation };
+  };
+  const gate6 = { ...paths, inspect, beforeRevalidate: async () => { f.loseOwner(); } };
   const { f } = await effectFixture(broker, account, { profiles: [profile], rules, grants, childOwner: alice.id, guarantee: emptyGuarantee,
     extraEvidence: { gate6 } });
   try {
@@ -37,6 +48,7 @@ async function staged(broker: HostedAuthFixture, account: HostedAuthAccount, opt
     assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
     assert.deepEqual(f.relinquished, [original.attempt]);
     assert.equal(f.abandoned.length, 1, "one ticket");
+    armed = true;
     const acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
     const duty: Duty = { f, trace, paths, controls: acquired, basis, from: before.position + 1 };
     const operation = { space: before.head.space, key: original.key, attempt: original.attempt, owner: f.authority.owner, fence: before.head.fence };
@@ -47,7 +59,8 @@ async function staged(broker: HostedAuthFixture, account: HostedAuthAccount, opt
 }
 
 // Recovery's answer, the retire entries the stand-in saw, who holds each control afterwards, and the record kinds read from the broker.
-async function recoverOnce(duty: Duty) {
+// `closed` is the record kinds the calling cell's own evidence requires of a log that recovery reports as settled.
+async function recoverOnce(duty: Duty, closed?: readonly string[]) {
   const recover = decisionModule?.recoverStagedChannelTagWrite;
   assert(recover);
   const mark = duty.trace.length;
@@ -56,8 +69,11 @@ async function recoverOnce(duty: Duty) {
   const owners = await holders(duty), logged = await kinds(duty.f, duty.from);
   duty.controls.forEach((control, index) => assert.equal(owners[index] === "absent", retired.includes(label(control)),
     `stand-in: ${label(control)} is released exactly when a retire entry names it`));
-  const held = owners.filter(owner => owner !== "absent").length, closed = logged.includes("cleanup") || logged.includes("save");
-  if (answer === "reconciled") assert(held === 0 && closed, `reconciled with ${held} controls held and log records ${JSON.stringify(logged)}`);
+  const held = owners.filter(owner => owner !== "absent").length;
+  if (answer === "reconciled") {
+    assert(held === 0, `reconciled with ${held} controls held`);
+    if (closed) assert.deepEqual(logged, closed, "reconciled with another set of log records");
+  }
   return { answer, retired, owners, logged };
 }
 
@@ -76,8 +92,18 @@ async function ticketOnly(broker: HostedAuthFixture, account: HostedAuthAccount)
     assert.deepEqual(f.abandoned, [{ key: original.key, attempt: original.attempt, basis: before.position }]);
     assert.deepEqual(trace.filter(([step]) => step === "register" || step === "acquire"), [], "stand-in: no control was ever installed");
     const stored = await f.read(), from = before.position + 1;
-    assert.deepEqual(await kinds(f, from), ["prepare-save", "save"]);
-    const seen = await recoverOnce({ f, trace, paths, controls: [], basis, from });
+    // Retained evidence before recovery: the record kinds and the attempt each names (read from the broker), the registration
+    // row's attempt and terminal (read from the broker), and the controls (none: the stand-in's trace above).
+    const logged = await entries(f, from), row = stored.head.registrations[original.key], terminal = row?.terminal;
+    assert.deepEqual(logged, [{ kind: "prepare-save", ref: original.attempt }, { kind: "save", ref: original.attempt }],
+      "read from the broker: a Save prepared and landed for this exact attempt");
+    assert.equal(row?.attempt, original.attempt, "read from the broker: the registration row is this attempt");
+    assert(terminal?.kind === "stored", "read from the broker: the row's terminal is a stored Save");
+    assert.deepEqual(terminal.work.controls, [], "read from the broker: the Save's work names no control");
+    // VERIFIED NO-DUTY: a completed Save for this attempt, no accounting record still missing, no control duty.
+    const seen = await recoverOnce({ f, trace, paths, controls: [], basis, from }, ["prepare-save", "save"]);
+    assert(seen.answer === "reconciled" || seen.answer === "owed");
+    console.log(`D1 classification: verified no-duty; recovery answered ${seen.answer}`);
     assert.deepEqual(seen.retired, [], "no retire entry on the stand-in");
     assert.deepEqual(seen.logged, ["prepare-save", "save"], "read from the broker: recovery appended no record");
     assert.deepEqual(await f.read(), stored, "read from the broker: the store is unchanged");
@@ -98,11 +124,20 @@ async function unavailable(broker: HostedAuthFixture, account: HostedAuthAccount
     assert.deepEqual(refused.logged, [], "read from the broker: nothing was appended");
     assert.deepEqual(await f.read(), stored);
     assert.equal(refused.answer, "owed");
-    const readable = await recoverOnce(duty);
+    const readable = await recoverOnce(duty, closedLog);
     assert.deepEqual(readable.retired, controls.map(label), "once the store is readable the same ticket settles");
-    assert.deepEqual(readable.logged, ["recovery", "terminal", "cleanup"]);
+    assert.deepEqual(readable.logged, closedLog);
     assert.equal(readable.answer, "reconciled");
   } finally { await f.close(); }
+}
+
+// A control the staged attempt holds, whose inspected generation recovery cannot use, must keep its hold and leave the attempt owed.
+async function assertRefused(duty: Duty, operation: unknown, seen: Awaited<ReturnType<typeof recoverOnce>>) {
+  const index = duty.controls.findIndex(control => label(control) === "hold:mediated");
+  assert.equal(index, 2);
+  const observed = { retiredTheHold: seen.retired.includes("hold:mediated"), holder: seen.owners[index], logged: seen.logged, answer: seen.answer };
+  const required = { retiredTheHold: false, holder: operation, logged: closedLog, answer: "owed" };
+  assert.deepEqual(observed, required, `retire entries: ${JSON.stringify(seen.retired)}; answer: ${seen.answer}`);
 }
 
 async function changedGeneration(broker: HostedAuthFixture, account: HostedAuthAccount) {
@@ -112,11 +147,19 @@ async function changedGeneration(broker: HostedAuthFixture, account: HostedAuthA
   const { duty, operation } = await staged(broker, account, { changed: "mediated" });
   try {
     assert.deepEqual(await holders(duty), duty.controls.map(() => operation), "stand-in: all three controls are held for this operation");
-    const seen = await recoverOnce(duty);
-    assert.equal(seen.retired.includes("hold:mediated"), false, `retire entries: ${JSON.stringify(seen.retired)}`);
-    assert.deepEqual(seen.owners[2], operation, "stand-in: the changed control is still held for this operation");
-    assert.deepEqual(seen.logged, ["recovery", "terminal", "cleanup"], "read from the broker: the log's own debt is settled");
-    assert.equal(seen.answer, "owed", "a control of this attempt is still held");
+    await assertRefused(duty, operation, await recoverOnce(duty, closedLog));
+  } finally { await duty.f.close(); }
+}
+
+async function unprovedGeneration(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  // STAND-IN: after the decision returned its ticket, this cell's own wrapped inspect answers a missing (null) generation
+  // for the mediated hold. The missing generation is the cell's answer for the fixture's inspect, and the fixture's retire
+  // compares the owner in a Map keyed by the original intent, so this cell does not show that a production authority
+  // retires conditionally.
+  const { duty, operation } = await staged(broker, account, {}, "mediated");
+  try {
+    assert.deepEqual(await holders(duty), duty.controls.map(() => operation), "stand-in: all three controls are held for this operation");
+    await assertRefused(duty, operation, await recoverOnce(duty, closedLog));
   } finally { await duty.f.close(); }
 }
 
@@ -126,10 +169,10 @@ async function unknownOwner(broker: HostedAuthFixture, account: HostedAuthAccoun
   const { duty, operation } = await staged(broker, account, { hidden: "mediated" });
   try {
     assert.deepEqual(await holders(duty), [operation, operation, null], "stand-in: the mediated hold's owner reads as unknown");
-    const seen = await recoverOnce(duty);
+    const seen = await recoverOnce(duty, closedLog);
     assert.equal(seen.retired.includes("hold:mediated"), false, `retire entries: ${JSON.stringify(seen.retired)}`);
     assert.equal(seen.owners[2], null, "stand-in: the hold with the unknown owner is untouched");
-    assert.deepEqual(seen.logged, ["recovery", "terminal", "cleanup"], "read from the broker: the log's own debt is settled");
+    assert.deepEqual(seen.logged, closedLog, "read from the broker: the log's own debt is settled");
     assert.equal(seen.answer, "owed");
   } finally { await duty.f.close(); }
 }
@@ -139,4 +182,5 @@ export const joinedDutyCells = (broker: HostedAuthFixture, account: HostedAuthAc
   ["D2 an unavailable store answers owed and touches nothing", () => unavailable(broker, account)],
   ["D3 a control whose generation changed is not retired", () => changedGeneration(broker, account)],
   ["D4 a hold whose owner reads as unknown is not retired", () => unknownOwner(broker, account)],
+  ["D5 a control whose generation is unproved is not retired", () => unprovedGeneration(broker, account)],
 ] as const;
