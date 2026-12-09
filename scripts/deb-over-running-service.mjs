@@ -54,12 +54,37 @@ const errorCodes = ['ERR_ASSERTION', 'ENOENT', 'EACCES', 'EPERM', 'EEXIST', 'ENO
   'ETIMEDOUT', 'EPIPE', 'ERR_MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED', 'ERR_INVALID_ARG_TYPE', 'ERR_INVALID_ARG_VALUE'];
 const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DIR', 'UNSUPPORTED_PLATFORM', 'PEER_UID_MISMATCH',
   'PEER_NOT_LOCK_OWNER', 'DAEMON_LOST', 'UNAVAILABLE', 'CONFLICT', 'DEPENDENCY_UNAVAILABLE', 'LIFECYCLE_BLOCKED', 'PERMISSION_DENIED',
-  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'RESTART_STOPPED', 'RESTART_FAILED', 'UNKNOWN_OP'];
+  'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'SERVICE_KEPT', 'RESTART_STOPPED', 'RESTART_FAILED', 'UNKNOWN_OP'];
+
+const restartSentences = [
+  "Cotal couldn't check which agents would stop, so the background service wasn't changed.",
+  'The running agents could not be read, so the background service was not restarted.',
+  "We couldn't tell what set it up.",
+  'The background service is busy.',
+  'No background service is set up.',
+  'Another copy of Cotal runs the background service, so it was not restarted.',
+  'The background service could not be restarted.',
+  'The background service could not be restarted. Automatic start is off.',
+  'The background service could not be restarted. Automatic start is still on.',
+  'The background service restarted, but automatic start could not be read.',
+  'The operation could not be completed, and no success is assumed. Settings shows the background service log.',
+];
+
+function restartReply({ command, reply }) {
+  const nativeCode = enumValue(reply?.error?.native?.code, bridgeCodes);
+  const code = command.typedCode;
+  const replySentence = enumValue(reply?.error?.message, restartSentences);
+  const action = nativeCode ?? code;
+  const button = ['AGENTS_UNREADABLE', 'LIFECYCLE_BLOCKED'].includes(action) ? 'Check again'
+    : action === 'RESTART_STOPPED' ? 'Start service' : action === 'SERVICE_ABSENT' ? 'Set up again' : action ? 'Repair' : null;
+  return { ...outcome(command), code, nativeCode, replySentence, button };
+}
 
 const restartNotes = [
   '[Read, v0.199.7] Package install: desktop/src-tauri/installers/command-line/linux-postinst:1–11 only arranges the CLI link; it does not stop agents or start the service.',
   '[Read, v0.199.7] Opening the app on Linux reads status and checks releases; no restart is requested for an already-answering service (desktop/src/main.ts:320–350,1799–1804,2470–2492,2569–2580). The app’s status watch polls that service (:1744).',
   '[Read, v0.199.7] App Restart lists agents and asks for confirmation against the same IDs; it then holds new admissions and requests a native restart. There is no separate keep-agents option (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:145–167,360–400,419–445).',
+  '[Read, v0.199.7] Restart review copy is composed by desktop/src/service-manage.ts:50–58,96–98,171–177. On refusal, :85–94,252–260 maps AGENTS_UNREADABLE or LIFECYCLE_BLOCKED to Check again and shows the daemon sentence after the filtering in desktop/src/model.ts:652–668. Only an observed exact allow-listed sentence is copied; null means none was retained.',
   '[Read, v0.199.7] App Install refuses an already-answering older service and stops no agents; it can install/start when no daemon answers (bin/daemon/desktop.ts:833–850). App Start and packaged CLI daemon start request start without restarting a running unit (desktop.ts:273–278; command.ts:1018–1026,1052).',
   '[Read, v0.199.7] App Repair and packaged CLI daemon repair share the plan/apply path. For a same-copy mismatch Repair proposes restarting only when idle; apply asks the old daemon to prepare before native restart. Moving from another installation asks for takeover and warns agents stop (bin/daemon/desktop.ts:808–811; command.ts:1060; repair.ts:263–310,564–589,650–668).',
   '[Read, v0.199.7] Packaged CLI npm self-update refuses and changes no agents; desktop automatic npm installation is disabled (implementations/cli/src/commands/update.ts:380–382; bin/daemon/auto-update.ts:75–85,113–115).',
@@ -381,11 +406,11 @@ async function restartAction(call, record, restart, seatLifecycles) {
     const seat = kind === 'agent' ? Object.entries(seatLifecycles).find(([, value]) => value && value === lifecycle)?.[0] ?? null : null;
     return { index, kind: enumValue(kind, ['agent', 'host']), idBytes: typeof id === 'string' ? Buffer.byteLength(id) : null, seat };
   });
-  record({ stage: 'desktop restart review', ...outcome(requested.command), code: requested.command.typedCode,
+  record({ stage: 'desktop restart review', ...restartReply(requested),
     request: { op: 'restart' }, review: enumValue(result?.state, ['needs-confirm', 'restarted']), listedCount: validIds ? ids.length : null, reviewed });
   if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed };
   const confirmed = await desktopRequest(call, { op: 'restart', confirm: true, agents: ids });
-  record({ stage: 'desktop restart confirmation', ...outcome(confirmed.command), code: confirmed.command.typedCode,
+  record({ stage: 'desktop restart confirmation', ...restartReply(confirmed),
     request: { op: 'restart', confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, ['needs-confirm', 'restarted']) });
   return { command: confirmed.command, reviewed };
 }
@@ -513,7 +538,7 @@ async function main() {
     writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion: versions[1], restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
     const columns = ['stage', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
       'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
-      'exit', 'outcome', 'code', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
+      'exit', 'outcome', 'code', 'nativeCode', 'replySentence', 'button', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
     const markdown = `## Restart variant: ${sourceVersion} → ${versions[1]}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
     writeFileSync(join(output, 'observations.md'), markdown, { mode: 0o600 });
