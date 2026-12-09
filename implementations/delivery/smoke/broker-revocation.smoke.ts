@@ -49,7 +49,7 @@ import {
 import { createSuite, SMOKE_BROKER_TOKEN, teardownOnSignal } from "@cotal-ai/smoke-kit";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 66;
+const EXPECTED_CELLS = 67;
 const { check, finish, passed, failed } = createSuite();
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const refusal = (p: Promise<unknown>): Promise<string> => p.then(() => "ok", (e: Error) => e.message);
@@ -531,17 +531,17 @@ for (const kind of ["memory", "full"] as const) {
 
     // A saved claim re-signed by a host whose clock ran 10 minutes ahead: a skipping step answers at once, without
     // waiting for that claim's issue time to pass under the claim lock.
-    const ahead = (await getSpaceAuth(s.store, s.space))!;
+    const farAuth = (await getSpaceAuth(s.store, s.space))!;
     const realNow = Date.now;
     let futureJwt: string;
     Date.now = () => realNow() + 600_000;
-    try { futureJwt = await addAccountRevocations(ahead.operator.seed, ahead.account.jwt, [{ key: newIdentity().id, at: now() }]); }
+    try { futureJwt = await addAccountRevocations(farAuth.operator.seed, farAuth.account.jwt, [{ key: newIdentity().id, at: now() }]); }
     finally { Date.now = realNow; }
-    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...ahead.account, jwt: futureJwt } });
-    const t0 = Date.now();
+    await replaceSpaceAccountAuth(s.store, { space: s.space, account: { ...farAuth.account, jwt: futureJwt } });
+    const tSkip = Date.now();
     const quick = await revokeUserKeysAtBroker({ ...s.target, skipReason: async () => "cell: skip" }, [{ key: newIdentity().id, at: now() }]);
     check("a skipping step over a saved claim issued 10 minutes ahead answers at once, without waiting for that claim's issue time",
-      "skipped" in quick && Date.now() - t0 < 5_000, { quick, ms: Date.now() - t0 });
+      "skipped" in quick && Date.now() - tSkip < 5_000, { quick, ms: Date.now() - tSkip });
     // The publishing path keeps its wait: a saved claim issued 2 s ahead is published only once its issue time has
     // passed, so the new claim's issue time is later than the saved one's.
     const nearFuture = (await getSpaceAuth(s.store, s.space))!;
