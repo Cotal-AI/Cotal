@@ -30,6 +30,8 @@ export interface HostedAuthAccount {
 
 export interface HostedAuthFixture {
   servers: string;
+  /** PID of the currently owned primary broker. */
+  readonly brokerPid: number;
   /** The broker's loopback websocket listener (`ws://`), present only when asked for. */
   wsServers?: string;
   dir: string;
@@ -109,6 +111,7 @@ export async function startHostedAuthFixture(label: string, count = 2, opts: { w
   if (!up) { await killAndAwaitExit(nats, "SIGKILL"); if (peer) await killAndAwaitExit(peer, "SIGKILL"); releasePeer?.(); release(); throw new Error(`nats-server did not come up on ${port}: ${startupError}`); }
   return {
     servers, dir, accounts,
+    get brokerPid() { return nats.pid!; },
     ...(wsPort !== undefined ? { wsServers: `ws://127.0.0.1:${wsPort}` } : {}),
     async stopBroker() {
       await killAndAwaitExit(nats, "SIGTERM");
