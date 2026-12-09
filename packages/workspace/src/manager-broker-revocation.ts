@@ -14,7 +14,7 @@ import { brokerRevocationUnavailable, revokeUserKeysAtBroker, singleUseKeyExpiry
 import { readAppliedClaim } from "./claims-applied.js";
 import { confirmedAppliedClaim, SKEW_CAP_SEC } from "./manager-mint-admissible.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
-import { readSystemSigningSeed } from "./system-signing-seed.js";
+import { assertSeedForSystemAccount, readSystemSigningSeed, retainedSeedForSystemAccount } from "./system-signing-seed.js";
 
 /** How long past its expiry an unkeyed or unproven row is still evicted, as the daemon plan skips them. */
 const EXPIRED_ROW_MARGIN_SEC = 60;
@@ -90,10 +90,7 @@ export async function brokerRevocationForManager(t: ManagerRevocationTarget, sto
     if (!own) throw new Error("this root holds a stripped signer (no operator seed), so it cannot revoke another Manager instance's credentials at the broker; nothing was revoked");
     if (await unconfirmedPublication(store, t.space))
       throw new Error(`an earlier claim publication for space "${t.space}" was never answered, and this root holds a stripped signer, so a takeover cannot finish what that publication started; nothing was revoked`);
-    // A stripped signer never holds the broker's system seed, so a seed record beside it cannot be trusted.
-    const seed = await readSystemSigningSeed(store, t.space);
-    if (seed && (!trust.sys.pub || seed.sysPub !== trust.sys.pub))
-      throw new Error(`this root holds a stripped signer and a system-account seed record for space "${t.space}" that it cannot check against its trust record; nothing was revoked`);
+    await assertStrippedSeedRecords(t, store, trust);
     once(t, "stripped", "this root holds a stripped signer, so this Manager's superseded credentials are not revoked at the broker and stay valid until they expire");
     return holderOnly;
   }
@@ -110,6 +107,20 @@ export async function brokerRevocationForManager(t: ManagerRevocationTarget, sto
     brokerPlan: async (family) => (last = await managerBrokerPlan(t, store, family, own ?? [])),
     revokeAtBroker: (keys) => publishOrSkip(t, store, trust, keys, own ?? [], last),
   };
+}
+
+/** A stripped signer's retained seed records pass the same checks a seeded root's do: each must name the trust
+ *  record's system account and derive it, and an unreadable account record refuses. With no system account on
+ *  the trust record, a seed record for the space cannot be checked, and refuses. */
+async function assertStrippedSeedRecords(t: ManagerRevocationTarget, store: SecretStore, trust: SpaceAuth): Promise<void> {
+  if (!trust.sys.pub) {
+    if (await readSystemSigningSeed(store, t.space))
+      throw new Error(`this root holds a stripped signer and a system-account seed record for space "${t.space}" that it cannot check against its trust record; nothing was revoked`);
+    return;
+  }
+  if (store.identity?.kind === "fs") { await retainedSeedForSystemAccount(store, t.root, trust.sys.pub); return; }
+  const record = await readSystemSigningSeed(store, t.space);
+  if (record) assertSeedForSystemAccount(record, trust.sys.pub, t.space);
 }
 
 type ManagerPlan = HolderRepairPlan & { uncovered: { holder: string; credentialId: string; iat: number; key: string; exp?: number }[] };
