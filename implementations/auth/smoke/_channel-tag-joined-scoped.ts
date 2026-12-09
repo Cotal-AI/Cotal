@@ -42,6 +42,35 @@ async function terminalLosesToControl(broker: HostedAuthFixture, account: Hosted
   } finally { await f.close(); }
 }
 
+// The terminal dispatch is cut before the broker sees it: the attempt is a possible suffix until the independent drain proof.
+async function terminalNeverSeen(broker: HostedAuthFixture, account: HostedAuthAccount) {
+  const f = await fixture(broker, account);
+  try {
+    const original = await f.register(person, previousRevision);
+    const before = await f.read(), basis = await pin(f);
+    const nc = f.writer.nc, request = nc.request;
+    let attempts = 0;
+    nc.request = function(subject, data, options) {
+      if (subject !== f.subject || !options?.headers?.get(eventHeader)?.startsWith("terminal:")) return request.call(this, subject, data, options);
+      attempts++;
+      throw new Error("transport could not prove dispatch");
+    };
+    try { assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: { kind: "silent" } }); }
+    finally { nc.request = request; }
+    assert.equal(attempts, 1);
+    const prepared = { ...before, position: before.position + 1 };
+    assert.deepEqual(await f.read(), prepared, "read from the broker: the marker only");
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "owed", "no abort without the independent proof that the terminal cannot land");
+    assert.deepEqual(await f.read(), prepared);
+    // STAND-IN: the drain certificate attests that the unseen terminal cannot arrive.
+    f.placementAuthority.witness.certifyDrained(prepared.position + 1, f.placementAuthority.read()!.epoch);
+    assert.equal(await recoverChannelTagEntries(f.authority.store, f.abandoned[0]!), "reconciled");
+    const kinds = (await retained(f, prepared.position)).map(message => message.header?.get(eventHeader)?.split(":", 1)[0]);
+    assert.deepEqual(kinds, ["prepare", "recovery", "terminal", "cleanup"]);
+  } finally { await f.close(); }
+}
+
 export const joinedScopedCells = (broker: HostedAuthFixture, account: HostedAuthAccount) => [
   ["R6 a terminal that loses the native CAS to another valid append is unresolved, writes nothing, and recovery aborts it once", () => terminalLosesToControl(broker, account)],
+  ["R7 a possible terminal send with no successor is owed until the drain proof, then aborted once", () => terminalNeverSeen(broker, account)],
 ] as const;
