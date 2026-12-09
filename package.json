@@ -1270,6 +1270,7 @@
     "smoke:artifact-index-stores": "tsx packages/core/smoke/artifact-index-stores.smoke.ts",
     "smoke:artifacts-endpoint": "tsx implementations/delivery/smoke/artifacts-endpoint.smoke.ts",
     "smoke:artifacts-bind-proof": "tsx implementations/delivery/smoke/artifacts-bind-proof.smoke.ts",
+    "smoke:broker-revocation": "tsx implementations/delivery/smoke/broker-revocation.smoke.ts",
     "smoke:artifacts-verbs": "tsx implementations/delivery/smoke/artifacts-verbs.smoke.ts",
     "smoke:artifact-store-binding": "tsx implementations/delivery/smoke/artifact-store-binding.smoke.ts",
     "smoke:artifacts-lifecycle": "tsx implementations/delivery/smoke/artifacts-lifecycle.smoke.ts",

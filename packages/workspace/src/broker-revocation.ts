@@ -52,10 +52,11 @@ export async function withAccountClaimLock<T>(store: SecretStore, space: string,
 }
 
 /** The note a push leaves while its outcome is unknown. */
-interface Unconfirmed { v: 1; serverId: string; pushKey: string; at: string }
+interface Unconfirmed { v: 1; serverId: string; servers: string; pushKey: string; at: string }
 
 const PUSH_BUDGET_MS = 30_000;
 const inProcessLocks = new Map<string, Promise<void>>();
+const inProcessNotes = new Map<string, Unconfirmed>();
 
 /** The lock and its note, for a root on disk or an injected store. */
 function claimLock(t: BrokerRevocationTarget): { acquire: () => Promise<() => void>; readNote: () => Unconfirmed | undefined; writeNote: (n: Unconfirmed | undefined) => void } {
@@ -79,7 +80,6 @@ function claimLock(t: BrokerRevocationTarget): { acquire: () => Promise<() => vo
     };
   }
   const slot = `${id.coordinate}\0${t.space}`;
-  let note: Unconfirmed | undefined;
   return {
     acquire: async () => {
       const prior = inProcessLocks.get(slot) ?? Promise.resolve();
@@ -89,8 +89,8 @@ function claimLock(t: BrokerRevocationTarget): { acquire: () => Promise<() => vo
       await prior;
       return release;
     },
-    readNote: () => note,
-    writeNote: (n) => { note = n; },
+    readNote: () => inProcessNotes.get(slot),
+    writeNote: (n) => { if (n) inProcessNotes.set(slot, n); else inProcessNotes.delete(slot); },
   };
 }
 
@@ -120,7 +120,7 @@ async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: Space
 /** One push of `accountJwt`, noted `unconfirmed` before it is sent and cleared only on "jwt updated". */
 async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimLock>, sys: { pub: string; signingSeed: string }, accountPub: string, accountJwt: string, serverId: string): Promise<void> {
   const pusher = newIdentity();
-  lock.writeNote({ v: 1, serverId, pushKey: pusher.id, at: new Date().toISOString() });
+  lock.writeNote({ v: 1, serverId, servers: t.servers, pushKey: pusher.id, at: new Date().toISOString() });
   const creds = await mintClaimsUpdaterCreds(sys, accountPub, pusher);
   const nc = await dialerFor(t.servers)({
     servers: t.servers, ...standaloneConnectOpts({ tls: t.tls === true }),
@@ -146,6 +146,9 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const accountPub = auth.account.pub;
     const serverId = await provenServerId(t, accountPub);
     const pending = lock.readNote();
+    // Recovery is by a new run of the SAME broker: the one this space is configured for.
+    if (pending && pending.servers !== undefined && pending.servers !== t.servers)
+      throw new Error(`an earlier claim publication to the broker at ${pending.servers} was never answered, and this step now reaches ${t.servers}; only a new run of that same broker clears it; nothing was revoked`);
     if (pending && pending.serverId === serverId)
       throw new Error(`an earlier claim publication to this broker run (server ${serverId}) was never answered, so it may still apply; nothing more is published until the broker is restarted (\`cotal down\` then \`cotal up\`)`);
     // The newest saved claim, never older than what any earlier publication carried; at most one claim a second.
