@@ -778,6 +778,17 @@ Each space's `manager-status` reply carries `hostingIntent`, and a refused Manag
 result; a space that stays stopped fails the step with cause `SPACE_NOT_STARTED` and what its agent
 host said.
 
+A hosted Manager that is starting, stopping or restarting, or that is not running in a space this computer still
+hosts, is not a fix. The spaces step prints one line for each such space and never reports that every space is
+running while one of them is in that state. Each line is a step with the outcome `unchecked` and the Manager's
+`managerState` in the JSON form. Repair does not start, stop or signal those Managers. The background service
+handles them itself, the exit code stays 0, and the plan digest does not change when one of them changes state.
+When there is such a line, Repair adds a Next line that points to
+`cotal daemon status` and to running `cotal daemon repair` again. A space being disconnected has no hosting
+intent and gets no line. After
+`--apply`, these lines are not listed as repaired, and the same Next line is printed when the new check still finds
+such a Manager. The JSON result then carries `waiting: true`. An account's repair report names at most 8 of them.
+
 Every step that changes the service (set-up, start, restart, move, space start and old-registration
 removal) runs while Repair holds the agent-app admission lock (`agent-app.lock`), so no agent-app
 install, sign-in or pickup runs across it. A held lock fails the first such step with

@@ -496,5 +496,147 @@ await cell("CLI Repair leaves a pending desktop hand-over alone, but not an expi
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-const CELLS = 27;
+const ALL_RUNNING = "Every space on this computer is running.";
+const hosted = (space: string, state: HostedManager["state"], hostingIntent = true): HostedManager => ({ space, state, restarts: 0, hostingIntent });
+const answering = (space: string): HostedManager => ({ ...hosted(space, "answering"), pid: 7, connectors: [{ agent: "claude", state: "available" }] });
+const here = (managers: HostedManager[]) => planFrom({ status: status({ managers }), statusUnknown: false, service: { kind: "this" } }, VERSION);
+const spaceRows = (managers: HostedManager[]) => here(managers).steps.filter(item => item.step === "spaces");
+
+const LINE = {
+  starting: (space: string) => `${space} is still starting. The background service is waiting for it to answer.`,
+  restarted: (space: string) => `${space} is being restarted by the background service.`,
+  loop: (space: string, count: string) => `${space} stopped ${count} in a row while starting. The background service is starting it again.`,
+  stopped: (space: string) => `${space} is waiting for the background service to start it.`,
+};
+const withExits = (space: string, exitsInARow: number): HostedManager => ({ ...hosted(space, "restarting"), exitsInARow });
+
+await cell("N1 (built by hand, not live): each not-ready state prints its own line, naming the space, as an informational row", () => {
+  const cases: [HostedManager, string][] = [
+    [hosted("alpha", "starting"), LINE.starting("alpha")],
+    [hosted("alpha", "stopping"), LINE.restarted("alpha")],
+    [hosted("alpha", "restarting"), LINE.restarted("alpha")],
+    [withExits("alpha", 0), LINE.restarted("alpha")],
+    [withExits("alpha", 1), LINE.loop("alpha", "1 time")],
+    [withExits("alpha", 2), LINE.loop("alpha", "2 times")],
+    [hosted("alpha", "stopped"), LINE.stopped("alpha")],
+  ];
+  for (const [manager, line] of cases) {
+    const rows = spaceRows([manager]);
+    assert.equal(rows.length, 1, `${manager.state}`);
+    assert.equal(rows[0]!.found, line, `${manager.state}`);
+    assert.equal(rows[0]!.outcome, "unchecked", `${manager.state} is informational: repair changes nothing for it`);
+    assert.equal(rows[0]!.change, undefined, `${manager.state}`);
+    assert.equal(rows[0]!.managerState, manager.state, "the JSON form carries the state the daemon reported");
+    assert.notEqual(rows[0]!.found, ALL_RUNNING, `${manager.state}`);
+  }
+});
+
+await cell("N2 (built by hand, not live): one line per not-ready space, ready spaces are not listed, and no all-running line", () => {
+  const rows = spaceRows([answering("ok"), hosted("alpha", "starting"), hosted("beta", "stopping")]);
+  assert.deepEqual(rows.map(item => item.found), [LINE.starting("alpha"), LINE.restarted("beta")]);
+});
+
+await cell("N3 (built by hand, not live): a space being disconnected, with no hosting intent, gets no line when stopping or stopped; a start or a restart loop always does", () => {
+  assert.deepEqual(spaceRows([hosted("left", "stopped", false), hosted("going", "stopping", false)]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.equal(spaceRows([hosted("new", "starting", false)])[0]!.found, LINE.starting("new"), "a first start has no intent file yet");
+  assert.equal(spaceRows([{ ...withExits("crash", 2), hostingIntent: false }])[0]!.found, LINE.loop("crash", "2 times"));
+});
+
+await cell("N4 (built by hand, not live): answering, empty and refused plans are byte for byte what they were", () => {
+  assert.deepEqual(spaceRows([answering("alpha")]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.deepEqual(spaceRows([]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.deepEqual(spaceRows([refused("alpha")]), [{ step: "spaces", outcome: "fix", spaces: ["alpha"], found: "1 space has stopped on this computer.", change: "Start those spaces again." }]);
+  assert.deepEqual(spaceRows([refused("beta", STALE)]), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }], "a refused space repair leaves alone is as before");
+});
+
+await cell("N5 (built by hand, not live): a refused space and a starting one give the fix row and the line, and the fix names only the refused one", () => {
+  const rows = spaceRows([refused("alpha"), hosted("beta", "starting")]);
+  assert.deepEqual(rows.map(item => [item.outcome, item.space, item.spaces]), [["fix", undefined, ["alpha"]], ["unchecked", "beta", undefined]]);
+});
+
+await cell("N6 (built by hand, not live): the digest does not change when a Manager moves between states, so a plan is not refused as changed", () => {
+  const settled = here([answering("alpha")]).digest;
+  for (const state of ["starting", "stopping", "restarting", "stopped"] as const) assert.equal(here([hosted("alpha", state)]).digest, settled, state);
+  assert.notEqual(here([refused("alpha")]).digest, settled, "a fix still changes the digest");
+});
+
+await cell("N7 (built by hand, not live): applying runs nothing for a not-ready space and starts none", async () => {
+  const steps = here([hosted("alpha", "starting"), hosted("beta", "stopping")]).steps;
+  let calls = 0;
+  const done = await runSteps(steps, async () => { calls++; return "x"; });
+  assert.equal(calls, 0, "no step ran");
+  assert.ok(done.every(item => item.changed === undefined && item.failed === undefined));
+  const started: string[] = [];
+  const said = await startSpaces({ step: "spaces", outcome: "fix", found: "", spaces: ["alpha", "beta"] }, async () => status({ managers: [hosted("alpha", "starting"), hosted("beta", "stopping")] }), async space => { started.push(space); return { space, state: "answering", restarts: 0 }; });
+  assert.deepEqual(started, [], "startSpaces never signals a Manager the service is handling");
+  assert.equal(said, "Nothing needed to start.");
+});
+
+await cell("N8 (built by hand, not live): a plan for one account lists only its own not-ready spaces", () => {
+  const plan = here([hosted("alpha", "starting"), hosted("beta", "restarting"), refused("gamma")]);
+  const own = (...names: string[]) => repairModule.scopePlan(plan, { spaces: new Set(names) }).steps.filter(item => item.step === "spaces");
+  assert.deepEqual(own("alpha").map(item => [item.outcome, item.space]), [["unchecked", "alpha"]]);
+  assert.deepEqual(own("alpha", "gamma").map(item => [item.outcome, item.space, item.spaces]), [["fix", undefined, ["gamma"]], ["unchecked", "alpha", undefined]]);
+  assert.deepEqual(own("other"), [{ step: "spaces", outcome: "ok", found: ALL_RUNNING }]);
+  assert.equal(repairModule.scopePlan(plan, { spaces: new Set(["alpha"]) }).digest, repairModule.scopePlan(here([answering("alpha"), hosted("beta", "restarting"), refused("gamma")]), { spaces: new Set(["alpha"]) }).digest);
+});
+
+await cell("N9 (built by hand, not live): the account's copy of a not-ready row has its own sentence, no space name and no start-again change", async () => {
+  const { ackStep } = await import("../daemon/cloud-repair.js");
+  const sent = ackStep(spaceRows([hosted("alpha", "starting")])[0]!, slug => slug);
+  assert.deepEqual([sent.outcome, sent.found, sent.change], ["unchecked", "Some spaces on this computer are still starting.", undefined]);
+  for (const state of ["stopping", "restarting", "stopped"] as const) {
+    const row = ackStep(spaceRows([hosted("alpha", state)])[0]!, slug => slug);
+    assert.deepEqual([row.found, row.change], ["Some spaces on this computer are still starting.", undefined], state);
+  }
+});
+
+await cell("N10 (built by hand, not live): the waiting Next applies only when every not-ready line is a waiting one", () => {
+  const waits = (managers: HostedManager[]) => repairModule.waitsOnManagers(here(managers).steps);
+  assert.equal(waits([hosted("a", "starting")]), true);
+  assert.equal(waits([hosted("a", "stopping"), withExits("b", 2)]), true);
+  assert.equal(waits([hosted("a", "stopped")]), true, "a stopped Manager with a hosting intent waits for the service too");
+  assert.equal(waits([hosted("a", "starting"), hosted("b", "stopped")]), true);
+  assert.equal(waits([hosted("left", "stopped", false)]), false, "a space being disconnected has no line, so no Next");
+  assert.equal(waits([answering("a")]), false);
+  assert.equal(waits([refused("a")]), false);
+});
+
+await cell("N11 (built by hand, not live): startSpaces words an answering start and a starting one apart, answering first", async () => {
+  const status3 = status({ managers: [refused("a"), refused("b"), refused("c")] });
+  const run = (replies: Record<string, HostedManager["state"]>) => startSpaces({ step: "spaces", outcome: "fix", found: "", spaces: ["a", "b", "c"] }, async () => status3, async space => ({ space, state: replies[space]!, restarts: 0 }));
+  assert.equal(await run({ a: "answering", b: "answering", c: "answering" }), "a, b, and c were started again.");
+  assert.equal(await run({ a: "starting", b: "starting", c: "starting" }), "a, b, and c are starting again.");
+  assert.equal(await run({ a: "starting", b: "answering", c: "answering" }), "b and c were started again. a is starting again.");
+  assert.equal(await run({ a: "answering", b: "starting", c: "starting" }), "a was started again. b and c are starting again.");
+});
+
+await cell("N12 (built by hand, not live): an apply result leaves state rows out of what was done and carries the waiting flag from the new check", () => {
+  const before = here([refused("alpha"), hosted("beta", "starting")]).steps;
+  const done = before.map(item => item.outcome === "fix" ? { ...item, changed: "alpha is starting again." } : item);
+  const after = here([hosted("alpha", "starting"), hosted("beta", "starting")]).steps;
+  const result = repairModule.resultOf(done, after, false);
+  assert.equal(done.filter(item => item.step === "spaces").length, 2, "the plan had the fix row and the state row");
+  assert.deepEqual(result.steps.filter(item => item.step === "spaces").map(item => [item.outcome, item.changed]), [["fix", "alpha is starting again."]], "the state row is not under what was done");
+  assert.equal(result.repaired, true, "a Manager still starting is not left to fix");
+  assert.equal(result.waiting, true, "the new check finds Managers still starting");
+  assert.equal(repairModule.resultOf(done, here([answering("alpha")]).steps, false).waiting, undefined, "every space answers: no waiting flag");
+  assert.equal(repairModule.resultOf(done, here([hosted("alpha", "stopped")]).steps, false).waiting, true, "a stopped Manager with a hosting intent waits for the service too");
+  assert.equal(repairModule.resultOf(done, here([hosted("left", "stopped", false)]).steps, false).waiting, undefined, "a space being disconnected has no line");
+  assert.equal(repairModule.resultOf(done, undefined, false).waiting, undefined, "a new check that could not be read says nothing");
+  assert.equal(repairModule.resultOf(done, after, true).repaired, false);
+});
+
+await cell("N13 (built by hand, not live): the account's ack carries state rows for the first 8 spaces by name; the ninth is left out", async () => {
+  const { stateRowsCapped, ACK_MAX_STATE_ROWS } = await import("../daemon/cloud-repair.js");
+  assert.equal(ACK_MAX_STATE_ROWS, 8);
+  const names = ["i", "h", "g", "f", "e", "d", "c", "b", "a"];
+  const rows = here([...names.map(space => hosted(space, "starting")), refused("zed")]).steps;
+  const kept = stateRowsCapped(rows);
+  assert.deepEqual(kept.filter(item => item.managerState !== undefined).map(item => item.space).sort(), ["a", "b", "c", "d", "e", "f", "g", "h"], "the ninth by name, i, is left out");
+  assert.equal(kept.filter(item => item.outcome === "fix").length, 1, "a fix row is never capped");
+  assert.equal(stateRowsCapped(rows.slice(0, 3)).length, rows.slice(0, 3).length, "a few rows are all kept");
+});
+
+const CELLS = 40;
 if (failed.length) { console.log(`${failed.length} of ${CELLS} cells failed`); process.exit(1); }
