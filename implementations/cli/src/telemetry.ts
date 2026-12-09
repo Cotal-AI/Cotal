@@ -51,6 +51,12 @@ const QUOTED = /(["'`])(?:(?!\1)[^\n]){0,400}\1/g;
 const URL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`)]+/gi;
 const EMAIL = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
 const IPV4 = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
+// The CLI writes a channel as `#name`, and a channel name or filter is dot-separated segments of
+// `[A-Za-z0-9_-]`, `*` or `>`, so this matches each channel a message names.
+const CHANNEL = /#[\w*>-]+(?:\.[\w*>-]+)*/g;
+// An invalid team channel card is named by its declaration path, `channels.<name>.<field>: <reason>`.
+// The field is the last segment before the colon, so the channel name is everything before it.
+const CARD_PATH = /\bchannels\.[\w-]+(?:\.[\w-]+)*?\.(\w+): /g;
 // After `~` or a drive letter one segment is a path, such as `~/notes` or `C:\project`.
 const PATH = /(?:~|[A-Za-z]:)(?:[\\/][^\s\\/'"`:)]+)+|(?:[\\/][^\s\\/'"`:)]+){2,}/g;
 const TOKEN = /[A-Za-z0-9_-]{32,}/g;
@@ -69,6 +75,8 @@ export function scrubErrorText(text: string, max = MAX_MESSAGE): string {
     .replace(URL, "<url>")
     .replace(EMAIL, "<email>")
     .replace(IPV4, "<ip>")
+    .replace(CHANNEL, "#<channel>")
+    .replace(CARD_PATH, "channels.<name>.$1: ")
     .replace(PATH, "<path>")
     .replace(TOKEN, "<token>")
     .replace(LIFECYCLE_ID, "<id>")
