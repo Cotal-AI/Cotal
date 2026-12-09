@@ -1,5 +1,12 @@
 # @cotal-ai/workspace
 
+## 0.201.1
+
+### Patch Changes
+
+- @cotal-ai/core@0.201.1
+  - @cotal-ai/owner-session@0.201.1
+
 ## 0.201.0
 
 ### Patch Changes

@@ -1,5 +1,22 @@
 # cotal-ai
 
+## 0.201.1
+
+### Patch Changes
+
+- 6355acf: The macOS desktop installers build again. 0.201.0 shipped without them because a test of the release workflow ran a Linux-only script on the macOS build machines.
+- @cotal-ai/connector-core@0.201.1
+  - @cotal-ai/auth@0.201.1
+  - @cotal-ai/cli@0.201.1
+  - @cotal-ai/delivery@0.201.1
+  - @cotal-ai/manager@0.201.1
+  - @cotal-ai/registry@0.201.1
+  - @cotal-ai/runtime@0.201.1
+  - @cotal-ai/core@0.201.1
+  - @cotal-ai/owner-session@0.201.1
+  - @cotal-ai/seat@0.201.1
+  - @cotal-ai/workspace@0.201.1
+
 ## 0.201.0
 
 ### Patch Changes
