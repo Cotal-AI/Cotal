@@ -6,6 +6,7 @@ import { createConnection, createServer } from 'node:net';
 import { basename, dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { setupSpaceStreams } from '@cotal-ai/core';
 import { prepareUpdateParticipant } from '../implementations/auth/smoke/update-participant.fixture.ts';
 import { hostedManagerCommand, runDiagnosticCommand, verifyDesktopRuntime } from './automatic-update-platform-baseline.mjs';
 
@@ -113,7 +114,28 @@ const restartNotes = [
   'Original attachment samples report the local client separately from received heartbeats. A running local client alone does not establish a live connection to the seat; a timestamped heartbeat records seat output, not whether the connection stayed open afterwards.',
 ];
 
-function safeFailure(stage, error) {
+function maskedSetupStderr(stderr, root, env) {
+  if (!stderr) return null;
+  if (/-----BEGIN |-----END /i.test(stderr)) return '<key or credential block withheld>';
+  let text = stderr.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '');
+  const privateValues = [root, env.HOME, env.COTAL_HOME, ...Object.entries(env)
+    .filter(([name]) => /token|secret|password|credential|(?:^|_)key(?:_|$)/i.test(name)).map(([, value]) => value)];
+  for (const value of [...new Set(privateValues.filter(value => value && value.length >= 4))].sort((a, b) => b.length - a.length)) {
+    text = text.replaceAll(value, '<redacted>');
+  }
+  // Keep the diagnostic prose and fixed flags; omit command fragments and mutable values.
+  return text.replace(/^.*(?:command(?: line)?(?: failed)?\s*:|spawn(?:Sync)?\s|npm (?:error|ERR!) command\b|\bexec(?:File)?\s*:|(?:^|[\s/])(?:cotal(?:-node|\.js)?|node|npm|npx|sudo|bash|sh|kill)\s+(?:--?\S|[a-z][\w-]*(?:\s|$))).*$/gim, '<command line withheld>')
+    .replace(/`[^`\n]*`/g, '<quoted argument>')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+/gi, '<address>')
+    .replace(/[^\s<>"'`]+@(?:\[[0-9a-f:]+\]|[\w.-]+):\d+/gi, '<address>')
+    .replace(/\/(?:home|root|tmp)\b[^\s<>"'`]*/g, '<path>')
+    .replace(/\b(?:bearer|basic)\s+\S+/gi, '<authorization>')
+    .replace(/(["']?\b(?:token|secret|password|passwd|authorization|credential|api[-_ ]?key)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/gi, '$1<redacted>')
+    .replace(/\b(?:gh[pousr]_|github_pat_)[\w-]+|\beyJ[\w-]+\.[\w-]+\.[\w-]+|\b[A-Za-z0-9_+/=-]{24,}(?:\.[A-Za-z0-9_+/=-]+)*/g, '<token>')
+    .trim().slice(0, 2048) || null;
+}
+
+function safeFailure(stage, error, root, env) {
   const command = error instanceof RehearsalCommandError ? error.command : undefined;
   const raw = typeof error?.message === 'string' ? error.message : '';
   const missingBinding = error instanceof ReferenceError && /^[A-Za-z_$][\w$]{0,63} is not defined$/.test(raw);
@@ -124,7 +146,8 @@ function safeFailure(stage, error) {
     : commandExit ? 'Command failed: <command and output withheld>' : null;
   return { stage, errorName: command?.errorName ?? enumValue(error?.name, errorNames) ?? 'Error',
     errorCode: enumValue(error?.code, errorCodes) ?? command?.code ?? null, ...(command ? { command } : {}),
-    message: message ?? '<unclassified message withheld>', messageBytes: Buffer.byteLength(raw) };
+    message: message ?? '<unclassified message withheld>', messageBytes: Buffer.byteLength(raw),
+    ...(command ? { stderr: command.truncated ? '<truncated stderr withheld>' : maskedSetupStderr(error.stderr, root, env) } : {}) };
 }
 
 function readStatus(socket, op = 'status-watch') {
@@ -351,6 +374,7 @@ class RehearsalCommandError extends Error {
 
 function commandFailure(label, result) {
   const error = new RehearsalCommandError(label);
+  error.stderr = result.stderr;
   error.command = { program: result.program, label, ...outcome(result),
     exitSignal: enumValue(result.signal, ['SIGTERM', 'SIGKILL', 'SIGABRT', 'SIGINT', 'SIGHUP', 'SIGSEGV', 'SIGPIPE']),
     errorName: enumValue(result.errorName, errorNames),
@@ -650,7 +674,7 @@ function startPrivateChild(file, args, env, cwd, readyPattern) {
   const result = { ready: false, ended: false, stderrBytes: 0, exit: null, signal: null };
   let tail = '';
   const consume = bytes => {
-      const text = tail + bytes.toString();
+    const text = tail + bytes.toString();
     if (readyPattern.test(text)) result.ready = true;
     tail = text.slice(-1024);
   };
@@ -677,7 +701,7 @@ async function startDeletedForeignManager({ root, setStage, record, env, sourceV
   Object.assign(isolated, { HOME: home, USERPROFILE: home, COTAL_HOME: join(home, '.cotal'),
     XDG_CONFIG_HOME: join(home, 'config'), XDG_RUNTIME_DIR: join(home, 'run'), XDG_DATA_HOME: join(home, 'data'), XDG_CACHE_HOME: join(home, 'cache'),
     XDG_STATE_HOME: join(home, 'state'), TMPDIR: join(home, 'tmp'), COTAL_SKIP_CONNECTOR_SEED: '1', NO_COLOR: '1', DO_NOT_TRACK: '1', COTAL_TELEMETRY: 'off' });
-  for (const dir of [home, unpacked, ...Object.entries(isolated).filter(([key]) => key.startsWith('XDG_') || key === 'TMPDIR').map(([, value]) => value)])
+  for (const dir of [join(isolated.COTAL_HOME, 'meshes'), unpacked, ...Object.entries(isolated).filter(([key]) => key.startsWith('XDG_') || key === 'TMPDIR').map(([, value]) => value)])
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   const run = async (file, argv, cwd = foreign) => ({
     ...await runDiagnosticCommand(file, argv, { cwd, env: isolated, timeoutMs: 120_000 }), program: basename(file),
@@ -689,12 +713,15 @@ async function startDeletedForeignManager({ root, setStage, record, env, sourceV
   let broker, manager;
   const close = async () => { try { await manager?.close(); } finally { await broker?.close(); } };
   try {
-    setStage('start isolated foreign broker and record its space');
+    setStage('start isolated foreign broker');
     const port = new URL(server).port;
     broker = startPrivateChild('nats-server', ['-a', '127.0.0.1', '-p', port, '-js', '-sd', join(home, 'broker')], isolated, home, /Server is ready/);
     await waitFor(() => broker.result, value => value.ready || value.ended, 10_000);
     assertRehearsal(broker.result.ready && !broker.result.ended, 'foreign fixture broker did not become ready');
-    // The smoke uses the same open-mesh registry form as the stock foreign supervisor case.
+    setStage('provision isolated open space streams');
+    // Registration checks for the named JetStream space after it verifies broker connectivity.
+    await setupSpaceStreams({ servers: server, space });
+    setStage('register isolated open space');
     await requireCall('register isolated open space', run(node, [entry, 'meshes', 'add', space, '--server', server, '--root', project, '--mode', 'open'], project));
     setStage('start foreign Manager from unpacked CLI');
     manager = startPrivateChild(node, [entry, 'supervise', '--space', space, '--server', server], isolated, project, /manager up/);
@@ -820,7 +847,7 @@ async function main() {
     await rehearse({ root, call, invoke: (argv, timeoutMs = 175_000) => call(cli, argv, timeoutMs), record, setStage, env, project, restart, sourceVersion, targetVersion });
   } catch (error) {
     // Unknown exception text can embed process arguments or credentials.
-    writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error, root, env), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
     writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion, restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });

@@ -74,6 +74,8 @@ jobs:
           node-version: 24
       - name: Fetch and verify the selected desktop releases
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = x86_64
@@ -81,13 +83,19 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/deb-rehearsal.XXXXXX")
           echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
           cd "$work"
+          release_token=$GITHUB_TOKEN
+          unset GITHUB_TOKEN
           fetch_deb() {
-            local version="$1" checksum="$2" name digest
+            local version="$1" checksum="$2" name metadata digest
             name="Cotal_${version}_amd64.deb"
             if [[ -z "$checksum" ]]; then
-              digest=$(curl --fail --silent --show-error --retry 3 --max-time 60 \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$version" |
-                jq -er --arg name "$name" '[.assets[] | select(.name == $name and .state == "uploaded") | .digest] | if length == 1 then .[0] else empty end') || {
+              metadata=$(builtin printf 'Authorization: Bearer %s\n' "$release_token" |
+                curl -q --header @- --fail --silent --show-error --retry 3 --retry-all-errors --retry-delay 2 --max-time 15 \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/v$version") || {
+                echo "Fetch release metadata: could not read v$version for $name" >&2
+                return 1
+              }
+              digest=$(jq -er --arg name "$name" '[.assets[] | select(.name == $name and .state == "uploaded") | .digest] | if length == 1 then .[0] else empty end' <<< "$metadata") || {
                 echo "Fetch release metadata: v$version has no published $name with a digest" >&2
                 return 1
               }
