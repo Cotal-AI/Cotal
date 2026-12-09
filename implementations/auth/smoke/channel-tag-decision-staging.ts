@@ -471,13 +471,14 @@ type Handoff = { f: Fixture; original: Creator; basis: Awaited<ReturnType<typeof
 // Retire calls and installed controls are counted on the stand-in; the store and the retained log are read from the broker.
 async function earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided }: Handoff) {
   const retires = () => trace.filter(([step]) => step === "retire").length;
-  const acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
+  let acquired: Control[] = [];
   const owners = async () => {
     const cut = { snapshot: { head: (await f.read()).head } } as unknown as DecisionCut;
     return acquired.map((control) => paths.inspect(cut, control).owner);
   };
   assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") },
     `an earlier terminal found at revalidation is handed off; retire calls on the stand-in: ${retires()}`);
+  acquired = trace.flatMap(([step, intent]) => step === "acquire" ? [intent!] : []);
   assert.equal(retires(), 0, "count of retire calls on the stand-in: this invocation appended nothing, so it cleans nothing");
   assert.equal(acquired.length, controls.length);
   assert.deepEqual(await owners(), acquired.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
