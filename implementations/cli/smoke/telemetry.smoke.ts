@@ -1353,6 +1353,39 @@ if (process.platform === "linux") {
   check("an attach usage refusal still reports its diagnostic", usage.message === "name the agent" && typeof usage.stack === "string");
 }
 
+// A manifest problem's location names the agent, channel or launch option it is about.
+{
+  const issues = [
+    { message: "persona file not found", path: ["agents", "fixture-agent", "persona"] },
+    { message: "unknown option", path: ["agents", "fixture-agent", "launchOptions", "fixture-option"] },
+    { message: "\"fixture-agent\" is not declared in agents:", path: ["channels", "fixture-room", "allowPublish", 0] },
+    { message: "`channels:` is required", path: ["channels"] },
+  ];
+  const message = `the manifest does not validate, so nothing was started: ${issues.map((issue) => `/tmp/a.yaml:1:1: ${issue.message} (at ${issue.path.join(".")})`).join("; ")}`;
+  const sent = telemetryErrorText("up", new CommandFailure("refused", "SCHEMA_INVALID", message, { target: { path: "/tmp/a.yaml", issues } })).message ?? "";
+  check("a manifest refusal masks the agent, channel and launch option names in each location and keeps the schema keys",
+    !/fixture-/.test(sent) && sent.includes("(at agents.<name>.persona)") && sent.includes("(at agents.<name>.launchOptions.<name>)")
+    && sent.includes("(at channels.<name>.allowPublish.0)") && sent.includes("(at channels)"), { sent });
+}
+
+{
+  const s = sandbox();
+  writeFileSync(join(s.project, "unknown-key.yaml"), "apiVersion: cotal/v1\nkind: Mesh\nspace: studio\nagent: opencode\nagents:\n  fixture-agent:\n    persona: ./fixture-agent.md\n    notAKey: 1\nchannels: {}\n");
+  writeFileSync(join(s.project, "bad-channel.yaml"), "apiVersion: cotal/v1\nkind: Mesh\nspace: studio\nagent: opencode\nagents:\n  fixture-agent: ./fixture-agent.md\nchannels:\n  Fixture Room:\n    subscribe: [fixture-agent]\n");
+  // `up -f` reads a manifest only in a prepared folder. Its structured output carries the located problems.
+  await s.run(["space", "create", "studio", "--root", "."], { DO_NOT_TRACK: "1" });
+  for (const args of [["team", "check", "unknown-key.yaml"], ["team", "check", "bad-channel.yaml"], ["up", "-f", "bad-channel.yaml", "--json"]]) {
+    const r = await s.run(args, { COTAL_TELEMETRY: "regular" });
+    const [event] = r.sent.filter((body) => body.event === "command");
+    const sent = String(event?.errorMessage ?? "");
+    check(`${args.join(" ")}: telemetry keeps the agent and channel names in each location local`,
+      r.status === 1 && /fixture-agent|Fixture Room/.test(r.stdout + r.stderr) && event?.errorCode === "SCHEMA_INVALID"
+      && sent.includes("(at agents.<name>") && !/fixture-agent|Fixture Room/.test(JSON.stringify(r.sent)), { ...shown(r), sent });
+  }
+  const text = await s.run(["up", "-f", "bad-channel.yaml"], { COTAL_TELEMETRY: "regular" });
+  check("up -f in text mode sends no agent or channel name either", text.status === 1 && /Fixture Room/.test(text.stderr) && !/fixture-agent|Fixture Room/.test(JSON.stringify(text.sent)), { ...shown(text), sent: text.sent });
+}
+
 // ---- minimal ----
 {
   const s = sandbox();

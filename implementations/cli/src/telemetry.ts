@@ -98,6 +98,20 @@ export function localDiagnostic<T extends Error>(error: T): T {
   return error;
 }
 
+/** A manifest refusal lists its problems in its target, and each problem's text ends with its YAML
+ *  location, ` (at agents.reviewer.persona)`. A key under `agents` or `channels`, and a key under an
+ *  agent's `launchOptions`, is a name the person chose, so it is sent as `<name>`. Schema keys and
+ *  list indices stay. The longest location is masked first, so no shorter one changes it before then. */
+function maskManifestLocations(message: string, target: unknown): string {
+  const issues = target !== null && typeof target === "object" && "issues" in target && Array.isArray(target.issues) ? target.issues as unknown[] : [];
+  const paths = issues.map((issue) => (issue as { path?: unknown } | null)?.path).filter((path): path is (string | number)[] => Array.isArray(path) && path.length > 0);
+  for (const path of paths.sort((a, b) => b.join(".").length - a.join(".").length)) {
+    const masked = path.map((key, i) => (i === 1 && (path[0] === "agents" || path[0] === "channels")) || (i === 3 && path[0] === "agents" && path[2] === "launchOptions") ? "<name>" : key);
+    message = message.replaceAll(` (at ${path.join(".")})`, ` (at ${masked.join(".")})`);
+  }
+  return message;
+}
+
 export function telemetryErrorText(command: string, error: unknown, flags: readonly string[] = [], subcommand: string | null = null): ErrorText {
   // Restart and stack commands can wrap the original failure, but the quoted log line stays private.
   if ((error instanceof Error ? error.message : String(error)).includes(SERVICE_LOG_QUOTE)) return { message: null, stack: null };
@@ -163,7 +177,7 @@ export function telemetryErrorText(command: string, error: unknown, flags: reado
     // The structured target knows the whole project path, including characters that stop a path regex.
     const target = isConnectRefusal(error) || isCommandFailure(error) ? error.target : undefined;
     const root = target !== null && typeof target === "object" && "root" in target ? target.root : undefined;
-    const message = typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message;
+    const message = maskManifestLocations(typeof root === "string" && root.length > 0 ? error.message.replaceAll(root, "<path>") : error.message, target);
     return { message: scrubErrorText(message), stack: error.stack ? scrubStack(error.stack) : null };
   }
   return { message: scrubErrorText(String(error)), stack: null };
