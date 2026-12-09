@@ -18,6 +18,7 @@ import { joinedCoverageCells } from "./_channel-tag-joined-coverage.js";
 import { joinedRestoreCells } from "./_channel-tag-joined-restore.js";
 import { joinedHandoffCells } from "./_channel-tag-joined-handoff.js";
 import { joinedExpiredCells } from "./_channel-tag-joined-expired.js";
+import { joinedDutyCells } from "./_channel-tag-joined-duty.js";
 import { joinedFullBoundCells } from "./_channel-tag-joined-fullbound.js";
 import { joinedCleanupCells } from "./_channel-tag-joined-cleanup.js";
 import { joinedPriorCells } from "./_channel-tag-joined-prior.js";
@@ -531,6 +532,7 @@ async function main() {
       ...joinedHandoffCells(broker, account),
       ...joinedPriorCells(broker, account),
       ...joinedExpiredCells(broker, account),
+      ...joinedDutyCells(broker, account),
       ...joinedFullBoundCells(broker, account),
       ...joinedCleanupCells(broker, account),
       ...joinedScopedCells(broker, account),
@@ -539,7 +541,7 @@ async function main() {
       try { await run(); suite.check(name, true); }
       catch (error) { suite.check(name, false, error instanceof Error ? error.stack : String(error)); }
     }
-    suite.check("cell count: 72 behavior cells plus this count check", suite.passed() + suite.failed() === 72);
+    suite.check("cell count: 76 behavior cells plus this count check", suite.passed() + suite.failed() === 76);
   } finally {
     await broker.close();
     suite.finish();
