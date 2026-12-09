@@ -13,7 +13,7 @@ import {
   type Identity, type SpaceAuth, type EpServeGrant, type EpServeHandle, type EpCommandDef,
   type ServiceNameAuthority, type dialerFor,
 } from "@cotal-ai/core";
-import { claimManagerSiblingIdentities } from "@cotal-ai/workspace";
+import { claimManagerSiblingIdentities, recordSingleUseKey } from "@cotal-ai/workspace";
 import { servedConnectorStatuses } from "./connector-inventory.js";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { MANAGER_ENDPOINT, managerClusterArtifacts, managerContractArtifactValues, type ManagerConnectorStatus } from "./manager-service-contract.js";
@@ -113,11 +113,11 @@ export function servePlaneDeps(m: Manager): ServePlaneDeps {
 
 /** Registers and recovers the manager control service and its dedicated session authority. */
 export class ServePlane {
-  /** Maps credentialId → the nkey that credential was minted for, for the live per-session
-   *  SERVING credentials. The §13.1 ledger row records the holder principal, and the row is written
-   *  at stage time (after the mint), so the two steps need this one hop. Entries are dropped at
+  /** Maps credentialId → the nkey that credential was minted for, and its issue time when this process signed
+   *  it, for the live per-session SERVING credentials. The §13.1 ledger row records the holder principal, and
+   *  the row is written at stage time (after the mint), so the two steps need this one hop. Entries are dropped at
    *  revoke; a session that never staged drops its entry when the manager exits. */
-  private readonly sessionServingKeys = new Map<string, string>();
+  private readonly sessionServingKeys = new Map<string, { key: string; iat?: number }>();
 
   /** The manager's ONE §13.6 session plane — offer mint + one-use redeem + PTY-bridge
    *  standup for `attach`. The face's establisher and the CLI attach handler both call THIS one
@@ -521,14 +521,14 @@ export class ServePlane {
     if (observed === null)
       throw new Error(`the issuance gate for ${MANAGER_ENDPOINT}/${iid} vanished; the session-ledger cred cannot join its §13.1 revocation family`);
     const creds = await mintCreds(auth, identity, "session-ledger");
-    const exp = inspectCredHealth(creds).exp;
-    if (exp === undefined)
-      throw new Error(`the session-ledger credential for ${MANAGER_ENDPOINT}/${iid} is unbounded; the §13.1 ledger row requires an expiry`);
+    const { exp, iat } = inspectCredHealth(creds);
+    if (exp === undefined || iat === undefined)
+      throw new Error(`the session-ledger credential for ${MANAGER_ENDPOINT}/${iid} carries no expiry or no issue time; the §13.1 ledger row requires both`);
     // The §13.1 open-and-commit fence (see {@link mintAndStageGoalWriter}): stage + revision-pinned
     // commit against the gate this mint's grant was scoped from, releasing only on the win.
     await commitSiblingIssuance(fence, observed, {
       credentialId: credentialIdOf(creds),
-      credentialKey: identity.id,
+      credentialKey: identity.id, iat,
       holderPrincipal: principalKey(DEV_OWNER, identity.id).key,
       endpoint: MANAGER_ENDPOINT, lifecycleUid: iid, sourceChain: ["root"], state: "active", exp,
       generation: observed.generation, processEpoch: observed.processEpoch,
@@ -703,7 +703,7 @@ export class ServePlane {
             exp: Math.floor(grant.exp / 1000),
           });
           const id = credentialIdOf(creds);
-          this.sessionServingKeys.set(id, identity.id);
+          this.sessionServingKeys.set(id, { key: identity.id });
           return { id, creds, exp: grant.exp };
         }
         if (!this.auth) return { id: `${grant.sessionId}.s`, creds: "", exp: grant.exp };
@@ -713,10 +713,12 @@ export class ServePlane {
           expiresAt: Math.floor(grant.exp / 1000), // grant.exp is ms; the JWT exp is seconds
         });
         const health = inspectCredHealth(creds);
-        if (health.exp === undefined)
-          throw new Error(`the session-serving credential for ${grant.sessionId} is unbounded; a per-session credential never outlives its session (SPEC 13.6)`);
+        if (health.exp === undefined || health.iat === undefined)
+          throw new Error(`the session-serving credential for ${grant.sessionId} carries no expiry or no issue time; a per-session credential never outlives its session (SPEC 13.6)`);
+        // The key signs this one JWT, so once the broker holds it expired its revocation is spent (SPEC 13.1).
+        await recordSingleUseKey(this.config.secrets, this.config.space, identity.id, health.exp);
         const id = credentialIdOf(creds);
-        this.sessionServingKeys.set(id, identity.id);
+        this.sessionServingKeys.set(id, { key: identity.id, iat: health.iat });
         return { id, creds, exp: grant.exp };
       },
       observeGate: async (_endpoint, instanceId) => {
@@ -734,8 +736,8 @@ export class ServePlane {
       },
       stage: async (grant, cred, pin) => {
         if (!this.auth && !this.remoteAuthority) return; // open mesh: nothing minted, so nothing to make revocable
-        const key = this.sessionServingKeys.get(cred.id);
-        if (key === undefined)
+        const minted = this.sessionServingKeys.get(cred.id);
+        if (minted === undefined)
           throw new Error(`no minted identity for session credential ${cred.id}; the stage cannot record a holder it did not mint (SPEC 13.1)`);
         // THE REDEMPTION'S OWN PIN IS THE FENCE, and it is never re-read into something newer here:
         // `commitSiblingIssuance` CASes on this observation's revision and, on a loss, refuses unless
@@ -751,8 +753,8 @@ export class ServePlane {
           const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
           await commitSiblingIssuance(fence, observed, {
             credentialId: cred.id,
-            credentialKey: key,
-            holderPrincipal: principalKey(DEV_OWNER, key).key,
+            credentialKey: minted.key, ...(minted.iat !== undefined ? { iat: minted.iat } : {}),
+            holderPrincipal: principalKey(DEV_OWNER, minted.key).key,
             endpoint: MANAGER_ENDPOINT, lifecycleUid: iid,
             // The lineage records that this credential exists because a session was redeemed, so a
             // ledger reader can tell a per-session row from a standing one (SPEC 13.6 sourceChain).

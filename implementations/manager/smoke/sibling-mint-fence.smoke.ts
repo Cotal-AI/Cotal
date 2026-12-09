@@ -40,7 +40,7 @@ import { connect, type NatsConnection } from "@nats-io/transport-node";
 import { Kvm, type KV, type KvEntry } from "@nats-io/kv";
 import {
   isReachable, createSpaceAuth, serverConfig, setupSpaceStreams, mintCreds, newIdentity,
-  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf,
+  mintLifecycleUid, standaloneConnectOpts, principalKey, DEV_OWNER, credentialIdOf, credsClaims,
   epAuthBucket, epcredFamilyPrefix, epgateKey, parseEndpointGate,
 } from "@cotal-ai/core";
 import { authDir, saveSpaceAuth } from "@cotal-ai/workspace";
@@ -293,6 +293,26 @@ try {
         { fresh: fresh.map((r) => r.credentialId), released: released ? credId(released) : undefined });
     }
     await openGate();
+  }
+
+  // ── KEYED: every sibling row records its key and the issue time of the JWT it stands for ────────
+  //    A takeover revokes a keyed row's key at the broker; an unkeyed row could only be evicted.
+  console.log("E. KEYED rows: the sibling mints record the persisted key and the minted iat");
+  {
+    await openGate();
+    for (const [label, identity, mint] of [
+      ["goal-writer", M.goalWriterComponent.goalWriterIdentity!.id, () => M.mintAndStageGoalWriter(authKv)],
+      ["session-ledger", M.servePlane.sessionLedgerIdentity!.id, () => M.mintAndStageSessionLedger(authKv)],
+    ] as const) {
+      await wait(1100);
+      const creds = await mint();
+      const row = (await rowFor(credId(creds))) as (FamilyRow & { credentialKey?: string; iat?: number }) | undefined;
+      check(`KEYED the ${label} row carries the persisted key and the JWT's own iat`,
+        row?.credentialKey === identity && row.iat === credsClaims(creds).iat && credsClaims(creds).sub === identity, row);
+    }
+    const keyedFromStart = (await familyRows()).filter((r) => [gwPrincipal, swPrincipal].includes(r.holderPrincipal ?? "")) as (FamilyRow & { credentialKey?: string; iat?: number })[];
+    check("KEYED every sibling row this Manager staged, its start's included, is keyed",
+      keyedFromStart.length > 0 && keyedFromStart.every((r) => typeof r.credentialKey === "string" && typeof r.iat === "number"), keyedFromStart);
   }
 
   console.log(`\nsibling-mint-fence smoke: ${pass} passed, ${fail} failed`);

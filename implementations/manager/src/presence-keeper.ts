@@ -29,10 +29,11 @@ import {
   type EpServeGrant,
   type Identity,
   type Presence,
+  type SecretStore,
   type SpaceAuth,
   type dialerFor,
 } from "@cotal-ai/core";
-import { agentSecretKeyForFile, userAuthStateDir } from "@cotal-ai/workspace";
+import { agentSecretKeyForFile, recordSingleUseKey, userAuthStateDir } from "@cotal-ai/workspace";
 import { makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import type { ManagerConfig } from "./manager-config.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
@@ -58,6 +59,8 @@ export interface KeeperTarget {
 
 export interface KeeperAuthorityDeps {
   space: string;
+  /** Where a keeper's single-use key is recorded: the Manager's own secret store. */
+  secrets: SecretStore;
   managerInstanceId: () => string;
   auth: () => SpaceAuth | undefined;
   remoteAuthority: () => NonNullable<ManagerOptions["remoteAuthority"]> | undefined;
@@ -108,6 +111,12 @@ export async function issuePresenceKeeperCredential(
   if (typeof exp !== "number" || !Number.isSafeInteger(exp) || exp <= 0) {
     throw new Error("minted presence-keeper credential carries no bounded exp");
   }
+  const iat = credsClaims(creds).iat;
+  if (typeof iat !== "number" || !Number.isSafeInteger(iat) || iat <= 0) {
+    throw new Error("minted presence-keeper credential carries no issue time");
+  }
+  // The key signs this one JWT, so once the broker holds it expired its revocation is spent (SPEC 13.1).
+  await recordSingleUseKey(deps.secrets, deps.space, identity.id, exp);
   const credentialId = credentialIdOf(creds);
   const holderPrincipal = principalKey(DEV_OWNER, identity.id).key;
   await deps.withEndpointServeExecutor(async ({ authKv }) => {
@@ -119,6 +128,7 @@ export async function issuePresenceKeeperCredential(
     await commitSiblingIssuance(fence, observed, {
       credentialId,
       credentialKey: identity.id,
+      iat,
       holderPrincipal,
       endpoint: MANAGER_ENDPOINT,
       lifecycleUid: iid,
@@ -494,6 +504,7 @@ export function buildKeeperAuthorityDeps(
 ): KeeperAuthorityDeps {
   return {
     space: config.space,
+    secrets: config.secrets,
     managerInstanceId: () => state.managerInstanceId!,
     auth: () => state.auth,
     remoteAuthority: () => config.remoteAuthority,
