@@ -91,6 +91,7 @@ import {
   readUpdateRecovery,
   retainConnectorConfig,
   saveSpaceAuth,
+  singleUseKeyKey,
   workspaceSecretStore,
   writeUpdateRecovery,
 } from "@cotal-ai/workspace";
@@ -1789,6 +1790,18 @@ try {
     });
     const beforeFence = await keeperRows();
     assert.ok(beforeFence > 0);
+    const keeperRow = await mgr!["withEndpointServeExecutor"](async ({ authKv }) => {
+      for await (const key of await authKv.keys(`${epcredFamilyPrefix(MANAGER_ENDPOINT, sleeper.record.instanceId)}.>`)) {
+        const entry = await authKv.get(key);
+        const row = entry?.operation === "PUT" ? parseLedgerRow(entry.value, key) : undefined;
+        if (row?.credentialId === keepers[0]!.credentialId) return row;
+      }
+      return undefined;
+    });
+    const singleUse = keeperRow?.credentialKey ? await workspaceSecretStore(staticWs).get(singleUseKeyKey(staticSpace, keeperRow.credentialKey)) : undefined;
+    check("Cell 2j: the keeper's row is keyed with its iat, and its key is recorded single-use with its expiry",
+      typeof keeperRow?.credentialKey === "string" && typeof keeperRow.iat === "number" && singleUse !== undefined && JSON.parse(singleUse).exp === keeperRow.exp,
+      { keeperRow, singleUse });
 
     // Addendum 1 check on wake: if eviction fails for non-expired keeper, wake must fail closed and stay asleep!
     allowEviction = false;
@@ -2833,7 +2846,7 @@ check("Fixture shutdown: every Manager stopped and all tracked children exited",
 // The Manager's built-in runtime does not reserve custody on a wake; the custodial runtime, which does, is built only for adopting and reaping legacy custody and for these fixtures; an installed runtime provider that reserves is not covered here.
 // Reserve failures and rewrapped cause objects are omitted.
 // Connectors emit ordinary string artifact paths; normalization and non-string entries are left out.
-const EXPECTED_CHECKS = 116;
+const EXPECTED_CHECKS = 117;
 if (passed + failed !== EXPECTED_CHECKS) {
   console.log(`SUITE INCOMPLETE — ran ${passed + failed} of ${EXPECTED_CHECKS} checks`);
   failed++;

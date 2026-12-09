@@ -113,9 +113,9 @@ export class GoalWriter {
     // enumerates `epcred.<e>.<managerInstanceId>`, so the goal-writer must stage into that family.
     const iid = this.managerInstanceId;
     const creds = await mintCreds(auth, identity, "goal-writer", { goalWriter: { endpoint: MANAGER_ENDPOINT } });
-    const exp = inspectCredHealth(creds).exp;
-    if (exp === undefined)
-      throw new Error(`the goal-writer credential for ${MANAGER_ENDPOINT}/${iid} is unbounded; the §13.1 ledger row requires an expiry`);
+    const { exp, iat } = inspectCredHealth(creds);
+    if (exp === undefined || iat === undefined)
+      throw new Error(`the goal-writer credential for ${MANAGER_ENDPOINT}/${iid} carries no expiry or no issue time; the §13.1 ledger row requires both`);
     const fence = serveIssuanceGateKv(authKv, this.config.space, { endpoint: MANAGER_ENDPOINT, instanceId: iid });
     const observed = await fence.observe();
     if (observed === null)
@@ -126,7 +126,7 @@ export class GoalWriter {
     // ACTIVE in a family nothing revokes again.
     await commitSiblingIssuance(fence, observed, {
       credentialId: credentialIdOf(creds),
-      credentialKey: identity.id,
+      credentialKey: identity.id, iat,
       holderPrincipal: principalKey(DEV_OWNER, identity.id).key,
       endpoint: MANAGER_ENDPOINT, lifecycleUid: iid, sourceChain: ["root"], state: "active", exp,
       generation: observed.generation, processEpoch: observed.processEpoch,
