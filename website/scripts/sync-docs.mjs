@@ -45,6 +45,7 @@ const navigation = [
       'connect-apps',
       'connect-claude',
       'connect-chatgpt',
+      'connect-other-chat-apps',
       'connect-codex',
       'connect-opencode',
       'connect-more-apps',
@@ -628,7 +629,9 @@ const origin = 'https://docs.cotal.ai';
 const taskRoutes = [
   ['getting-started', 'Sign in to Cotal Cloud, connect your computer, and launch your first agent.'],
   ['spaces-and-teams', 'Create spaces, invite teammates, and manage space settings.'],
+  ['headless-cli', 'Connect a computer or server to Cotal Cloud from its terminal.'],
   ['connect-apps', 'Connect Claude, ChatGPT, Codex, OpenCode, MCP, or ACP apps.'],
+  ['connect-other-chat-apps', 'Add Cotal Cloud to any other chat app that can use a remote MCP server.'],
   ['integrations', 'Connect GitHub and Linear to your space.'],
   ['endpoints', 'Approve service endpoints, manage callers, and call live commands.'],
   ['workflows', 'Run durable multi-step workflows with pause checkpoints and recovery.'],
@@ -644,7 +647,7 @@ const taskRoutes = [
   return `- [${page.title}](${origin}${page.url.slice(0, -1)}.md): ${description}`;
 });
 const taskRouting = '## Route by task\n\n' +
-  '- [Agent setup prompt](https://docs.cotal.ai/prompt.md): Run the setup instructions with your coding agent.\n' +
+  '- [Agent setup prompt](https://docs.cotal.ai/prompt.md): Connect to Cotal Cloud or set up a local mesh, whichever the person wants.\n' +
   taskRoutes.join('\n') + '\n\n## All pages\n\n';
 writeFileSync(join(pubDir, 'llms.txt'), '# Cotal\n\nA standard wire interface for agents over NATS + JetStream. The normative wire specification wins where other pages disagree. Roadmap content is not shipped behavior.\n\n- [All documentation](https://docs.cotal.ai/llms-full.txt)\n- [Compact documentation](https://docs.cotal.ai/llms-small.txt)\n- [Agent setup prompt](https://docs.cotal.ai/prompt.md)\n- [Message schema](https://docs.cotal.ai/cotal.schema.json)\n- [TypeScript reference](https://docs.cotal.ai/api/typescript/)\n\n' + httpReferences.map(reference => `- [${reference.label} OpenAPI](${origin}/${reference.specFile})`).join('\n') + '\n\n' + taskRouting + pages.map(p => `- [${p.title}](${origin}${p.url.slice(0, -1)}.md)`).join('\n') + '\n');
 for (const [name, subset] of [['full', pages], ['small', pages.filter(p => !['release', 'setup-internals', 'roadmap'].includes(p.slug))]]) {
