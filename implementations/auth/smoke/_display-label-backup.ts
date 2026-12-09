@@ -10,8 +10,9 @@ import { readMaintenanceJournal } from "@cotal-ai/workspace";
 import { signedConnector } from "../../../packages/core/smoke/_snapshot-ack.js";
 import { openAuthorityClient } from "../src/authority-client.js";
 import { dataAccountAuth } from "../src/store.js";
+import { readJson } from "./_display-label-json.js";
 
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 type Check = (name: string, cond: boolean, detail?: unknown) => void;
 
 function labelBackupFixture(opts: Pick<Parameters<typeof openAuthorityClient>[0], "server" | "space" | "dataAccount"> & {
@@ -27,13 +28,15 @@ function labelBackupFixture(opts: Pick<Parameters<typeof openAuthorityClient>[0]
     try { return await use(await jetstreamManager(client.nc)); }
     finally { await client.close(); }
   };
-  const command = async (...args: string[]) => {
+  const succeed = async (...args: string[]) => {
     const result = await cli(...args);
     assert.equal(result.code, 0, result.out);
-    return result.out;
+    return result;
   };
+  const command = async (...args: string[]) => (await succeed(...args)).out;
+  const json = async (place: string, ...args: string[]) => readJson(await succeed(...args), place);
   return {
-    inspect, command, stream, subject,
+    inspect, command, json, stream, subject,
     async backup(name: string, ...args: string[]) {
       const path = join(opts.directory, name);
       await command("backup", "create", path, ...args);
@@ -41,7 +44,7 @@ function labelBackupFixture(opts: Pick<Parameters<typeof openAuthorityClient>[0]
       return { path, manifest };
     },
     async checkFirstWrite() {
-      const reply = JSON.parse(await command("tags", "add", channel, "before-cut", "--json"));
+      const reply = await json("first labelled write", "tags", "add", channel, "before-cut", "--json");
       assert.deepEqual(reply.result, { action: "add", channel, labelVersion: 1, status: "stored" });
       const { state, config } = await inspect(async jsm => {
         const info = await jsm.streams.info(stream);
@@ -132,7 +135,7 @@ export async function checkPairedLabelRestore(opts: PairedOptions) {
   for (const [label, { path }] of [["registry-only archive", registry], ["v4 archive without a bucket", absent]] as const) {
     await cut();
     await restore(path);
-    const value = JSON.parse(await command("tags", "list", opts.channel, "--json")).result;
+    const value = (await fixture.json("list after a restore", "tags", "list", opts.channel, "--json")).result;
     const actual = await inspect(jsm => readSavedLabels(jsm, stream, subject));
     check(`${label} reads as empty read-only history`, isDeepStrictEqual(value, { action: "list", channel: opts.channel,
       labelVersion: 0, labels: [], restore: { restored: true, readOnly: true, history: "empty", cut: null } }) &&
@@ -150,9 +153,8 @@ async function readSavedLabels(jsm: JetStreamManager, stream: string, subject: s
 async function checkFullRestore(opts: PairedOptions, fixture: ReturnType<typeof labelBackupFixture>,
   before: Awaited<ReturnType<typeof readSavedLabels>>, cut: string, phase: string) {
   const { check, channel } = opts;
-  const { command, inspect, stream, subject } = fixture;
-  const listed = await command("tags", "list", channel, "--json");
-  const result = JSON.parse(listed).result;
+  const { inspect, stream, subject } = fixture;
+  const result = (await fixture.json("list of a restored space", "tags", "list", channel, "--json")).result;
   check(`${phase}: a signed-in person reads the saved value and archive cut`, isDeepStrictEqual(result, { action: "list", channel,
     labelVersion: 1, labels: ["before-cut"], restore: { restored: true, readOnly: true, history: "snapshot", cut } }), result);
   const refused = await opts.refused();
@@ -160,7 +162,7 @@ async function checkFullRestore(opts: PairedOptions, fixture: ReturnType<typeof 
     isDeepStrictEqual(refused.error, { code: "permission-denied", outcome: "not-executed",
       message: "You are not authorized to use display labels on that channel." }), refused);
   const edit = await opts.cli("tags", "add", channel, "after-cut", "--json");
-  const failure = JSON.parse(edit.out);
+  const failure = readJson(edit, "edit of a restored space");
   const actual = await inspect(jsm => readSavedLabels(jsm, stream, subject));
   check(`${phase}: fresh authorized edit is refused and preserves byte-identical history`, edit.code === 2 &&
     failure.error?.message === "Display labels are read-only in this restored space." && failure.error.cause?.code === "failed-precondition" &&

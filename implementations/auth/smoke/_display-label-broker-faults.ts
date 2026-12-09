@@ -18,6 +18,7 @@ import { checkPurgeWord } from "./_display-label-word.js";
 import { checkWebAfterBearer, checkWebAfterRegrant } from "./_display-label-late-bearer.js";
 import { retireLifecycle, startEvictionRail } from "./_display-label-regrant.js";
 import { checkEditInPurgeWindow } from "./_display-label-purge-window.js";
+import { readJson } from "./_display-label-json.js";
 import { checkPurgeAuditAndChecks } from "./_display-label-purge-checks.js";
 import { checkAdminLostAfterClear, checkBrokenStoreBatch, checkCorruptPersonGrant, checkEditHeldAcrossPurge, checkGrantLockHeld, checkNoRegistryBucket } from "./_display-label-review.js";
 
@@ -28,7 +29,7 @@ type Service = Awaited<ReturnType<typeof startAuthService>>;
 
 const channel = "faults.labels";
 const denied = "You are not authorized to use display labels on that channel.";
-type Cli = (...args: string[]) => Promise<{ code: number; out: string }>;
+type Cli = (...args: string[]) => Promise<{ code: number; out: string; stdout: string; stderr: string }>;
 type CliWith = (extra: Record<string, string>, ...args: string[]) => Promise<{ code: number; out: string }>;
 
 async function connectPerson(a: Account, server: string, service: Service, caller: EpCaller, proof: string | { actorToken: string }, knownService?: ResolvedService) {
@@ -185,7 +186,7 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
     for (const format of ["--plain", "--json"] as const) {
       const tag = `ack-lost-${format.slice(2)}`;
       const result = await cli("tags", "add", channel, tag, "--space", space, format);
-      const failure = format === "--json" ? JSON.parse(result.out.trim()) : undefined;
+      const failure = format === "--json" ? readJson(result, "lost-acknowledgement tags add") : undefined;
       const readback = `cotal tags list ${channel} --space ${space}`;
       check(`CLI ${format} exit 3 names a fresh list after a real broker ACK is lost`, result.code === 3 &&
         (failure ? failure.error?.remedy === readback && failure.outcome === "unknown" &&
@@ -197,7 +198,7 @@ async function checkCliFaults(cli: Cli, writer: NatsConnection, space: string, c
     failRead = true;
     for (const format of ["--plain", "--json"] as const) {
       const result = await cli("tags", "list", channel, "--space", space, format);
-      const failure = format === "--json" ? JSON.parse(result.out.trim()) : undefined;
+      const failure = format === "--json" ? readJson(result, "failed label store read") : undefined;
       check(`CLI ${format} exit 5 reports a failed label store read`, result.code === 5 && /display label request did not complete/i.test(result.out) &&
         (!failure || failure.outcome === "failed" && failure.error?.code === "OPERATION_FAILED" && failure.result === null), result);
     }
