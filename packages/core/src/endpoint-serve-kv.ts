@@ -18,7 +18,7 @@ import type { KV } from "@nats-io/kv";
 import { EpEnvelopeError } from "./endpoint-envelope.js";
 import { isCasLoss as isRawCasLoss } from "./endpoint-records.js";
 import { assertLifecycleToken } from "./endpoint-subjects.js";
-import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
+import { epgateKey, epcredFamilyPrefix, epcredRowKey, eprepairKey, parseEndpointGate, parseLedgerRow, parseEndpointRepairCursor, type CredentialLedgerRow, type EndpointGateRow, type GateOpExecutor, type EndpointRepairCursor } from "./lifecycle-state.js";
 import type { EpGateState, EpIssuanceGate, EpServeLedgerRow } from "./endpoint-service.js";
 
 const enc = new TextEncoder();
@@ -438,7 +438,9 @@ export function endpointRegistrationBarrier(
     recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined> | import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined;
     brokerPlan?: (family: readonly import("./endpoint-service-grant.js").EpServeLedgerRow[]) => Promise<import("./endpoint-repair-holders.js").HolderRepairPlan>;
     cursorMode?: "holders";
-    log?: (line: string) => void },
+    log?: (line: string) => void;
+    /** The registration's executor and intended spec, recorded on the freeze (§13.1). */
+    attribution?: { executor: GateOpExecutor; intent: { specDigest: string } } },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
@@ -470,7 +472,8 @@ export function endpointRegistrationBarrier(
       if (cur === null || cur.revision !== expectedRevision || cur.row.state !== "open") return null;
       if (cur.row.serviceAuthority && (cur.row.serviceAuthority.activationIssued
         || !serviceGateApprovalLive(cur.row.serviceAuthority, Math.floor(Date.now() / 1000)))) return null;
-      const frozen: import("./lifecycle-state.js").EndpointGateRow = { ...cur.row, state: "frozen", op: { opId, kind: "registration" } };
+      const frozen: import("./lifecycle-state.js").EndpointGateRow = { ...cur.row, state: "frozen", op: { opId, kind: "registration",
+        ...(args.attribution ? { executor: args.attribution.executor, intent: args.attribution.intent } : {}) } };
       if (frozen.serviceAuthority) {
         if (!args.serviceRegistration)
           throw new EpEnvelopeError("failed-precondition", "service registration requires its request identity before freezing");
@@ -531,6 +534,7 @@ export function endpointRegistrationBarrier(
     ...(args.brokerPlan ? { brokerPlan: args.brokerPlan } : {}),
     ...(args.cursorMode ? { cursorMode: args.cursorMode } : {}),
     ...(args.log ? { log: args.log } : {}),
+    ...(args.attribution ? { attribution: args.attribution } : {}),
     reopen: async (token: number, successor) => {
       const cur = await observed();
       // Token-pinned: only THIS barrier (still holding its freeze at `token`) reopens; a reconciler
@@ -575,4 +579,29 @@ export function endpointRegistrationBarrier(
       clear: (expectedRevision) => deleteEndpointRepairCursor(kv, endpoint, instanceId, expectedRevision),
     },
   };
+}
+
+/** Claim a frozen, attributed registration gate for one repair (§13.1): a CAS at `expectedRevision`
+ *  that writes the same frozen row with `op.repairClaim` set, replacing any earlier claim. The
+ *  freeze stays under the same op and keeps the freeze's own revision as `freezeToken`, so the
+ *  original's reopen, pinned to that revision, can no longer win. Returns the claimed revision, or
+ *  null when the CAS lost (the gate moved). */
+export async function claimFrozenRegistration(
+  kv: KV,
+  args: { endpoint: string; instanceId: string; expectedRevision: number; claim: { repairId: string; freezeToken: number; executor: GateOpExecutor } },
+): Promise<number | null> {
+  const key = epgateKey(args.endpoint, args.instanceId);
+  const cur = await readEndpointGate(kv, key);
+  if (cur === null || cur.revision !== args.expectedRevision || cur.row.state !== "frozen" || cur.row.op.kind !== "registration" || !cur.row.op.executor)
+    return null;
+  if ((cur.row.op.repairClaim?.freezeToken ?? cur.revision) !== args.claim.freezeToken)
+    throw new EpEnvelopeError("conflict", `the repair claim's freezeToken ${args.claim.freezeToken} does not name the freeze at ${key}`);
+  const claimed: EndpointGateRow = { ...cur.row, op: { ...cur.row.op, repairClaim: args.claim } };
+  parseEndpointGate(enc.encode(JSON.stringify(claimed)), key);
+  try {
+    return await kv.update(key, enc.encode(JSON.stringify(claimed)), args.expectedRevision);
+  } catch (e) {
+    if (isRawCasLoss(e)) return null;
+    throw new EpEnvelopeError("unavailable", `the repair claim CAS for ${key} is ambiguous; the gate stays frozen (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+  }
 }

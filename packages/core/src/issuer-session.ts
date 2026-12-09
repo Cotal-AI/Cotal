@@ -21,6 +21,7 @@ import { credsClaims, newIdentity } from "./identity.js";
 import { credentialLifetime, mintCreds, type SpaceAuth } from "./provision.js";
 import { armRenewal, renewalDeadlineMs } from "./renewal.js";
 import { standaloneConnectOpts } from "./streams.js";
+import { DEV_OWNER, principalKey } from "./subjects.js";
 
 export interface IssuerSession {
   readonly nc: NatsConnection;
@@ -88,19 +89,38 @@ export async function withLifecycleExecutorSession<T>(
   }
 }
 
+/** The executor credential a session runs on: `principal` is `local.<actor>`, `key` its user nkey,
+ *  `exp` its expiry in Unix seconds. */
+export interface EndpointServeExecutorCredential {
+  principal: string;
+  key: string;
+  exp: number;
+}
+
 /** One endpoint registration or serve-credential window on its own `endpoint-serve-executor`
  *  connection, pinned to one (endpoint, instanceId). Hands the callback the records and auth KV
- *  handles and the connection; it lives for the callback only. */
+ *  handles, the connection and the executor credential; it lives for the callback only. `actor`
+ *  names the credential's principal (`local.<actor>`, so CONNZ attributes every connection made with
+ *  it) and `expiresInSeconds` shortens its lifetime below the profile default. */
 export async function withEndpointServeExecutorSession<T>(
   args: IssuerSessionArgs,
   pin: { endpoint: string; instanceId: string },
-  fn: (s: { recordsKv: KV; authKv: KV; nc: NatsConnection }) => Promise<T>,
+  fn: (s: { recordsKv: KV; authKv: KV; nc: NatsConnection; executor: EndpointServeExecutorCredential }) => Promise<T>,
+  opts: { actor?: string; expiresInSeconds?: number } = {},
 ): Promise<T> {
-  const creds = await mintCreds(args.auth, newIdentity(), "endpoint-serve-executor", { endpointServeExecutor: pin });
+  const identity = newIdentity();
+  const actor = opts.actor ?? identity.id;
+  const creds = await mintCreds(args.auth, identity, "endpoint-serve-executor", {
+    endpointServeExecutor: pin, principal: { owner: DEV_OWNER, actor },
+    ...(opts.expiresInSeconds !== undefined ? { expiresInSeconds: opts.expiresInSeconds } : {}),
+  });
+  const { exp } = credsClaims(creds);
+  if (exp === undefined) throw new Error("an endpoint-serve-executor credential must carry exp");
+  const executor = { principal: principalKey(DEV_OWNER, actor).key, key: identity.id, exp };
   const nc = await dialerFor(args.servers)({ servers: args.servers, ...standaloneConnectOpts({ creds, tls: args.tls }), reconnect: false, maxReconnectAttempts: 0 });
   try {
     const kvm = new Kvm(nc);
-    return await fn({ recordsKv: await kvm.open(recordsBucket(args.space)), authKv: await kvm.open(epAuthBucket(args.space)), nc });
+    return await fn({ recordsKv: await kvm.open(recordsBucket(args.space)), authKv: await kvm.open(epAuthBucket(args.space)), nc, executor });
   } finally {
     await drainAndClose(nc);
   }

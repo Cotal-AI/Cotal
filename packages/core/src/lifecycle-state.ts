@@ -117,6 +117,23 @@ export interface GateOp {
   opId: string;
   kind: "activation" | "takeover" | "registration" | "retirement";
   successor?: string;
+  /** The registration's own executor credential (§13.1): its principal, user key and expiry. Only
+   *  a daemon-endpoint registration that composes a broker step records it. */
+  executor?: GateOpExecutor;
+  /** The spec the registration intends to write, as a digest of its record bytes. Present exactly
+   *  when `executor` is. */
+  intent?: { specDigest: string };
+  /** The repair that holds this freeze. `freezeToken` is the freeze's own revision, unchanged by
+   *  every later claim; `executor` is the repair's own executor credential. */
+  repairClaim?: { repairId: string; freezeToken: number; executor: GateOpExecutor };
+}
+
+/** An executor credential a frozen op or its repair recorded: `principal` is `<owner>.<actor>`,
+ *  `key` the credential's user nkey, `exp` its expiry in Unix seconds. */
+export interface GateOpExecutor {
+  principal: string;
+  key: string;
+  exp: number;
 }
 
 /** A gate's state bound to its op intent as both gate parsers enforce it (§13.1): the op is
@@ -145,14 +162,14 @@ export function issuanceGateKey(lifecycleUid: string): string {
 /** The §13.1 op-intent grammar, one copy for both gate families (`gate.` and `epgate.`) so they
  *  cannot disagree on it: required at `frozen`/`retired`, absent at `open`, closed, and held to
  *  the per-kind STATE x KIND and successor invariants. `label` names the gate in every refusal. */
-function assertGateOp(op: unknown, state: string, label: string): void {
+function assertGateOp(op: unknown, state: string, label: string, attributable = false): void {
   if (state === "open") {
     if (op !== undefined) throw new EpEnvelopeError("internal", `${label} is open but carries an op intent (SPEC 13.1: open gates are not op-bound)`);
     return;
   }
   if (!isRec(op))
     throw new EpEnvelopeError("internal", `${label} is ${state} without its durable op intent (SPEC 13.1: a frozen gate is op-bound, and a retired gate retains its terminalizing op)`);
-  for (const k of Object.keys(op)) if (k !== "opId" && k !== "kind" && k !== "successor") throw new EpEnvelopeError("internal", `${label} op intent carries the unknown field "${k}" (closed schema)`);
+  for (const k of Object.keys(op)) if (!(attributable ? ENDPOINT_GATE_OP_FIELDS : GATE_OP_FIELDS).has(k)) throw new EpEnvelopeError("internal", `${label} op intent carries the unknown field "${k}" (closed schema)`);
   if (typeof op.opId !== "string" || typeof op.kind !== "string" || !ISSUANCE_GATE_OP_KINDS.has(op.kind))
     throw new EpEnvelopeError("internal", `${label} op intent does not validate (SPEC 13.1)`);
   // STATE x KIND invariant (SPEC 13.1 per-kind transition sets): only an activation orphan or
@@ -168,6 +185,45 @@ function assertGateOp(op: unknown, state: string, label: string): void {
   } catch {
     throw new EpEnvelopeError("internal", `${label} op intent carries a malformed opId (SPEC 13.1)`);
   }
+  assertRegistrationAttribution(op, state, label);
+}
+
+const GATE_OP_FIELDS: ReadonlySet<string> = new Set(["opId", "kind", "successor"]);
+const ENDPOINT_GATE_OP_FIELDS: ReadonlySet<string> = new Set([...GATE_OP_FIELDS, "executor", "intent", "repairClaim"]);
+
+/** A recorded executor: a principal key whose actor is exactly `actor`, a user nkey, a positive expiry. */
+function assertGateOpExecutor(v: unknown, actor: string, what: string): void {
+  if (!isRec(v)) throw new EpEnvelopeError("internal", `${what} is not an object (SPEC 13.1)`);
+  for (const k of Object.keys(v)) if (k !== "principal" && k !== "key" && k !== "exp") throw new EpEnvelopeError("internal", `${what} carries the unknown field "${k}" (closed schema)`);
+  const principal = typeof v.principal === "string" ? parsePrincipalKey(v.principal) : null;
+  if (principal === null || principal.actor !== actor)
+    throw new EpEnvelopeError("internal", `${what} principal must be a principal key whose actor is "${actor}" (SPEC 13.1)`);
+  if (!isUserNkey(v.key)) throw new EpEnvelopeError("internal", `${what} key is not a user nkey (SPEC 13.1)`);
+  if (!uint(v.exp) || v.exp === 0) throw new EpEnvelopeError("internal", `${what} exp is not a positive whole number of seconds (SPEC 13.1)`);
+}
+
+/** The attribution a daemon-endpoint registration's freeze records (§13.1): `executor` and `intent`
+ *  together, on a registration only; a `repairClaim` only on such a freeze while it is frozen. */
+function assertRegistrationAttribution(op: Record<string, unknown>, state: string, label: string): void {
+  const { executor, intent, repairClaim } = op;
+  if (executor === undefined && intent === undefined && repairClaim === undefined) return;
+  if (op.kind !== "registration" || (executor === undefined) !== (intent === undefined))
+    throw new EpEnvelopeError("internal", `${label} op intent carries executor attribution outside an attributed registration (SPEC 13.1)`);
+  if (executor === undefined) throw new EpEnvelopeError("internal", `${label} op intent carries a repair claim on an unattributed freeze (SPEC 13.1)`);
+  assertGateOpExecutor(executor, `epexec_${op.opId as string}`, `${label} op executor`);
+  if (!isRec(intent) || Object.keys(intent).length !== 1 || typeof intent.specDigest !== "string" || !/^[0-9a-f]{64}$/.test(intent.specDigest))
+    throw new EpEnvelopeError("internal", `${label} op intent's specDigest is not a 64-hex digest (SPEC 13.1)`);
+  if (repairClaim === undefined) return;
+  if (state !== "frozen" || !isRec(repairClaim)) throw new EpEnvelopeError("internal", `${label} carries a repair claim outside a frozen registration (SPEC 13.1)`);
+  for (const k of Object.keys(repairClaim)) if (k !== "repairId" && k !== "freezeToken" && k !== "executor") throw new EpEnvelopeError("internal", `${label} repair claim carries the unknown field "${k}" (closed schema)`);
+  if (typeof repairClaim.repairId !== "string" || !uint(repairClaim.freezeToken) || repairClaim.freezeToken === 0)
+    throw new EpEnvelopeError("internal", `${label} repair claim does not validate (SPEC 13.1)`);
+  try {
+    assertLifecycleToken(repairClaim.repairId);
+  } catch {
+    throw new EpEnvelopeError("internal", `${label} repair claim carries a malformed repairId (SPEC 13.1)`);
+  }
+  assertGateOpExecutor(repairClaim.executor, `eprep_${repairClaim.repairId}`, `${label} repair claim executor`);
 }
 
 /** Validate a gate row at the consuming boundary — CLOSED schema; key/uid agreement; the
@@ -422,7 +478,7 @@ export function parseEndpointGate(raw: Uint8Array, key: string): EndpointGateRow
   } else if (o.serviceAuthority !== undefined) {
     throw new EpEnvelopeError("internal", `the endpoint gate ${key} has service authority without its family`);
   }
-  assertGateOp(o.op, o.state, `the endpoint gate ${key}`);
+  assertGateOp(o.op, o.state, `the endpoint gate ${key}`, true);
   return o as unknown as EndpointGateRow;
 }
 

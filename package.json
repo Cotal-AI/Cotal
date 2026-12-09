@@ -896,6 +896,7 @@
     "smoke:ep-serve-gate": "tsx packages/core/smoke/endpoint-serve-gate.smoke.ts && pnpm smoke:ep-family-scan",
     "smoke:ep-family-scan": "tsx packages/core/smoke/endpoint-family-scan.smoke.ts",
     "smoke:registration-reopen": "tsx packages/core/smoke/registration-reopen.smoke.ts",
+    "smoke:attributed-freeze": "tsx packages/core/smoke/attributed-freeze.smoke.ts",
     "smoke:environment-manager-grants": "tsx packages/core/smoke/environment-manager-grants.smoke.ts",
     "smoke:manager-service": "tsx implementations/manager/smoke/manager-service.smoke.ts",
     "smoke:manager-renewal-boundary": "tsx implementations/manager/smoke/manager-renewal-boundary.smoke.ts",
