@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
-import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, terminalRefusal, type Registration, type RegistrationHead } from "./channel-tag-store.js";
+import { isAgentId, isLifecycle, isPersonId, liveFloor, nonempty, registrationKey, type Registration, type RegistrationHead } from "./channel-tag-store.js";
 import { boundedTagReference, tagPolicyRevision, verifiedTagTerminal } from "./channel-tag-terminal.js";
 import { isTagAttemptId } from "./tag-store-broker.js";
 import { validTagSave } from "./channel-tag-save-records.js";
@@ -166,21 +166,11 @@ export function applyLogEvent(rows: Map<string, RequestAllocation>, previous: Re
   if (event.kind === "control") return validateControl(previous, next);
   if (event.kind === "external") {
     const changes = logChanges(previous, next);
-    if (!changes || changes.length > 1 || next.floor < previous.floor || next.fence < previous.fence || next.capacity !== previous.capacity) return false;
-    // Explicit, independently attested evidence used by the retained decision fixtures.
+    if (!changes || changes.length > 0 || next.floor < previous.floor || next.fence < previous.fence || next.capacity !== previous.capacity) return false;
+    // An outside record is accepted only when it changes no registration and leaves the fixed fields as they were.
     const externalBytes = ["policy", "policyVersion", "now", "lastTime", "horizon", "floor", "members", "agents", "fence", "registrations"];
     const fixed = (head: RegistrationHead) => Object.entries(head).filter(([field]) => !externalBytes.includes(field));
-    if (!sameLogBytes(fixed(previous), fixed(next))) return false;
-    for (const [key, row] of changes) {
-      const { terminal, stop, decision, ...binding } = row;
-      const ref = rows.get(row.attempt);
-      const original = previous.registrations[key];
-      if (!ref || !original || original.terminal || original.stop || !sameLogBytes(binding, original) || !(terminal || stop && decision) || terminal?.kind === "stored"
-        || (terminal ? !validateLogTerminal(previous, next, key, position, false)
-          : terminalRefusal(row, { head: next, revision: position, indexProved: true }) === "unknown")) return false;
-      rows.set(row.attempt, { ...ref, slots: 0 });
-    }
-    return true;
+    return sameLogBytes(fixed(previous), fixed(next));
   }
   return "ref" in event && applyRowEvent(rows, previous, next, event, position, id, previousId, digest);
 }
