@@ -26,7 +26,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ARTIFACT_DATA_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND,
   daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND, loadOrCreateDaemonEndpointInstanceId,
-  loadOrCreateDaemonEndpointServeIdentity,
+  loadOrCreateDaemonEndpointServeIdentity, readDaemonEndpointInstanceId,
 } from "./daemon-endpoint-material.js";
 import {
   healDaemonEndpointGate, healDaemonEndpointServe, observeDaemonEndpointGate, registerDaemonEndpoint, remintDaemonEndpointServe, writeDaemonEndpointReady,
@@ -147,6 +147,18 @@ async function handOver(
   } catch (e) {
     throw new PostReopenFailure(name, healed, minted.grant.epoch, (e as { step?: string }).step ?? "the daemon's adoption", e);
   }
+}
+
+/** The renewal owner's gate poll: one read of a served endpoint's gate in a short read-only executor
+ *  session. `undefined` when this space has no instance of the endpoint. */
+export async function readDaemonEndpointGate(
+  target: HandOverTarget,
+  name: string,
+): Promise<Awaited<ReturnType<typeof observeDaemonEndpointGate>> | undefined> {
+  const instanceId = await readDaemonEndpointInstanceId(target.store, target.space, name);
+  if (instanceId === undefined) return undefined;
+  const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(target.store, target.space, name);
+  return observeDaemonEndpointGate({ auth: target.auth, servers: target.servers, space: target.space, tls: target.tls, instanceId, serveIdentity, log: target.log, store: target.store }, name);
 }
 
 /** A renewal reads the gate first (SPEC 13.1): open re-mints, an attributed freeze heals and re-mints in

@@ -1,9 +1,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { accountFromCreds, credsClaims, credsRenewalDelayMs, DEFAULT_SERVER, divergentSecretStoreNotice, EpEnvelopeError, inspectCredHealth, mintCreds, parseDaemonStoreAnswer, parseSecretStoreIdentity, rejectionText, REMOTE_MANAGER_IDENTITY_NAMES, requestSafeReconnect, sameSecretStoreIdentity, serveIssuanceGateKv, STANDING_RENEWABLE_TTL_SEC, type ControlReply, type CredHealth, type DaemonStoreAnswer, type DeliveryLeaseInfo, type EpServeHandle, type SecretStoreIdentity } from "@cotal-ai/core";
-import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, getSpaceAuth, MEMBERSHIP_RW_CREDS_KIND, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
+import { agentSecretKeyForFile, DAEMON_ENDPOINT_BOOTSTRAPS, DELIVERY_CREDS_KIND, getSpaceAuth, MEMBERSHIP_RW_CREDS_KIND, HealNotYetEligible, PostReopenFailure, readDaemonEndpointGate, readDaemonEndpointInstanceId, remintDaemonCreds, renewDaemonEndpoint, spaceMaterialKey, SYSTEM_CREDS_FILES, writeRenewalRecord, type RemintResult, type RenewalRecord } from "@cotal-ai/workspace";
+import type { SpaceAuth } from "@cotal-ai/core";
 import { credsAuthenticator, RequestError, type NatsConnection } from "@nats-io/transport-node";
 import { isUnansweredDeliveryAdmin, untilDeliveryAdminAnswers } from "./endpoint-evict.js";
+import { DaemonEndpointHealSchedule } from "./daemon-endpoint-heal-schedule.js";
 import { STATIC_RECONCILE_RETRY_DELAYS_MS } from "./managed-static-lifecycle.js";
 import { MANAGER_ENDPOINT } from "./manager-service-contract.js";
 import { withTimeout } from "./manager-timeout.js";
@@ -287,6 +289,7 @@ export class CredentialRenewal {
       if (this.daemonRenewalOwner && !held)
         console.error(`! daemon credential renewal for space "${this.config.space}" passed to another manager (this one lost the renewal lease) - it keeps serving its seats`);
       this.daemonRenewalOwner = held;
+      if (!held) this.healSchedule.stop();
     } catch (e) {
       console.error(`! could not refresh the daemon renewal lease: ${rejectionText(e)} - ownership is re-decided on the next pass`);
     }
@@ -326,6 +329,7 @@ export class CredentialRenewal {
       this.daemonRenewalEligible = false;
       if (this.daemonRenewalOwner) await this.ep.releaseDaemonRenewalLease().catch(() => {});
       this.daemonRenewalOwner = false;
+      this.healSchedule.stop();
       throw e;
     }
     this.daemonRenewalEligible = relation !== "divergent";
@@ -334,6 +338,7 @@ export class CredentialRenewal {
       // CAN remint is not blocked behind us.
       if (this.daemonRenewalOwner) await this.ep.releaseDaemonRenewalLease();
       this.daemonRenewalOwner = false;
+      this.healSchedule.stop();
       return;
     }
     await this.keepDaemonRenewalLease();
@@ -369,6 +374,7 @@ export class CredentialRenewal {
   }
 
   stopRetries(): void {
+    this.healSchedule.stop();
     clearTimeout(this.credentialPushRetry);
     this.credentialPushRetry = undefined;
     clearTimeout(this.remoteStandingRetry);
@@ -457,22 +463,59 @@ export class CredentialRenewal {
     try { auth = await getSpaceAuth(this.config.secrets, this.config.space); }
     catch (e) { return [{ file: "endpoints", ok: false, error: rejectionText(e) }]; }
     if (!auth) return [];
-    for (const [name, spec] of Object.entries(DAEMON_ENDPOINT_BOOTSTRAPS)) {
+    for (const name of await this.servedDaemonEndpoints()) {
       const file = `endpoints/${name}`;
       try {
-        if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) === undefined) continue;
-        await renewDaemonEndpoint({
-          auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets,
-          log: (line) => console.error(line),
-        }, spec());
+        await this.renewDaemonEndpoint(name, auth);
+        this.healSchedule.settled(name, undefined);
         out.push({ file, ok: true });
       } catch (e) {
         console.error(`! credential renewal: endpoint ${name} was not renewed (${rejectionText(e)}); its last-good serve connection keeps serving until its credential expires`);
+        this.healSchedule.settled(name, e);
         out.push({ file, ok: false, error: rejectionText(e) });
       }
     }
+    this.healSchedule.start();
     return out;
   }
+
+  /** The daemon-served endpoints this space has a persisted instance of. */
+  private async servedDaemonEndpoints(): Promise<string[]> {
+    const names: string[] = [];
+    for (const name of Object.keys(DAEMON_ENDPOINT_BOOTSTRAPS))
+      if (await readDaemonEndpointInstanceId(this.config.secrets, this.config.space, name) !== undefined) names.push(name);
+    return names;
+  }
+
+  /** The renewal target of every daemon-served endpoint of this space. */
+  private daemonEndpointTarget(auth: SpaceAuth): Parameters<typeof renewDaemonEndpoint>[0] {
+    return { auth, servers: this.config.servers ?? DEFAULT_SERVER, space: this.config.space, store: this.config.secrets, log: (line) => console.error(line) };
+  }
+
+  /** Renew one daemon-served endpoint: re-mint at an open gate, or heal an attributed freeze. */
+  private async renewDaemonEndpoint(name: string, auth?: SpaceAuth): Promise<void> {
+    const a = auth ?? await getSpaceAuth(this.config.secrets, this.config.space);
+    if (!a) throw new Error("this space's trust is not stored here, so nothing is renewed");
+    await renewDaemonEndpoint(this.daemonEndpointTarget(a), DAEMON_ENDPOINT_BOOTSTRAPS[name]!());
+  }
+
+  /** The renewal owner's heal schedule for daemon-served endpoints (SPEC 13.1). */
+  readonly healSchedule: DaemonEndpointHealSchedule = new DaemonEndpointHealSchedule({
+    endpoints: () => this.servedDaemonEndpoints(),
+    renew: async (name) => {
+      const release = this.beginLifecycle();
+      if (!release) throw new Error("the manager is stopping");
+      try { await this.renewDaemonEndpoint(name); } finally { release(); }
+    },
+    readGate: async (name) => {
+      const auth = await getSpaceAuth(this.config.secrets, this.config.space);
+      if (!auth) return undefined;
+      return (await readDaemonEndpointGate(this.daemonEndpointTarget(auth), name))?.state;
+    },
+    owns: () => this.daemonRenewalOwner && !this.leaseStopping,
+    classify: (e) => e instanceof HealNotYetEligible ? { eligibleAt: e.eligibleAt } : e instanceof PostReopenFailure ? { postReopen: true } : undefined,
+    log: (line) => console.error(line),
+  });
 
   /** Re-sign delivery-owned credentials after proving ownership, and record adoption separately. */
   private async renewDeliveryCredentials(): Promise<void> {
