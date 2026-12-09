@@ -436,92 +436,7 @@ export async function registerServiceInstance(
   //    that was never verified gone, so eviction must not skip it (§13.1).
   let progressRevision: number | null = null;
   try {
-    const family = await args.barrier.enumerate();
-    // Independent row CASes overlap so historical renewals do not cost two serial round trips
-    // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
-    // or eviction. A failed batch leaves completed revocations durable and the gate frozen.
-    const active = family.filter((row) => row.state === "active");
-    let revoked = family.length - active.length;
-    args.barrier.onRevocationProgress?.({ revoked, total: family.length });
-    const revokeConcurrency = 16;
-    for (let i = 0; i < active.length; i += revokeConcurrency) {
-      const results = await Promise.allSettled(active.slice(i, i + revokeConcurrency).map(async (row) => args.barrier.revoke(row)));
-      for (const result of results) if (result.status === "rejected") throw result.reason;
-      revoked += results.length;
-      args.barrier.onRevocationProgress?.({ revoked, total: family.length });
-    }
-    // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
-    // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
-    // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
-    const plan = args.barrier.revokeAtBroker ? await brokerRevocationPlan(family, args.barrier.recoverLegacyKey) : undefined;
-    const userKeys = plan ? plan.keys.map((k) => k.key).sort() : undefined;
-    const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
-    const opId = args.barrier.operationId ?? obs.op?.opId;
-    let progress: EndpointRepairCursor | undefined;
-    if (args.barrier.progress && opId) {
-      progress = {
-        v: 1, opId, freezeToken: token, holders, verified: [],
-        ...(userKeys ? { userKeys, revokedKeys: [], verifiedKeys: [] } : {}),
-        ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
-      };
-      const stored = await args.barrier.progress.load();
-      const sameList = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
-        a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]));
-      if (
-        stored
-        && stored.cursor.opId === progress.opId
-        && stored.cursor.freezeToken === progress.freezeToken
-        && sameList(stored.cursor.holders, holders)
-        && sameList(stored.cursor.userKeys, userKeys)
-      ) {
-        progress = stored.cursor;
-        progressRevision = stored.revision;
-      } else {
-        progressRevision = await args.barrier.progress.save(progress, stored?.revision ?? null);
-      }
-    }
-    // The broker step, recorded per key so a resumed barrier neither skips nor repeats it.
-    let revokedKeys: string[] | undefined;
-    if (plan && args.barrier.revokeAtBroker) {
-      const done = new Set(progress?.revokedKeys ?? []);
-      const todo = plan.keys.filter((k) => !done.has(k.key));
-      if (todo.length > 0) {
-        await args.barrier.revokeAtBroker(todo);
-        if (args.barrier.progress && progress) {
-          progress = { ...progress, revokedKeys: [...userKeys!] };
-          progressRevision = await args.barrier.progress.save(progress, progressRevision);
-        }
-      }
-      revokedKeys = userKeys!;
-    }
-    const verifiedKeys = new Set(progress?.verifiedKeys ?? []);
-    const verified = new Set(progress?.verified ?? []);
-    // Keyed: a holder is pending while any of its superseded keys is not verified absent.
-    const pending = plan
-      ? holders.filter((h) => revokedKeys!.some((k) => plan.holderOf.get(k) === h && !verifiedKeys.has(k)))
-      : holders.filter((h) => !verified.has(h));
-    // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
-    // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
-    for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
-      const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
-      // With broker revocation, eviction is by key: a successor shares the principal, never the key.
-      const sweepKeys = plan ? revokedKeys!.filter((k) => sweep.includes(plan.holderOf.get(k)!) && !verifiedKeys.has(k)) : undefined;
-      const gone = sweepKeys === undefined ? await args.barrier.evict(sweep) : await args.barrier.evict(sweep, sweepKeys);
-      if (gone.length !== sweep.length)
-        throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
-      const evicted = sweep.filter((_, j) => gone[j] === true);
-      if (args.barrier.progress && progress && evicted.length > 0) {
-        const keysGone = sweepKeys?.filter((k) => evicted.includes(plan!.holderOf.get(k)!)) ?? [];
-        progress = {
-          ...progress,
-          ...(sweepKeys === undefined ? { verified: [...progress.verified, ...evicted].sort() } : { verifiedKeys: [...new Set([...(progress.verifiedKeys ?? []), ...keysGone])].sort() }),
-        };
-        progressRevision = await args.barrier.progress.save(progress, progressRevision);
-      }
-      const unverified = sweep.filter((_, j) => gone[j] !== true);
-      if (unverified.length > 0)
-        throw new Error(`principal(s) ${unverified.map((h) => `"${h}"`).join(", ")} not verified evicted`);
-    }
+    progressRevision = await revokeAndEvictSupersededFamily(args.barrier, token, args.barrier.operationId ?? obs.op?.opId);
   } catch (err) {
     throw new EpEnvelopeError("unavailable", `re-registration could not revoke + verify-evict the superseded serve family; the gate is left frozen for reconciliation, no new spec published (SPEC 13.1): ${(err as Error)?.message ?? String(err)}`);
   }
@@ -642,6 +557,100 @@ export async function brokerRevocationPlan(
     throw new Error(`${unbound.length} credential(s) in the superseded family were written before keys were recorded and no retained credential binds them (${unbound.map((row) => row.credentialId).join(", ")}); the broker cannot be told to refuse them, so the takeover waits: it can proceed ${when}`);
   }
   return { keys: [...atByKey].map(([key, at]) => ({ key, at })), holderOf, ...(recoveredCredentialId ? { recoveredCredentialId } : {}) };
+}
+
+/** PHASE 2's work under the freeze `token`: revoke every active row of the superseded family in the ledger,
+ *  revoke its keys at the broker when the barrier carries that step, then verify-evict it (by key with the
+ *  step, by holder without), recording progress in the repair cursor under `opId`. Returns the cursor's
+ *  revision, or `null` when none is kept. Throws on any step it cannot complete. */
+async function revokeAndEvictSupersededFamily(barrier: EpIssuanceBarrier, token: number, opId: string | undefined): Promise<number | null> {
+  let progressRevision: number | null = null;
+  const family = await barrier.enumerate();
+  // Independent row CASes overlap so historical renewals do not cost two serial round trips
+  // apiece. Drain the whole bounded batch, including synchronous throws, before any refusal
+  // or eviction. A failed batch leaves completed revocations durable and the gate frozen.
+  const active = family.filter((row) => row.state === "active");
+  let revoked = family.length - active.length;
+  barrier.onRevocationProgress?.({ revoked, total: family.length });
+  const revokeConcurrency = 16;
+  for (let i = 0; i < active.length; i += revokeConcurrency) {
+    const results = await Promise.allSettled(active.slice(i, i + revokeConcurrency).map(async (row) => barrier.revoke(row)));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    revoked += results.length;
+    barrier.onRevocationProgress?.({ revoked, total: family.length });
+  }
+  // Broker revocation of every key in the family, before any eviction (§13.1): once it is applied, an
+  // evicted connection cannot reconnect on a superseded credential. `at` is the later of now and the
+  // row's own expiry, so it covers every JWT on that key whatever its signer's clock.
+  const plan = barrier.revokeAtBroker ? await brokerRevocationPlan(family, barrier.recoverLegacyKey) : undefined;
+  const userKeys = plan ? plan.keys.map((k) => k.key).sort() : undefined;
+  const holders = [...new Set(family.map((row) => row.holderPrincipal))].sort();
+  let progress: EndpointRepairCursor | undefined;
+  if (barrier.progress && opId) {
+    progress = {
+      v: 1, opId, freezeToken: token, holders, verified: [],
+      ...(userKeys ? { userKeys, revokedKeys: [], verifiedKeys: [] } : {}),
+      ...(plan?.recoveredCredentialId ? { recoveredCredentialId: plan.recoveredCredentialId } : {}),
+    };
+    const stored = await barrier.progress.load();
+    const sameList = (a: readonly string[] | undefined, b: readonly string[] | undefined) =>
+      a === b || (a !== undefined && b !== undefined && a.length === b.length && a.every((x, i) => x === b[i]));
+    if (
+      stored
+      && stored.cursor.opId === progress.opId
+      && stored.cursor.freezeToken === progress.freezeToken
+      && sameList(stored.cursor.holders, holders)
+      && sameList(stored.cursor.userKeys, userKeys)
+    ) {
+      progress = stored.cursor;
+      progressRevision = stored.revision;
+    } else {
+      progressRevision = await barrier.progress.save(progress, stored?.revision ?? null);
+    }
+  }
+  // The broker step, recorded per key so a resumed barrier neither skips nor repeats it.
+  let revokedKeys: string[] | undefined;
+  if (plan && barrier.revokeAtBroker) {
+    const done = new Set(progress?.revokedKeys ?? []);
+    const todo = plan.keys.filter((k) => !done.has(k.key));
+    if (todo.length > 0) {
+      await barrier.revokeAtBroker(todo);
+      if (barrier.progress && progress) {
+        progress = { ...progress, revokedKeys: [...userKeys!] };
+        progressRevision = await barrier.progress.save(progress, progressRevision);
+      }
+    }
+    revokedKeys = userKeys!;
+  }
+  const verifiedKeys = new Set(progress?.verifiedKeys ?? []);
+  const verified = new Set(progress?.verified ?? []);
+  // Keyed: a holder is pending while any of its superseded keys is not verified absent.
+  const pending = plan
+    ? holders.filter((h) => revokedKeys!.some((k) => plan.holderOf.get(k) === h && !verifiedKeys.has(k)))
+    : holders.filter((h) => !verified.has(h));
+  // Each bounded sweep is recorded before the next starts, so a family whose sweeps outlast one
+  // registration executor still advances, and a refused later sweep keeps the earlier verdicts.
+  for (let i = 0; i < pending.length; i += EVICT_PRINCIPALS_MAX) {
+    const sweep = pending.slice(i, i + EVICT_PRINCIPALS_MAX);
+    // With broker revocation, eviction is by key: a successor shares the principal, never the key.
+    const sweepKeys = plan ? revokedKeys!.filter((k) => sweep.includes(plan.holderOf.get(k)!) && !verifiedKeys.has(k)) : undefined;
+    const gone = sweepKeys === undefined ? await barrier.evict(sweep) : await barrier.evict(sweep, sweepKeys);
+    if (gone.length !== sweep.length)
+      throw new Error(`the evictor answered ${gone.length} verdict(s) for ${sweep.length} holder(s)`);
+    const evicted = sweep.filter((_, j) => gone[j] === true);
+    if (barrier.progress && progress && evicted.length > 0) {
+      const keysGone = sweepKeys?.filter((k) => evicted.includes(plan!.holderOf.get(k)!)) ?? [];
+      progress = {
+        ...progress,
+        ...(sweepKeys === undefined ? { verified: [...progress.verified, ...evicted].sort() } : { verifiedKeys: [...new Set([...(progress.verifiedKeys ?? []), ...keysGone])].sort() }),
+      };
+      progressRevision = await barrier.progress.save(progress, progressRevision);
+    }
+    const unverified = sweep.filter((_, j) => gone[j] !== true);
+    if (unverified.length > 0)
+      throw new Error(`principal(s) ${unverified.map((h) => `"${h}"`).join(", ")} not verified evicted`);
+  }
+  return progressRevision;
 }
 
 /** Register an instance that serves: {@link registerServiceInstance}, then its serve grant
