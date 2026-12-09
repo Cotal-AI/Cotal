@@ -411,8 +411,12 @@ async function endedExecutor(s: Stack): Promise<void> {
   // as the Phase 2 refusal it is: the gate is left frozen and no new spec is published.
   const note = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
   const reg = await refusal(bootstrapDaemonEndpoint(s.target("short", 1), spec()));
+  // The broker step logs this line only once the broker answered "jwt updated", so its absence shows
+  // that nothing reached the broker.
+  const pushed = s.logs.filter((l) => l.startsWith("short: ") && /key\(s\) revoked in .* applied it/.test(l));
   check("4o: a registration whose executor ends before its push publishes nothing, and says so",
-    /executor has ended, so it publishes nothing/.test(reg) && /gate is left frozen/.test(reg) && !existsSync(note) && (await s.gate())?.row.state === "frozen", reg);
+    /executor has ended, so it publishes nothing/.test(reg) && /gate is left frozen/.test(reg) && !existsSync(note) && pushed.length === 0
+      && (await s.gate())?.row.state === "frozen", { reg, pushed });
 }
 
 const RUNS: [string, (s: Stack) => Promise<void>][] = [
