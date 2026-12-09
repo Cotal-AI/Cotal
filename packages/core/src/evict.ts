@@ -131,7 +131,6 @@ async function scanLive(
   // See the lost-page check below: servers that owe a page after the previous round.
   let owed = new Set<string>();
   let lostPage = false;
-  let serverNow: number | null | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -566,6 +565,7 @@ async function livenessSweep(
   // must not read that silence as the end of the data (see `lostPage`).
   let owed = new Set<string>();
   let lostPage = false;
+  let serverNow: number | null | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
