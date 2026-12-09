@@ -22,6 +22,13 @@
  *    principal stays connected (eviction is by key) and the successor stays bound;
  *  - a renewal after the takeover mints on a fresh key that connects, and leaves the successor's
  *    credential connecting (renewal revokes nothing);
+ *  - two serving members on the class queue (the successor and a raw member on a superseded key): after the
+ *    next takeover the superseded member is disconnected and cannot rejoin, and 50 put-commit calls all run
+ *    on the successor (cell 2a);
+ *  - a credential carrying the serve principal whose ledger row is not active is refused before it dials
+ *    (cell 6);
+ *  - a takeover whose broker step fails stays frozen, names the cause and publishes no new spec; a later
+ *    takeover with the step completes (cell 8);
  *  - nativeConnections lists artifacts-serve, artifact-data and artifact-sweeper beside the rest.
  *
  * The caller's `artifacts list` row comes from the `artifacts` capability token (option A): the
@@ -36,7 +43,7 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, CotalEndpoint, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, credentialIdOf, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
   artifactAttachBucket, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
@@ -52,7 +59,7 @@ import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 40;
+const EXPECTED_CELLS = 44;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -387,6 +394,70 @@ try {
   const successorConnect = await dial(servers, successor).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
   check("the renewal revokes nothing: the successor's credential still connects", successorConnect === "accepted", successorConnect);
 
+  // ---- cell 6: the binder takes only the ACTIVE ledger row's credential ----
+  // `successor` carries the serve principal and its row is still active, but the renewal superseded it on the
+  // bound side; revoke its row as a barrier would and offer it to the daemon: it never dials.
+  await markLedgerRowRevoked(authKv, epcredRowKey(ARTIFACTS_ENDPOINT, instanceId!, credentialIdOf(successor)));
+  const servingBeforeStale = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { state?: { credentialFingerprint: string } };
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND), successor);
+  const staleRow = await admin.requestDeliveryAdmin("adoptEndpointCreds", { endpoint: ARTIFACTS_ENDPOINT, adoptionOpId: mintLifecycleUid() }, 20_000);
+  const servingAfterStale = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { state?: { credentialFingerprint: string } };
+  check("a credential with the serve principal whose ledger row is revoked is refused before it dials, and last-good keeps serving",
+    !staleRow.ok && /ledger row is revoked/.test(staleRow.error ?? "") && servingAfterStale.state?.credentialFingerprint === servingBeforeStale.state?.credentialFingerprint, staleRow);
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND), renewedAfter);
+
+  // ---- cell 2a: a second member on the class queue, on a superseded key, through the shipped barrier ----
+  // A raw member serves `put-commit` on the `one` rail with the renewed credential, beside the daemon's own
+  // connection on the same credential. The next takeover supersedes that key: the raw member is closed by
+  // the broker, cannot rejoin, and every call afterwards runs on the successor.
+  const queueMember = await dial(servers, renewedAfter);
+  let staleServed = 0;
+  const putCommitSubject = `${spacePrefix(space)}.ep.one.${endpointToken(ARTIFACTS_ENDPOINT)}.${ARTIFACTS_PUT_COMMIT_COMMAND}.>`;
+  queueMember.subscribe(putCommitSubject, { queue: epClassQueueGroup(ARTIFACTS_ENDPOINT), callback: () => { staleServed++; } });
+  queueMember.subscribe(putCommitSubject.replace(".ep.one.", ".ep.v1.one."), { queue: epClassQueueGroup(ARTIFACTS_ENDPOINT), callback: () => { staleServed++; } });
+  await queueMember.flush();
+  const takeover2 = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  await wait(500);
+  const rejoin = await dial(servers, renewedAfter).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
+  staleServed = 0;
+  const uploader = await agentOf("uploader", [channel]);
+  let commits = 0;
+  for (let i = 0; i < 50; i++) {
+    const r = (await uploader.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_PUT_COMMIT_COMMAND, { uploadId: createHash("sha256").update(`missing-${i}`).digest("hex").slice(0, 32) }, { deadlineMs: 5_000 })).reply;
+    // An unknown upload is refused by the real handler: any answer that is not a lost request proves a live
+    // server ran it, and the raw member never answers.
+    if (r.ok || r.error?.code !== "unavailable") commits++;
+  }
+  check("after the takeover the superseded queue member is closed and cannot rejoin, and all 50 put-commit calls run on the successor",
+    takeover2.epoch > restarted.epoch && queueMember.isClosed() && /Authorization Violation/.test(rejoin) && staleServed === 0 && commits === 50,
+    { closed: queueMember.isClosed(), rejoin, staleServed, commits });
+
+  // ---- cell 8: a takeover whose broker step cannot run stays frozen and names the cause ----
+  // The membership observer credential proves the broker's topology; without it the step refuses.
+  const observerKey = membershipObserverCredsKey(space, composition);
+  const observerSaved = (await store.get(observerKey))!;
+  await store.delete(observerKey);
+  const specBefore = await readSvcRecordLeader(readerJsm, space, recordSpecKey(RECORD_KINDS.svc, [ARTIFACTS_ENDPOINT, instanceId!])).catch(() => undefined);
+  let stepRefused: string | undefined;
+  try { await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()); } catch (e) { stepRefused = (e as Error).message; }
+  const frozenByStep = JSON.parse(new TextDecoder().decode((await authKv.get(gateKey))!.value)) as { state: string };
+  const specAfter = await readSvcRecordLeader(readerJsm, space, recordSpecKey(RECORD_KINDS.svc, [ARTIFACTS_ENDPOINT, instanceId!])).catch(() => undefined);
+  check("a takeover whose broker step cannot run leaves the gate frozen, names the cause, and publishes no new spec",
+    stepRefused !== undefined && /observer credential/.test(stepRefused) && frozenByStep.state === "frozen" && JSON.stringify(specAfter) === JSON.stringify(specBefore),
+    { stepRefused, frozenByStep });
+  await store.put(observerKey, observerSaved);
+  // The daemon still serves on its last-good connection, so the frozen op's holder is alive; as after any
+  // dead registration, a replacement daemon completes it (the E10 path), now with the step.
+  await handle.close();
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  const healedStep = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  const afterStepHeal = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
+  check("with the step restored a replacement daemon completes the frozen takeover, binds at a later epoch and serves",
+    healedStep.epoch > takeover2.epoch && afterStepHeal.ok, { healedStep, afterStepHeal });
+
   // ---- a genuine serve credential for the superseded epoch: claims equality refuses it ----
   // `renewedCreds` was minted behind the fence at the old epoch. Its reply and egress rows name that
   // epoch, so against the grant the daemon now derives (the new epoch) the rows differ, and it never
@@ -397,7 +468,7 @@ try {
   const servingStill = (await admin.requestDeliveryAdmin("serveState", { endpoint: ARTIFACTS_ENDPOINT }, 10_000)).data as { state?: { credentialFingerprint: string; epoch: number } };
   check("a real serve credential pinned to the superseded epoch is refused by claims equality, naming the row mismatch",
     !staleAdopt.ok && /exactly the rows|missing|extra/.test(staleAdopt.error ?? "")
-      && servingStill.state?.credentialFingerprint === servingNow.state?.credentialFingerprint && servingStill.state?.epoch === restarted.epoch, { staleAdopt });
+      && servingStill.state?.credentialFingerprint === servingNow.state?.credentialFingerprint && servingStill.state?.epoch === healedStep.epoch, { staleAdopt });
 
   // ---- native inventory ----
   let labels = "";
@@ -428,7 +499,7 @@ try {
       && stillFrozen.state === "frozen" && stillFrozen.op?.opId === deadOpId
       && servingAfterRefusal.state?.credentialFingerprint === servingBeforeHeal.state?.credentialFingerprint, liveHolderRefusal);
   // The daemon goes away (its serve connection with it) and a replacement starts on the same store.
-  const epochBeforeHeal = restarted.epoch;
+  const epochBeforeHeal = healedStep.epoch;
   await handle.close();
   handle = await startDeliveryService({
     context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
