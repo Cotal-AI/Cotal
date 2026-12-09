@@ -56,7 +56,14 @@ export interface BrokerRevocationTarget {
    *  composition never recovers from an unanswered publication by itself. A root on disk proves this from its
    *  own process records instead. */
   provesBrokerReplacement?: (pending: { serverId: string; servers: string }, serverId: string) => Promise<boolean>;
+  /** The composition's own push-or-skip decision, made under the claim lock once any unanswered publication is
+   *  settled and before the claim is re-signed: a reason skips the push and revokes nothing; `undefined` pushes. */
+  skipReason?: (ctx: { savedClaimJwt: string; serverId: string }) => Promise<string | undefined>;
 }
+
+/** What the step did: it published a claim the proven server applied, or a {@link BrokerRevocationTarget.skipReason}
+ *  skipped it. */
+export type BrokerRevocationOutcome = { applied: true; accountJwt: string } | { skipped: string };
 
 /** The claim locks this async context already holds, so a holder that reaches another writer (`up`'s render
  *  reaching the system rotation) re-enters rather than waits on itself. */
@@ -346,7 +353,7 @@ export async function recordSingleUseKey(store: SecretStore, space: string, key:
 }
 
 /** A recorded single-use key's expiry, or `undefined` when none is recorded. A record that does not read refuses. */
-async function singleUseKeyExpiry(store: SecretStore, space: string, key: string): Promise<number | undefined> {
+export async function singleUseKeyExpiry(store: SecretStore, space: string, key: string): Promise<number | undefined> {
   const raw = await store.get(singleUseKeyKey(space, key));
   if (raw === undefined) return undefined;
   let exp: unknown;
@@ -376,9 +383,9 @@ async function spentKeys(t: BrokerRevocationTarget, keys: Iterable<string>, serv
  *  {@link REVOCATION_PRUNE_MARGIN_SEC} past its expiry by the proven broker's own clock. The claim then neither
  *  gains its entry nor keeps it, in the same write (SPEC 13.1). Every other entry is kept, and nothing is spent
  *  when the broker's clock cannot be read. */
-export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<void> {
+export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: readonly { key: string; at: number; raise?: true }[]): Promise<BrokerRevocationOutcome> {
   const lock = claimLock(t);
-  await withAccountClaimLock(t.store, t.space, async () => {
+  return withAccountClaimLock(t.store, t.space, async (): Promise<BrokerRevocationOutcome> => {
     const { auth, sys } = await signingMaterial(t);
     const accountPub = auth.account.pub;
     const { serverId, serverNow } = await provenServer(t, accountPub);
@@ -388,6 +395,8 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
     const iat = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1]!, "base64url").toString("utf8")).iat as number;
     while (iat(current.account.jwt) >= Math.floor(Date.now() / 1000)) await new Promise((r) => setTimeout(r, 200));
+    const skipped = await t.skipReason?.({ savedClaimJwt: current.account.jwt, serverId });
+    if (skipped !== undefined) return { skipped };
     // Every key is checked before any is set aside as spent, so a spent key cannot carry a malformed entry through.
     if (keys.some((k) => !isUserNkey(k.key) || !Number.isSafeInteger(k.at) || k.at <= 0) || new Set(keys.map((k) => k.key)).size !== keys.length)
       throw new Error("each key to revoke must be a distinct user key with a positive whole `at`; nothing was revoked");
@@ -402,5 +411,12 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     if (pending) t.log(`broker-revocation: the broker restarted since an unanswered publication (server ${pending.serverId} -> ${serverId}); publishing the newest saved claim`);
     await publish(t, lock, sys, accountPub, jwt, serverId);
     t.log(`broker-revocation: ${keys.length} key(s) revoked in ${t.space}'s account; server ${serverId} applied it`);
+    return { applied: true, accountJwt: jwt };
   });
+}
+
+/** The unanswered publication `space` has noted, or `undefined`. Read under the claim lock to rely on it. */
+export async function unconfirmedPublication(store: SecretStore, space: string): Promise<{ serverId: string; pushKey: string } | undefined> {
+  const note = await claimLock({ space, servers: "", store, observerCreds: "", log: () => {} }).readNote();
+  return note ? { serverId: note.serverId, pushKey: note.pushKey } : undefined;
 }

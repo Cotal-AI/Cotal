@@ -109,6 +109,12 @@ export function claimManagerSiblingIdentities(root: string, space: string): Mana
   );
 }
 
+/** This root's manager sibling identities for `space` when a manager recorded them, read without creating the
+ *  record; `undefined` on a root from before they were persisted. A malformed record refuses. */
+export function loadManagerSiblingIdentities(root: string, space: string): ManagerSiblingIdentities | undefined {
+  return readIdentityRecord(managerSiblingFile(root, space), "the manager sibling identities", siblingIdentitiesOf);
+}
+
 /** The AUTH PLANE's persisted instance identity (#399 M2): a stable `instanceId` + serve nkey so
  *  a restart re-registers the SAME `svc.auth.<instanceId>` instance (`registerServiceInstance`
  *  advances the process epoch on a re-registration and fences the predecessor rather than minting
