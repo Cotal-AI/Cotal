@@ -226,7 +226,7 @@ export class ConnectorInventory {
 }
 
 /** A row's prompt facts. A connector whose sessions serve no prompts gives its reason, or the row
- *  says that it declares none. */
+ *  says that its seats serve none. */
 function promptFacts(agent: string, prompts: boolean, reason: string | undefined): Pick<ManagerConnectorStatus, "prompts" | "promptsReason"> {
   return prompts ? { prompts } : { prompts, promptsReason: reason?.trim() || `${agent} seats serve no tool permission prompts` };
 }

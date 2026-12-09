@@ -3,7 +3,7 @@
  * harness's tool permissions on the agent endpoint: `status.connectors[].prompts`. It is the
  * connector's `prompts` declaration on every mesh mode, since a session serves its endpoint on each.
  * A row whose `prompts` is false says why in `promptsReason`: the connector's own reason, or, when it
- * gives none, that it declares no prompts. The declaration is read from a registered connector and
+ * gives none, that its seats serve none. The declaration is read from a registered connector and
  * from the cached inventory of an installed extension, where a manifest written before the fact
  * existed reads as false.
  *
@@ -92,7 +92,7 @@ try {
   check("an installed connector cached with prompts reads true", fact(rows, "cached-asks") === true, rows);
   check("one cached before the fact existed reads false", fact(rows, "cached-before") === false && fact(rows, "cached-silent") === false, rows);
   check("an installed connector's cached reason reaches its row", why(rows, "cached-explains") === REASON, rows);
-  check("one cached with no reason, or before reasons were cached, says it declares no prompts",
+  check("one cached with no reason, or before reasons were cached, says its seats serve none",
     why(rows, "cached-before") === "cached-before seats serve no tool permission prompts" && why(rows, "cached-silent") === "cached-silent seats serve no tool permission prompts", rows);
   check("the installed rows validate against the status contract", valid({ ...base, connectors: servedConnectorStatuses(rows) }), MANAGER_STATUS_CONTRACT.output.validate.errors);
 } finally {

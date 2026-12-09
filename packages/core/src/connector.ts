@@ -555,7 +555,7 @@ export interface Connector extends Extension {
    *  `agent` endpoint (SPEC 13.22). A launch capability and nothing more: it does not say a given
    *  session's endpoint will open. `{ reason }`: its sessions serve none, and `reason` is one sentence
    *  a person reads where they would choose how the agent asks. Absent: they serve none, and the
-   *  manager states that the connector declares no prompts. */
+   *  manager's reason is `<name> seats serve no tool permission prompts`. */
   readonly prompts?: true | { readonly reason: string };
   /** External executables this connector invokes beyond `LaunchSpec.command` (e.g. the
    *  `claude` / `opencode` CLI). A preflight PATH hint, not a full environment validator: the
