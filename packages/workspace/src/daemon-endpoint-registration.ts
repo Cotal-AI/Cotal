@@ -157,7 +157,8 @@ export function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTarget, 
       if (!retained || credentialIdOf(retained) !== row.credentialId) return undefined;
       const claims = credsClaims(retained);
       if (!claims.sub || principalKey(DEV_OWNER, claims.sub).key !== row.holderPrincipal || claims.exp !== row.exp) return undefined;
-      return claims.sub;
+      // With its issue time, the key is recorded on the row once the broker confirms it revoked (SPEC 13.1).
+      return claims.iat !== undefined ? { key: claims.sub, iat: claims.iat } : claims.sub;
     },
   };
 }

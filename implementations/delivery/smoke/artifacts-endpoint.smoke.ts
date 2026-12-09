@@ -59,7 +59,7 @@ import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 47;
+const EXPECTED_CELLS = 48;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -544,6 +544,23 @@ try {
     upgraded.epoch > healed.epoch && preLive.isClosed() && /Authorization Violation/.test(preConnect), { preConnect, closed: preLive.isClosed() });
   check("the operator's older cutoff on that key is raised to the credential's expiry, never lowered",
     cutoff !== undefined && cutoff >= preExp && cutoff > preIat - 60, { cutoff, preIat, preExp });
+
+  // ---- after the upgrade, the next registration (a second `cotal up`) still registers and serves ----
+  // The retained credential is now the successor's, so nothing binds the pre-upgrade row any more. Its key was revoked
+  // and confirmed by the takeover above; the row must say so, not stand as an unbound, unexpired, unkeyed row that
+  // refuses every later registration until its expiry.
+  await handle.close();
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  const secondUp = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!()).then((r) => r, (e: Error) => e.message);
+  const afterSecondUp = await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 }).then((r) => r.reply, (e: Error) => ({ ok: false as const, error: e.message }));
+  const preRowNow = (await endpointRegistrationBarrier(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId!, opId: mintLifecycleUid() }).enumerate())
+    .find((r) => r.credentialId === credentialIdOf(preUpgrade));
+  check("after the upgrade's takeover the next registration registers and serves, and the pre-upgrade row now records its revoked key",
+    typeof secondUp !== "string" && secondUp.epoch > upgraded.epoch && afterSecondUp.ok && preRowNow?.credentialKey === serveIdentity.id && preRowNow.state === "revoked",
+    { secondUp, preRowNow, afterSecondUp: afterSecondUp.ok });
 
   // ---- E18a: a lease lost AFTER a handler returned and BEFORE its reply is published ----
   // The daemon goes away, and a binder of the cell's own takes the same registration: the real

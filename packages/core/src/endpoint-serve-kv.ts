@@ -65,6 +65,34 @@ export async function markLedgerRowRevoked(kv: KV, key: string): Promise<"revoke
   throw new EpEnvelopeError("unavailable", `revoking the row ${key} kept losing its pin; retry the barrier (SPEC 13.1)`);
 }
 
+/** Record, on a ledger row written before keys were recorded, the user key and issue time of its credential, once the
+ *  broker has confirmed that key revoked (SPEC 13.1). Later takeovers then see a keyed row whose key is already
+ *  revoked, rather than an unkeyed row nothing binds any more. Revision-pinned and idempotent: a row already carrying
+ *  this key is left as it is; a row carrying another key refuses (corruption); the row's state is never changed. */
+export async function recordLedgerRowKey(kv: KV, key: string, credentialKey: string, iat: number): Promise<"recorded" | "already-recorded"> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const entry = await kv.get(key);
+    if (!entry)
+      throw new EpEnvelopeError("failed-precondition", `no credential-ledger row exists at ${key}; a key record needs its row (SPEC 13.1)`);
+    if (entry.operation !== "PUT")
+      throw new EpEnvelopeError("failed-precondition", `the credential-ledger row ${key} carries a ${entry.operation} marker; ledger rows are never deleted (corruption, not absence, SPEC 13.12)`);
+    const row: CredentialLedgerRow = parseLedgerRow(entry.value, key);
+    if (row.credentialKey === credentialKey) return "already-recorded";
+    if (row.credentialKey !== undefined)
+      throw new EpEnvelopeError("internal", `the credential-ledger row ${key} already records another key; refusing to overwrite it (SPEC 13.1)`);
+    const next = { ...row, credentialKey, iat };
+    parseLedgerRow(enc.encode(JSON.stringify(next)), key);
+    try {
+      await kv.update(key, enc.encode(JSON.stringify(next)), entry.revision);
+      return "recorded";
+    } catch (e) {
+      if (isRawCasLoss(e)) continue;
+      throw new EpEnvelopeError("unavailable", `recording the key on the row ${key} is ambiguous; the barrier retries (SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+    }
+  }
+  throw new EpEnvelopeError("unavailable", `recording the key on the row ${key} kept losing its pin; retry the barrier (SPEC 13.1)`);
+}
+
 /** Read and parse the endpoint gate at `key`: `null` when absent, and a DEL marker THROWS. The one
  *  read of an `epgate` row in this module, so the mint fence, the registration barrier and the
  *  generation reader cannot refuse or parse the key two ways. */
@@ -407,7 +435,7 @@ export function endpointRegistrationBarrier(
     serviceRegistration?: { requestId: string; requestDigest: string };
     evict?: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]> | boolean[];
     revokeAtBroker?: (keys: readonly { key: string; at: number; raise?: true }[]) => Promise<void>;
-    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<string | undefined> | string | undefined },
+    recoverLegacyKey?: (row: import("./endpoint-service-grant.js").EpServeLedgerRow) => Promise<import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined> | import("./endpoint-service-grant.js").RecoveredLegacyKey | undefined },
 ): import("./endpoint-service.js").EpIssuanceBarrier {
   const { endpoint } = args;
   const instanceId = assertLifecycleToken(args.instanceId, "instanceId");
@@ -490,6 +518,9 @@ export function endpointRegistrationBarrier(
     },
     revoke: async (row) => {
       await markLedgerRowRevoked(kv, epcredRowKey(endpoint, instanceId, row.credentialId));
+    },
+    recordRecoveredKey: async (credentialId: string, credentialKey: string, iat: number) => {
+      await recordLedgerRowKey(kv, epcredRowKey(endpoint, instanceId, credentialId), credentialKey, iat);
     },
     evict: async (holderPrincipals: readonly string[], userKeys?: readonly string[]) => evict(holderPrincipals, userKeys),
     ...(args.revokeAtBroker ? { revokeAtBroker: args.revokeAtBroker } : {}),
