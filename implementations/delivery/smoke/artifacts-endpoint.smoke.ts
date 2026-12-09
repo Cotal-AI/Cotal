@@ -43,13 +43,13 @@ import { connect, credsAuthenticator, type NatsConnection } from "@nats-io/trans
 import { jetstreamManager } from "@nats-io/jetstream";
 import { Kvm } from "@nats-io/kv";
 import {
-  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, credentialIdOf, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
+  ARTIFACTS_CAPABILITY, ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, ARTIFACTS_PUT_COMMIT_COMMAND, CotalEndpoint, accountRevocations, credentialIdOf, revokeAccountUser, serveIssuanceGateKv, endpointToken, epClassQueueGroup, epcredRowKey, markLedgerRowRevoked, recordSpecKey, spacePrefix, DEV_OWNER, RECORD_KINDS, SERVICE_READY,
   artifactAttachBucket, composeSpaceAuth, createBrokerAuth, createSpaceAccountAuth, credsClaims, credsFingerprint, idFromCreds, provisionAgentDurables,
   isReachable, mintConnectionEvictorCreds, mintCreds, mintLifecycleUid, mintMembershipObserverCreds, newIdentity, readSvcRecordLeader, recordStatusKey,
   serverConfig, setupSpaceStreams, epAuthBucket, epgateKey, EpEnvelopeError, endpointRegistrationBarrier, artifactsClusterArtifacts, principalKey, type SecretStore,
 } from "@cotal-ai/core";
 import {
-  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey,
+  DAEMON_ENDPOINT_BOOTSTRAPS, DAEMON_ENDPOINT_SERVE_CREDS_KIND, ARTIFACT_SWEEPER_CREDS_KIND, bootstrapDaemonEndpoint, daemonEndpointKey, loadOrCreateDaemonEndpointServeIdentity,
   deliveryCredsKey, membershipObserverCredsKey, membershipRwCredsKey, connectionEvictorCredsKey, readDaemonEndpointInstanceId, readDaemonEndpointServeId, renewDaemonEndpoint,
 } from "@cotal-ai/workspace";
 import { SMOKE_BROKER_TOKEN, createSuite, teardownOnSignal } from "@cotal-ai/smoke-kit";
@@ -59,7 +59,7 @@ import { artifactsServedEndpoint } from "../src/artifacts-endpoint.js";
 import { jetstreamArtifactStore } from "../src/stores/jetstream-store.js";
 import { pickFreePort } from "./_free-port.js";
 
-const EXPECTED_CELLS = 44;
+const EXPECTED_CELLS = 47;
 const { check, finish, passed, failed } = createSuite();
 
 class MemoryStore implements SecretStore {
@@ -512,6 +512,38 @@ try {
       && log.some((l) => /a frozen registration was completed/.test(l)), { healed, healedGate });
   const afterHeal = (await member.invokeService(ARTIFACTS_ENDPOINT, ARTIFACTS_LIST_COMMAND, { channel, limit: 1 })).reply;
   check("list answers on the replacement daemon after the recovery", afterHeal.ok, afterHeal);
+
+  // ---- upgrade (cell 7a and R1), through the normal takeover: a credential the pre-upgrade daemon issued ----
+  // Minted as the pre-upgrade daemon minted it: on the persisted serve identity itself, under the default
+  // principal, behind the real fence, and staged as the pre-upgrade writer staged it (no key, no issue time).
+  // It is the retained serve credential, holds a live connection, and the operator had revoked the serve key
+  // earlier with a cutoff older than this credential. The next registration is an ordinary daemon restart.
+  const serveIdentity = await loadOrCreateDaemonEndpointServeIdentity(store, space, ARTIFACTS_ENDPOINT);
+  const fence = serveIssuanceGateKv(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId! });
+  const preUpgradeFence = { ...fence, stage: (row: Parameters<typeof fence.stage>[0]) => fence.stage({ ...row, iat: undefined }) };
+  const preGrant = await deriveDaemonServeGrant(readerJsm, { space, endpoint: { ...served, cluster: artifactsClusterArtifacts() }, instanceId: instanceId!, servePrincipal });
+  const preUpgrade = await mintCreds(auth, serveIdentity, "endpoint-serve", { serveIssuance: preUpgradeFence, endpointServe: preGrant });
+  const preRow = (await endpointRegistrationBarrier(authKv, space, { endpoint: ARTIFACTS_ENDPOINT, instanceId: instanceId!, opId: mintLifecycleUid() }).enumerate())
+    .find((r) => r.credentialId === credentialIdOf(preUpgrade));
+  await store.put(daemonEndpointKey(space, ARTIFACTS_ENDPOINT, DAEMON_ENDPOINT_SERVE_CREDS_KIND), preUpgrade);
+  const preIat = credsClaims(preUpgrade).iat!, preExp = credsClaims(preUpgrade).exp!;
+  auth.account.jwt = (await revokeAccountUser(auth, serveIdentity.id, preIat - 60)).account.jwt;
+  const preLive = await dial(servers, preUpgrade);
+  check("the pre-upgrade credential is signed on the serve identity, its ledger row carries no key, and it connects",
+    credsClaims(preUpgrade).sub === serveIdentity.id && preRow !== undefined && !preRow.credentialKey && preRow.iat === undefined && !preLive.isClosed(), preRow);
+  await handle.close();
+  handle = await startDeliveryService({
+    context: { accountPublicKey: account.account.pub, lifecycleUid: "artifacts-ctx" },
+    space, servers, store, storeIdentity: store.identity, stateDir: join(brokerDir, "state"), endpoints: [ARTIFACTS_ENDPOINT],
+  });
+  const upgraded = await bootstrapDaemonEndpoint(target, DAEMON_ENDPOINT_BOOTSTRAPS[ARTIFACTS_ENDPOINT]!());
+  for (let t = 0; t < 5_000 && !preLive.isClosed(); t += 100) await wait(100);
+  const preConnect = await dial(servers, preUpgrade).then(async (nc) => { await nc.close(); return "accepted"; }, (e: Error) => e.message);
+  const cutoff = accountRevocations(auth.account.jwt)[serveIdentity.id];
+  check("the restart's takeover recovers the pre-upgrade key from the retained credential: its live connection closes and a fresh connect is refused",
+    upgraded.epoch > healed.epoch && preLive.isClosed() && /Authorization Violation/.test(preConnect), { preConnect, closed: preLive.isClosed() });
+  check("the operator's older cutoff on that key is raised to the credential's expiry, never lowered",
+    cutoff !== undefined && cutoff >= preExp && cutoff > preIat - 60, { cutoff, preIat, preExp });
 
   // ---- E18a: a lease lost AFTER a handler returned and BEFORE its reply is published ----
   // The daemon goes away, and a binder of the cell's own takes the same registration: the real
