@@ -28,6 +28,7 @@ import { cotalToolSpecs, orientationCard, parseToolArgs, PATTERN_SEND_HELP, type
 import { connectionNotReadyWarning, stalledInboxNotice } from "./tool-specs-inbox.js";
 import { hostedOverview, OVERVIEW, type OverviewPresence } from "./tool-overview.js";
 import { briefing } from "./briefing.js";
+import { leftOut, renderLeftOut } from "./connect-shortfall.js";
 import type { MeshAgent, NativeTurnParticipationLease } from "./agent.js";
 import type { AgentConfig } from "./config.js";
 import { renderInboxPreview, type RenderedInboxPreview } from "./framing.js";
@@ -693,7 +694,7 @@ export function registerCotalGatewayTools(
               const tools = toolsOf(c);
               const card = await orientationCard(c.agent, c.config, source, undefined, tools);
               return toContent({
-                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
+                text: `Connected as ${c.config.name}${renamed}.\nconnection_id: ${c.id}\nPass this connection_id on connection-scoped cotal_* calls in this conversation.\n${accessLine(c.config)}${renderLeftOut(leftOut(selection, c.config))}${listening}\n\n${card}\n\n${briefing(c.config, "gateway", tools)}`,
               });
             } catch (e) {
               if (!(e instanceof ApprovalRequired)) throw e;

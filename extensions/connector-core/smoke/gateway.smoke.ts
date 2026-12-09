@@ -86,7 +86,7 @@ const configFor = (name: string): AgentConfig => {
   servers: name.startsWith("severed") ? severedServers : servers,
   subscribe: [channel],
   allowSubscribe: [channel],
-  allowPublish: [channel],
+  allowPublish: name === "read_only_grant" ? [] : [channel],
   kind: "agent",
   tls: false,
   id: `${name}_${randomUUID().slice(0, 8)}`,
@@ -296,6 +296,57 @@ async function checkReplyToOwnMessage(client: Client, sender: string, peer: stri
   const roleReply = await call(client, "cotal_wait", { connection_id: sender, seconds: 3 });
   check("a reference to this session's role request stays bare",
     roleReply.text.includes(`reply_to=${JSON.stringify(request.id)}] Role request reference`), roleReply);
+}
+
+// The fake host never reads the selection. "partial_grant" opens with #lobby only and no capability,
+// "read_only_grant" opens #lobby without posting: what a host returns when its approval page dropped
+// an item or lowered an access. The head of a connect result is the lines before the orientation card.
+const connectHead = (r: CallResult): string[] => r.text.split("\n\n")[0]!.split("\n");
+
+async function checkPartialGrant(client: Client): Promise<void> {
+  const before = opened.length;
+  const result = await call(client, "cotal_connect", { name: "partial_grant",
+    channels: [{ channel: "lobby", access: "read-post" }, { channel: "incidents", access: "read-post" }], capabilities: ["artifacts"] });
+  const id = idOf(result);
+  const asked = JSON.stringify(selections.get("acct_a/partial_grant"));
+  check("the host was asked for both channels and the capability, and opened one connection",
+    asked === JSON.stringify({ v: 1, channels: [{ channel: "incidents", access: "read-post" }, { channel: "lobby", access: "read-post" }], role: null, capabilities: ["artifacts"], endpoints: [] }) &&
+      opened.length === before + 1 && id !== "", { asked, opened: opened.slice(before) });
+  const granted = live.get(id)?.conn.config;
+  check("the host's connection holds #lobby and no capability, and not #incidents",
+    JSON.stringify([granted?.allowSubscribe, granted?.allowPublish, granted?.capabilities ?? []]) === JSON.stringify([["lobby"], ["lobby"], []]), granted);
+  check("a partial grant still connects and states what was granted",
+    !result.isError && result.text.startsWith("Connected as partial_grant.") &&
+      connectHead(result).includes("Reads #lobby; may join #lobby; may post to #lobby."), result);
+  const head = connectHead(result);
+  check("the connect result names #incidents as requested and not granted",
+    head.some((line) => line.includes("#incidents") && /not granted/i.test(line)), head);
+  check("the connect result names the artifacts capability as requested and not granted",
+    head.some((line) => line.includes("artifacts") && /not granted/i.test(line)), head);
+  check("the connect result does not say #lobby was not granted",
+    !head.some((line) => line.includes("#lobby") && /not granted/i.test(line)), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
+}
+
+async function checkLowerAccess(client: Client): Promise<void> {
+  const result = await call(client, "cotal_connect", { name: "read_only_grant", channels: [{ channel: "lobby", access: "read-post" }] });
+  const id = idOf(result);
+  const head = connectHead(result);
+  check("a connection opened with read where read-post was asked still connects and states its access",
+    !result.isError && id !== "" && head.includes("Reads #lobby; may join #lobby; may post to none."), result);
+  check("the connect result says #lobby was asked as read-post and granted as read",
+    head.some((line) => line.includes("#lobby") && line.includes("read-post") && /not granted/i.test(line)), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
+}
+
+async function checkResumeAsksForNothing(client: Client): Promise<void> {
+  const result = await call(client, "cotal_connect", { name: "resume_nothing", approval_id: pendingApproval.approval.id });
+  const id = idOf(result);
+  const head = connectHead(result);
+  check("a resume that asks for nothing passes no selection to the host", id !== "" && selections.get("acct_a/resume_nothing") === undefined, selections.get("acct_a/resume_nothing"));
+  check("a resume that asks for nothing says nothing about missing access",
+    !result.isError && head.includes("Reads #lobby; may join #lobby; may post to #lobby.") && !/not granted|requested/i.test(head.join("\n")), head);
+  await call(client, "cotal_disconnect", { connection_id: id });
 }
 
 async function checkHttpSpaceSelection(): Promise<void> {
@@ -680,6 +731,9 @@ try {
   const foreignFlag = await call(a, "cotal_connect", { name: "approval_probe", approval_id: "INVALID" }).catch(() => ({ isError: true, text: "schema refusal" }));
   check("self-approval flags and invalid resume handles run nothing", selfApproval.isError && foreignFlag.isError && opened.length === beforeSelfApproval);
   await checkHttpSpaceSelection();
+  await checkResumeAsksForNothing(selecting);
+  await checkPartialGrant(selecting);
+  await checkLowerAccess(selecting);
 
   // ---- no fallback ----
   const missing = await a.callTool({ name: "cotal_roster", arguments: {} }).then(

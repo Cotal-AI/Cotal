@@ -63,7 +63,9 @@ builds a canonical proposal with core's `conversationSelection`, and hands it to
 description tells the agent to ask in that first call for the channels, role and capabilities it
 already knows it needs, so the person approves one request. Only the
 person's decision in the authority's authenticated UI is consent. The approved selection may differ
-from the proposal and must stay within their current authority. The empty approved selection still
+from the proposal and must stay within their current authority. When the opened connection holds less
+than the call asked for, the connect result names each channel, lower access, capability or role that was
+asked and not granted. It makes this comparison itself and needs nothing from the host. The empty approved selection still
 includes direct-message send and receive and own activity publication; disclose these before
 approval. A model flag, API bearer or ordinary tool approval cannot approve the request. An HTTP
 endpoint served with `approvalResume` cannot wake its client, so `cotal_connect` holds the call
