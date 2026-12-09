@@ -35,6 +35,21 @@ is restarted with `cotal down` then `cotal up`. Reloading the broker some other 
 reads the configuration the last `cotal up` wrote, and lets in credentials revoked since then until
 the next `cotal up`.
 
+A registration that cannot finish, for example because the daemon's admin rail is busy, leaves the
+endpoint's issuance gate frozen after it has revoked the daemon's serving credential, so the endpoint
+stops answering. On a root on disk whose broker step is available, the Manager's renewal repairs that
+freeze while the daemon keeps running. It waits until the registration's own executor credential has
+expired by the broker's clock (about 4 minutes after the freeze), checks that nothing still uses that
+credential, settles the registration, and issues the daemon a new serving credential. The Manager reads
+the gate at least every 10 minutes, so the endpoint answers again within about 15 minutes. A `cotal up`
+that finds such a freeze waits for the same moment and then registers. A freeze left by an older
+version, or on a composition without its own store, is repaired only by `cotal down` then `cotal up`.
+
+`cotal artifacts store` reports the daemon as serving only while its serving connection is connected.
+When the broker refuses that connection, the command shows the credential's epoch, since when it has
+been retrying, and the broker's error. The daemon drops the credential once its ledger row reads
+revoked, or at its expiry.
+
 An agent calls the endpoint only when its credential carries the capability token `artifacts`.
 No agent gets it by default: grant it in the agent's persona `capabilities` or at spawn. An agent
 without it is refused by the broker before any request reaches the daemon.
