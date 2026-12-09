@@ -2184,6 +2184,14 @@ same proof for that claim's executor. The repair's own broker step and verified 
 before it decides. It completes the operation only on a spec entry past the gate's
 `registrationRevision` that carries that operation's own header and intended digest, and refuses on
 any other advanced spec. A freeze without a recorded executor keeps the freeze-holder precondition.
+**The abort coordinate of an attributed repair is an exception to the unchanged-coordinate abort.**
+When the operation did not commit, an attributed repair fences the spec before it reopens: it
+re-writes the spec's own value pinned to the revision it read, or writes a delete marker pinned to
+revision 0 when there is no spec, each carrying `Cotal-Repair-Fence: <opId>:<freezeToken>`. A spec
+entry carrying that header is never read as the operation's commit. The repair then reopens at
+`generation + 1`, with `processEpoch` unchanged and `registrationRevision` set to the fenced revision
+(unchanged for a delete marker). The registered surface is the one before the freeze, at a later
+revision of the same value.
 A `retired` gate RETAINS the
 terminalizing operation's intent as audit, and an idempotent terminal retry succeeds only
 for that SAME operation. **Successor coordinates are per-kind and derivable, never loose
