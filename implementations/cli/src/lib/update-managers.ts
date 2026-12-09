@@ -15,6 +15,7 @@ import { mappedManagerInstallScope } from "./update-manager-install-linux.js";
 import { readSupervisorEnvironment, supervisorStateIsSeparate } from "./update-manager-state-linux.js";
 import { foreignServiceManagerExclusion } from "./update-manager-service-linux.js";
 import { admitGoneDaemon } from "./update-manager-daemon-linux.js";
+import { UpdateCensusRefusal } from "./update-census-refusal.js";
 import { processStartTime } from "./update-manager-age-linux.js";
 import { serviceDefinitionStore } from "./service-definitions.js";
 
@@ -61,8 +62,10 @@ export function isMappedInstallManager(manager: UpdateManager): boolean {
   return mappedInstallManagers.has(manager);
 }
 
-function blocked(detail: string): never {
-  throw new Error(`local Manager continuity cannot be established: ${detail}; inspect the named local process and restore its identity record before retrying; no Manager instance was guessed`);
+function blocked(detail: string, detailAdvice?: string): never {
+  const what = `local Manager continuity cannot be established: ${detail}`;
+  const advice = "inspect the named local process and restore its identity record before retrying; no Manager instance was guessed";
+  throw new UpdateCensusRefusal(what, `${what}; ${detailAdvice === undefined ? "" : `${detailAdvice}; `}${advice}`);
 }
 
 /** Read identity coordinates only. Unlike startup readers this never migrates or creates state. */
@@ -112,7 +115,8 @@ function managerStarted(token: string | undefined): string {
 
 function unprovenManagerEntry(pid: number, uid: number, pin: ProcessIdentityRecord | { pid: number }, argv: string[]): never {
   const verb = argv.find(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg));
-  throw new Error(`local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
+  const what = `local Manager continuity cannot be established: Manager pid ${pid}, user ${uid}, verb ${verb} has no proven CLI entry and may hold this installation's state; started ${managerStarted("token" in pin ? pin.token : undefined)}`;
+  throw new UpdateCensusRefusal(what, `${what}; confirm this is still the named process, then stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} and retry once it exits; stopping it can end its running seats; no Manager instance was guessed`);
 }
 
 /** Local records pin a Manager before an exchange, including hosts without a process-table census. */
@@ -266,7 +270,7 @@ export function localUpdateManagers(
     try { uid = supervisorProcessUid(pid); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable; stop it through its original host before retrying`);
+      blocked(`cannot inspect process owner for Manager pid ${pid}, user unavailable`, "stop it through its original host before retrying");
     }
     let argv = command.command.split(/\s+/), cwd: string | undefined;
     let env: NodeJS.ProcessEnv = {};
@@ -283,7 +287,7 @@ export function localUpdateManagers(
           const code = (error as NodeJS.ErrnoException).code;
           if (code === "ENOENT" || code === "ESRCH" || probeLiveness(pid) === "dead") continue;
         }
-        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise; stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
+        blocked(`cannot read launch coordinates for Manager pid ${pid}, user ${uid}, verb supervise`, `stop it through its original host or run \`kill -TERM ${pid}\` as user ${uid} before retrying`);
       }
     }
     if (process.platform === "linux" && !argv.some(arg => ["supervise", "__daemon-manager", "__service-manager", "__machine-manager"].includes(arg))) continue;

@@ -42,9 +42,12 @@ cannot be read. Two reads that differ refuse. A host inside any service unit is 
 A loader flag or `NODE_PATH` never proves that a host loaded only files outside the update. When
 everything else would admit such a host, the update stops and says why instead: the refusal names the
 process by number and age and gives `it was started from source code`, `it was started with a custom code loader`
-or `it was started with its own module search path (NODE_PATH)`, or both causes together. It ends with a
-`kill -TERM <pid>` command to use once you no longer need the process. Any other refusal keeps its
-sentence. This is absence of observed custody at inspection, not a guarantee about what the process does later.
+or `it was started with its own module search path (NODE_PATH)`, or both causes together. It says that the
+update cannot tell which files the host uses, and it ends with a `kill -TERM <pid>` command to use once you
+no longer need the process. When an update carries on after this check, as in its note about Managers
+outside the machine daemon, the note gives only the cause and no advice to stop or retry. Any other refusal
+keeps its sentence. This is absence of observed custody at inspection, not a guarantee about what the process
+does later.
 If the Manager may hold this installation's state, the refusal gives its PID, owner, start time
 and a `kill -TERM <pid>` command. Confirm the process still matches and stop it through its host
 or with the printed command. Stopping can end its running seats. Retry after it exits.
