@@ -1,5 +1,25 @@
 # cotal-ai
 
+## 0.202.2
+
+### Patch Changes
+
+- 639ebbc: Usage telemetry now sends a space this computer records as `<space>`. A hosted Manager's refusal for active seats is now sent as its seat count alone. Before, `cotal update` and `cotal daemon` failures about a hosted Manager sent its space name, and up to eight seat names, in the error text. The text shown on screen is unchanged.
+- Updated dependencies [94539fa]
+- Updated dependencies [eb889eb]
+- Updated dependencies [639ebbc]
+  - @cotal-ai/connector-core@0.202.2
+  - @cotal-ai/cli@0.202.2
+  - @cotal-ai/manager@0.202.2
+  - @cotal-ai/auth@0.202.2
+  - @cotal-ai/delivery@0.202.2
+  - @cotal-ai/registry@0.202.2
+  - @cotal-ai/runtime@0.202.2
+  - @cotal-ai/core@0.202.2
+  - @cotal-ai/owner-session@0.202.2
+  - @cotal-ai/seat@0.202.2
+  - @cotal-ai/workspace@0.202.2
+
 ## 0.202.1
 
 ### Patch Changes
