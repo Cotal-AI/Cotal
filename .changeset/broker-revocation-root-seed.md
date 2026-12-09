@@ -1,5 +1,11 @@
 ---
 "@cotal-ai/workspace": patch
+"@cotal-ai/manager": patch
 ---
 
-A takeover's broker revocation now works in a space created before system-account seeds were retained, when another space on the same root retained the seed. Every space on a root shares the broker's system account, so the step takes the seed from any retained record for that account. Before, such a space's daemon endpoint re-registration refused and left its gate frozen. A root that retained no seed still refuses, and the refusal now names the remedy: `cotal down`, then `cotal up --rotate-sys`.
+A daemon endpoint's takeover, such as an `artifacts` restart, no longer refuses on a root whose space was created before system-account seeds were retained.
+
+- When another space on the same root retained the seed, the broker revocation uses it, since every space on a root shares the broker's system account. A retained record that is unreadable, names another system account or does not derive it still refuses.
+- When no space on the root retained one, or the root holds a stripped signer, the takeover completes as it did before broker revocation. It evicts the superseded serve credentials without refusing them at the broker, and the daemon logs the reason once. Where a rotation is open to that root, the log names `cotal down`, then `cotal up --rotate-sys`.
+
+`brokerRevocationForDaemonEndpoint` is now async.

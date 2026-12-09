@@ -28,14 +28,14 @@ import {
   acquireLockAsync, addAccountRevocations, nativeCredsAuthenticator, dialerFor, drainAndClose, mintClaimsUpdaterCreds, newIdentity,
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
-import { authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
+import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
 import { NATS_PIDFILE } from "./local-process.js";
 import { assertRecordIdentity, loopbackListeners, verifyIdentityPin, type ProcessIdentityRecord } from "./pid.js";
 import { segmentedKey } from "./space-segmentation.js";
-import { readSystemSigningSeed, retainedSeedForSystemAccount } from "./system-signing-seed.js";
+import { assertSeedForSystemAccount, readSystemSigningSeed, retainedSeedForSystemAccount, systemSigningSeedKey } from "./system-signing-seed.js";
 
 /** What the step needs from the composition. */
 export interface BrokerRevocationTarget {
@@ -235,18 +235,50 @@ function ownedBrokerProcess(root: string, space: string, serverKey: string): Pro
 /** Whether the store is a root on disk (its saved trust is read and written there). */
 const onDisk = (t: BrokerRevocationTarget): boolean => t.store.identity?.kind === "fs";
 
+/** How a workstation root retains a system-account seed: a rotation, which `cotal up --rotate-sys` runs only on
+ *  a root with one space. On any other root, that refusal itself. */
+function rotationAdvice(root: string): string {
+  try {
+    assertSingleSpaceBroker(authDir(root), "`cotal up --rotate-sys`");
+    return "retain one by rotating the system account: `cotal down`, then `cotal up --rotate-sys`";
+  } catch (e) {
+    return (e as Error).message;
+  }
+}
+
+/** Why a workstation root's step has nothing to sign with, or `undefined` when it has. A missing trust record, a
+ *  stripped signer and a root no space of which retained the broker's system seed are each "unavailable"; a
+ *  retained seed that is unreadable or names another account refuses here (see {@link retainedSeedForSystemAccount}). */
+export async function brokerRevocationUnavailable(store: SecretStore, space: string): Promise<string | undefined> {
+  const id = store.identity;
+  if (id?.kind !== "fs") return undefined;
+  const auth = await getSpaceAuth(store, space);
+  if (!auth) return `no trust record for space "${space}"`;
+  if (!auth.operator.seed) return "this root holds a stripped signer (no operator seed), so it cannot re-sign the space account";
+  if (auth.sys.signingSeed || (await retainedSeedForSystemAccount(store, id.root, auth.sys.pub))) return undefined;
+  return `no space of this root retained the broker's system-account signing seed, so no push credential can be minted; ${rotationAdvice(id.root)}`;
+}
+
 /** The trust and the system signing seed the step signs and pushes with. */
 async function signingMaterial(t: BrokerRevocationTarget): Promise<{ auth: SpaceAuth; sys: { pub: string; signingSeed: string } }> {
-  const auth = onDisk(t) ? await getSpaceAuth(t.store, t.space) : t.auth;
-  if (!auth) throw new Error(`no trust record for space "${t.space}"; nothing was revoked`);
-  if (!auth.operator.seed) throw new Error("this root holds a stripped signer (no operator seed), so it cannot re-sign the space account; nothing was revoked");
-  // A root on disk serves a space created before seeds were retained from another space's record for the same
-  // system account, since every space on a root shares the broker's system account.
   const id = t.store.identity;
-  const seed = auth.sys.signingSeed ?? (id?.kind === "fs"
-    ? await retainedSeedForSystemAccount(t.store, id.root, auth.sys.pub)
-    : (await readSystemSigningSeed(t.store, t.space))?.signingSeed);
-  if (!seed) throw new Error("no system-account signing seed is retained for the broker's system account, so no push credential can be minted; nothing was revoked. Rotate the system account to retain one (`cotal down`, then `cotal up --rotate-sys`)");
+  if (id?.kind === "fs") {
+    const unavailable = await brokerRevocationUnavailable(t.store, t.space);
+    if (unavailable) throw new Error(`${unavailable}; nothing was revoked`);
+    const auth = (await getSpaceAuth(t.store, t.space))!;
+    // Every space on a root shares the broker's system account, so another space's record serves this one.
+    const seed = auth.sys.signingSeed ?? (await retainedSeedForSystemAccount(t.store, id.root, auth.sys.pub))!;
+    return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
+  }
+  const auth = t.auth;
+  if (!auth) throw new Error(`no trust record for space "${t.space}"; nothing was revoked`);
+  if (!auth.operator.seed) throw new Error("this composition holds a stripped signer (no operator seed), so it cannot re-sign the space account; nothing was revoked");
+  let seed = auth.sys.signingSeed;
+  if (!seed) {
+    const record = await readSystemSigningSeed(t.store, t.space);
+    if (record) { assertSeedForSystemAccount(record, auth.sys.pub, t.space); seed = record.signingSeed; }
+  }
+  if (!seed) throw new Error(`no system-account signing seed is retained for space "${t.space}", so no push credential can be minted; nothing was revoked. The seed exists in memory only at a system-account rotation, which must retain it under ${systemSigningSeedKey(t.space)}`);
   return { auth, sys: { pub: auth.sys.pub, signingSeed: seed } };
 }
 

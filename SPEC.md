@@ -2070,9 +2070,13 @@ broker revocation step into the endpoint barrier and reconciler; when it does:
 - The self-hosted step is the only writer of the account claim besides `auth revoke-credential`;
   both take the space's claim lock and write only the space's account record. It publishes to
   one proven standalone server (§13.13) and refuses otherwise. It pushes as a `$SYS` user signed
-  with the broker's system-account seed. A root takes that seed from any of its spaces' retained
-  records for the same system account, since every space on a root shares it; a root that
-  retained none refuses and names `cotal up --rotate-sys`. One update is in flight per
+  with the broker's system-account seed. A root takes that seed from its spaces' retained
+  records, since every space on a root shares the system account; an unreadable account record,
+  or a retained record that names another account or does not derive it, refuses. A root with
+  nothing to sign the step with (no retained seed, or a stripped signer) composes no step for a
+  daemon-served endpoint: its takeovers evict the superseded family as before this step existed,
+  without refusing it at the broker, and the daemon logs the reason once, with the rotation that
+  would retain a seed where one is open to that root. One update is in flight per
   account. Before a push is sent, a durable note records it unconfirmed with the broker run's
   `server_id`; only "jwt updated" clears the note. While the note names the current run, every
   later publication refuses. Only a proven replacement of the same controlled broker clears it: the
