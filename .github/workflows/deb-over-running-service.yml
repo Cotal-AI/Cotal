@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       rehearse:
-        description: Replace 0.189.0 with 0.199.7 on a disposable Linux runner
+        description: Compare Debian replacement and same-version restarts on disposable Linux runners
         required: true
         type: boolean
         default: false
@@ -24,8 +24,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        source: ['0.189.0', '0.199.7']
         restart: [systemctl, desktop]
     env:
+      DEB_REHEARSAL_SOURCE: ${{ matrix.source }}
       DEB_REHEARSAL_RESTART: ${{ matrix.restart }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -45,6 +47,7 @@ jobs:
           echo "DEB_REHEARSAL_DOWNLOADS=$work" >> "$GITHUB_ENV"
           cd "$work"
           while read -r version checksum; do
+            if [[ "$DEB_REHEARSAL_SOURCE" == 0.199.7 && "$version" != 0.199.7 ]]; then continue; fi
             name="Cotal_${version}_amd64.deb"
             curl --fail --silent --show-error --location --retry 3 --max-time 180 \
               "https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/$name" -o "$name"
@@ -109,6 +112,6 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: deb-over-running-service-${{ matrix.restart }}
+          name: deb-over-running-service-${{ matrix.source }}-${{ matrix.restart }}
           path: ${{ runner.temp }}/deb-rehearsal-results.tar.gz
           if-no-files-found: warn

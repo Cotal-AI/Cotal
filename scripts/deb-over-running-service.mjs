@@ -57,10 +57,16 @@ const bridgeCodes = ['BAD_FIELD', 'NOT_RUNNING', 'NOT_ANSWERING', 'NO_RUNTIME_DI
   'AGENTS_UNREADABLE', 'IDENTITY_UNREADABLE', 'SERVICE_ABSENT', 'RESTART_STOPPED', 'RESTART_FAILED', 'UNKNOWN_OP'];
 
 const restartNotes = [
-  'The 0.199.7 desktop install request refuses an already-answering older service (bin/daemon/desktop.ts:833–846 at v0.199.7).',
-  'The desktop variant uses the app’s explicit Restart request and confirms only the IDs returned for this disposable fixture (desktop/src/service-manage.ts:246–263 and bin/daemon/service-manage.ts:419–435 at v0.199.7). It submits no sign-in request.',
-  'Confirmation asks the serving daemon to hold agent admission (bin/daemon/service-manage.ts:145–167 at v0.199.7). The 0.189.0 protocol does not list that operation. A refusal is recorded without falling back to systemctl.',
-  'The CLI setup path also checks the installed generation before using the existing account; this variant measures the app’s explicit Restart action, not setup (bin/daemon/setup.ts:153–226,531–540 at v0.199.7).',
+  '[Read, v0.199.7] Package install: desktop/src-tauri/installers/command-line/linux-postinst:1–11 only arranges the CLI link; it does not stop agents or start the service.',
+  '[Read, v0.199.7] Opening the app on Linux reads status and checks releases; no restart is requested for an already-answering service (desktop/src/main.ts:320–350,1799–1804,2470–2492,2569–2580). The app’s status watch polls that service (:1744).',
+  '[Read, v0.199.7] App Restart lists agents and asks for confirmation against the same IDs; it then holds new admissions and requests a native restart. There is no separate keep-agents option (desktop/src/service-manage.ts:246–263; bin/daemon/service-manage.ts:145–167,360–400,419–445).',
+  '[Read, v0.199.7] App Install refuses an already-answering older service and stops no agents; it can install/start when no daemon answers (bin/daemon/desktop.ts:833–850). App Start and packaged CLI daemon start request start without restarting a running unit (desktop.ts:273–278; command.ts:1018–1026,1052).',
+  '[Read, v0.199.7] App Repair and packaged CLI daemon repair share the plan/apply path. For a same-copy mismatch Repair proposes restarting only when idle; apply asks the old daemon to prepare before native restart. Moving from another installation asks for takeover and warns agents stop (bin/daemon/desktop.ts:808–811; command.ts:1060; repair.ts:263–310,564–589,650–668).',
+  '[Read, v0.199.7] Packaged CLI npm self-update refuses and changes no agents; desktop automatic npm installation is disabled (implementations/cli/src/commands/update.ts:380–382; bin/daemon/auto-update.ts:75–85,113–115).',
+  '[Read, v0.199.7] App/CLI Setup checks the existing installation before sign-in. On a same-copy mismatch it asks hosted Managers to prepare an idle restart or reports pending; an incompatible other copy is refused rather than restarted (bin/daemon/desktop.ts:814–831; setup.ts:153–226,531–540,600).',
+  '[Read, v0.199.7] Packaged daemon install leaves an existing recorded unit installed; daemon status reads the daemon and can repair a missing program, not a version mismatch with the same files present (bin/daemon/command.ts:276–288,518–540; install.ts:399–418,789–800). Explicit daemon stop asks before ending hosted work; a stop followed by start is different from starting an already-running service (command.ts:222–272,1018–1027).',
+  '[Read, v0.199.7] The installed-generation activation helper prefers hosted handoff and otherwise waits while seats exist (bin/daemon/command.ts:731–742). This is an update handoff path; no such handoff is requested by the Debian package script.',
+  '[Read, v0.189.0] The old protocol does not list service-hold-admission (bin/daemon/protocol.ts:25). An app Restart refusal is recorded without falling back to systemctl.',
   'Post-restart timestamps are relative to the restart command returning. An attachment opening is evidenced by receiving the fixture marker; new output requires a heartbeat written after the attempt began.',
 ];
 
@@ -93,10 +99,10 @@ function readStatus(socket, op = 'status-watch') {
   });
 }
 
-function installConnector(root, env) {
+function installConnector(root, env, sourceVersion) {
   const fixture = join(root, 'connector');
   mkdirSync(fixture, { mode: 0o700 });
-  writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-deb-rehearsal-fixture', version: versions[0], type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
+  writeFileSync(join(fixture, 'package.json'), JSON.stringify({ name: 'cotal-deb-rehearsal-fixture', version: sourceVersion, type: 'module', main: 'index.js', peerDependencies: { '@cotal-ai/core': '*' } }));
   // Keep the seat's client code outside the replaced installation; only the desktop and Manager
   // under observation should be affected by dpkg. The fixture uses the same local bearer exchange
   // as the baseline's hosted seat without printing the exchange's output.
@@ -202,7 +208,7 @@ async function desktopRequest(call, body) {
   return { command: { ...command, program: 'cotal', typedCode }, reply };
 }
 
-async function rehearse({ root, call, invoke, record, setStage, env, project, restart }) {
+async function rehearse({ root, call, invoke, record, setStage, env, project, restart, sourceVersion }) {
   const cotalHome = env.COTAL_HOME;
   const fixtureReport = {};
   let closeParticipant, attachment;
@@ -212,15 +218,15 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     const initial = await requireCall('read unit load state', call('systemctl', ['--user', 'show', unit, '--property=LoadState']));
     assertRehearsal(/^LoadState=not-found$/m.test(initial.stdout), 'rehearsal requires an unused user unit');
     setStage('install source package');
-    record(await installPackage(call, versions[0]));
+    record(await installPackage(call, sourceVersion));
     setStage('verify installed source runtime manifest');
-    verifyDesktopRuntime(desktop, versions[0]);
+    verifyDesktopRuntime(desktop, sourceVersion);
     setStage('prepare loopback participant');
     closeParticipant = await prepareUpdateParticipant({ env, project, cotalHome, report: fixtureReport, label: 'deb-proof' });
     const { space } = fixtureReport.participant;
     assert.match(space, /^[A-Za-z0-9_-]{1,64}$/);
     setStage('register fixture connector');
-    await requireCall('register fixture connector', invoke(['ext', 'add', installConnector(root, env)]));
+    await requireCall('register fixture connector', invoke(['ext', 'add', installConnector(root, env, sourceVersion)]));
     setStage('disable service telemetry');
     await requireCall('disable telemetry in the service profile', invoke(['telemetry', 'off', '--json']));
     setStage('plan desktop native unit');
@@ -249,7 +255,7 @@ async function rehearse({ root, call, invoke, record, setStage, env, project, re
     await waitFor(() => attachment.result, result => result.markerSeen || result.ended, 20_000);
     assertRehearsal(attachment.result.markerSeen && !attachment.result.ended, 'initial terminal attachment did not see the fake seat');
     const openAttachment = instance => attachFirstSeat(env, project, space, instance);
-    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart });
+    await observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion });
   } finally {
     try { attachment?.close(); }
     finally { await closeParticipant?.(); }
@@ -283,6 +289,27 @@ async function installPackage(call, target) {
 
 function readPid(file) {
   try { return pid(readFileSync(file, 'utf8').trim()); } catch { return null; }
+}
+
+function cgroupPath(processId) {
+  try { return /^0::(\/.*)$/m.exec(readFileSync(`/proc/${processId}/cgroup`, 'utf8'))?.[1] ?? null; }
+  catch { return null; }
+}
+
+function maskedCgroup(path) {
+  if (!path) return null;
+  return path.split('/').map(part => {
+    if (/^user-\d+\.slice$/.test(part)) return 'user-<uid>.slice';
+    if (/^user@\d+\.service$/.test(part)) return 'user@<uid>.service';
+    if (/^session-.*\.scope$/.test(part)) return 'session-<session>.scope';
+    if (/^(?:user|app|system|init)\.slice$/.test(part) || part === '' || part === unit) return part;
+    if (/^cotal-(?:manager|daemon-worker)-[a-f0-9-]+\.service$/.test(part)) return part.replace(/-[a-f0-9-]+\.service$/, '-<instance>.service');
+    if (/^cotal-[a-z-]+-[a-f0-9-]+\.scope$/.test(part)) return part.replace(/-[a-f0-9-]+\.scope$/, '-<instance>.scope');
+    if (part.endsWith('.slice')) return '<slice>.slice';
+    if (part.endsWith('.service')) return '<unit>.service';
+    if (part.endsWith('.scope')) return '<scope>.scope';
+    return '<group>';
+  }).join('/');
 }
 
 function processIdentity(processId) {
@@ -321,39 +348,49 @@ async function observeRestartInputs(root, call, socket, space) {
   ]);
   const properties = Object.fromEntries(native.stdout.split('\n').filter(line => line.includes('=')).map(line => line.split('=', 2)));
   const mainPid = pid(properties.MainPID);
-  let cgroup = null;
-  if (mainPid) {
-    try { cgroup = /^0::(\/.*)$/m.exec(readFileSync(`/proc/${mainPid}/cgroup`, 'utf8'))?.[1] ?? null; }
-    catch { /* The main process may already be gone. */ }
-  }
+  const cgroup = mainPid ? cgroupPath(mainPid) : null;
   const manager = observed.status?.managers?.find(row => row.space === space);
+  const processes = { manager: processIdentity(pid(manager?.pid)) ?? null, firstSeat: processIdentity(readPid(join(root, `${firstSeat}.pid`))) ?? null,
+    secondSeat: processIdentity(readPid(join(root, `${secondSeat}.pid`))) ?? null };
   return { killMode: enumValue(properties.KillMode, ['control-group', 'mixed', 'process', 'none']),
     cgroupMembers: cgroup && cgroup === properties.ControlGroup ? countCgroupMembers(cgroup) : null,
     mainPidInUnitCgroup: cgroup === null || !properties.ControlGroup ? null : cgroup === properties.ControlGroup,
-    processes: { manager: processIdentity(pid(manager?.pid)) ?? null, firstSeat: processIdentity(readPid(join(root, `${firstSeat}.pid`))) ?? null,
-      secondSeat: processIdentity(readPid(join(root, `${secondSeat}.pid`))) ?? null } };
+    processes, cgroups: Object.fromEntries(Object.entries({ daemon: processIdentity(mainPid), ...processes }).map(([name, process]) => {
+      const path = process ? cgroupPath(process.pid) : null;
+      return [name, { path: maskedCgroup(path), inServiceUnit: path && cgroup ? path === cgroup || path.startsWith(`${cgroup}/`) : null }];
+    })) };
 }
 
-async function restartAction(call, record, restart) {
+async function restartAction(call, record, restart, seatLifecycles) {
   if (restart === 'systemctl') {
     const command = await call('systemctl', ['--user', 'restart', unit], 180_000);
     record({ stage: 'explicit unit restart', ...outcome(command) });
-    return command;
+    return { command, reviewed: [] };
   }
   const requested = await desktopRequest(call, { op: 'restart' });
   const result = requested.reply?.result;
-  const ids = result?.state === 'needs-confirm' && Array.isArray(result.lines) ? result.lines.map(line => line?.id) : null;
-  const validIds = ids?.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512) ?? false;
+  const lines = result?.state === 'needs-confirm' && Array.isArray(result.lines) ? result.lines : [];
+  const ids = lines.map(line => line?.id);
+  const validIds = result?.state === 'needs-confirm' && ids.every(id => typeof id === 'string' && id.length > 0 && id.length <= 512);
+  // The app sends its reviewed IDs back in order. Evidence describes each ID by position/kind
+  // and length; its opaque bytes never leave the request. Match seats by their exact fixture IDs.
+  const reviewed = lines.map((line, index) => {
+    const id = line?.id;
+    const [kind, ...parts] = typeof id === 'string' ? id.split(':') : [];
+    const lifecycle = parts.at(-1);
+    const seat = kind === 'agent' ? Object.entries(seatLifecycles).find(([, value]) => value && value === lifecycle)?.[0] ?? null : null;
+    return { index, kind: enumValue(kind, ['agent', 'host']), idBytes: typeof id === 'string' ? Buffer.byteLength(id) : null, seat };
+  });
   record({ stage: 'desktop restart review', ...outcome(requested.command), code: requested.command.typedCode,
-    review: enumValue(result?.state, ['needs-confirm', 'restarted']), listedCount: validIds ? ids.length : null });
-  if (requested.reply?.ok !== true || !validIds) return requested.command;
+    request: { op: 'restart' }, review: enumValue(result?.state, ['needs-confirm', 'restarted']), listedCount: validIds ? ids.length : null, reviewed });
+  if (requested.reply?.ok !== true || !validIds) return { command: requested.command, reviewed };
   const confirmed = await desktopRequest(call, { op: 'restart', confirm: true, agents: ids });
   record({ stage: 'desktop restart confirmation', ...outcome(confirmed.command), code: confirmed.command.typedCode,
-    review: enumValue(confirmed.reply?.result?.state, ['needs-confirm', 'restarted']) });
-  return confirmed.command;
+    request: { op: 'restart', confirm: true, agents: reviewed }, review: enumValue(confirmed.reply?.result?.state, ['needs-confirm', 'restarted']) });
+  return { command: confirmed.command, reviewed };
 }
 
-async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart }) {
+async function observeReplacement({ root, call, invoke, record, setStage, socket, space, instanceId, originalSeat, attachment, openAttachment, spawnSeat, restart, sourceVersion }) {
   let cursor, original;
   async function snapshot(stage, live = false) {
     setStage(stage);
@@ -369,27 +406,30 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
     const second = inventory?.agents?.find(row => row.name === secondSeat);
     const listed = value => inventory?.state === 'read' ? value !== undefined : null;
     const identity = { pid: pid(properties.MainPID), startMicros: /^\d+$/.test(properties.ExecMainStartTimestampMonotonic) ? properties.ExecMainStartTimestampMonotonic : null };
-    if (stage === 'before dpkg') { original = identity; originalSeat ??= uid(seat?.lifecycleUid); }
+    if (original === undefined) { original = identity; originalSeat ??= uid(seat?.lifecycleUid); }
     const row = { stage, at: new Date().toISOString(), unit: { state: state(properties.ActiveState), ...identity },
       sameProcess: identity.pid !== null && identity.pid === original?.pid && identity.startMicros !== null && identity.startMicros === original?.startMicros,
       serviceAnswers: cached.serviceAnswers, serviceError: cached.error ?? null, reportedVersion: version(cached.status?.version),
       serviceStartedAt: timestamp(cached.status?.startedAt), managerState: state(manager?.state), managerInstanceId: uid(manager?.instanceId),
       inventoryState: state(inventory?.state), inventoryAt: timestamp(inventory?.observedAt), seatState: state(seat?.state), seatLifecycle: uid(seat?.lifecycleUid),
-      firstSeat: { listed: listed(seat), state: state(seat?.state) }, secondSeat: { listed: listed(second), state: state(second?.state) },
+      firstSeat: { listed: listed(seat), state: state(seat?.state), lifecycle: uid(seat?.lifecycleUid) },
+      secondSeat: { listed: listed(second), state: state(second?.state), lifecycle: uid(second?.lifecycleUid) },
       sameSeat: originalSeat && inventory?.state === 'read' ? originalSeat === uid(seat?.lifecycleUid) : null,
       attachment: { ...attachment.result, open: attachment.result.markerSeen && !attachment.result.ended }, journal: journal.rows };
     record(row);
     return row;
   }
-  const before = await snapshot('before dpkg');
-  assertRehearsal(before.reportedVersion === versions[0] && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
-  setStage('install replacement package');
-  const installed = await installPackage(call, versions[1]);
-  record(installed);
-  const replacedAt = Date.parse(installed.finishedAt);
-  await snapshot('immediately after dpkg');
-  await delay(Math.max(0, 120_000 - (Date.now() - replacedAt)));
-  await snapshot('two minutes after dpkg');
+  const before = await snapshot('initial service and first seat');
+  assertRehearsal(before.reportedVersion === sourceVersion && before.unit.pid && before.managerInstanceId === instanceId, 'initial service or Manager baseline unavailable');
+  if (sourceVersion !== versions[1]) {
+    setStage('install replacement package');
+    const installed = await installPackage(call, versions[1]);
+    record(installed);
+    const replacedAt = Date.parse(installed.finishedAt);
+    await snapshot('immediately after dpkg');
+    await delay(Math.max(0, 120_000 - (Date.now() - replacedAt)));
+    await snapshot('two minutes after dpkg');
+  }
   // Use the ordinary live status operation directly. The CLI status wrapper can repair a unit
   // whose executable is missing, which would add a service change to this observation.
   setStage('probe live daemon status');
@@ -402,24 +442,33 @@ async function observeReplacement({ root, call, invoke, record, setStage, socket
   setStage('probe live Manager second spawn');
   const launched = await spawnSeat(secondSeat);
   record({ stage: 'live Manager second spawn', ...outcome(launched) });
+  if (sourceVersion === versions[1]) await requireCall('start second fake seat for same-version fixture', Promise.resolve(launched));
+  const seatInventory = await snapshot('seat inventory before restart', true);
+  const seatLifecycles = { firstSeat: seatInventory.firstSeat.lifecycle ?? originalSeat, secondSeat: seatInventory.secondSeat.lifecycle ?? uid(parseJson(launched.stdout)?.result?.lifecycleUid) };
   setStage('observe process identities before restart');
   const beforeRestart = await observeRestartInputs(root, call, socket, space);
   record({ stage: 'before explicit restart', ...beforeRestart });
   setStage('restart desktop native unit');
-  const restarted = await restartAction(call, record, restart);
-  const restartedAt = Date.parse(restarted.finishedAt);
-  await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId });
+  const restarted = await restartAction(call, record, restart, seatLifecycles);
+  const restartedAt = Date.parse(restarted.command.finishedAt);
+  await sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed: restarted.reviewed, seatLifecycles });
   setStage('restart desktop native unit');
-  if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted));
+  if (restart === 'systemctl') await requireCall('restart desktop native unit', Promise.resolve(restarted.command));
 }
 
-async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId }) {
+async function sampleRestart({ snapshot, record, beforeRestart, restartedAt, openAttachment, instanceId, reviewed, seatLifecycles }) {
   for (const seconds of [10, 60, 120]) {
     await delay(Math.max(0, restartedAt + seconds * 1000 - Date.now()));
     const present = Object.fromEntries(Object.entries(beforeRestart.processes).map(([name, process]) => [name, processStillPresent(process)]));
     const observed = await snapshot(`${seconds}s after restart attempt`, true);
     observed.observedAfterMs = Date.parse(observed.at) - restartedAt;
     observed.sameProcessesAlive = present;
+    observed.reviewedAfter = reviewed.map(({ index, kind, seat }) => {
+      const current = seat ? observed[seat] : null;
+      const same = current?.lifecycle && current.lifecycle === seatLifecycles[seat];
+      if (kind === 'host') return { index, kind, seat, listed: observed.serviceAnswers ? observed.managerState !== null : null, state: observed.managerState };
+      return { index, kind, seat, listed: current?.listed == null ? null : Boolean(current.listed && same), state: same ? current.state : null };
+    });
     if (seconds === 10) {
       const attachment = openAttachment(observed.managerInstanceId ?? instanceId);
       try {
@@ -435,7 +484,9 @@ async function main() {
     && process.platform === 'linux' && process.arch === 'x64' && process.getuid() > 0, 'use only the disposable hosted Linux dispatch');
   assert(process.env.DO_NOT_TRACK === '1' && process.env.COTAL_TELEMETRY === 'off');
   const restart = enumValue(process.env.DEB_REHEARSAL_RESTART, ['systemctl', 'desktop']);
+  const sourceVersion = enumValue(process.env.DEB_REHEARSAL_SOURCE, versions);
   assert(restart, 'select a rehearsal restart variant');
+  assert(sourceVersion, 'select a rehearsal source version');
   const root = mkdtempSync('/tmp/cotal-deb-');
   const project = join(root, 'project');
   const output = join(process.env.RUNNER_TEMP, 'deb-rehearsal-evidence');
@@ -452,19 +503,19 @@ async function main() {
   let stage = 'initialize rehearsal';
   const setStage = name => { stage = name; };
   try {
-    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, restart });
+    await rehearse({ root, call, invoke: argv => call(cli, argv, 175_000), record, setStage, env, project, restart, sourceVersion });
   } catch (error) {
     // Write only our fixed labels and numeric/enum command evidence. Fixture exception text and
     // process output stay out of the evidence even when the runner fails before observations.
     writeFileSync(join(output, 'failure.txt'), `${JSON.stringify(safeFailure(stage, error), null, 2)}\n`, { mode: 0o600 });
     process.exitCode = 1;
   } finally {
-    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ versions, restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(join(output, 'observations.json'), `${JSON.stringify({ sourceVersion, targetVersion: versions[1], restart, notes: restartNotes, rows }, null, 2)}\n`, { mode: 0o600 });
     const columns = ['stage', 'unit', 'sameProcess', 'serviceAnswers', 'serviceError', 'reportedVersion', 'serviceStartedAt', 'managerState', 'managerInstanceId',
-      'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'sameProcessesAlive', 'observedAfterMs',
-      'exit', 'outcome', 'code', 'fixtureModel', 'review', 'listedCount'];
+      'firstSeat', 'secondSeat', 'sameSeat', 'attachment', 'journal', 'killMode', 'cgroupMembers', 'processes', 'cgroups', 'sameProcessesAlive', 'observedAfterMs',
+      'exit', 'outcome', 'code', 'fixtureModel', 'review', 'listedCount', 'request', 'reviewedAfter'];
     const table = [columns, columns.map(() => '---'), ...rows.map(row => columns.map(key => row[key] == null ? '—' : JSON.stringify(row[key])))].map(cells => `| ${cells.join(' | ')} |`).join('\n');
-    const markdown = `## Restart variant: ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
+    const markdown = `## Restart variant: ${sourceVersion} → ${versions[1]}, ${restart}\n\n${table}\n\n${restartNotes.map(note => `- ${note}`).join('\n')}\n`;
     writeFileSync(join(output, 'observations.md'), markdown, { mode: 0o600 });
     console.log(markdown);
   }
