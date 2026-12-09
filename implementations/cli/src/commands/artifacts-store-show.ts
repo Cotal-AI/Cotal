@@ -113,7 +113,7 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
     const s = serve.state as Record<string, unknown>;
     rows.push(["Daemon", `serving at epoch ${String(s.epoch)}`]);
     if (s.proofFailed === true) lines.push("The store failed its last daily proof; new links are refused until it proves again.");
-  } else rows.push(["Daemon", `not serving artifacts: ${String(serve.cause)}`]);
+  } else rows.push(["Daemon", notServing(serve)]);
   if (holders !== undefined && !("unanswered" in holders)) {
     const owner = holders.marker === null ? "belongs to jetstream"
       : `belongs to a direct store${named(holders.marker.configId) ? ` (${named(holders.marker.configId)})` : ""} at configId ${holders.marker.configId.slice(0, 12)}`;
@@ -122,4 +122,14 @@ function showBlocks(space: string, bound: string | undefined, settings: Artifact
     if (!holders.consistent) lines.push("The artifact index holds rows of two stores. Store changes are refused until nothing is live and `cotal clean store` has run with the mesh stopped.");
   }
   return [{ kind: "fields", rows }, ...(lines.length ? [{ kind: "lines" as const, lines }] : [])];
+}
+
+/** The daemon row for an endpoint that does not serve: a held credential whose connection retries or
+ *  closed is named with its epoch; an older daemon that sends no `connection` keeps its cause. */
+function notServing(serve: Record<string, unknown>): string {
+  const credential = serve.credential as { epoch?: unknown } | undefined;
+  if (serve.connection === "retrying" && credential)
+    return `not serving: credential at epoch ${String(credential.epoch)} retrying since ${String(serve.since)}: ${String(serve.lastError)}`;
+  if (serve.connection === "closed" && credential) return `not serving: credential at epoch ${String(credential.epoch)}, connection closed`;
+  return `not serving artifacts: ${String(serve.cause)}`;
 }

@@ -38,6 +38,7 @@ import {
   type ClusterDocument, type ContractClosureManifest, type EpCommandDef, type EpServeGrant,
   type EpServeHandle, type EndpointReply, type NativeConnectionBinding, type ServiceNameAuthority,
 } from "@cotal-ai/core";
+import { ledgerRowRevoked, serveStateReply, watchServeConnection, type ServeStateReply } from "./endpoint-bind-connection.js";
 
 /** What a daemon-served endpoint brings to its bind: its name, its built-in contract, the handlers for
  *  its registered commands, and the store connections those handlers use. `defs` takes the serving
@@ -125,6 +126,7 @@ interface Served {
   handle: EpServeHandle;
   native: { binding(): NativeConnectionBinding };
   state: ServeState;
+  watch: ReturnType<typeof watchServeConnection>;
 }
 
 /** A leader-served read of one gate, parsed; refuses absence and a DEL marker. */
@@ -363,6 +365,8 @@ export class DaemonEndpointBinder {
         ...standaloneConnectOpts({ creds: args.creds, tls: this.opts.tls }),
         name: `cotal-delivery-${endpoint}-serve`,
         maxReconnectAttempts: -1,
+        // An authorization error on a still-valid key retries; the binder decides from the ledger row.
+        ignoreAuthErrorAbort: true,
       });
       stillOurs("while the serve candidate dialed");
       // A request the candidate takes before `bound()` settles is served by the same handlers, against
@@ -373,6 +377,7 @@ export class DaemonEndpointBinder {
       await this.opts.hold?.("bound");
       stillOurs("while the serve candidate bound");
       if (!this.live.has(generation)) throw new EpEnvelopeError("unavailable", `${endpoint}: the candidate's generation ended while it bound`);
+      if (nc.isClosed()) throw new EpEnvelopeError("unavailable", `${endpoint}: the candidate's connection closed while it bound`);
     } catch (error) {
       this.live.delete(generation);
       try { await handle?.stop(); } catch { /* the connection closes below */ }
@@ -390,7 +395,12 @@ export class DaemonEndpointBinder {
     // anything is retired. A quiesce can only come after it, and it then ends this generation too.
     const retireStores = staged?.install({ generation, fence: this.fence });
     const previous = this.served;
-    this.served = { generation, nc, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state };
+    const watch = watchServeConnection(nc, {
+      creds: args.creds, endpoint, log: this.opts.log,
+      rowRevoked: () => ledgerRowRevoked(args.jsm, { space: this.opts.space, endpoint, instanceId: args.instanceId, creds: args.creds }),
+      retire: (cause) => { void this.retireOwn(generation, cause); },
+    });
+    this.served = { generation, nc, handle, native: watchNativeConnection(nc, `delivery ${endpoint} serve connection`), state, watch };
     this.unbound = "";
     this.lastRefusal = undefined;
     await this.opts.hold?.("retiring");
@@ -408,14 +418,26 @@ export class DaemonEndpointBinder {
   /** Stop a superseded connection. `stop()` drains its subscriptions and awaits its in-flight
    *  handlers, which keep their generation until then; nothing it took is left half-done. */
   private async retire(served: Served): Promise<void> {
+    served.watch.stop();
     try { await served.handle.stop(); } catch { /* its connection closes below */ }
     this.live.delete(served.generation);
     try { await drainAndClose(served.nc); } catch { /* already gone */ }
   }
 
-  /** `serveState`: what is bound now, or why nothing is. */
-  serveState(): { bound: true; state: ServeState & Record<string, unknown> } | { bound: false; cause: string } {
-    return this.served ? { bound: true, state: { ...this.served.state, ...(this.opts.endpoint.serveExtras?.() ?? {}) } } : { bound: false, cause: this.unbound };
+  /** Retire the served credential on its own connection's evidence (revoked row, expiry, an unasked
+   *  close), if `generation` still serves. */
+  private async retireOwn(generation: number, cause: string): Promise<void> {
+    const served = this.served;
+    if (!served || served.generation !== generation) return;
+    this.served = undefined;
+    this.unbound = `${this.opts.endpoint.endpoint}: ${cause}`;
+    this.opts.log(`! ${this.opts.endpoint.endpoint}: ${cause}; the endpoint is unbound until the next adoption`);
+    await this.retire(served);
+  }
+
+  /** `serveState`: bound only while a credential is held and its connection serves (SPEC 13.1). */
+  serveState(): ServeStateReply<ServeState & Record<string, unknown>> {
+    return serveStateReply(this.opts.endpoint.endpoint, this.served && { state: { ...this.served.state, ...(this.opts.endpoint.serveExtras?.() ?? {}) }, connection: this.served.watch.state() }, this.unbound);
   }
 
   /** Whether the endpoint's background work runs under the generation that serves now: `false` when
