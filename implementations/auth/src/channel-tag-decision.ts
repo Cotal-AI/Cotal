@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { continueOriginalChannelTagEntry, firstCreatorProof, type EntryResult, type Registered } from "./channel-tag-entry.js";
+import { continueOriginalChannelTagEntry, firstCreatorProof, isUnavailableReply, type EntryResult, type Registered } from "./channel-tag-entry.js";
 import { selectTagGates, type ChannelTagDecisionEvidence } from "./channel-tag-gates.js";
 import { checkTagGuarantees } from "./channel-tag-guarantee.js";
 import { isChannelTagTuple, operationStamp } from "./channel-tag-input.js";
@@ -75,7 +75,7 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
     }
     if (!terminal) {
       relinquish(cut.basis);
-      return { kind: "unresolved", application: { kind: "silent" } };
+      return { kind: "unresolved", application: isUnavailableReply(application, original.transportId) ? application : { kind: "silent" } };
     }
     if (terminal.kind === "stored" && !(application.kind === "reply" && application.reply.ok)) return { kind: "unresolved", application };
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };

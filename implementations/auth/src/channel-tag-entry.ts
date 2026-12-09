@@ -59,6 +59,8 @@ const reply = (id: string, refusal: Refusal): EntryResult => {
   return { kind: "reply", reply: { v: 1, id, ok: false, error: { code, message, outcome: "not-executed" } } };
 };
 
+export const isUnavailableReply = (result: EntryResult, id: string): boolean => isDeepStrictEqual(result, reply(id, "U"));
+
 type Admission = { member: PersonId; interval: string };
 function admitted(head: RegistrationHead | undefined, requester: Requester): Admission | undefined {
   if (!head) return undefined;
