@@ -30,7 +30,7 @@ import {
   loadEndpointRepairCursor, saveEndpointRepairCursor, deleteEndpointRepairCursor, repairCursorMatches,
 } from "./endpoint-serve-kv.js";
 import { epgateKey, parseEndpointGate, type EndpointGateRow, type EndpointRepairCursor } from "./lifecycle-state.js";
-import { completeFrozenRegistrationFromSpec } from "./endpoint-service.js";
+import { brokerRevocationKeys, completeFrozenRegistrationFromSpec, type EpServeLedgerRow } from "./endpoint-service.js";
 import { EVICT_PRINCIPALS_MAX } from "./evict.js";
 import type { KV } from "@nats-io/kv";
 
@@ -128,7 +128,12 @@ export async function reconcileEndpointGate(opts: {
   probeRegistrationExecutor?: (holderPrincipal: string) => Promise<HolderLiveness>;
   /** Verify-evict a SET of holders in one shared sweep, answering `verifiedGone` per holder in
    *  input order. Throwing means nothing in the set is verified. */
-  evictHolders: (holderPrincipals: readonly string[]) => Promise<boolean[]>;
+  evictHolders: (holderPrincipals: readonly string[], userKeys?: readonly string[]) => Promise<boolean[]>;
+  /** The same broker revocation a registration barrier runs (SPEC 13.1): when given, the family's keys are
+   *  revoked at the broker after the ledger revoke and before any eviction, and eviction is by key. */
+  revokeAtBroker?: (keys: readonly { key: string; at: number }[]) => Promise<void>;
+  /** A pre-upgrade row's key, from evidence bound to that row; used only with {@link revokeAtBroker}. */
+  recoverLegacyKey?: (row: EpServeLedgerRow) => Promise<string | undefined> | string | undefined;
   log: (line: string) => void;
   /** Records store: same-op Phase-3 completion reads the spec key. Required so a missing store cannot silently abort-reopen a committed write. */
   recordsKv: KV;
@@ -216,6 +221,20 @@ export async function reconcileEndpointGate(opts: {
     }
   }
 
+  // Broker revocation before any eviction, as a registration barrier runs it (SPEC 13.1).
+  let revokedKeys: string[] | undefined;
+  if (opts.revokeAtBroker) {
+    let keys: { key: string; at: number }[];
+    try {
+      keys = await brokerRevocationKeys(rows, opts.recoverLegacyKey);
+      if (keys.length > 0) await opts.revokeAtBroker(keys);
+    } catch (e) {
+      throw new GateReconcileRefused("eviction-unverified", `the superseded family could not be revoked at the broker — the gate stays frozen (fail-closed, SPEC 13.1): ${(e as Error)?.message ?? String(e)}`);
+    }
+    revokedKeys = keys.map((k) => k.key);
+    log(`  revoked at the broker: ${revokedKeys.length} key(s)`);
+  }
+
   // Evict every distinct family holder, and the freeze-holder itself even when it staged no rows —
   // the probe proved it gone, and the barrier's verify is what makes that durable rather than a
   // snapshot. An unverified eviction aborts and LEAVES THE GATE FROZEN (unchanged §13.1 posture).
@@ -249,7 +268,9 @@ export async function reconcileEndpointGate(opts: {
     const sweep = pendingHolders.slice(i, i + EVICT_PRINCIPALS_MAX);
     let verified: boolean[];
     try {
-      verified = await opts.evictHolders(sweep);
+      verified = revokedKeys === undefined ? await opts.evictHolders(sweep)
+        : revokedKeys.length === 0 ? sweep.map(() => true)
+        : await opts.evictHolders(sweep, revokedKeys);
       if (verified.length !== sweep.length)
         throw new Error(`the evictor answered ${verified.length} verdict(s) for ${sweep.length} holder(s)`);
     } catch (e) {
