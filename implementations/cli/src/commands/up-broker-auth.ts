@@ -197,19 +197,12 @@ async function authSetupUnderClaimLock(
   space: string,
   host: string = "127.0.0.1",
   user: { idpUrl?: string } | undefined,
-  // NON-OPTIONAL, and it used to default to `{ kind: "plaintext" }`. That default was the hole: the
-  // manifest path called this with five arguments and silently got a cleartext listener while the
-  // operator's `--tls-cert` sat validated and unused. A default here cannot be right, because the
-  // safe value and the common value are different values — every caller knows its transport, and
-  // the one that does not is the one that must not compile.
+  // Required, with no default: the transport `authSetup` was given, passed through unchanged.
   transport: BrokerTransport,
   rotateSys = false,
   maxFileStore?: number,
   quietBoot = false,
-  // `--auth-timeout`, `--max-payload` and `--account-resolver`. Each absent value falls back to the one the root's broker
-  // policy records, so a bare `up` renders what an earlier `up` set. They arrive as one object
-  // rather than two trailing optional numbers: a transposed pair of those renders a wrong
-  // configuration in silence.
+  // The same requested broker settings `authSetup` was given, passed through unchanged.
   requested: { authTimeout?: number; maxPayload?: number; accountResolver?: "memory" | "full"; manager?: boolean; logFile?: string; logfileSizeLimit?: number; logfileMaxNum?: number; wsPort?: number } = {},
 ): Promise<{ brokerBinary: NatsServer; confPath: string; mintProvisioner: () => Promise<string>; wsPort: number; moveWebsocketPort: () => Promise<number>; prepared?: AuthPrepared; stateDir?: string; authTimeout?: number; maxPayload?: number; accountResolver: "memory" | "full" }> {
   const dir = authDir(cotalRoot()); // the broker config (server.conf) still lands under the FS auth dir
