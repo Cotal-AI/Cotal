@@ -4,9 +4,9 @@
 //     that only resolves on GitHub (they render 404 on the site).
 //  3. The agent-readiness surface (robots.txt, the agent-skills index) must keep
 //     its directives, and every skill digest must match the artifact it points at.
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'parse5';
 import { AGENT_PROMPT } from '@cotal-ai/docs-content/agent-prompt';
@@ -116,6 +116,17 @@ if (/^\s*main\s*("\$@")?\s*$/m.test(installer))
 if (!/^set -eu$/m.test(installer)) fail('install.sh lost `set -eu`');
 if (!/SHASUMS256\.txt/.test(installer)) fail('install.sh lost its Node checksum verification');
 
+// Cloudflare Pages refuses a deploy that holds a file over 25 MiB, and the deploy runs only
+// after a merge. Failing here lets a pull request's build see it first.
+const PAGES_FILE_LIMIT = 25 * 1024 * 1024;
+for (const entry of readdirSync(dist, { recursive: true, withFileTypes: true })) {
+  if (!entry.isFile()) continue;
+  const file = join(entry.parentPath, entry.name);
+  const { size } = statSync(file);
+  if (size > PAGES_FILE_LIMIT)
+    fail(`${relative(dist, file)} is ${size} bytes; Cloudflare Pages deploys no file over ${PAGES_FILE_LIMIT} bytes`);
+}
+
 console.log(
-  'check-dist: llms.txt task links present, robots.txt + agent-skills intact, install.sh truncation-safe, no repo-relative link leaks',
+  'check-dist: llms.txt task links present, robots.txt + agent-skills intact, install.sh truncation-safe, no repo-relative link leaks, no file over the Pages size limit',
 );
