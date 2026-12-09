@@ -16,7 +16,7 @@ export function ownsPreparedTerminal(bound: LogBinding, history: RequestLogHisto
 
 export async function publishPreparedTerminal(bound: LogBinding, history: RequestLogHistory, head: RegistrationHead,
   key: string, row: Registration, recovery: boolean, proved: (snapshot: RegistrationSnapshot) => boolean, checked?: TagPrerequisiteGenerations,
-): Promise<ChannelTagAppendResult | "oversize"> {
+): Promise<ChannelTagAppendResult | "oversize" | "unsent"> {
   const original = history.snapshot!;
   if (!recovery && (history.rows.get(row.attempt)?.marker || history.rows.get(row.attempt)?.recovery)) return "unknown";
   const markerId = randomUUID(), terminalId = randomUUID();
@@ -36,10 +36,10 @@ export async function publishPreparedTerminal(bound: LogBinding, history: Reques
     terminalId, digest: logDigest(JSON.stringify(terminalHead)) };
   const binding = original.head.registrations[key];
   const prepared = await appendRequestLog(bound, history, markerHead, event, markerId, binding, checked);
-  if (prepared !== "landed") return prepared === "moved" ? "unknown" : prepared;
+  if (prepared !== "landed") return prepared === "moved" || prepared === "unknown" ? saving ? "unsent" : "unknown" : prepared;
   const current = await readRequestLog(bound);
   if (current.snapshot?.revision !== original.revision + 1 || current.points.at(-1)?.id !== `${bound.placement.incarnation}:${markerId}`
-    || !proved(current.snapshot)) return "unknown";
+    || !proved(current.snapshot)) return saving ? "unsent" : "unknown";
   return appendRequestLog(bound, current, terminalHead, { kind: terminalKind, epoch, ref }, terminalId, binding, checked);
 }
 

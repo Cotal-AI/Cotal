@@ -17,7 +17,7 @@ type Cut = { kind: "prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" 
   | { kind: "unchanged"; terminal: Extract<ChannelTagTerminal, { kind: "unchanged" }> }
   | { kind: "stored"; terminal: StoredTagTerminal };
 type Selection = { kind: "legacy-prior"; reason: "A" | "K" | "P" | "F" } | { kind: "expired" }
-  | { kind: "unresolved"; basis: number } | { kind: "terminal"; basis: number; chosen: ChannelTagTerminal; result: "landed" | "unknown" | "prior" };
+  | { kind: "unresolved"; basis: number } | { kind: "terminal"; basis: number; chosen: ChannelTagTerminal; result: "landed" | "unknown" | "prior" | "unsent" };
 
 function continuity(head: RegistrationHead, writer: Standing): "continues" | "lost" | "unknown" {
   const member = writer.kind === "person" ? writer.id : writer.member;
@@ -74,7 +74,8 @@ export async function decideChannelTagWrite(original: Registered, pinned: Pinned
     }
     if (!terminal) {
       relinquish(cut.basis);
-      return { kind: "unresolved", application: isUnavailableReply(application, original.transportId) ? application : { kind: "silent" } };
+      const mayHaveSent = cut.chosen.kind === "stored" && cut.result !== "unsent";
+      return { kind: "unresolved", application: !mayHaveSent && isUnavailableReply(application, original.transportId) ? application : { kind: "silent" } };
     }
     if (terminal.kind === "stored" && !(application.kind === "reply" && application.reply.ok)) return { kind: "unresolved", application };
     if (cut.result === "prior" || !isDeepStrictEqual(terminal, cut.chosen)) return { kind: "prior", terminal, application };
@@ -204,8 +205,8 @@ async function stageDecision(original: Registered, cut: GateCut, proof: CreatorP
         if (cause instanceof ChannelTagStoreUnavailable) return "unknown" as const;
         throw cause;
       });
-      if (result === "landed" || result === "unknown" || result === "moved") return { kind: "terminal", basis: final.basis,
-        chosen: { ...chosen, predecessor: final.basis + 1 }, result: result === "landed" ? "landed" : "unknown" };
+      if (result === "landed" || result === "unknown" || result === "moved" || result === "unsent") return { kind: "terminal", basis: final.basis,
+        chosen: { ...chosen, predecessor: final.basis + 1 }, result: result === "landed" || result === "unsent" ? result : "unknown" };
       if (result === "unavailable") return { kind: "unresolved", basis: final.basis };
     }
     return appendTerminal(store, final, original.key, { ...projected, kind: "stop", reason: "K" }, retireOwned);

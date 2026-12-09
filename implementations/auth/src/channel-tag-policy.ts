@@ -97,7 +97,7 @@ export async function openChannelTagPolicyStore(options: PolicyStoreOptions): Pr
         }
         if (row.terminal && row.terminal.kind !== "stored") {
           const result = await publishPreparedTerminal(bound, history, head, key, row, false, historyProved);
-          return result === "oversize" ? "unavailable" : result;
+          return result === "oversize" ? "unavailable" : result === "unsent" ? "unknown" : result;
         }
       }
       throw new Error("ChannelTagTransitionUnproved: immutable registration or terminal");
