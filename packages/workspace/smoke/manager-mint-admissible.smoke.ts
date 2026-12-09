@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSpaceAuth, credsClaims, DEV_OWNER, mintCreds, newIdentity, principalKey, type EpServeLedgerRow } from "@cotal-ai/core";
 import { admitMint, type MintClock } from "../src/manager-mint-admissible.js";
-import { managerBrokerPlan } from "../src/manager-broker-revocation.js";
+import { brokerRevocationForManager, managerBrokerPlan } from "../src/manager-broker-revocation.js";
 import { createManagerInstanceIdentity, claimManagerSiblingIdentities } from "../src/auth-identity.js";
 import { recordSingleUseKey } from "../src/broker-revocation.js";
 import { workspaceSecretStore } from "../src/secret-store-fs.js";
@@ -146,7 +146,26 @@ try {
   assert.deepEqual(foreignPlan.keys, [], "2i: a foreign instance's reusable keys are not put in the claim");
   assert.deepEqual(foreignPlan.evictByHolder, [p(foreignGw.id), p(foreignServe.id)].sort(), "2i: both foreign holders are evicted by holder");
   assert.ok(lines.some((l) => /keys are not recorded/.test(l)), "2i: the foreign residual is logged");
-  console.log("manager mint admissible: same-second, boundary, clock-step and plan cells passed");
+  // 2m: a remote-authority Manager's own root holds no trust record: no step, holder-only, the residual logged once.
+  const remoteRoot = mkdtempSync(join(tmpdir(), "mgr-remote-"));
+  try {
+    const remoteLines: string[] = [];
+    const remote = { instanceId: "r".repeat(26), serve: newIdentity().id, goalWriter: newIdentity().id, sessionLedger: newIdentity().id, supervisor: newIdentity().id, executor: newIdentity().id };
+    const rt = { space, servers: t.servers, root: remoteRoot, instanceId: remote.instanceId, remote, log: (l: string) => remoteLines.push(l) };
+    const composed = await brokerRevocationForManager(rt, workspaceSecretStore(remoteRoot));
+    await brokerRevocationForManager(rt, workspaceSecretStore(remoteRoot));
+    assert.deepEqual(Object.keys(composed).sort(), ["cursorMode", "log"], "2m: a remote-authority own root composes no step and keeps the holder-only cursor");
+    assert.equal(remoteLines.length, 1, "2m: the residual is logged once");
+    assert.match(remoteLines[0]!, /supervisor and executor credentials are neither evicted nor revoked/, "2m: the line names the supervisor and executor");
+    assert.doesNotMatch(remoteLines[0]!, /[A-Z]{3,}-\d+/, "2m: the line names no tracker id");
+    // 2l: a repair on a root with no trust record refuses, naming it. (A Manager start there passes no trust, so
+    // `managerBrokerStep` composes nothing and the start runs as before.)
+    await assert.rejects(brokerRevocationForManager({ ...rt, instanceId: "q".repeat(26) }, workspaceSecretStore(remoteRoot)), /no trust record/,
+      "2l: a repair on a root with no trust record refuses, naming it");
+  } finally {
+    rmSync(remoteRoot, { recursive: true, force: true });
+  }
+  console.log("manager mint admissible: same-second, boundary, clock-step, plan and remote-authority cells passed");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
