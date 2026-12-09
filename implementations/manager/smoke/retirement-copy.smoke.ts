@@ -93,7 +93,12 @@ try {
     barrier: endpointRegistrationBarrier(authKv, space, { endpoint: AUTH_ENDPOINT, instanceId, opId: mintLifecycleUid() }),
     readClusterArtifact: (digest) => byDigest.get(digest),
   });
-  serving = serveEndpoint(nc, space, grant, authCommandDefs({ retireLifecycle: (ctx) => {
+  const unusedLabel = () => { throw new EpEnvelopeError("unimplemented", "This fixture serves retirement only."); };
+  serving = serveEndpoint(nc, space, grant, authCommandDefs({
+    "label-add": unusedLabel, "label-remove": unusedLabel, "label-set": unusedLabel, "label-list": unusedLabel,
+    "label-list-many": unusedLabel,
+    "label-purge": unusedLabel,
+    retireLifecycle: (ctx) => {
     const uid = ctx.request.target!.lifecycleUid;
     const args = ctx.request.args as { opId: string };
     invoked.push({ uid, opId: args.opId });

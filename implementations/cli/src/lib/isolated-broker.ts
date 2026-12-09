@@ -223,7 +223,7 @@ export type IsolatedMaintenanceScope =
   | { profile: "backup"; scope: BackupPermissionScope }
   | { profile: "restore"; scope: RestorePermissionScope }
   | { profile: "registry-read" }
-  | { profile: "infrastructure"; streams: readonly string[]; updateStreams?: readonly string[] };
+  | { profile: "infrastructure"; streams: readonly string[]; updateStreams?: readonly string[]; removeStreams?: readonly string[] };
 
 export interface IsolatedMaintenanceLogin {
   readonly user: string;
@@ -254,7 +254,13 @@ export function infrastructureMaintenancePermissions(
   connId: string,
   streamNames: readonly string[],
   updateNames: readonly string[] = [],
+  removeNames: readonly string[] = [],
 ): Record<string, unknown> {
+  const removals = [...new Set(removeNames.map(exactStreamName))];
+  if (removals.length) {
+    if (removals.length !== 1 || streamNames.length || updateNames.length) throw new Error("a stream removal login holds one stream and nothing else");
+    return { pub: { allow: [`$JS.API.STREAM.INFO.${removals[0]}`, `$JS.API.STREAM.DELETE.${removals[0]}`] }, sub: { allow: [`_INBOX_${connId}.>`] } };
+  }
   const streams = [...new Set(streamNames.map(exactStreamName))];
   if (!streams.length) throw new Error("infrastructure maintenance login requires at least one stream");
   const updateStreams = [...new Set(updateNames.map(exactStreamName))];
@@ -282,7 +288,7 @@ function loginPermissions(space: string, connId: string, operation: IsolatedMain
     const bucket = exactStreamName(channelBucket(space));
     return { pub: { allow: [`$JS.API.DIRECT.GET.KV_${bucket}.$KV.${bucket}.${CHANNEL_DEFAULTS_KEY}`] }, sub: { allow: [`_INBOX_${connId}.>`] } };
   }
-  return infrastructureMaintenancePermissions(connId, operation.streams, operation.updateStreams);
+  return infrastructureMaintenancePermissions(connId, operation.streams, operation.updateStreams, operation.removeStreams);
 }
 
 function maintenanceLogin(

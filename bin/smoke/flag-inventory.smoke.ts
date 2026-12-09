@@ -252,6 +252,7 @@ const GOLDEN: Record<string, { flags: string[]; positionals: boolean; rawArgs?: 
     ],
     positionals: true,
   },
+  tags: { flags: ["json:boolean:j", "plain:boolean", "server:string", "space:string:s"], positionals: true },
   // `history clear` confirms with `--yes` and previews with `--dry-run`; `--force` is the removed
   // spelling and refuses with that remedy. `history limit` sets the chat stream's limit with
   // `--max-age` and `--per-sender`.

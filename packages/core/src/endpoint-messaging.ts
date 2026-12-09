@@ -9,7 +9,7 @@ import { headers, PermissionViolationError, TimeoutError } from "@nats-io/transp
 import { JetStreamApiCodes } from "@nats-io/jetstream";
 import { eventPayloadSubject, eventPayloadStream } from "./event-payloads.js";
 import { assertIdToken } from "./endpoint-subjects.js";
-import { isCasLoss } from "./endpoint-records.js";
+import { casLossSubjectTip, isCasLoss } from "./endpoint-records.js";
 import { isJetStreamMissing } from "./jetstream-missing.js";
 import {
   anycastSubject,
@@ -315,9 +315,9 @@ export class EndpointMessaging {
         { msgID: opts.id, expect: { lastSubjectSequence: opts.expectedLastSubjectSeq } });
       return { ack: { seq: ack.seq, duplicate: ack.duplicate === true } };
     } catch (error) {
-      if (!retry || !isCasLoss(error) || !(error instanceof Error)) throw error;
-      const tip = Number(/^wrong last sequence: (\d+)$/.exec(error.message)?.[1]);
-      if (!Number.isSafeInteger(tip) || tip <= opts.expectedLastSubjectSeq) throw error;
+      if (!retry) throw error;
+      const tip = casLossSubjectTip(error);
+      if (tip === undefined || tip <= opts.expectedLastSubjectSeq) throw error;
       const rows = await this.parts.history.streamHistory(eventPayloadStream(this.identity.space), [subject], 1,
         undefined, AbortSignal.timeout(5000)).catch(() => []);
       const row = rows.at(-1);

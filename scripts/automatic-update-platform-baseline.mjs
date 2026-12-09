@@ -136,7 +136,7 @@ export function runDiagnosticCommand(file, argv, { cwd, env, timeoutMs = 10000, 
     };
     child.stdout.on('data', bytes => collect('stdout', bytes));
     child.stderr.on('data', bytes => collect('stderr', bytes));
-    child.once('error', error => finish({ exit: null, signal: null, error: error.message }));
+    child.once('error', error => finish({ exit: null, signal: null, error: error.message, errorName: error.name, errorCode: error.code }));
     child.once('close', (exit, signal) => finish({ exit, signal }));
   });
 }
@@ -238,10 +238,10 @@ export function exclusion({ layout, method, state }, platform = process.platform
   if (method === 'scheduler' && state !== 'daemon') return 'Scheduler rows require the pre-existing automatic daemon state.';
   return undefined;
 }
-export function verifyDesktopRuntime(directory) {
+export function verifyDesktopRuntime(directory, expectedVersion = '0.164.2') {
   const manifest = json(join(directory, 'desktop-runtime.json'));
   assert.equal(manifest.schema, 1);
-  assert.equal(manifest.version, '0.164.2', 'ownership proof uses approved desktop release');
+  assert.equal(manifest.version, expectedVersion, 'ownership proof uses approved desktop release');
   for (const file of manifest.files) {
     const path = resolve(directory, file.path);
     assert(path.startsWith(resolve(directory) + '/'), 'desktop inventory path escapes runtime');

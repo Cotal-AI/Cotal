@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   statSync,
@@ -11,7 +13,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import {
   consumerConfigFromCheckpoint,
   hardenPrivate,
+  isCanonicalBackupCut,
   spaceBackupInventory,
+  displayLabelStream,
   spacePluginStreams,
   validateSpaceAuth,
   validateBackupStreamState,
@@ -21,6 +25,7 @@ import {
 import {
   CommandFailure,
   acquireMaintenanceLock,
+  assertMaintenanceLock,
   assessMaintenanceClaim,
   assessRestoreClaim,
   bindRestoreListener,
@@ -41,11 +46,17 @@ import {
   parsePositiveIntegerFlag,
   readMaintenanceJournal,
   restoreLeftOut,
+  restoreLeftOutParts,
+  restoreOnlyCopyClause,
   restoreOtherAccounts,
   restoreReplacedNewerCut,
   restoreRolledBackRuns,
   storeAccounts,
   readMaintenanceResumeDocument,
+  recordEarlierReleaseDegradedLabelSeal,
+  recordLabelSealOwed,
+  recordOwedLabelSealDone,
+  recordEarlierReleaseLabelSeal,
   recordRestoreAttemptResources,
   recordRestoreManagerCommit,
   replaceDeadRestoreListener,
@@ -75,12 +86,13 @@ import {
   type StoreIdentity,
 } from "@cotal-ai/workspace";
 import { controllerStackApplies } from "../commands/stack-up.js";
-import { ArtifactFileFault, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
+import { ArtifactFileFault, artifactDisplayLabelCut, artifactReadRefusal, artifactStreams, BACKUP_MANIFEST_FORMAT_V1, declaredArtifactStreams, inspectBackupArtifact, missingBackupPath, missingBackupPathText, notAnArtifactRefusal, readStagedCheckpoints, stageArtifact, type BackupManifest, type StagedArtifact } from "./backup-artifact.js";
 import { authorityFingerprint } from "./maintenance-files.js";
 import { attemptProcessesGone, ensurePrivateAttemptsDir, startIsolatedBroker, sweepAttemptResidue, type IsolatedBroker } from "./isolated-broker.js";
 import { inspectPreviousStore, readRegistryDefault, readRunJournals, rolledBackRuns } from "./rolled-back-runs.js";
 import { noticeOnInterrupt } from "./interrupt-notice.js";
 import { displayCmd } from "./self-exec.js";
+import { c } from "../ui.js";
 import { localDiagnostic } from "../telemetry.js";
 import { assertEndpointUnreachable } from "./endpoint-cut.js";
 import { acquireStackOperationLock } from "./stack-journal.js";
@@ -88,7 +100,8 @@ import { checkStorePath, foreignEntriesRefusal, missingRestoreStoreParent, oldSt
 import { admitAndRestoreSeatCheckpoints } from "./seat-resume.js";
 import { assertControllerRestorable, reconfigureControllerBroker, rollbackRestoreWithBroker } from "./controller-restore.js";
 import { assertControllerCoupling, newControllerAttemptLaunch } from "./controller-resume.js";
-import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, restoreAndValidate, restoredPluginState } from "./restore-streams.js";
+import { BrokerAnsweredError, hasDisplayLabelFiles, labelFilesListed, startsStack, type BrokerCheckCaller } from "./display-label-store.js";
+import { RESTORE_TIMEOUT_MS, sanitizeStreamSnapshot, applyRecordedAge, assertPersistedDisplayLabelSeal, assertPreactivationInventory, restoreAndValidate, restoredLabelState, restoredPluginState, sealOrAcceptEmptyDisplayLabels, DriftedDisplayLabels } from "./restore-streams.js";
 export interface RestoreFlags {
   restore: string;
   "restore-only"?: string;
@@ -128,6 +141,8 @@ export interface PreparedRestore {
   serverNonce: string;
   /** True only when reconstructed from durable commit/repair state after coordinator loss. */
   reentry: boolean;
+  /** Set on a restore that an earlier `up` left unfinished: its label storage is checked before it continues. */
+  labelRecovery?: true;
   journalState: "commit-intent" | "manager-committed" | "active" | "degraded";
   managerCommit?: ManagerCommitEvidence;
   listenerProof?: ListenerProof;
@@ -137,6 +152,15 @@ export interface PreparedRestore {
 }
 
 type RecoverableRestoreRecord = CommitIntentRecord | RestoreManagerCommittedRecord | RestoreActiveRecord | RestoreDegradedRecord;
+
+function assertRestoreLabelRecovery(root: string, journal: RecoverableRestoreRecord): void {
+  if (journal.launch.displayLabelCut !== undefined || (journal.state !== "commit-intent" && journal.state !== "manager-committed")) return;
+  const attemptId = journal.restore.attemptId;
+  throw new CommandFailure("refused", "LIFECYCLE_BLOCKED",
+    `restore attempt ${attemptId} did not record a seal for ${displayLabelStream(journal.space)}; nothing was started`, {
+      target: { root, attemptId, space: journal.space },
+    });
+}
 
 function launchString(launch: Readonly<Record<string, JsonValue>>, key: string): string {
   const value = launch[key];
@@ -170,7 +194,206 @@ function removeRecordedOwnedPaths(ownedPaths: readonly AttemptOwnedPath[] | unde
   }
 }
 
+async function startTargetBroker(root: string, journal: RecoverableRestoreRecord, auth: Awaited<ReturnType<typeof getSpaceAuth>> | undefined): Promise<IsolatedBroker> {
+  return startIsolatedBroker({ root, storeDir: journal.restore.target.path, space: journal.space, mode: journal.mode, auth, deadline: new Date(Date.now() + RESTORE_TIMEOUT_MS), label: "restore", attemptId: journal.restore.attemptId, initialScope: { profile: "restore", scope: { operation: "validate", stream: displayLabelStream(journal.space) } } });
+}
+
+/** Runs `work` on a private broker over the stopped target. Whether the label stream's files are on disk
+ *  is read before the broker opens and handed to `work`. The first failure is the one reported, and
+ *  every failure names the label stream and ends with what the caller's command did not do (`ending`). */
+export async function onTargetBroker(root: string, journal: RecoverableRestoreRecord, ending: "started" | "removed", work: (broker: IsolatedBroker, labelFiles: boolean) => Promise<void>): Promise<void> {
+  const stream = displayLabelStream(journal.space);
+  const named = (what: string, error: unknown) => new Error(`${stream}: could not establish read-only restore storage: ${what}: ${(error as Error).message}; nothing was ${ending}`, { cause: error });
+  let broker: IsolatedBroker;
+  let labelFiles: boolean;
+  let auth: Awaited<ReturnType<typeof getSpaceAuth>> | undefined;
+  try {
+    auth = journal.mode === "open" ? undefined : await getSpaceAuth(workspaceSecretStore(root), journal.space);
+    labelFiles = hasDisplayLabelFiles(journal.restore.target.path, auth ? auth.account.pub : "$G", stream);
+  } catch (error) { throw named("the stopped label store could not be read", error); }
+  try { broker = await startTargetBroker(root, journal, auth); }
+  catch (error) { throw named("the maintenance broker did not start", error); }
+  let failure: unknown;
+  try { await work(broker, labelFiles); }
+  catch (error) {
+    if (error instanceof BrokerAnsweredError) failure = error.closing(ending);
+    else failure = (error as Error).message?.startsWith(`${stream}:`) ? error : named("the label stream could not be read", error);
+  }
+  try { await broker.stop(); } catch (error) { failure ??= named("the maintenance broker did not stop", error); }
+  if (failure) throw failure;
+}
+
+const LABEL_STORAGE_MISSING = "the restored display label storage is missing from this root's store, and this release has no command that repairs it. The other restored data and the backup archive are untouched";
+
+export const withoutStreamName = (message: string, stream: string): string => message.startsWith(`${stream}: `) ? message.slice(stream.length + 2) : message;
+
+async function coldLabelSealCheck(root: string, journal: RecoverableRestoreRecord, cut: string | null, state: Parameters<typeof assertPersistedDisplayLabelSeal>[3]): Promise<void> {
+  await onTargetBroker(root, journal, "started", async (broker, labelFiles) => {
+    try { await assertPersistedDisplayLabelSeal(broker, journal.space, cut, state); }
+    catch (error) { throw new Error(`${displayLabelStream(journal.space)}: could not establish read-only restore storage: cold reopen failed: ${withoutStreamName((error as Error).message, displayLabelStream(journal.space))}${journal.state === "active" && !labelFiles ? `; ${LABEL_STORAGE_MISSING}` : ""}; nothing was started`, { cause: error }); }
+  });
+}
+
+async function recordedSealCheck(root: string, journal: RecoverableRestoreRecord): Promise<void> {
+  const { displayLabelCut, displayLabelState } = journal.launch;
+  if (displayLabelState === undefined)
+    throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} did not record the state of its sealed label stream, so its seal cannot be checked; nothing was started`);
+  await coldLabelSealCheck(root, journal, displayLabelCut as string | null, displayLabelState as unknown as Parameters<typeof assertPersistedDisplayLabelSeal>[3]);
+}
+
+/** An empty record that is older than this was left by a start that was interrupted, not by one still going
+ *  on: a private broker whose start process is gone is stopped by its watchdog within 3.25 s (a check every
+ *  250 ms, then 3 s before it is killed), and a start waits at most 15 s for its broker. 30 s leaves margin. */
+const INTERRUPTED_START_AGE_MS = 30_000;
+
+interface BrokerRecord { path: string; shape: "names" | "young" | "future" | "leftover" | "evidence" | "other" | "folder" | "special" }
+
+const isPid = (pid: unknown): pid is number => typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+const pidGone = (pid: number): boolean => {
+  try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+};
+
+/** Whether a broker started for this record has written its log: a start that died before any broker
+ *  leaves that log absent or empty, one whose broker ran leaves the broker's startup lines in it. */
+function brokerLogWritten(record: string): boolean {
+  try { return lstatSync(record.replace(/\.pids$/, ".log")).size > 0; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+
+/** The handshake records that keep `attemptProcessesGone` from answering true, each with what it is: one
+ *  that names a process not proven gone, or one that is empty, unreadable or names no process. A
+ *  `leftover` is an empty regular file older than the bound with no broker log beside it; `evidence` is
+ *  the same with a broker log, so a broker may run unwatched; `future` is an empty regular file whose time
+ *  is later than now, so its age cannot be told. `special` is an entry that is not a regular file, `folder`
+ *  the attempts folder itself when it cannot be listed: none of these three is ever offered for removal. */
+function blockingBrokerRecords(root: string): BrokerRecord[] {
+  const attempts = join(resolve(root), ".cotal", "maintenance", "attempts");
+  let names: string[];
+  try { names = readdirSync(attempts); } catch { return [{ path: attempts, shape: "folder" }]; }
+  const blocking: BrokerRecord[] = [];
+  for (const name of names.filter((entry) => entry.endsWith(".pids"))) {
+    const path = join(attempts, name);
+    let named: unknown[] = [undefined];
+    try {
+      const pids = JSON.parse(readFileSync(path, "utf8")) as { broker?: unknown; watchdog?: unknown } | null;
+      named = [pids?.broker, pids?.watchdog];
+    } catch { /* unreadable */ }
+    if (named.every(isPid)) {
+      if (!named.every(pidGone)) blocking.push({ path, shape: "names" });
+      continue;
+    }
+    const stat = lstatSync(path);
+    const empty = stat.size === 0, future = stat.mtimeMs > Date.now(), old = Date.now() - stat.mtimeMs > INTERRUPTED_START_AGE_MS;
+    blocking.push({ path, shape: !stat.isFile() ? "special" : !empty ? "other" : future ? "future" : !old ? "young" : brokerLogWritten(path) ? "evidence" : "leftover" });
+  }
+  return blocking;
+}
+
+/** Refuses a start while a record shows that a maintenance broker of this root may still hold the store. A
+ *  record that only an interrupted start can have left is removed, and only under `lock`, which every
+ *  creator of such a record holds from creating it until its watchdog is spawned, except the previous-store
+ *  inspection broker (`inspectPreviousStore`), which starts with no lock held. That is safe because
+ *  that broker can exist only while the journal is restore-ready: `cotal up` refuses a restore-ready journal
+ *  right after reading it, `backup recover` takes no label step on it, and the callers of this check need a
+ *  commit-intent, degraded or active journal, which only `writeRestoreCommitIntent` moves it on to, after
+ *  the inspection and under the lock. */
+export function assertNoMaintenanceBroker(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock, caller: BrokerCheckCaller): void {
+  if (attemptProcessesGone(root)) return;
+  let blocking = blockingBrokerRecords(root);
+  if (blocking.length && blocking.every((record) => record.shape === "leftover")) {
+    assertMaintenanceLock(lock, root);
+    for (const record of blocking) {
+      rmSync(record.path);
+      process.stderr.write(`${c.dim(`removed the leftover record of an interrupted start: ${record.path}`)}\n`);
+    }
+    if (attemptProcessesGone(root)) return;
+    blocking = blockingBrokerRecords(root);
+  }
+  const stream = displayLabelStream(journal.space), store = journal.restore.target.path;
+  const unreadable = blocking.find((record) => record.shape !== "names");
+  if (unreadable?.shape === "folder") throw new Error(`${stream}: the folder ${unreadable.path} could not be read, so it cannot be shown that no maintenance broker holds ${store}; nothing was ${caller.ending}; this release has no command that clears it`);
+  if (unreadable?.shape === "special") throw new Error(`${stream}: the entry at ${unreadable.path} is not a regular file, so it cannot be shown that no maintenance broker holds ${store}; nothing was ${caller.ending}; this release has no command that clears it`);
+  if (unreadable?.shape === "future") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty and its time lies in the future, so its age cannot be told; nothing was ${caller.ending}; remove that file once no broker of this root runs, or wait: this ends by itself once this computer's clock passes the record's time`);
+  if (unreadable?.shape === "young") throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty; it was written less than ${INTERRUPTED_START_AGE_MS / 1000} seconds ago, so a start may still be under way; run ${caller.again} again in half a minute; nothing was ${caller.ending}`);
+  if (unreadable) throw new Error(`${stream}: the record of a maintenance broker at ${unreadable.path} is empty, unreadable or names no process, so it cannot be shown that none holds ${store}; nothing was ${caller.ending}; remove that file once no broker of this root runs`);
+  throw new Error(`${stream}: a maintenance broker this root started may still hold ${store}; its watchdog stops it within seconds, then run ${caller.again} again; nothing was ${caller.ending}`);
+}
+
+/** An interrupted restore of an earlier release journaled no label cut. On the stopped target, before any
+ *  listener opens, its label stream is sealed empty (or accepted when that is exactly what a crash left),
+ *  reopened cold and recorded in the journal; main's recovery then continues. */
+async function recoverEarlierReleaseRestore(root: string, journal: RecoverableRestoreRecord, lock: MaintenanceLock): Promise<void> {
+  try { await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
+  catch (error) {
+    if (!(error instanceof DriftedDisplayLabels) || journal.state !== "commit-intent") throw error;
+    throw new Error(`${error.message}; it holds ${error.rows} ${error.rows === 1 ? "row" : "rows"}; remove it with ${codeSpan(`${displayCmd()} backup recover ${journal.restore.attemptId} --yes`)}`, { cause: error });
+  }
+  await coldLabelSealCheck(root, journal, null, undefined);
+  const sealedFor = { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path };
+  if (journal.state === "degraded") recordEarlierReleaseDegradedLabelSeal(lock, sealedFor);
+  else recordEarlierReleaseLabelSeal(lock, sealedFor);
+}
+
+/** The label storage of a recovered restore, checked after the startup's own liveness checks showed that
+ *  nothing else holds the store and before any listener starts: the sealed stream this release recorded is
+ *  reopened cold; an earlier release's is sealed empty. */
+export async function completeRestoreLabelRecovery(prepared: PreparedRestore, lock: MaintenanceLock): Promise<void> {
+  try { await checkRestoreLabelRecovery(prepared, lock); }
+  catch (error) { throw new LabelRecoveryRefusal((error as Error).message, { cause: error }); }
+}
+
+/** A refusal of the label storage check: the attempt is left as it was, not marked degraded. */
+export class LabelRecoveryRefusal extends Error {}
+
+async function checkRestoreLabelRecovery(prepared: PreparedRestore, lock: MaintenanceLock): Promise<void> {
+  if (!prepared.labelRecovery) return;
+  const journal = readMaintenanceJournal(prepared.root);
+  if (!journal || !("restore" in journal) || journal.restore.attemptId !== prepared.attemptId || (journal.state !== "commit-intent" && journal.state !== "degraded"))
+    throw new Error(`restore attempt ${prepared.attemptId}: its journal changed before its display label storage was checked; nothing was started`);
+  assertNoMaintenanceBroker(prepared.root, journal, lock, startsStack());
+  if (journal.launch.displayLabelCut !== undefined) await recordedSealCheck(prepared.root, journal);
+  else await recoverEarlierReleaseRestore(prepared.root, journal, lock);
+}
+
+/** An adopted listener keeps serving; a store of an earlier release that owes its seal records the debt. */
+export function deferRestoreLabelSeal(prepared: PreparedRestore, heldLock: MaintenanceLock): void {
+  if (!prepared.labelRecovery) return;
+  const journal = readMaintenanceJournal(prepared.root);
+  if (journal && "launch" in journal && journal.launch.displayLabelCut === undefined) recordLabelSealOwed(heldLock);
+}
+
+/** A restart of an active restore reopens its recorded label seal cold before the listener starts. One
+ *  of an earlier release that owes its seal is sealed empty and recorded; any other starts as it always did. */
+export async function assertActiveRestoreLabels(root: string, journal: RestoreActiveRecord, lock: MaintenanceLock): Promise<void> {
+  const owed = journal.launch.displayLabelSealOwed === true;
+  if (journal.launch.displayLabelCut === undefined && !owed) {
+    if (journal.launch.displayLabelState !== undefined)
+      throw new Error(`${displayLabelStream(journal.space)}: restore attempt ${journal.restore.attemptId} recorded a display label state without its label cut, so its seal cannot be checked; nothing was started`);
+    return;
+  }
+  assertNoMaintenanceBroker(root, journal, lock, startsStack());
+  if (!owed) return recordedSealCheck(root, journal);
+  try { await onTargetBroker(root, journal, "started", (broker, labelFiles) => sealOrAcceptEmptyDisplayLabels(broker, journal.space, labelFiles)); }
+  catch (error) {
+    if (!(error instanceof DriftedDisplayLabels)) throw error;
+    throw new Error(`${error.message}; this release has no command that clears it`, { cause: error });
+  }
+  await coldLabelSealCheck(root, journal, null, undefined);
+  recordOwedLabelSealDone(lock, { attemptId: journal.restore.attemptId, revision: journal.revision, targetPath: journal.restore.target.path });
+}
+
+/** Continue an interrupted restore. Its label storage is checked later, by {@link completeRestoreLabelRecovery},
+ *  once the startup has shown that no listener or maintenance broker holds the store. */
+export function resumeInterruptedRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
+  return { ...rehydrateRestore(root, journal), labelRecovery: true };
+}
+
 export function rehydratePreparedRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
+  assertRestoreLabelRecovery(root, journal);
+  return rehydrateRestore(root, journal);
+}
+
+function rehydrateRestore(root: string, journal: RecoverableRestoreRecord): PreparedRestore {
   const resume = readMaintenanceResumeDocument(root, journal.resume);
   const restoreOnly = launchString(journal.launch, "restoreOnly");
   if (restoreOnly !== "full" && restoreOnly !== "registry") throw new Error(`unsupported restored selection ${restoreOnly}`);
@@ -404,7 +627,8 @@ async function validateManifest(
     throw new CommandFailure("refused", "CONFLICT", `backup belongs to space ${JSON.stringify(manifest.space)}, not ${JSON.stringify(ready.space)}; the preserved cut was not changed`, { target: { space: ready.space, backupSpace: manifest.space }, remedy: `restore it on the root that preserved ${JSON.stringify(manifest.space)}, or use a backup of ${JSON.stringify(ready.space)}` });
   if (manifest.mode !== ready.mode) throw new Error(`backup auth mode ${manifest.mode} does not match preserved source mode ${ready.mode}`);
   const held = declaredArtifactStreams(manifest);
-  const selected = flags["restore-only"] === "registry" ? spaceBackupInventory(manifest.space).registry : held;
+  const selected = flags["restore-only"] === "registry"
+    ? [...spaceBackupInventory(manifest.space).registry, ...(manifest.displayLabels === "snapshot" ? [displayLabelStream(manifest.space)] : [])] : held;
   const actual = manifest.streams.map((entry) => entry.stream);
   if (new Set(actual).size !== actual.length || JSON.stringify([...actual].sort()) !== JSON.stringify([...held].sort()))
     throw new Error("backup manifest stream inventory does not match its selection");
@@ -412,7 +636,8 @@ async function validateManifest(
     const record = manifest.streams.find((entry) => entry.stream === stream);
     if (!record) throw new Error(`backup is missing selected stream ${stream}`);
     validateCanonicalBackupStreamConfig(manifest.space, stream, record.config);
-    validateBackupStreamState(record.state as unknown as Readonly<Record<string, unknown>>);
+    try { validateBackupStreamState(record.state as unknown as Readonly<Record<string, unknown>>); }
+    catch (error) { throw new Error(`${stream}: ${(error as Error).message}`, { cause: error }); }
   }
   if (manifest.selection === "full" && flags["restore-only"] !== "registry") {
     if (!manifest.authority || JSON.stringify(manifest.authority) !== JSON.stringify(currentAuthority)) {
@@ -505,14 +730,15 @@ export function journaledRestoredStreams(launch: Readonly<Record<string, JsonVal
 
 const CLASS_WORDS: Record<string, string> = {
   registry: "channel registry", messages: "messages", authorization: "channel ACLs and members", workflow: "workflow runs",
+  "display-labels": "display labels",
   transient: "presence", derived: "membership", lease: "leases", control: "endpoint control stores", artifact: "artifact store",
 };
 
 /** What a restore brought back from the artifact and what it recreated empty, by stream, and the
  *  same in words. A full restore that brought back no workflow store carries a note that says why:
  *  a user-mode artifact holds none, and an older artifact was made before full backups held runs. */
-export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"]): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
-  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)));
+export function restoreComposition(space: string, restored: readonly string[], mode: MaintenanceReadyRecord["mode"], hasLabelStore = false): { restored: string[]; recreatedEmpty: string[]; restoredWords: string; emptyWords: string; note?: string } {
+  const inventory = spaceBackupInventory(space, spacePluginStreams(space).some((stream) => restored.includes(stream)), hasLabelStore || restored.includes(displayLabelStream(space)));
   const all = [...inventory.backedUp, ...inventory.excluded];
   const empty = all.filter((entry) => !restored.includes(entry.name));
   const words = (entries: readonly { class: string }[]) => [...new Set(entries.map((entry) => CLASS_WORDS[entry.class]))].join(", ") || "none";
@@ -527,26 +753,88 @@ export function restoreComposition(space: string, restored: readonly string[], m
   };
 }
 
+export function restoreDisplayLabelReceipt(root: string, attemptId: string, selection?: string): { displayLabels?: ReturnType<typeof readDisplayLabelReceipt>; warning?: { code: string; target: { attemptId: string }; message: string } } {
+  try {
+    return { displayLabels: readDisplayLabelReceipt(root, attemptId) };
+  } catch (error) {
+    const empty = selection === "registry" ? " Display label history starts empty." : "";
+    return { warning: { code: "DISPLAY_LABEL_RECEIPT_UNAVAILABLE", target: { attemptId }, message: `The restore completed, but its display label receipt could not be read: ${error instanceof Error ? error.message : String(error)}${empty}` } };
+  }
+}
+
+/** The receipt's note while the journal records that the restore's display label store still owes its seal. */
+export function displayLabelSealOwedNote(root: string, attemptId: string): string | undefined {
+  let journal: ReturnType<typeof readMaintenanceJournal>;
+  try { journal = readMaintenanceJournal(root); } catch { return undefined; }
+  return journal && "launch" in journal && "restore" in journal && journal.restore.attemptId === attemptId && journal.launch.displayLabelSealOwed === true
+    ? "The display label store is not sealed yet. It is sealed the next time this space starts." : undefined;
+}
+
+function readDisplayLabelReceipt(root: string, attemptId: string): { restored: true; readOnly: true; history: "snapshot" | "empty"; cut: string | null; notes: string[] } | undefined {
+  const journal = readMaintenanceJournal(root);
+  if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId || !("launch" in journal)) throw new Error("the restore journal does not hold this attempt as an activated restore.");
+  const cut = journal.launch.displayLabelCut;
+  if (cut === undefined) return undefined; // A restore already journaled by an older release.
+  if (cut !== null && !isCanonicalBackupCut(cut)) throw new Error("restore journal has an invalid display label cut");
+  const names = journaledRestoredStreams(journal.launch, journal.space, journal.mode);
+  const restoredLabels = names.includes(displayLabelStream(journal.space));
+  if (!restoredLabels && (cut !== null || journal.launch.displayLabelState !== null)) throw new Error("restore journal records no restored display label stream but also a label cut or state");
+  const sourceNote = journal.restore.method === "disaster" && journal.restore.selection !== "registry" ? ["No previous store was retained."] : [];
+  if (journal.mode === "open") sourceNote.push("This space runs without authentication: any client can replace the display label store.");
+  if (!restoredLabels)
+    return { restored: true, readOnly: true, history: "empty", cut: null, notes: ["Display label history starts empty.", "The display label store is read-only.", ...sourceNote] };
+  const note = cut === null ? "Restored display labels are read-only. The backup did not record their cut." : `Restored display labels are read-only (cut: ${cut}).`;
+  return { restored: true, readOnly: true, history: "snapshot", cut, notes: [note, ...sourceNote] };
+}
+
 const USER_MODE_NO_RUNS = "A user-mode backup holds no workflow runs, because the records store's lifecycle heads name credential rows in the auth store, which a backup does not carry; the workflow run stores were recreated empty.";
 const OLDER_FORMAT_NO_RUNS = "This backup was made before full backups held workflow runs, so it holds none; the workflow run stores were recreated empty.";
 
 /** The step that moves a restore attempt on from `state`. A committed or degraded attempt goes
  *  forward through bare `up`. A preview can carry an explicit discard flag without deleting data.
  *  `cleanupRoot` is the project to enter when an active restore was started from another root. */
-export function restoreNextStep(state: string, attemptId: string, journal?: Parameters<typeof restoreLeftOut>[0], { cleanupRoot, cmd = "cotal", previewDiscard = false }: { cleanupRoot?: string | undefined; cmd?: string; previewDiscard?: boolean } = {}): string {
+export function restoreNextStep(state: string, attemptId: string, journal?: Parameters<typeof restoreLeftOut>[0], { cleanupRoot, cmd = "cotal", previewDiscard = false, forwardOnly = false }: { cleanupRoot?: string | undefined; cmd?: string; previewDiscard?: boolean; forwardOnly?: boolean } = {}): string {
   if (state === "restore-ready") return `roll the pre-commit attempt back with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run`;
   if (state === "active") {
+    if (journal && labelStorageGone(journal)) return `the restore completed, but its display label storage is missing from the target and this release has no command that repairs it`;
     const leftOut = journal?.restore.previousSource ? restoreLeftOut(journal) : undefined;
-    const cleanup = `${cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : ""}${cmd} backup cleanup-fallback ${attemptId}`;
+    const where = cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : "";
+    const cleanup = `${where}${cmd} backup cleanup-fallback ${attemptId}`;
+    const sealFirst = journal?.launch?.displayLabelSealOwed === true ? `start this space once with ${codeSpan(`${where}${cmd} up`)}, stopping it first with ${codeSpan(`${where}${cmd} down`)} if it runs, then ` : "";
     if (leftOut || previewDiscard) {
       const preview = codeSpan(`${cleanup} --dry-run${previewDiscard ? " --discard-history" : ""}`);
-      const history = leftOut ? `. Deleting the previous store requires --discard-history and removes the only copy of the ${leftOut} it left out.` : "";
-      return `the restore completed: preview cleanup with ${preview}${history}`;
+      const history = leftOut ? `. Deleting the previous store requires --discard-history and ${restoreOnlyCopyClause(restoreLeftOutParts(journal!), "remove", { tail: " it left out" })}.` : "";
+      return `the restore completed: ${sealFirst}preview cleanup with ${preview}${history}`;
     }
     const note = journal?.restore.selection === "registry" ? ". Chat and DM history and workflow runs start empty after a registry-only restore." : "";
-    return `the restore completed: retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
+    return `the restore completed: ${sealFirst}retire its journal with ${codeSpan(`${cleanup} --yes`)}; preview it first with --dry-run${note}`;
   }
+  if (!forwardOnly && state === "commit-intent" && journal && earlierReleaseLabelFiles(journal))
+    return `remove the target's display label stream, unless it is an empty one that ${codeSpan(`${cmd} up`)} accepts, with ${codeSpan(`${cmd} backup recover ${attemptId} --yes`)}; preview it first with --dry-run. Bare ${cmd} up then continues attempt ${attemptId}; fallback cleanup follows once it is active`;
   return `recover forward with bare ${codeSpan(`${cmd} up`)} from this root, which continues attempt ${attemptId}; fallback cleanup follows once it is active`;
+}
+
+type LabelRecord = { launch?: { displayLabelCut?: unknown }; restore?: { targetPath?: string }; space?: string };
+
+/** The next-step text is built inside refusals and never throws: a target folder that cannot be listed reads as
+ *  unknown, which gives the sentence printed before the label step existed. Every command's own read stays strict. */
+function listedForText(targetPath: string, space: string): boolean | undefined {
+  try { return labelFilesListed(targetPath, space); } catch { return undefined; }
+}
+
+/** An earlier release's commit intent whose stopped target holds label stream files: `cotal up` refuses it
+ *  unless the stream is an empty one it accepts (sealed, or left unsealed and empty by a crash), and
+ *  `backup recover` removes the stream that is not. */
+function earlierReleaseLabelFiles(journal: object): boolean {
+  const { launch, restore, space } = journal as LabelRecord;
+  return launch !== undefined && launch.displayLabelCut === undefined && restore?.targetPath !== undefined && space !== undefined && listedForText(restore.targetPath, space) === true;
+}
+
+/** An active restore that recorded its label seal and whose label stream folder is gone from the target:
+ *  `cotal up` refuses it and nothing in this release repairs it. */
+function labelStorageGone(journal: object): boolean {
+  const { launch, restore, space } = journal as LabelRecord;
+  return launch?.displayLabelCut !== undefined && restore?.targetPath !== undefined && space !== undefined && listedForText(restore.targetPath, space) === false;
 }
 
 /** A ready journal's next step. Resume and backup use the store at its recorded path, so a folder
@@ -598,22 +886,27 @@ export function heldClaim(root: string, attemptId: string, claim: { readonly dea
 
 interface RestoreOnlyCopy {
   leftOut: string;
+  parts: ReturnType<typeof restoreLeftOutParts>;
   newer: boolean;
   otherAccounts: string[];
   rolledBack: ReturnType<typeof restoreRolledBackRuns>;
   previousStore?: string;
+  previousLabelsUnreadable: boolean;
 }
 
 /** The history evidence recorded for this attempt, including what remains only in the fallback. */
-export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string } {
+export function restoreHistory(root: string, attemptId: string): { onlyCopy?: RestoreOnlyCopy; emptyNote?: string; previousStore?: string; warning?: { code: string; target: { attemptId: string }; message: string } } {
   try {
     const journal = readMaintenanceJournal(root);
-    if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) return {};
+    if (!journal || !("restore" in journal) || journal.restore.attemptId !== attemptId) throw new Error("the restore journal does not hold this attempt");
     const leftOut = restoreLeftOut(journal);
-    const onlyCopy = leftOut ? { leftOut, newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), ...(journal.restore.previousSource ? { previousStore: journal.restore.previousSource.identity.path } : {}) } : undefined;
+    const previousStore = journal.restore.previousSource?.identity.path;
+    const onlyCopy = leftOut ? { leftOut, parts: restoreLeftOutParts(journal), newer: restoreReplacedNewerCut(journal), otherAccounts: restoreOtherAccounts(journal), rolledBack: restoreRolledBackRuns(journal), previousStore, previousLabelsUnreadable: "launch" in journal && journal.launch.previousLabelsUnreadable === true } : undefined;
     const emptyNote = "launch" in journal && journal.launch.previousCutNewer === false ? "The previous store held no additional backed-up state for the restored space." : undefined;
-    return { onlyCopy, emptyNote };
-  } catch { return {}; }
+    return { onlyCopy, emptyNote, previousStore };
+  } catch {
+    return { warning: { code: "PREVIOUS_DISPLAY_LABEL_HISTORY_UNKNOWN", target: { attemptId }, message: "The display label history of the previous store is unknown because the restore journal could not be read or does not hold this attempt." } };
+  }
 }
 
 /** What a restore over a newer cut says about each run it rolled back ({@link restoreRolledBackRuns}):
@@ -641,9 +934,10 @@ export function leftOutNotes(attemptId: string, selection: string, onlyCopy: Res
   if (!onlyCopy) return [];
   const accounts = onlyCopy.otherAccounts;
   const cleanup = codeSpan(`${cleanupRoot ? `cd ${shellPath(cleanupRoot)} && ` : ""}${cmd} backup cleanup-fallback ${attemptId}`);
-  const kept = onlyCopy.previousStore ? `The previous store at ${onlyCopy.previousStore} holds the only copy of ${selection === "registry" && !accounts.length ? "them" : `the ${onlyCopy.leftOut}`}. ${cleanup} deletes it only with --discard-history.` : undefined;
+  const what = selection === "registry" && !accounts.length ? "them" : undefined;
+  const kept = onlyCopy.previousStore ? `The previous store at ${onlyCopy.previousStore} ${restoreOnlyCopyClause(onlyCopy.parts, "hold", { ...(what ? { what } : {}), unreadable: onlyCopy.previousLabelsUnreadable })}. ${cleanup} deletes it only with --discard-history.` : undefined;
   const other = accounts.length ? [`The store this restore replaced also held streams of ${accounts.length === 1 ? "account" : "accounts"} ${accounts.join(", ")}, which this backup does not hold, so they are not restored.`] : [];
-  if (selection !== "registry") return [...(onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...(kept ? [kept] : [])];
+  if (selection !== "registry") return [...(onlyCopy.newer ? ["This backup was made before the state it replaced was preserved. Later changes to channel settings, display labels, access grants, membership, history limits, message history, and workflow runs are not restored.", ...rolledBackNotes(onlyCopy.rolledBack)] : []), ...other, ...(kept ? [kept] : [])];
   return ["A registry-only restore brings back channel settings only, so chat and DM history and workflow runs start empty.", ...other, kept ?? "No previous store was retained."];
 }
 
@@ -702,6 +996,22 @@ export function restoreLaunch(root: string, flags: RestoreFlags, journal: Mainte
   const maxFileStore = parsePositiveIntegerFlag("--max-file-store", flags["max-file-store"])
     ?? (controller ? undefined : journaledMaxFileStore(launch?.maxFileStore));
   return { launch: { root, targetPath, space: journal.space, mode: journal.mode, server, host, runtime, ...(maxFileStore !== undefined ? { maxFileStore } : {}) } satisfies RestoreLaunch, resume, preservedRuntime: runtimes[0], source };
+}
+
+async function openRestoreTarget(
+  options: Parameters<typeof startIsolatedBroker>[0],
+  accept: (broker: IsolatedBroker) => void,
+): Promise<IsolatedBroker> {
+  const lock = acquireMaintenanceLock(options.root);
+  try {
+    const broker = await startIsolatedBroker(options);
+    accept(broker);
+    recordRestoreAttemptResources(lock, {
+      owners: [broker.brokerOwner, broker.watchdogOwner],
+      ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })),
+    });
+    return broker;
+  } finally { releaseMaintenanceLock(lock); }
 }
 
 /** Recheck the validated launch under the operation lock, before staging. `progress` receives the
@@ -948,25 +1258,12 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     removeOwnedDirectory(quarantine.path, quarantine.identity);
     quarantine = undefined;
 
-    lock = acquireMaintenanceLock(root);
-    broker = await startIsolatedBroker({
-      root,
-      storeDir: targetPath,
-      space: journal.space,
-      mode: journal.mode,
-      auth,
-      deadline,
-      label: "restore",
-      initialScope: { profile: "restore", scope: { operation: "initiate", stream: wanted[0] } },
-      attemptId,
-    });
-    recordRestoreAttemptResources(lock, {
-      owners: [broker.brokerOwner, broker.watchdogOwner],
-      ownedPaths: broker.runFiles.map((file) => ({ label: "config" as const, ...file })),
-    });
-    releaseMaintenanceLock(lock);
-    lock = undefined as never;
-    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true);
+    const brokerOptions = { root, storeDir: targetPath, space: journal.space, mode: journal.mode, auth, deadline, label: "restore" as const, attemptId };
+    const acceptBroker = (started: IsolatedBroker) => (broker = started);
+    const startTarget = (operation: "initiate" | "validate", stream: string) =>
+      openRestoreTarget({ ...brokerOptions, initialScope: { profile: "restore", scope: { operation, stream } } }, acceptBroker);
+    broker = await startTarget("initiate", wanted[0]);
+    await restoreAndValidate(broker, journal.space, artifact, sanitized!.path, "target", onlyRegistry, checkpoints, true, false);
     if (journal.mode === "auth" && !onlyRegistry) await restoredPluginState(broker, journal.space);
     // A newer cut can hold state the artifact lacks. Inspect the set-aside store on a private
     // clone before waiving consent, and use both brokers' journals to name rolled-back runs.
@@ -975,11 +1272,23 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
     for (const record of artifact.manifest.streams)
       if (wanted.includes(record.stream)) await applyRecordedAge(broker, journal.space, record);
     const restoredDefault = restoredRuns ? await readRegistryDefault(broker, journal.space) : undefined;
+    await assertPreactivationInventory(broker, journal.space, wanted);
     await broker.stop();
     broker = undefined;
-    const previousStore = restoredRuns ? (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path : undefined;
+    const label = displayLabelStream(journal.space);
+    const labelCut = artifactDisplayLabelCut(artifact.manifest, onlyRegistry);
+    const labelState = onlyRegistry ? undefined : artifact.manifest.streams.find((entry) => entry.stream === label)?.state;
+    try {
+      broker = await startTarget("validate", label);
+      await assertPersistedDisplayLabelSeal(broker, journal.space, labelCut, labelState);
+    } catch (error) {
+      throw new Error(`${label}: could not establish read-only restore storage: cold reopen failed: ${withoutStreamName((error as Error).message, label)}`, { cause: error });
+    }
+    await broker.stop();
+    broker = undefined;
+    const previousStore = (readMaintenanceJournal(root) as RestoreReadyRecord | undefined)?.restore.previousSource?.identity.path;
     const previous = previousStore
-      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, deadline, record: recordResources })
+      ? await inspectPreviousStore({ root, previousStore, attemptId, space: journal.space, mode: journal.mode, auth, restoredDefault, recordedStreams: artifact.manifest.streams, compareNewer: Boolean(restoredRuns), deadline, record: recordResources })
       : undefined;
     const rolledBack = previous && restoredRuns ? rolledBackRuns(previous.runs, restoredRuns) : undefined;
 
@@ -1015,6 +1324,10 @@ export async function prepareRestore(root: string, flags: RestoreFlags, validate
       restoreSource: resolve(flags.restore),
       restoreOnly: flags["restore-only"] ?? artifact.manifest.selection,
       restoredStreams: [...wanted],
+      displayLabelCut: labelCut,
+      displayLabelState: (restoredLabelState(labelState) ?? null) as JsonValue,
+      ...(sourceExists ? { previousLabelsEmpty: previous?.labelsEmpty === true } : {}),
+      ...(previousStore && previous?.labelsEmpty === undefined ? { previousLabelsUnreadable: true } : {}),
       acceptMissingSource: Boolean(flags["accept-missing-source"]),
       // On a newer cut, only a proof that no backed-up state is unique to it clears the warning.
       ...(previousCutNewer ? { previousCutNewer: previous?.noUniqueState !== true } : {}),

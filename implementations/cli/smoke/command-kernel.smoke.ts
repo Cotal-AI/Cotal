@@ -2100,6 +2100,10 @@ for (const [code, summary, deferred] of [
     return { status: 1, stdout: JSON.stringify({ error: { code, summary } }), stderr: "" };
   };
   assert.equal(await executeUpdate(true, fixture.rt), deferred ? 0 : 1, `${code}: ${summary}`);
+  assert.equal(
+    fixture.events.includes("out:cotal-ai@0.13.2 is not available yet. The release is still arriving; the next update check will try it again. No packages were replaced."),
+    deferred,
+  );
   assert.equal(fixture.events.some(event => event.includes("release is still arriving")), deferred);
   assert.equal(fixture.events.some(event => event === "global:reconcile"), !deferred, "only a real install failure enters repair");
 }
@@ -2905,6 +2909,35 @@ if (process.platform !== "win32") {
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+}
+
+// --- a surface completer belongs to the runCli call that was given it ---------------------------
+// The binary gives one completer per process. A library that calls runCli again in one process must not
+// inherit the last call's completer or its finished progress, and a completion that failed is tried again.
+{
+  const { completeSurface, setSurfaceCompletion } = await import("../src/lib/surface-completion.js");
+  const { runCli } = await import("../src/command.js");
+  let first = 0, second = 0, attempts = 0;
+  const quiet = async (argv: string[], completer?: () => Promise<void>) => {
+    const realLog = console.log;
+    console.log = () => {};
+    try { await runCli(registry, argv, completer ? { completeSurface: completer } : {}); }
+    finally { console.log = realLog; }
+  };
+  setSurfaceCompletion(async () => { first++; });
+  await completeSurface(); await completeSurface();
+  assert.equal(first, 1, "one completer runs once however many times it is asked");
+  await quiet(["ext", "--help"], async () => { second++; });
+  assert.equal(second, 1, "the next runCli runs its own completer, not the finished one");
+  assert.equal(first, 1, "…and not the one before it");
+  await quiet(["ext", "--help"]);
+  await completeSurface();
+  assert.equal(second, 1, "a runCli given no completer inherits none");
+  setSurfaceCompletion(async () => { if (++attempts === 1) throw new Error("surface import failed"); });
+  await assert.rejects(completeSurface(), /surface import failed/);
+  await completeSurface();
+  assert.equal(attempts, 2, "a failed completion is not remembered as done");
+  setSurfaceCompletion(undefined);
 }
 
 assert.ok(!existsSync(telemetrySettingsPath()), "kernel smoke commands must not create a telemetry install record");

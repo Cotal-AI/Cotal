@@ -48,7 +48,7 @@ import {
   type RunValidation,
   EpEnvelopeError,
 } from "@cotal-ai/core";
-import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
+import { CATALOG, codeFrame, primitiveDoc, validate, LangErrors, RootCancellation, journalEntryKeyString, outline, programHashOf, stepPauseToken, type JournalEntry } from "@cotal-ai/lang";
 import { startRun, driveRun, PauseToken, type DriveOutcome } from "./run-driver.js";
 import { createRunEffectHost } from "./run-effect-host.js";
 import { createRunScopeAuthority } from "./run-scope-authority.js";
@@ -402,7 +402,7 @@ export const cotalLangRunHost: RunHost = {
     );
   },
 
-  async status(planes: RunHostPlanes, req: { endpoint: string; runId: string; takeoverId: string; journal?: { offset: number } }, context?: RunJournalPageContext): Promise<RunStatusView | undefined> {
+  async status(planes: RunHostPlanes, req: { endpoint: string; runId: string; takeoverId: string; journal?: { offset: number }; outline?: boolean }, context?: RunJournalPageContext): Promise<RunStatusView | undefined> {
     const record = await readRunRecord(planes.kv, req.endpoint, req.runId);
     if (record === undefined) return undefined;
     // The replay durable is named by the caller's takeover id (its credential's row); the read
@@ -417,10 +417,20 @@ export const cotalLangRunHost: RunHost = {
     }
     // The run's program identity, as its run-list row carries it, from this run's record alone. A
     // record that cannot be read or parsed is reported as such, never as a hash or as no program.
-    let program: Pick<RunStatusView, "programHash" | "programUnreadable"> = {};
+    let program: Pick<RunStatusView, "programHash" | "programUnreadable" | "outline" | "outlineUnreadable"> = {};
     try {
       const recorded = await readRunProgram(planes.kv, req.endpoint, req.runId);
       if (recorded !== undefined) program = { programHash: programHashOf(recorded.source) };
+      // The outline is asked for, never sent unasked: it is as large as the program, and a reader
+      // paging the journal needs it once. A recorded program this host's validator refuses has an
+      // identity and no outline, and the view says so.
+      if (recorded !== undefined && req.outline === true) {
+        try {
+          program = { ...program, outline: outline(recorded.source) };
+        } catch (error) {
+          program = { ...program, outlineUnreadable: (error as Error).message.split("\n")[0]! };
+        }
+      }
     } catch (error) {
       program = { programUnreadable: (error as Error).message };
     }

@@ -84,7 +84,7 @@ export function validateChannelDefaults(d: ChannelDefaults): void {
  *  bypass {@link writeChannelConfig}, so a value that does not parse, is not a JSON object, or
  *  fails {@link validateChannelDefaults} (the defaults key) or {@link validateChannelConfig}
  *  throws, and every reader drops it as it drops a value that does not parse. */
-export function decodeChannelEntry(e: KvEntry): ChannelConfig | ChannelDefaults {
+export function decodeChannelEntry(e: Pick<KvEntry, "key" | "json">): ChannelConfig | ChannelDefaults {
   const value: unknown = e.json();
   if (typeof value !== "object" || value === null || Array.isArray(value))
     throw new Error("not a JSON object");

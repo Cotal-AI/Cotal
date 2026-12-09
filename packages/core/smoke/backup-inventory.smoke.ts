@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { jetstream, jetstreamManager } from "@nats-io/jetstream";
+import { DiscardPolicy, jetstream, jetstreamManager } from "@nats-io/jetstream";
 import { connect, createInbox } from "@nats-io/transport-node";
 import {
   canonicalBackupStreamConfig,
@@ -32,6 +32,7 @@ import {
   consumerConfigFromCheckpoint,
   createSpaceStreams,
   downloadStreamSnapshot,
+  displayLabelStreamConfig,
   dlvStream,
   eventPayloadStream,
   finalizeStreamRestore,
@@ -42,6 +43,7 @@ import {
   purgePluginHistory,
   recreateConsumerCheckpoint,
   setupSpaceStreams,
+  spaceStreamCreationBase,
   spaceDeletionStreams,
   spacePluginStreams,
   uploadStreamRestoreChunk,
@@ -213,6 +215,8 @@ try {
   await c2.close();
   const restored = await validateAgainstBroker();
   check("the check is green again once the probes are undone", restored === "", restored);
+  await verifyDisplayLabelInventory();
+  await verifyIncompleteLabelConfig();
   await verifyPluginStorage();
 
   console.log(`\nbackup inventory vs broker truth: ${ok} passed, ${fail} failed`);
@@ -221,4 +225,78 @@ try {
   rmSync(sd, { recursive: true, force: true });
   releaseBroker(); // last: ownership is held until this teardown has actually finished
 }
+
+async function verifyIncompleteLabelConfig(): Promise<void> {
+  const name = `KV_cotal_display_labels_${SPACE}`;
+  const subject = `$KV.cotal_display_labels_${SPACE}.channel.team.ops`;
+  const nc = await connect({ servers });
+  try {
+    const manager = await jetstreamManager(nc);
+    const config = {
+      ...spaceStreamCreationBase(name, [`$KV.cotal_display_labels_${SPACE}.>`]),
+      discard: DiscardPolicy.New, max_msg_size: 16_384, deny_delete: true, deny_purge: true,
+    };
+    await manager.streams.add(config);
+    await jetstream(nc).publish(subject, Uint8Array.of(42));
+    const sealed = { ...config, sealed: true, description: "Cotal restored display labels; read-only; snapshot cut not recorded" };
+    await manager.streams.update(name, sealed);
+    const before = await manager.streams.info(name);
+    const fields = ["subjects", "deny_delete", "deny_purge", "max_msg_size", "allow_direct", "max_age", "consumer_limits", "allow_msg_ttl"];
+    for (const field of fields) {
+      const observed: Record<string, unknown> = { ...before.config };
+      assert.ok(Object.hasOwn(observed, field), `broker sent ${field}`);
+      delete observed[field];
+      assert.throws(() => validateCanonicalBackupStreamConfig(SPACE, name, observed, { allowRestoredDisplayLabels: true }), new RegExp(`${name}.*missing.*${field}`));
+    }
+    assert.equal(fields.length, 8);
+    const after = await manager.streams.info(name);
+    assert.deepEqual(after.config, before.config);
+    assert.deepEqual(after.state, before.state);
+    assert.deepEqual((await manager.streams.getMessage(name, { seq: 1 }))?.data, Uint8Array.of(42));
+    await manager.streams.delete(name);
+    check("a sealed label observation must carry all eight probed native fields", true);
+  } finally { await nc.close(); }
+}
+const EXPECTED_CHECKS = 22;
+if (ok + fail !== EXPECTED_CHECKS) { console.log(`  ✗ FAIL: ran ${ok + fail} checks, expected ${EXPECTED_CHECKS}`); fail++; }
 process.exit(fail === 0 ? 0 : 1);
+
+async function verifyDisplayLabelInventory(): Promise<void> {
+  const name = `KV_cotal_display_labels_${SPACE}`;
+  const subject = `$KV.cotal_display_labels_${SPACE}.channel.team.ops`;
+  const nc = await connect({ servers });
+  try {
+    const manager = await jetstreamManager(nc);
+    const fixture = displayLabelStreamConfig(SPACE);
+    const before = await readBrokerStreams();
+    check("a never-created label bucket is absent from full backup and deletion", !validateSpaceBackupInventory(SPACE, before).full.includes(name) && !spaceDeletionStreams(SPACE, before).includes(name));
+    await manager.streams.add(fixture);
+    const inspect = async (count: number) => {
+      const observed = await readBrokerStreams();
+      try {
+        const inventory = validateSpaceBackupInventory(SPACE, observed);
+        const info = await manager.streams.info(name);
+        assert.deepEqual(validateCanonicalBackupStreamConfig(SPACE, name, { ...info.config }), displayLabelStreamConfig(SPACE));
+        assert.deepEqual(
+          [info.config.discard, info.config.max_msg_size, info.config.deny_delete, info.config.deny_purge, info.config.subjects],
+          [DiscardPolicy.New, 16_384, true, true, [`$KV.cotal_display_labels_${SPACE}.>`]],
+          "the broker holds the label bucket with discard new, a 16 KiB value cap and no delete or purge",
+        );
+        assert.deepEqual(inventory.backedUp.find((stream) => stream.name === name), { name, class: "display-labels" });
+        assert.ok(!inventory.registry.includes(name) && spaceDeletionStreams(SPACE, observed).includes(name));
+        assert.equal(info.state.messages, count);
+        check(`observed label bucket with ${count} rows is full-only and owned`, true);
+      } catch (error) { check(`observed label bucket with ${count} rows is full-only and owned`, false, (error as Error).message); }
+    };
+    await inspect(0);
+    assert.equal((await jetstream(nc).publish(subject, new Uint8Array([42]))).stream, name);
+    await inspect(1);
+    assert.throws(() => validateSpaceBackupInventory(SPACE, [...before, name, name]), /duplicate/);
+    await manager.streams.delete(name);
+    await manager.streams.add({ ...fixture, max_msg_size: 1024 });
+    const wrong = await manager.streams.info(name);
+    assert.throws(() => validateCanonicalBackupStreamConfig(SPACE, name, { ...wrong.config }), /KV_cotal_display_labels_.*not canonical.*max_msg_size/);
+    check("wrong label config is refused by name", true);
+    await manager.streams.delete(name);
+  } finally { await nc.close(); }
+}

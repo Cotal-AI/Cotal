@@ -1159,10 +1159,14 @@ export const MANAGER_STATUS_CONTRACT: { input: CompiledContract; output: Compile
  *
  *  62 = `harness-sessions` accepts the optional `source` pin for an exact managed live seat.
  *
- *  63 = `harness-commands` adds the optional `omitted`, why the list leaves out entries the harness
+ *  63 = `run-status` accepts `outline` and answers with the recorded program's `outline`, or
+ *  `outlineUnreadable` when this host refuses to parse it. Both schemas are closed, so a
+ *  revision-62 contract rejects the request and the reply.
+ *
+ *  65 = `harness-commands` adds the optional `omitted`, why the list leaves out entries the harness
  *  would offer in that directory. Its output schema is closed, so an earlier contract rejects it. */
 export function managerClusterDocument(): ClusterDocument {
-  return buildClusterDocument(MANAGER_CLUSTER_URN, 63, ROWS);
+  return buildClusterDocument(MANAGER_CLUSTER_URN, 65, ROWS);
 }
 
 /** Revision, count, and names from the shipped cluster document. Reached smokes derive surface pins from this. */

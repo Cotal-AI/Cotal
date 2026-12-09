@@ -34,7 +34,7 @@ bites at the very next connect. Concurrent first exchanges for the same actor li
 reuse the root credential that wins issuance. If concurrent changes exhaust the three-attempt limit,
 credential issuance fails with `unavailable` and callers can try the exchange again. The operator grants access with
 `cotal actor grant <actor> --sub <their id> --full` for the full envelope (all
-channels; scope `spawn,run,role:default`, so it may spawn, start workflow runs where supported and delegate the default role), or names
+channels; scope `spawn,run,tags,role:default`, so it may spawn, start workflow runs where supported, edit display labels on readable channels from the person’s own signed-in session, and delegate the default role), or names
 `--scope`, `--allow-subscribe` and `--allow-publish` for a narrow row. A grant with any of the
 three left off and no `--full` is refused.
 No ledger row, no access; there is no allow-by-default.

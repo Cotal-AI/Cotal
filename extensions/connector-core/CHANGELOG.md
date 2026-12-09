@@ -1,5 +1,35 @@
 # @cotal-ai/connector-core
 
+## 0.201.1
+
+No changes in this release.
+
+## 0.201.0
+
+### Minor Changes
+
+- effacc0: A remote gateway embedder can now offer the service endpoint tools. The new `GATEWAY_ENDPOINT_TOOLS` set names `cotal_endpoints`, `cotal_describe` and `cotal_invoke`, and `options.tools` accepts them beside `NATIVE_GATEWAY_TOOLS`. As with every gateway tool, a connection calls one only when its host lists it in `GatewayConnection.tools`. Registering or listing an endpoint tool grants nothing: the endpoint decides each call from its caller grant for the connection's own identity. `cotal_invoke` is annotated as open-world, because the command it runs can change things outside the mesh. `NATIVE_GATEWAY_TOOLS` is unchanged, so a host that registers that set offers no endpoint tool unless it adds these.
+
+## 0.200.0
+
+### Patch Changes
+
+- 6977472: Agents are now told to hand work that someone needs to see, steer or pick up later to a Cotal peer, and to keep private subagents for scratch work inside their own turn. The `cotal_spawn` description and the briefing replace the old "use a subagent only for a self-contained job" sentences with one delegation paragraph. A session without `cotal_spawn` or `cotal_run` still reads the sentences that name neither tool, including the one that tells it to say what is missing.
+
+## 0.199.7
+
+### Patch Changes
+
+- 1e1637a: A Claude Code or Codex seat's connector bundle is held as one-byte text again, which by the bundle's size (computed, not measured) is about 2.85 MB less memory per Claude Code seat. A pattern in connector-core that removes a leading ✗ from a failed sign-in message wrote that character into the Claude Code bundle (`mcp.cjs`) and the Codex personal bundle (`personal.js`), and one such character makes V8 hold the whole bundle as two-byte text. The pattern now spells the character as an escape and matches the same text.
+
+## 0.199.6
+
+No changes in this release.
+
+## 0.199.5
+
+No changes in this release.
+
 ## 0.199.4
 
 No changes in this release.

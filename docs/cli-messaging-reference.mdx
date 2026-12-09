@@ -630,20 +630,28 @@ roster shows who is present in the space, not who belongs to the channel.
 On an open mesh, `channel show` explains that membership is unavailable and still suggests reading
 retained history.
 
-Removal keeps retained history unless `--purge` is present. The confirmation names the channel,
-space and history scope. Scripts pass `--yes`. When the command requires `--yes`, the suggested
+Removal keeps retained history and display labels unless `--purge` is present. The confirmation
+names the channel, space and deletion scope. Scripts pass `--yes`. When the command requires `--yes`, the suggested
 retry keeps the target, `--purge` if given and any `--plain` or `--json` flag.
 
-A name with no saved entry and no retained messages is refused with `TARGET_NOT_FOUND` before the
-confirmation, listing the registered channels, or naming the registered spelling when only the case
-differs. In that case the suggested command inspects the registered channel without removing it.
+Except for `--purge` on a user-auth mesh, a name with no saved entry and no retained messages is
+refused with `TARGET_NOT_FOUND` before the confirmation, listing the registered channels, or naming
+the registered spelling when only the case differs. In that case the suggested command inspects the registered channel without removing it.
 Otherwise the suggested list command names the resolved space and keeps any explicit `--server`
 and `--creds`. Removing a channel that has retained
 messages but no saved entry is a `no-op`, and its Metadata row says `no saved entry`. A missing
 channel registry bucket is no saved entry, so that remove is the same `no-op`. `--purge`
 still deletes that channel's retained messages. When the chat stream is not on the broker, that
 purge has nothing to delete. The saved entry is still removed, and the receipt says 0 messages
-were purged. In `--json`, `result.removed` says whether a saved entry was removed. Neither
+were purged. In `--json`, `result.removed` says whether a saved entry was removed and
+`result.displayLabels` reports `kept`, `cleared`, `not-present` or `restored-empty`.
+On a user-auth mesh, `--purge` of a name with no saved entry, no retained messages and no label row is refused with the same `TARGET_NOT_FOUND`, and the Auth service writes no label row.
+On a user-auth mesh, the Auth service clears the labels before the command removes history and
+metadata, and clears them again once both are gone. This command skips the second clearing when the channel was absent at discovery and nothing was purged or removed; the web dashboard and the console do no discovery and always clear twice. If the first clear cannot be confirmed, the command stops with exit 3 and prints a fresh
+`cotal tags list` command. A later history or metadata failure, or a final clear that is refused, reports a partial outcome (exit 4); an unconfirmed final clear exits 3,
+and repeating the purge can finish the removal. A restored space refuses a purge of a channel with
+saved labels before removing anything. A channel without saved labels can be purged without writing
+to the sealed store. Neither
 removal nor replay settings revoke grants or stop participants; future posts can create retained
 history again. A `set`, `defaults` or `remove` that the broker refuses for the credential's grant
 applied nothing, so it is refused with `PERMISSION_DENIED` (exit 2), naming the credential's profile,
@@ -662,7 +670,7 @@ root's default `.cotal/channels.json` would undo at the next start warns that it
 | `--delivery <live\|durable>` | none | `set`/`defaults`: choose the live-only or durable-backstop delivery class; history retention is separate. Shell completion offers both values |
 | `--desc <text>` | none | `set`: channel description |
 | `--instructions <text>` | none | `set`: instructions shown to joiners |
-| `--purge` | off | `remove`: also delete the channel's retained history |
+| `--purge` | off | `remove`: also delete the channel's retained history and clear its display labels |
 | `--yes` / `-y` | off | `remove`: confirm the stated channel and deletion scope without a question |
 | `--follow` | off | `members`: follow broker-observed membership changes |
 | `--json` / `-j` | off | One JSON document; `members --follow --json` emits NDJSON records |
@@ -692,6 +700,38 @@ reads the registry with one Direct Get and leaves no consumer on the broker. On 
 login has no Direct Get row on the registry, and neither has an agent credential passed with
 `--creds`, so the inventory scans it with a consumer that stays on the broker for five minutes after the command exits.
 
+
+## tags [#tags]
+
+```bash
+cotal tags list <channel> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags add <channel> <tag> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags remove <channel> <tag> [--space <s>] [--server <url>] [--json | --plain]
+cotal tags set <channel> <category:value> [--space <s>] [--server <url>] [--json | --plain]
+```
+
+Display labels are shared on user-auth meshes. You can list and edit them from your own signed-in
+web or terminal session with `tags` and permission to read the channel. Started agents and connected
+chats cannot use these commands in this release.
+Use a concrete channel name, with an optional leading `#`. A label is `name` or `name:value`.
+Each part starts with a lowercase ASCII letter or digit and holds up to 64 letters, digits,
+underscores, or hyphens. `set` replaces all values in one category and keeps any bare label
+with that name.
+
+`list` shows sorted labels and the channel's label version. Edits report whether they saved a
+change or left the labels unchanged. A successful edit or list exits 0. A usage error exits 1,
+a refusal exits 2, and a failed request exits 5. If an edit's outcome is unknown, the command
+exits 3 and prints the `cotal tags list` command for the same channel and space, preserving
+`--server` if you supplied it. Run that command to see the current labels before trying another edit.
+
+After a restore, `list` shows that labels are read-only and reports the recorded backup cut, an
+unknown cut, or empty history. With `--json`, the `restore` member appears inside `result`.
+The listed values are current in the restored space. Edits there exit 2 with
+“Display labels are read-only in this restored space.”
+
+Open and static meshes do not serve display labels. `channel remove` keeps labels unless you pass
+`--purge`, which clears them. On a user-auth mesh, you can use `--purge` on the same name to
+finish clearing labels after its history and metadata are gone.
 
 ## history [#history]
 

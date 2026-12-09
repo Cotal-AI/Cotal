@@ -33,6 +33,11 @@ function ceilingOf(row: Ceiling): Ceiling {
     ...(row.role !== undefined ? { role: row.role } : {}) };
 }
 
+/** The trusted interactive ledger is the only independent delegation root. */
+export function isIndependentDelegationRoot(row: Pick<ActorRow, "parent"> & { kind: string }): boolean {
+  return row.kind === "interactive" && row.parent === undefined;
+}
+
 export async function verifyIssuedSpawnDelegation(issued: IssuedStore, live: (source: IssuedSourceRef) => Promise<boolean>,
   space: string, caller: IssuedCaller, subject: string): Promise<ParentAdmission> {
   const { evidence } = await issued.resolve({ space, ...caller }, live);
@@ -66,8 +71,7 @@ export function assertManagedParentContinuity(read: Reader, space: string, edge:
       return deny("no longer names the original parent grant");
     }
     assertBound(link.grantOccurrence, parent, row, { ...link.child, ...link.ceiling }, enabled);
-    // Interactive grants are operator-authored. A parentless managed grant without proof is not a root.
-    if (row.kind === "interactive" && row.parent === undefined) return true;
+    if (isIndependentDelegationRoot(row)) return true;
     if (!row.originalDelegation) {
       if (allowUnattested) return false;
       return deny("has an unattested ancestor");
