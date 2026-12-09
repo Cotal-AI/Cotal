@@ -280,10 +280,13 @@ Both public latest resolutions must match the frozen target. The published next-
 explicit paired synthetic target while retaining the public source bytes. If a newer release supersedes
 the frozen public target, the cell fails rather than certifying the wrong version.
 
-Each cell runs in a fresh disposable hosted runner. The release matrix admits up to 56 required
-product cells concurrently. GitHub runner availability still controls when a job starts. The six native builders
-retain their separate concurrency limit. Artifact timestamps record actual durations; neither the
-workflow limit nor the per-job timeout is a publication-time guarantee.
+Each cell runs in a fresh disposable hosted runner. The release matrix has 56 required product
+cells in two jobs with the same steps. The cells that run on an arm64 Mac form their own job, which
+runs at most four at a time, because hosted arm64 Mac machines are short and the release's own
+Mac jobs need two of them as well. The other 38 cells are admitted concurrently. The summary job
+waits for both jobs and requires every cell. GitHub runner availability still controls when a job
+starts. The six native builders retain their separate concurrency limit. Artifact timestamps record
+actual durations; neither the workflow limit nor the per-job timeout is a publication-time guarantee.
 
 ## Exclusions
 

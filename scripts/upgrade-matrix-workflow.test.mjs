@@ -7,27 +7,86 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { planRelease } from './upgrade-matrix-plan.mjs';
+import { planRelease, splitJobsMatrix } from './upgrade-matrix-plan.mjs';
 import { expectedTrustRemedy } from './project-trust-upgrade.mjs';
 import { knownRefusals } from './upgrade-matrix-refusals.mjs';
 import { matchSource16410Refusal, source16410Refusals } from './source-16410-refusal.mjs';
 import { manualNpmProbeFixture } from './candidate-manual-npm-test-fixture.mjs';
 import { endedSeatAssertion, retainedSeatAssertion } from './hosted-consent-seat.mjs';
-const workflow = parse(readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8'));
+const text = readFileSync(new URL('../.github/workflows/automatic-update-platforms.yml', import.meta.url), 'utf8');
+const workflow = parse(text);
 const summary = workflow.jobs['release-summary'].steps.find(s => s.name === 'Verify expected coordinate census and assertion contract').run;
 const program = summary.split("<<'NODE'\n")[1].split('\nNODE')[0];
-test('all required release coordinates fit in the concurrency budget without waiting for macOS', () => {
+test('the cells outside arm64 Macs start together and the arm64 Mac cells run at most four at a time', () => {
   const plan = planRelease({ inputs: { phase: 'candidate', source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
+  const { armMac, other } = splitJobsMatrix(plan.cells);
   const cells = workflow.jobs['release-cells'];
+  const arm = workflow.jobs['release-cells-arm-mac'];
   assert.equal(plan.matrix.include.length, 56);
-  assert.equal(cells.strategy['max-parallel'], plan.matrix.include.length);
+  assert.equal(other.include.length, 38);
+  assert.equal(cells.strategy['max-parallel'], 56);
+  assert(cells.strategy['max-parallel'] >= other.include.length, 'the uncapped job must not wait');
+  assert.equal(arm.strategy['max-parallel'], 4);
+  assert(armMac.include.length > arm.strategy['max-parallel'], 'the cap must bind');
   assert.deepEqual(cells.needs, ['select', 'release-pack', 'release-next']);
+  assert.deepEqual(arm.needs, cells.needs);
+  assert.equal(arm.if, cells.if);
+  assert(cells.if.includes("needs.select.outputs.applicable == 'true'"), 'a plan with no cells must skip both jobs before their matrices are read');
   assert.equal(cells.strategy['fail-fast'], false);
+  assert.equal(arm.strategy['fail-fast'], false);
   assert.equal(cells['runs-on'], '${{ matrix.runner }}');
+  assert.equal(arm['runs-on'], cells['runs-on']);
+  assert.equal(arm.name, cells.name);
+  assert.equal(arm['timeout-minutes'], cells['timeout-minutes']);
+  assert.equal(cells.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-other) }}');
+  assert.equal(arm.strategy.matrix, '${{ fromJSON(needs.select.outputs.matrix-arm-mac) }}');
+  assert.equal(cells.concurrency, undefined);
+  assert.equal(arm.concurrency, undefined);
   assert(plan.matrix.include.some(cell => cell.platform === 'darwin'));
   assert(plan.matrix.include.some(cell => cell.platform === 'linux'));
   assert(plan.matrix.include.some(cell => cell.platform === 'win32'));
   assert.equal(workflow.jobs['release-native'].strategy['max-parallel'], 3);
+});
+test('both cell jobs run the same steps, every required cell is in exactly one matrix, and the summary waits for both', () => {
+  const cells = workflow.jobs['release-cells'];
+  const arm = workflow.jobs['release-cells-arm-mac'];
+  assert(cells.steps.length > 0);
+  assert.deepEqual(arm.steps, cells.steps, 'the two cell jobs must run the same step list');
+  assert.equal(text.match(/^    steps: &cell-steps$/gm)?.length, 1);
+  assert.equal(text.match(/^    steps: \*cell-steps$/gm)?.length, 1);
+  for (const phase of ['candidate', 'published']) {
+    const plan = planRelease({ inputs: { phase, source_sha: 'a'.repeat(40), target_version: '0.195.1', profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: '0.195.0' });
+    const { armMac, other } = splitJobsMatrix(plan.cells);
+    const ids = [...armMac.include, ...other.include].map(cell => cell.id);
+    assert.equal(new Set(ids).size, ids.length, 'a cell is in both matrices');
+    assert.deepEqual([...ids].sort(), [...plan.expectedIDs].sort(), 'every required cell is in exactly one matrix');
+  }
+  const needs = workflow.jobs['release-summary'].needs;
+  for (const name of ['select', 'release-native', 'release-pack', 'release-next', 'release-cells', 'release-cells-arm-mac']) assert(needs.includes(name), `release-summary must need ${name}`);
+  assert.equal(needs.length, 6);
+  for (const [name, job] of Object.entries(workflow.jobs)) {
+    if (name === 'release-summary') continue;
+    const dependencies = [job.needs ?? []].flat();
+    assert(!dependencies.includes('release-cells-arm-mac'), `${name} would wait for the capped arm64 Mac job`);
+  }
+});
+test('no darwin arm64 cell can land in the uncapped job, and no other cell in the capped one', () => {
+  assert.deepEqual(Object.keys(workflow.jobs.select.outputs).filter(key => key.startsWith('matrix')).sort(), ['matrix-arm-mac', 'matrix-other']);
+  const script = workflow.jobs.select.steps.find(s => s.id === 'plan').with.script;
+  assert(script.includes("'matrix-arm-mac': JSON.stringify(matrices.armMac)"));
+  assert(script.includes("'matrix-other': JSON.stringify(matrices.other)"));
+  assert(!script.includes('jobsMatrix'), 'the selector must publish the split matrices only');
+  assert(!script.includes('head_commit'), 'the planned cells must not depend on a commit message, so no switch can empty a matrix');
+  for (const phase of ['candidate', 'published']) {
+    for (const version of ['0.195.1', '0.164.7']) {
+      const plan = planRelease({ inputs: { phase, source_sha: 'a'.repeat(40), target_version: version, profile: 'bounded' } }, { eventName: 'workflow_dispatch', sourceVersion: version === '0.195.1' ? '0.195.0' : '0.164.6' });
+      const { armMac, other } = splitJobsMatrix(plan.cells);
+      const uncapped = other.include.filter(cell => cell.platform === 'darwin' || cell.runner === 'macos-15');
+      assert.deepEqual(uncapped.map(cell => cell.id), [], 'a darwin arm64 cell is in the uncapped job');
+      assert(armMac.include.every(cell => cell.runner === 'macos-15'));
+      for (const cell of plan.cells.filter(cell => cell.required && cell.runner === 'macos-15')) assert(armMac.include.some(row => row.id === cell.id), `${cell.id} is not in the capped job`);
+    }
+  }
 });
 test('paired next-hop builders are explicit in both phases and stamp B and C before building', () => {
   assert(!workflow.jobs['release-native'].if.includes("phase == 'candidate'"));
@@ -904,7 +963,8 @@ test('actual publication selector reports a missing receipt without starting the
       { env: { GITHUB_WORKSPACE: new URL('..', import.meta.url).pathname.replace(/\/$/, ''), RUNNER_TEMP: '/fixture' } },
       { setOutput(key, value) { outputs[key] = value; }, summary, info() {} });
     assert.equal(outputs.applicable, 'false');
-    assert.equal(outputs.matrix, '{"include":[]}');
+    assert.equal(outputs['matrix-arm-mac'], '{"include":[]}');
+    assert.equal(outputs['matrix-other'], '{"include":[]}');
     assert.equal(saved['/fixture/upgrade-plan/plan.json'].status, 'skipped');
     assert(messages.some(message => message.includes('publication not confirmed by validated API evidence')));
   }
