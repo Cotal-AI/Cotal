@@ -1,5 +1,44 @@
 # cotal-ai
 
+## 0.200.0
+
+### Minor Changes
+
+- 4116e42: Add shared display labels for channels on user-auth meshes. People can list and edit labels from their own signed-in web or terminal sessions. Started agents and connected chats cannot yet use these commands.
+  
+  A signed-in browser can call the auth endpoint's label commands with its own session and build-time validators.
+  After a restore, signed-in readers see the restored labels and their recorded cut when available. The restored label store is read-only.
+  Channel purge checks the signed-in caller's purge right and clears labels before removing history or metadata. A restored space refuses purges of channels with saved labels.
+  A channel-purger credentials file minted by an earlier release must be minted again only when the purge is run without the space's signing material at hand.
+  While plain `cotal up` serves the live listener of a restore that an earlier release began, display labels are off for that space and refuse reads, edits and purges by name until the mesh is stopped and started once.
+  An embedder that calls the channel clear on a user-auth space must now pass the signed-in session bearer as `labelDiscoveryBearer`: a purge with only the channel-purger bearer refuses by name before anything is removed.
+  `cotal actor grant --full` now includes `tags` for people, existing rows keep their scope, and the default persona is unchanged.
+  A channel purge of a name that never existed on a user-auth space writes no label row: the command line refuses it as an unknown channel, the dashboard's delete answers that there were no labels to clear, and the console's delete answers success with no messages purged.
+
+### Patch Changes
+
+- 5d26807: The desktop app now keeps trying to read the automatic update preference while an update is waiting, so one failed read no longer holds an update back for up to an hour.
+- fae3f21: Home now shows the same desktop update instructions as Settings.
+- 5a427e2: In the desktop app, a space that asks you to repair its registration is no longer drawn as connected, with a green dot and green text. It now uses the red dot and red text that other spaces with a problem you can fix already have. The page title and the sidebar are unchanged.
+- 41887c5: In the desktop app, when a space that is working asks you to repair its registration, the description under "This computer is connected" now says how many spaces below need a repair, instead of saying every space can use the agent applications. The headline and the sidebar word are unchanged.
+- f62ca23: `cotal update --self` names the copy that owns the running background service, or says that Cotal has no record of which copy started it.
+- Updated dependencies [6977472]
+- Updated dependencies [f8cefdd]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+- Updated dependencies [4116e42]
+  - @cotal-ai/connector-core@0.200.0
+  - @cotal-ai/cli@0.200.0
+  - @cotal-ai/core@0.200.0
+  - @cotal-ai/workspace@0.200.0
+  - @cotal-ai/auth@0.200.0
+  - @cotal-ai/manager@0.200.0
+  - @cotal-ai/delivery@0.200.0
+  - @cotal-ai/registry@0.200.0
+  - @cotal-ai/runtime@0.200.0
+  - @cotal-ai/owner-session@0.200.0
+  - @cotal-ai/seat@0.200.0
+
 ## 0.199.7
 
 ### Patch Changes
