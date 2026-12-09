@@ -10,7 +10,8 @@
  *  2. publish it by `pushAccountClaim` to the one proven server, on both resolvers, and require "jwt updated".
  *
  * Publication is one update in flight at a time, always answered. Before a push is sent, the lock record
- * notes it `unconfirmed` with the broker run's `server_id`. An answered push clears the note. An unanswered
+ * notes it `unconfirmed` with the broker run's `server_id`. An answered push writes the applied-claim record
+ * (`claims-applied.ts`) and then clears the note; a note that record answers is cleared by the next step. An unanswered
  * push leaves it, and every later publication on that same broker run refuses: a request already read by the
  * server can still apply after its sender is gone, so nothing may follow it. Only a new run of the same
  * broker (a new `server_id` on the broker this space is configured for) clears it; the recovery push follows
@@ -29,6 +30,7 @@ import {
   observeAccountLivenessWithCreds, pushAccountClaim, standaloneConnectOpts, type SecretStore, type SpaceAuth,
 } from "@cotal-ai/core";
 import { assertSingleSpaceBroker, authDir, getSpaceAuth, replaceSpaceAccountAuth, spaceSegment, stackJournalPath } from "./auth-paths.js";
+import { noteAnswered, writeAppliedClaim } from "./claims-applied.js";
 import { readLocalRecordSource } from "./local-record-source.js";
 import { decodeLocalJson } from "./protected-records.js";
 import { brokerUrlKey, canonicalRoot, findMesh } from "./mesh-registry.js";
@@ -312,10 +314,21 @@ async function publish(t: BrokerRevocationTarget, lock: ReturnType<typeof claimL
   try {
     if (nc.info?.server_id !== serverId) throw new Error(`the push connection reached server ${nc.info?.server_id ?? "unknown"}, not the proven server ${serverId}`);
     await pushAccountClaim(nc, { accountJwt, expectedServerIds: [serverId], maxWaitMs: PUSH_BUDGET_MS });
+    // Recorded before the note is cleared: a crash between the two leaves the note, so the run stays uncertain.
+    await writeAppliedClaim(t.store, t.space, { accountJwt, serverId, pushKey: pusher.id });
   } finally {
     await drainAndClose(nc);
   }
   await lock.writeNote(undefined);
+}
+
+/** The note, or `undefined` once it is cleared because the applied record shows that very push was answered on
+ *  this broker run (a crash between the record and the note's clear). A note no record answers is returned. */
+async function answeredNoteCleared(t: BrokerRevocationTarget, lock: ReturnType<typeof claimLock>, note: Unconfirmed | undefined, serverId: string): Promise<Unconfirmed | undefined> {
+  if (!note || !(await noteAnswered(t.store, t.space, note, serverId))) return note;
+  await lock.writeNote(undefined);
+  t.log(`broker-revocation: the unconfirmed publication to server ${serverId} was answered (its applied record carries the same push key); note cleared`);
+  return undefined;
 }
 
 /** How long past a single-use key's expiry, by the broker's own clock, before its entry is spent: the broker
@@ -369,7 +382,7 @@ export async function revokeUserKeysAtBroker(t: BrokerRevocationTarget, keys: re
     const { auth, sys } = await signingMaterial(t);
     const accountPub = auth.account.pub;
     const { serverId, serverNow } = await provenServer(t, accountPub);
-    const pending = await lock.readNote();
+    const pending = await answeredNoteCleared(t, lock, await lock.readNote(), serverId);
     if (pending) await assertControlledReplacement(t, pending, serverId);
     // The newest saved claim, never older than what any earlier publication carried; at most one claim a second.
     const current = (onDisk(t) ? await getSpaceAuth(t.store, t.space) : auth)!;
