@@ -41,7 +41,7 @@ test("a repaired computer lists nothing; Nothing needed is not reported as a fix
 });
 
 test("spaces the background service is still starting are said, never Nothing needed to change", () => {
-  // The service's answer after a run whose new check found a space still starting (`waiting`, AGTEC-8292).
+  // The service's answer after a run whose new check found a space still starting (`waiting`).
   const restarted = { step: "service-running", outcome: "fix", found: "x", changed: "The background service was restarted with this version." };
   assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [], waiting: true })), { line: "Some spaces on this computer are still starting.", rows: [] });
   assert.deepEqual(resultScreen(readResult({ repaired: true, remaining: [], steps: [restarted], waiting: true })), { line: "The background service was restarted with this version. Some spaces on this computer are still starting.", rows: [] });
