@@ -40,23 +40,59 @@ async function until(s: Stack, ok: (st: Record<string, unknown>) => boolean, ms:
   return { state };
 }
 
-/** Cell 2: the held rail. */
+/** When S6's registration pushed its revocation, from the broker step's own log line ("revoked in ...
+ *  applied it"), written once the broker answered "jwt updated". */
+async function pushedAt(s: Stack, ms: number): Promise<number | undefined> {
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) {
+    const i = s.logs.findIndex((l) => l.startsWith("reg: ") && /key\(s\) revoked in .* applied it/.test(l));
+    if (i >= 0) return s.logTimes[i];
+    await wait(20);
+  }
+  return undefined;
+}
+
+/** Cell 2: the held rail. The binder reports retrying from its first refused reconnect and retires the
+ *  credential at the first row check that reads revoked. The row is revoked before the push, so the
+ *  retrying window is one KV read long. The stable retrying state is cell 6's, where the row stays
+ *  active. From the push until the held adoption is released, every sample is kept, and none may read
+ *  bound or serving. */
 async function heldRail(s: Stack): Promise<void> {
   const s6 = freezeByS6(s, { keepRailHeld: true });
-  const t0 = Date.now();
-  const retrying = await until(s, (st) => st.bound === false && st.connection === "retrying", 60_000);
-  check("2: during the hold serveState answers off the chain, bound false, connection retrying",
-    retrying.atMs !== undefined, { ...retrying, sinceStart: Date.now() - t0 });
-  const retired = await until(s, (st) => st.bound === false && /ledger row is revoked/.test(String(st.cause)) && st.credential === undefined, 8_000);
-  check("2: within 6 s of retrying, the credential is retired with the revoked-row cause", retired.atMs !== undefined && retired.atMs <= 6_500, retired);
+  const push = await pushedAt(s, 90_000);
+  const samples: { at: number; state: Record<string, unknown> | string }[] = [];
+  let sampling = push !== undefined;
+  const sampler = (async () => {
+    while (sampling) {
+      const state = await s.serveState(1_000);
+      samples.push({ at: Date.now() - push!, state });
+      await wait(50);
+    }
+  })();
+  const isObj = (st: Record<string, unknown> | string): st is Record<string, unknown> => typeof st === "object";
+  const notServing = (st: Record<string, unknown>) => st.bound === false && (st.connection === "retrying" || /ledger row is revoked/.test(String(st.cause)));
+  const retiredNow = (st: Record<string, unknown>) => st.bound === false && /ledger row is revoked/.test(String(st.cause)) && st.credential === undefined;
+  // Wait for the retirement (or 8 s), then for S6 itself, sampling all the while.
+  for (const t0 = Date.now(); sampling && Date.now() - t0 < 8_000 && !samples.some((x) => isObj(x.state) && retiredNow(x.state));) await wait(50);
+  const s6done = await s6;
   // An older `cotal artifacts store` prints "serving at epoch N" for any `bound: true` and "not serving
   // artifacts: <cause>" otherwise, so a bound-false answer with a cause is what it prints as not serving.
   const during = await s.serveState();
+  sampling = false;
+  await sampler;
+  s6done.releaseRail?.();
+  const answered = samples.filter((x) => isObj(x.state));
+  const first = answered[0];
+  const retired = answered.find((x) => retiredNow(x.state as Record<string, unknown>));
+  const sawServing = answered.some((x) => (x.state as Record<string, unknown>).bound === true || (x.state as Record<string, unknown>).connection === "serving");
+  check("2: the first serveState answer after S6's push, during the held rail, is bound false (retrying, or retired for the revoked row) within 2 s",
+    push !== undefined && first !== undefined && first.at <= 2_000 && notServing(first.state as Record<string, unknown>), { push: push !== undefined, first, unanswered: samples.length - answered.length });
+  check("2: within 6 s of the push the credential is retired with the revoked-row cause, and every sample until release is bound false",
+    retired !== undefined && retired.at <= 6_000 && !sawServing, { retiredAt: retired?.at, sawServing, samples: answered.length });
   check("2: an older operator view reads not serving during the hold: bound false, with a cause",
-    typeof during === "object" && during.bound === false && typeof during.cause === "string" && during.cause.length > 0, during);
-  (await s6).releaseRail?.();
+    isObj(during) && during.bound === false && typeof during.cause === "string" && during.cause.length > 0, during);
   const after = await s.serveState();
-  check("2: after release serveState still says not serving", typeof after === "object" && after.bound === false, after);
+  check("2: after release serveState still says not serving", isObj(after) && after.bound === false, after);
 }
 
 /** Cells 7a and 7: a forged eviction of a valid key retires nothing. */

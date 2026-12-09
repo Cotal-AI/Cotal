@@ -79,6 +79,8 @@ export interface Stack {
   failPut: Set<string>;
   target: (who: string, ttl?: number) => { auth: SpaceAuth; servers: string; space: string; store: SecretStore; log: (l: string) => void; registrationExecutorTtlSec?: number };
   logs: string[];
+  /** When each logged line arrived (Unix ms), in the order of `logs`. */
+  logTimes: number[];
   admin: CotalEndpoint;
   fetch: () => Promise<string>;
   serveState: (timeoutMs?: number) => Promise<Record<string, unknown> | string>;
@@ -129,6 +131,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
   const holds: Hold[] = [];
   const failPut = new Set<string>();
   const logs: string[] = [];
+  const logTimes: number[] = [];
   let restarts = 0;
   // A hosted daemon takes an injected store. It reads the root's own entries (the material keys are the
   // same in both compositions), while the signer side below keeps the root identity, so a registration
@@ -139,7 +142,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
     space, servers, store: heldView(rootStore, "daemon", holds, failPut, daemonIdentity), storeIdentity: daemonIdentity, stateDir: join(root, `state-${restarts}`), endpoints: [ARTIFACTS_ENDPOINT],
   });
   let daemon = await startDaemon();
-  const target = (who: string, t = ttl) => ({ auth, servers, space, store: heldView(rootStore, who, holds, failPut), log: (l: string) => logs.push(`${who}: ${l}`), registrationExecutorTtlSec: t });
+  const target = (who: string, t = ttl) => ({ auth, servers, space, store: heldView(rootStore, who, holds, failPut), log: (l: string) => { logs.push(`${who}: ${l}`); logTimes.push(Date.now()); }, registrationExecutorTtlSec: t });
   await bootstrapDaemonEndpoint(target("setup"), spec());
 
   const eps: CotalEndpoint[] = [];
@@ -186,7 +189,7 @@ export async function stack(label: string, ttl: number): Promise<Stack> {
   const recordsKv = async () => new Kvm(await executorNc()).open(recordsBucket(space));
   const recordsStream = async (): Promise<SpecStream> => ({ jsm: await jetstreamManager(await executorNc()), bucket: recordsBucket(space) });
   return {
-    root, space, servers, auth, store: rootStore, holds, failPut, target, logs, admin,
+    root, space, servers, auth, store: rootStore, holds, failPut, target, logs, logTimes, admin,
     fetch: () => fetchArtifact(bob, put.digest, channel).then((r) => (Buffer.from(r.bytes).equals(Buffer.from(bytes)) ? "ok" : "wrong bytes"), (e: Error) => `FAILED: ${e.message}`),
     serveState: async (timeoutMs = 2_000) => {
       try {

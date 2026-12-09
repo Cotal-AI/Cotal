@@ -33,7 +33,7 @@
  * Cells 2, 6, 7, 7a and 8 (the binder) are in frozen-registration-binder.smoke.ts; cell 0 is
  * attributed-freeze.smoke.ts; cells 4m and 7c are the existing artifacts-endpoint and gate-reconcile suites.
  */
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect, credsAuthenticator, headers } from "@nats-io/transport-node";
@@ -46,7 +46,7 @@ import {
 } from "@cotal-ai/core";
 import {
   DAEMON_ENDPOINT_INSTANCE_KIND, DAEMON_ENDPOINT_SERVE_CREDS_KIND, HealNotYetEligible, PostReopenFailure, bootstrapDaemonEndpoint, brokerRevocationForDaemonEndpoint, daemonEndpointKey,
-  makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, renewDaemonEndpoint, spentUserKeys,
+  authDir, makeManagerEndpointHolderEvictor, readDaemonEndpointServeId, renewDaemonEndpoint, spaceSegment, spentUserKeys,
 } from "@cotal-ai/workspace";
 import { createSuite } from "@cotal-ai/smoke-kit";
 import { freezeByS6, holdNextAdoption, refusal, spec, stack, wait, type Stack } from "./_frozen-registration.js";
@@ -166,10 +166,14 @@ async function healWhileRailHeld(s: Stack): Promise<void> {
   const during = await s.serveState();
   check("2b2: the heal reopens the gate, its adoption times out, and the line names the adoption with a minute retry",
     first instanceof PostReopenFailure && reopened && /but the daemon's adoption failed: .*; retrying every minute/.test(message), message);
-  // The superseded credential was revoked by the repair, so the binder reports it retrying or, once its
-  // row reads revoked, retired; either way it is not reported serving.
+  // The point is an answer during the held rail that is not bound. Which cause it names depends on what the
+  // binder saw last: the revoked credential retrying, its retirement for the revoked row, or a later
+  // adoption (S6's renewal) refused while the gate was still frozen. Each is a not-serving state, with a cause.
+  const heldCauses = [/retrying since/, /ledger row is revoked/, /the last bind was refused: .*frozen, not open/];
   check("2b2: serveState answers off the held rail, never bound, while the heal's adoption is held",
-    typeof during === "object" && during.bound === false && (during.connection === "retrying" || /ledger row is revoked/.test(String(during.cause))), during);
+    typeof during === "object" && during.bound === false && during.connection !== "serving"
+      && (during.credential === undefined || during.connection === "retrying" || during.connection === "closed")
+      && heldCauses.some((c) => c.test(String(during.cause))), during);
   s6.releaseRail?.();
   await wait(60_000 + 5_000);
   const retried = await refusal(renewDaemonEndpoint(s.target("retry"), spec()));
@@ -402,11 +406,13 @@ async function brokerClock(s: Stack): Promise<void> {
 
 /** Cell 4o: a registration whose executor ended publishes nothing. */
 async function endedExecutor(s: Stack): Promise<void> {
-  const pre = accountRevocations((await s.savedAuth()).account.jwt);
+  // A 1 s executor is already inside the 5 s push guard when it is minted, so the registration's broker
+  // step refuses before it writes the unconfirmed note or sends a claim. The refusal reaches the caller
+  // as the Phase 2 refusal it is: the gate is left frozen and no new spec is published.
+  const note = join(authDir(s.root), `${spaceSegment(s.space)}.claims-unconfirmed.json`);
   const reg = await refusal(bootstrapDaemonEndpoint(s.target("short", 1), spec()));
-  const post = accountRevocations((await s.savedAuth()).account.jwt);
   check("4o: a registration whose executor ends before its push publishes nothing, and says so",
-    (/its executor has ended/.test(reg) || reg === "ok") && Object.keys(post).length >= Object.keys(pre).length, reg);
+    /executor has ended, so it publishes nothing/.test(reg) && /gate is left frozen/.test(reg) && !existsSync(note) && (await s.gate())?.row.state === "frozen", reg);
 }
 
 const RUNS: [string, (s: Stack) => Promise<void>][] = [
