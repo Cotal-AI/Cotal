@@ -3,12 +3,13 @@
  *  mint records (provision.ts imports the minted permissions verbatim). No broker. */
 import { createSpaceAuth, mintCreds, permissionsFor, type MintOpts } from "../src/provision.js";
 import { mintLifecycleUid, newIdentity } from "../src/index.js";
+import { decodeChannelGrantClaims, projectChannelGrants } from "../src/channel-grants.js";
 import type { IssuanceSeam } from "../src/issued-authority.js";
 import { importNativeSubjectPermissions, issuedPermitsPattern, issuedPermitsSubject, mintAcceptedToken, mintGeneration, type IssuedEvidence, type IssuedSubjectPermissions } from "../src/issued-authority.js";
 import { capabilityWithin, grantOverreach, grantParts, issuedSpawnerStanding, type DelegatedGrant, type GrantOverreach } from "../src/grant-bound.js";
 import type { IssuedCaller } from "../src/endpoint-subjects.js";
 import { instanceOnlyManagerCapabilities, operatorInstrumentCapabilities, runCallerCapabilities, type EpCapability } from "../src/endpoint-grants.js";
-import { channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
+import { channelBucket, channelInAllow, chatHistDurable, chatStream, chatSubject, DEV_OWNER, resolveReadAcl, spacePrefix } from "../src/subjects.js";
 import { lowerPersonaEndpoints } from "../src/persona-endpoints.js";
 import { legacyPluginChannelFilters, PLUGIN_CHANNEL_ROOT, PLUGIN_FANOUT_DURABLE, pluginChannelStream, pluginChannelSubject } from "../src/plugin-channel-route.js";
 import { pluginChannelSpaceStateSubject } from "../src/plugin-channel-space-state.js";
@@ -163,6 +164,103 @@ console.log("profile isolation");
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.INFO.${pluginStream}.other`)
     && !issuedPermitsSubject(onReader, `$JS.API.CONSUMER.MSG.NEXT.${pluginStream}.${PLUGIN_FANOUT_DURABLE}`)
     && !issuedPermitsSubject(onReader, `$JS.API.STREAM.MSG.GET.${pluginStream}`));
+}
+
+console.log("channel grant projection");
+{
+  const plugin = `${PLUGIN_CHANNEL_ROOT}.linear.>`;
+  const exact = `${PLUGIN_CHANNEL_ROOT}.linear.issue`;
+  const principal = { owner: caller.owner, actor: caller.actor, lifecycleUid: caller.uid };
+  const scope = { space, mode: "isolated", principal } as const;
+  const opts = { allowSubscribe: [">", plugin], allowPublish: [exact], pluginChannelsEnabled: true };
+  const routed = evidence(opts);
+  const view = projectChannelGrants(routed, scope);
+  ok("issued chat and explicit plugin reads retain their distinct native filters", same(view.read.map(({ kind, channel }) => `${kind}:${channel}`), [`chat:>`, `${PLUGIN_CHANNEL_ROOT}:${plugin}`]));
+  ok("the routed chat read keeps the reserved-subtree exclusions", same([...view.read[0]!.exclude], [...legacyPluginChannelFilters(space)]));
+  ok("an explicit plugin post is pinned to the named principal", view.post.length === 1 && view.post[0]?.subject === pluginChannelSubject(space, principal.owner, principal.actor, exact));
+  const pluginReader = view.history.find(row => row.kind === PLUGIN_CHANNEL_ROOT);
+  ok("history projection retains exact stream, filter, reader, and lifecycle", pluginReader?.stream === pluginChannelStream(space)
+    && pluginReader.subject === pluginChannelSubject(space, "*", "*", plugin) && pluginReader.consumer === chatHistDurable(principal.owner, principal.actor, principal.lifecycleUid)
+    && pluginReader.lifecycleUid === principal.lifecycleUid);
+  const legacy = projectChannelGrants(evidence({ ...opts, pluginChannelsEnabled: false }), { ...scope, mode: "legacy" });
+  ok("reserved-looking names remain ordinary chat when legacy state is supplied", [...legacy.read, ...legacy.post, ...legacy.history].every(row => row.kind === "chat")
+    && legacy.read.some(row => row.channel === plugin) && legacy.post.some(row => row.channel === exact));
+  const wrong = projectChannelGrants(routed, { ...scope, principal: { ...principal, lifecycleUid: mintLifecycleUid() } });
+  ok("an adjacent lifecycle cannot recover a history reader", wrong.history.length === 0);
+  ok("static credentials recover their lifecycle from the canonical reader name",
+    projectChannelGrants(routed, { ...scope, principal: { owner: principal.owner, actor: principal.actor } }).history.some(row => row.lifecycleUid === principal.lifecycleUid));
+  const foreign = projectChannelGrants(routed, { ...scope, principal: { ...principal, actor: "someone-else" } });
+  ok("another sender cannot recover the credential's post or history rows", foreign.post.length === 0 && foreign.history.length === 0);
+  const operator = projectChannelGrants(importNativeSubjectPermissions({ pub: { allow: [">"] }, sub: { allow: [">"] } }), scope);
+  ok("generic native wildcard rules synthesize no plugin or chat tap", operator.read.length === 0 && operator.post.length === 0 && operator.history.length === 0);
+  const filter = pluginChannelSubject(space, "*", "*", plugin);
+  const stream = pluginChannelStream(space);
+  const consumer = chatHistDurable(principal.owner, principal.actor, principal.lifecycleUid);
+  const create = `$JS.API.CONSUMER.CREATE.${stream}.${consumer}.${filter}`;
+  const readerOps = ["INFO", "MSG.NEXT", "DELETE"].map(verb => `$JS.API.CONSUMER.${verb}.${stream}.${consumer}`);
+  const raw = importNativeSubjectPermissions({
+    pub: { allow: [`$JS.API.CONSUMER.CREATE.${chatStream(space)}.${consumer}.${filter}`, create, ...readerOps], deny: [`$JS.API.CONSUMER.CREATE.${stream}.>`] },
+    sub: { allow: [filter], deny: [pluginChannelSubject(space, "*", "*", exact)] },
+  });
+  const denied = projectChannelGrants(raw, scope);
+  ok("overlapping denies and a history filter from a different stream do not produce a tap", denied.read.length === 0 && denied.history.length === 0);
+  const blockedFetch = importNativeSubjectPermissions({ pub: { allow: [create, ...readerOps], deny: [`$JS.API.CONSUMER.MSG.NEXT.${stream}.>`] } });
+  ok("a create row without usable pull authority is not a history reader", projectChannelGrants(blockedFetch, scope).history.length === 0);
+  const projectionGet = `$JS.API.STREAM.MSG.GET.KV_${channelBucket(space)}`;
+  const pr = { ...principal, connId: caller.actor };
+  for (const profile of ["agent", "admin", "observer", "operator", "provisioner", "delivery", "manager-caller", "agent-caller", "control-caller-admin", "purger", "supervisor"] as const) {
+    const permissions = importNativeSubjectPermissions(permissionsFor(profile, space, pr,
+      { ...opts, lifecycleUid: principal.lifecycleUid, managerInstanceId: principal.lifecycleUid }));
+    ok(`${profile}: channel registry leader read matches the viewer projection transport`,
+      issuedPermitsSubject(permissions.publish, projectionGet) === (["agent", "admin", "observer", "operator", "provisioner", "delivery"] as readonly string[]).includes(profile)
+      && issuedPermitsPattern(permissions.subscribe, `_INBOX_${pr.connId}.>`));
+    ok(`${profile}: only the explicitly scoped agent yields plugin history`,
+      projectChannelGrants(permissions, scope).history.some(row => row.kind === PLUGIN_CHANNEL_ROOT) === (profile === "agent"));
+  }
+}
+
+console.log("offline channel claims");
+{
+  const channel = `${PLUGIN_CHANNEL_ROOT}.linear.issue`;
+  const principal = { owner: caller.owner, actor: caller.actor };
+  const chatRead = chatSubject(space, "*", "*", channel);
+  const pluginRead = pluginChannelSubject(space, "*", "*", channel);
+  const chatPost = chatSubject(space, principal.owner, principal.actor, channel);
+  const pluginPost = pluginChannelSubject(space, principal.owner, principal.actor, channel);
+  const permissions = importNativeSubjectPermissions({
+    pub: { allow: [chatPost, pluginPost, pluginRead], deny: [pluginPost] },
+    sub: { allow: [chatRead, pluginRead, pluginRead, pluginChannelSubject("another-space", "*", "*", channel), ">"],
+      deny: [...legacyPluginChannelFilters(space)] },
+  });
+  const claimed = decodeChannelGrantClaims(permissions, space);
+  ok("offline claims keep the same logical spelling on distinct physical rails",
+    same(claimed.read.map(row => `${row.kind}:${row.channel}`), [`chat:${channel}`, `${PLUGIN_CHANNEL_ROOT}:${channel}`])
+    && same(claimed.read.map(row => row.subject), [chatRead, pluginRead]));
+  ok("offline claims preserve publisher pins without reporting effective access",
+    same(claimed.post.map(row => row.subject), [chatPost, pluginPost])
+    && claimed.post.every(row => row.owner === principal.owner && row.actor === principal.actor)
+    && same([...claimed.deny.publish], [pluginPost]) && same([...claimed.deny.subscribe], [...legacyPluginChannelFilters(space)]));
+  const isolated = projectChannelGrants(permissions, { space, principal, mode: "isolated" });
+  ok("bound projection still rejects stale chat and a denied plugin post",
+    same(isolated.read.map(row => row.subject), [pluginRead]) && isolated.post.length === 0);
+  const legacy = projectChannelGrants(permissions, { space, principal, mode: "legacy" });
+  ok("legacy bound projection still selects only the physical chat rail and honors denies",
+    legacy.read.length === 0 && same(legacy.post.map(row => row.subject), [chatPost]));
+  const generic = decodeChannelGrantClaims(importNativeSubjectPermissions({}), space);
+  ok("offline unrestricted rows do not invent explicit channel claims", generic.read.length === 0 && generic.post.length === 0);
+  const stream = pluginChannelStream(space);
+  const consumer = chatHistDurable(principal.owner, principal.actor, caller.uid);
+  const create = `$JS.API.CONSUMER.CREATE.${stream}.${consumer}.${pluginRead}`;
+  const unsafeCreate = importNativeSubjectPermissions({ pub: { allow: [create, `$JS.API.CONSUMER.CREATE.${stream}`, `$JS.API.CONSUMER.CREATE.${chatStream(space)}.${consumer}.${pluginRead}`], deny: [create] } });
+  const hints = decodeChannelGrantClaims(unsafeCreate, space, principal).history;
+  ok("plugin-only offline create claims supply a lifecycle hint even when denied", hints.length === 1
+    && hints[0]?.kind === PLUGIN_CHANNEL_ROOT && hints[0].stream === stream && hints[0].consumer === consumer
+    && hints[0].subject === pluginRead && hints[0].lifecycleUid === caller.uid);
+  ok("offline history hints require the matching principal and optional lifecycle",
+    decodeChannelGrantClaims(unsafeCreate, space).history.length === 0
+    && decodeChannelGrantClaims(unsafeCreate, space, { ...principal, actor: "another-actor" }).history.length === 0
+    && decodeChannelGrantClaims(unsafeCreate, space, { ...principal, lifecycleUid: mintLifecycleUid() }).history.length === 0);
+  ok("a denied history hint cannot become a bound reader", projectChannelGrants(unsafeCreate, { space, principal, mode: "isolated" }).history.length === 0);
 }
 
 console.log("role");
