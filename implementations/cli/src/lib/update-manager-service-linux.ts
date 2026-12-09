@@ -47,7 +47,7 @@ function protectedPidClaim(project: string, space: string, pin: ProcessIdentityR
   return rows.length === 1 && rows[0]?.kind === "record" && sameLifetime(rows[0].record, pin);
 }
 
-function localCustody(pin: ProcessIdentityRecord, entries: readonly MeshEntry[], projects: readonly string[], space: string): boolean {
+export function localCustody(pin: ProcessIdentityRecord, entries: readonly MeshEntry[], projects: readonly string[], space: string): boolean {
   if (entries.some(entry => entry.nativeMembers?.some(member => member.role === "manager" && sameLifetime(member.process, pin)))) return true;
   for (const root of projects) {
     const records = recordedLocalProcessPaths(MANAGER_PIDFILE, root);
@@ -65,7 +65,20 @@ function localCustody(pin: ProcessIdentityRecord, entries: readonly MeshEntry[],
       (!value.process && observeServiceProcess(value) === "unresolved-launch"))));
 }
 
-function stateOverlap(own: readonly string[]) {
+/** The roots an update writes: its home, config, connector, runtime and seat folders, its installation
+ *  and its project state. A project's state is its `.cotal` folder when `projectState` is `cotal`; the
+ *  default also counts the project folder itself. */
+export function updateWriteRoots(entry: string, projects: readonly string[], projectState: "folder" | "cotal" = "folder"): string[] {
+  const execution = executionIdentity();
+  const install = dirname(dirname(execution?.logicalEntry ?? entry));
+  const write = process.env[CONNECTOR_WRITE_ENV];
+  return [homeCotalDir(), globalConfigDir(), connectorConfigDir(),
+    join(process.env.XDG_RUNTIME_DIR || `/run/user/${process.getuid!()}`, "cotal"), process.env.COTAL_SEAT_ROOT ?? join(homedir(), ".cotal", "seats"),
+    install, entry, dirname(dirname(entry)), dirname(dirname(execution?.loadedEntry ?? entry)), join(dirname(dirname(install)), ".cotal-generations"),
+    ...projects.flatMap(root => projectState === "cotal" ? [join(root, ".cotal")] : [root, join(root, ".cotal")]), ...(write ? [write] : [])];
+}
+
+export function stateOverlap(own: readonly string[]) {
   const roots = own.map(canonicalStatePath);
   const directoryId = (path: string) => {
     try { const stat = statSync(path, { bigint: true }); return `${stat.dev}:${stat.ino}`; }
@@ -160,13 +173,7 @@ export function foreignServiceManagerExclusion(pin: ProcessIdentityRecord | { pi
     if (!protectedPidClaim(project, launch.space, pin)) return notProven(reading);
 
     reading = "effective state paths or kernel references overlap";
-    const execution = executionIdentity();
-    const install = dirname(dirname(execution?.logicalEntry ?? entry));
-    const write = process.env[CONNECTOR_WRITE_ENV];
-    const overlaps = stateOverlap([ownHome, globalConfigDir(), connectorConfigDir(),
-      join(process.env.XDG_RUNTIME_DIR || runtime, "cotal"), process.env.COTAL_SEAT_ROOT ?? join(homedir(), ".cotal", "seats"),
-      install, entry, dirname(dirname(entry)), dirname(dirname(execution?.loadedEntry ?? entry)), join(dirname(dirname(install)), ".cotal-generations"),
-      ...projects.flatMap(root => [root, join(root, ".cotal")]), ...(write ? [write] : [])]);
+    const overlaps = stateOverlap(updateWriteRoots(entry, projects));
     if ([home, project, join(project, ".cotal"), stateDirectory, join(env.XDG_CONFIG_HOME?.trim() || join(env.HOME, ".config"), "cotal"),
       join(env.XDG_RUNTIME_DIR || runtime, "cotal"), env.COTAL_SEAT_ROOT ?? join(env.HOME, ".cotal", "seats"), launch.entry,
       dirname(dirname(launch.entry)), env[CONNECTOR_WRITE_ENV], cwd, readlinkSync(`${proc}/exe`)].some(path => path && overlaps(path)) ||
