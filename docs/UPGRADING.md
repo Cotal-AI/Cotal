@@ -1,5 +1,11 @@
 # Upgrading a running deployment
 
+## Why a command list leaves entries out
+
+The Manager cluster advances to revision 65. A supported `harness-commands` reply may now carry
+`omitted`, and the closed output schema of revision 63 rejects the field, so update Managers and
+their callers together. A pi list for a directory Pi does not trust carries it.
+
 ## Display labels for channels
 
 Update the auth service before the clients. Until then `cotal channel remove --purge`, and the console and web delete, refuse with a new client and remove nothing. One machine with `cotal up` moves both together.

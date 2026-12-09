@@ -11,8 +11,9 @@ import {
 import { EpEnvelopeError } from "./endpoint-error.js";
 
 /** What a connector's harness lists before launch. `supported: false`: this install lists nothing
- *  before a seat exists, and `reason` says why. */
-export type CommandCatalog = { supported: true; commands: CommandEntry[] } | { supported: false; reason: string };
+ *  before a seat exists, and `reason` says why. `omitted`: the harness left out entries it would list
+ *  for this directory, and this sentence says why, such as the directory not being trusted. */
+export type CommandCatalog = { supported: true; commands: CommandEntry[]; omitted?: string } | { supported: false; reason: string };
 
 /** A command a spawn asks the new agent to run as its first turn: the `command` input of SPEC 13.22
  *  and the id the agent queues it under, which the spawn's reply names. */

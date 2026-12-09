@@ -1,10 +1,11 @@
 /**
  * The lists a launcher reads before launch (`Connector.commands`, SPEC 13.22), from stand-in
  * harnesses, and the first command each connector hands its seat. Claude's list keeps what the
- * command mod lets a remote request run, pi's names skills as skills and trusts a project as a
- * supervised seat does, OpenCode 1.x's comes from a private server it stops, an install too old to
- * run agent commands lists `supported: false`, and every connector writes a spawn's first command to
- * a launch file its seat takes once.
+ * command mod lets a remote request run, pi's names skills as skills, trusts a project as a
+ * supervised seat does and says when it left out an untrusted directory's own entries, OpenCode
+ * 1.x's comes from a private server it stops, an install too old to run agent commands lists
+ * `supported: false`, and every connector writes a spawn's first command to a launch file its seat
+ * takes once.
  *
  * Run: pnpm smoke:command-catalogs
  */
@@ -19,6 +20,7 @@ import { codexConnector } from "../../extensions/connector-codex/src/extension.j
 import { codexSkillEntries } from "../../extensions/connector-codex/src/skills.js";
 import { opencodeConnector } from "../../extensions/connector-opencode/src/extension.js";
 import { piConnector } from "../../extensions/pi/src/connector.js";
+import { UNTRUSTED_STATUS } from "../../extensions/pi/src/trust.js";
 
 if (process.platform === "win32") skipSuite("the stand-in harnesses are POSIX shell scripts");
 
@@ -83,6 +85,13 @@ function standIn(name: string, script: string, vars: Record<string, string>): { 
   const rpc = lines(pi.log).find((e) => e.argv?.includes("--mode"));
   const trustAt = rpc?.argv.indexOf("--extension");
   check("pi: it asks a pi in RPC mode in the launch's directory, which loads the seat's trust rule", rpc?.cwd === project && trustAt >= 0 && /trust-entry\.js$/.test(rpc.argv[trustAt + 1]) && rpc.seatIdentity === false, rpc);
+  const untrusted = standIn("pi", FAKE, { FAKE_PI_MODE: "reply", FAKE_PI_REPLY: reply, FAKE_PI_STATUS: UNTRUSTED_STATUS });
+  const skipped = await piConnector.commands!.list({ cwd: project, resolvedBinaries: { pi: untrusted.bin } });
+  check("pi: a directory pi did not trust lists what pi offered, and `omitted` says it left out the directory's own entries",
+    skipped.supported && same(skipped.commands, catalog.supported ? catalog.commands : undefined) && /^Pi does not trust this directory/.test(skipped.omitted ?? ""), skipped);
+  const other = standIn("pi", FAKE, { FAKE_PI_MODE: "reply", FAKE_PI_REPLY: reply, FAKE_PI_STATUS: "another-extension" });
+  const unrelated = await piConnector.commands!.list({ cwd: project, resolvedBinaries: { pi: other.bin } });
+  check("pi: another extension's status leaves the list whole, with no `omitted`", same(unrelated, catalog), unrelated);
   const old = standIn("pi", FAKE, { FAKE_PI_MODE: "reply", FAKE_PI_REPLY: reply, FAKE_PI_VERSION: "0.84.1" });
   const tooOld = await piConnector.commands!.list({ cwd: project, resolvedBinaries: { pi: old.bin } });
   check("pi: a pi older than 0.84.2 lists supported: false and is never asked for its commands", !tooOld.supported && /0\.84\.1/.test(tooOld.reason) && !lines(old.log).some((e) => e.command), tooOld);

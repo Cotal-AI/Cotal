@@ -21,6 +21,8 @@ export interface PiRpcAsk {
   env: Record<string, string>;
   /** The bound on the whole conversation, from start to the last answer. */
   boundMs: number;
+  /** Called for each extension status pi reports (`setStatus`), with its key and text. */
+  onStatus?: (key: string, text: string | undefined) => void;
 }
 
 /** Sends pi one RPC command, such as `{ type: "get_commands" }`, and resolves with its answer. */
@@ -59,6 +61,9 @@ export async function askPi<T>(o: PiRpcAsk, use: (ask: PiAsk) => Promise<T>): Pr
           } catch {
             return failed("pi wrote a line that is not JSON to its RPC output");
           }
+          const ui = record as { type?: unknown; method?: unknown; statusKey?: unknown; statusText?: unknown } | null;
+          if (ui?.type === "extension_ui_request" && ui.method === "setStatus" && typeof ui.statusKey === "string")
+            o.onStatus?.(ui.statusKey, typeof ui.statusText === "string" ? ui.statusText : undefined);
           const answered = record?.type === "response" && typeof record.id === "string" ? waiting.get(record.id) : undefined;
           answered?.(record);
         }
