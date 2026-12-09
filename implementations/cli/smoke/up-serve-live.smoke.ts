@@ -3,7 +3,8 @@
  * endpoint from the root's signer once the daemon answers, and reports success only after the daemon
  * proves it bound. The decision is recorded on the mesh entry, so a relaunch without the flag keeps
  * serving: a bare `cotal up` after the daemon was killed starts a new one with `--serve artifacts` and
- * binds it again at a later epoch. On a root that retained no system seed the same bare up still binds it, and
+ * binds it again at a later epoch. Its broker revocations do not pile up: once a superseded serve key's one
+ * JWT has expired, the next takeover prunes its entry and does not add it back. On a root that retained no system seed the same bare up still binds it, and
  * logs why its takeover does not revoke at the broker. On a prepared root the controller-owned stack takes the same flag:
  * its delivery member's saved definition carries it, and up returns only after the endpoint bound.
  *
@@ -16,12 +17,14 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ARTIFACTS_ENDPOINT, CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
-import { canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, systemSigningSeedKey, workspaceSecretStore } from "@cotal-ai/workspace";
+import { accountRevocations, ARTIFACTS_ENDPOINT, CotalEndpoint, mintCreds, newIdentity } from "@cotal-ai/core";
+import {
+  canonicalLocalProcessPath, DELIVERY_PIDFILE, findMesh, getSpaceAuth, parsePid, readProcessCommand, REVOCATION_PRUNE_MARGIN_SEC, singleUseKeyKey, systemSigningSeedKey, workspaceSecretStore,
+} from "@cotal-ai/workspace";
 import { assertSmokeSandboxDown, emitSentinel, freePort, recordSmokeSandbox } from "@cotal-ai/smoke-kit";
 import { foregroundCliProbe } from "./_foreground-cli-probe.js";
 
-const EXPECTED = 13;
+const EXPECTED = 15;
 const wt = resolve(import.meta.dirname, "../../..");
 const cliEntry = join(wt, "bin/cotal.ts");
 const tsx = import.meta.resolve("tsx");
@@ -107,6 +110,26 @@ try {
     second.bound === true && second.state!.epoch > first.state!.epoch && second.state!.instanceId === first.state!.instanceId, { first, second });
   check("the record still keeps the decision after the bare up", JSON.stringify(findMesh(space)?.serve) === JSON.stringify(["artifacts"]), findMesh(space));
 
+  // ---- a takeover's revocations do not pile up: a spent serve key's entry is pruned, never re-added ----
+  // The daemon records each serve key it mints, which signs one JWT. Moving those records' expiry into the
+  // past stands in for the time it takes them to expire.
+  const store = workspaceSecretStore(mesh);
+  const revokedNow = async () => accountRevocations((await getSpaceAuth(store, space))!.account.jwt);
+  const firstRevoked = Object.keys(await revokedNow());
+  const records = await Promise.all(firstRevoked.map(async (k) => store.get(singleUseKeyKey(space, k))));
+  check("the first takeover revoked the superseded serve key, which the daemon recorded as single-use",
+    firstRevoked.length > 0 && records.every((r) => r !== undefined && Number.isSafeInteger((JSON.parse(r) as { exp: number }).exp)), { firstRevoked, records });
+  for (const k of firstRevoked) await store.put(singleUseKeyKey(space, k), JSON.stringify({ v: 1, exp: Math.floor(Date.now() / 1000) - REVOCATION_PRUNE_MARGIN_SEC - 60 }));
+  const pid2a = daemonPid()!;
+  process.kill(pid2a, "SIGKILL");
+  for (let i = 0; i < 100 && alive(pid2a); i++) await wait(50);
+  const spentUp = await cli("spent", ["up", "--detach", "--server", server, "--space", space, "--no-manager"], 180_000);
+  const afterSpent = await serveState();
+  const nowRevoked = await revokedNow();
+  check("a later takeover prunes the spent entries, does not add them back, revokes the newly superseded key, and binds at a later epoch",
+    spentUp.code === 0 && afterSpent.bound === true && afterSpent.state!.epoch > second.state!.epoch
+      && firstRevoked.every((k) => nowRevoked[k] === undefined) && Object.keys(nowRevoked).length > 0, { err: spentUp.err, firstRevoked, nowRevoked, afterSpent });
+
   // ---- a root created before system seeds were retained: the takeover still completes, and says why ----
   // Without a retained seed nothing can sign the broker revocation, so the takeover evicts as it did before
   // that step existed, and the reason is logged with the rotation open to this one-space root.
@@ -118,7 +141,7 @@ try {
   const third = await serveState();
   const said = `${unseeded.out}\n${unseeded.err}`;
   check("on a root that retained no system seed a bare up's takeover still binds artifacts at a later epoch, and logs why the broker step is absent",
-    unseeded.code === 0 && third.bound === true && third.state!.epoch > second.state!.epoch
+    unseeded.code === 0 && third.bound === true && third.state!.epoch > afterSpent.state!.epoch
       && /do not revoke superseded serve credentials at the broker: no space of this root retained/.test(said) && /cotal up --rotate-sys/.test(said),
     { err: unseeded.err, third });
   assertSmokeSandboxDown(sandbox, ["down", "--yes"], { cwd: mesh, env });

@@ -26,7 +26,7 @@ import {
 } from "@cotal-ai/core";
 import { DELIVERY_ADMIN_BOOT_WAIT_MS, makeManagerEndpointHolderEvictor } from "./endpoint-evict.js";
 import { makeManagerHolderLivenessProbe } from "./holder-liveness.js";
-import { brokerRevocationUnavailable, revokeUserKeysAtBroker } from "./broker-revocation.js";
+import { brokerRevocationUnavailable, recordSingleUseKey, revokeUserKeysAtBroker } from "./broker-revocation.js";
 import { membershipObserverCredsKey } from "./space-segmentation.js";
 import { daemonEndpointKey, DAEMON_ENDPOINT_SERVE_CREDS_KIND } from "./daemon-endpoint-material.js";
 
@@ -137,7 +137,11 @@ async function withDaemonEndpointSession(t: DaemonEndpointTarget, contract: Daem
     });
     // Every serve credential is minted on its own fresh user key under the persisted serve principal, so a
     // superseded credential's key can be revoked at the broker without touching its successor's (SPEC 13.1).
-    const creds = await mintCreds(t.auth, newIdentity(), "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+    const key = newIdentity();
+    const creds = await mintCreds(t.auth, key, "endpoint-serve", { serveIssuance: fence, endpointServe: grant, principal: { owner: DEV_OWNER, actor: t.serveIdentity.id } });
+    // That key signs this one JWT, so once the broker holds it expired, its revocation is spent (SPEC 13.1).
+    const exp = credsClaims(creds).exp;
+    if (t.store && exp !== undefined) await recordSingleUseKey(t.store, t.space, key.id, exp);
     return { grant, creds, fingerprint: credentialFingerprint(creds) };
   });
 }
@@ -172,10 +176,7 @@ export async function brokerRevocationForDaemonEndpoint(t: Pick<DaemonEndpointTa
       await brokerRevocationUnavailable(store, t.space); // its refusals name the cause before the topology does
       const observerCreds = await store.get(membershipObserverCredsKey(t.space, composition));
       if (!observerCreds) throw new Error("no membership observer credential is stored for this space, so the broker's topology cannot be proven; nothing was revoked");
-      // A daemon endpoint mints each serve JWT on a fresh key, so a key revoked here without `raise` signs one JWT,
-      // which expires by its `at`. A recovered pre-upgrade key is first revoked with `raise`, and the step records
-      // only a key it newly adds, so it never records one (SPEC 13.1).
-      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys.map((k) => (k.raise ? k : { ...k, once: true as const })));
+      await revokeUserKeysAtBroker({ space: t.space, servers: t.servers, tls: t.tls, store, auth: t.auth, observerCreds, log: t.log }, keys);
     },
     recoverLegacyKey: async (row: EpServeLedgerRow) => {
       const retained = await store.get(daemonEndpointKey(t.space, endpoint, DAEMON_ENDPOINT_SERVE_CREDS_KIND));

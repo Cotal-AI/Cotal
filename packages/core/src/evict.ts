@@ -131,6 +131,7 @@ async function scanLive(
   // See the lost-page check below: servers that owe a page after the previous round.
   let owed = new Set<string>();
   let lostPage = false;
+  let serverNow: number | null | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const offset = page * opts.pageLimit;
     const replies = await connzRound(observerConn, accountId, offset, opts, sweep, seq++);
@@ -528,6 +529,9 @@ export interface LivenessSweep {
   /** The one replying server's id, present exactly when {@link singleServerProven} is true. It comes from
    *  the reply envelope, so an account with no live connection still names its server. */
   provenServerId?: string;
+  /** That server's own clock in Unix seconds, the earliest its reply envelopes read; present only with
+   *  {@link provenServerId} and when every reply carried a readable time. */
+  provenServerNow?: number;
 }
 
 /**
@@ -587,6 +591,8 @@ async function livenessSweep(
       }
       const serverId = envId;
       repliers.add(serverId);
+      const time = Date.parse(String((r.server as { time?: unknown } | undefined)?.time ?? ""));
+      serverNow = Number.isFinite(time) && serverNow !== null ? Math.min(serverNow ?? Infinity, Math.floor(time / 1000)) : null;
       if (typeof cluster === "string") clusterDeclared = true;
       const cs = r.data.connections as PlaneConnzConn[];
       for (const c of cs) {
@@ -628,6 +634,7 @@ async function livenessSweep(
   return {
     conns, gotAnyReply, truncated, sweepComplete, clusterDeclared, repliers: repliers.size, singleServerProven,
     ...(singleServerProven ? { provenServerId: [...repliers][0]! } : {}),
+    ...(singleServerProven && typeof serverNow === "number" ? { provenServerNow: serverNow } : {}),
   };
 }
 
