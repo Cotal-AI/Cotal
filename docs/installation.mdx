@@ -184,6 +184,9 @@ Use the original launcher's absolute path to manage its installation and daemon.
 GitHub releases publish x64 Linux desktop packages as `.deb` (`Cotal_<version>_amd64.deb`) and `.rpm` (`Cotal-<version>-1.x86_64.rpm`).
 Both packages require WebKitGTK 4.1 (`libwebkit2gtk-4.1.so.0`) and the Ayatana AppIndicator tray library (`libayatana-appindicator3.so.1`).
 
+With WebKitGTK 2.52.6, the **Cotal host sign-in URL** and **Computer name** fields are keyboard-editable, but WebKitGTK does not expose them through the AT-SPI `EditableText` interface.
+Assistive tools that rely on this interface cannot set the text directly.
+
 Tested on (`<dir>` is the folder holding the downloaded package):
 
 - **Ubuntu 24.04 (`.deb`):**
