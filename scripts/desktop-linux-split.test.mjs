@@ -71,8 +71,8 @@ function runLoop(scenario) {
 
 const done = 'completed';
 const macJobs = (overrides = {}, withStage = true) => [...MAC_PROOFS, ...(withStage ? MAC_STAGES : [])].map(name => overrides[name] ?? [name, done, 'success']);
-const nativeDone = [['native-build (macos-15)', done, 'success'], ['native-build (macos-15-intel)', done, 'success'], ['native-build (windows-2022)', done, 'success'], ...macJobs()];
-const nativeRunning = [['native-build (macos-15)', done, 'success'], ['native-build (macos-15-intel)', done, 'success'], ['native-build (windows-2022)', 'in_progress'], ...macJobs()];
+const nativeDone = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', done, 'success'], ...macJobs()];
+const nativeRunning = [['native-build (macos-15, app,dmg)', done, 'success'], ['native-build (macos-15-intel, app,dmg)', done, 'success'], ['native-build (windows-2022, nsis,msi)', 'in_progress'], ...macJobs()];
 const linuxJobs = (overrides = {}, withStage = true) => LINUX.filter(name => withStage || name !== 'linux-stage')
   .map(name => overrides[name] ?? [name, done, 'success']);
 const others = ['desktop-release-Windows-X64', 'desktop-release-macOS-X64', 'desktop-release-macOS-ARM64'];
@@ -280,6 +280,19 @@ test('a macOS job that ends without success ends the wait with the existing sent
       assert.equal(run.sleeps, 0, `${name} ${conclusion}`);
     }
   }
+});
+
+test('a build job named with its bundle list still counts as that platform: running keeps the wait, a failure ends it', { skip: !posix }, () => {
+  // The matrix names the jobs "native-build (macos-15-intel, app,dmg)", with the bundle list inside the brackets.
+  const intel = 'native-build (macos-15-intel, app,dmg)';
+  const settled = nativeDone.filter(job => job[0] !== intel);
+  const running = runLoop([{ jobs: [...settled, [intel, 'in_progress'], ...linuxJobs()], artifacts: others }, { jobs: [...nativeDone, ...linuxJobs()], artifacts: ARTIFACTS }]);
+  assert.equal(running.status, 0, running.out);
+  assert.equal(running.sleeps, 1, 'every other job has ended and the wait still holds for this one');
+  const failed = runLoop([{ jobs: [...settled.filter(job => !job[0].startsWith('mac-')), [intel, done, 'failure'], ...linuxJobs()], artifacts: withoutMac }]);
+  assert.equal(failed.status, 1, failed.out);
+  assert.match(failed.out, macSentence);
+  assert.equal(failed.sleeps, 0);
 });
 
 test('on a tag run none of the macOS jobs is skipped by its own condition', () => {
