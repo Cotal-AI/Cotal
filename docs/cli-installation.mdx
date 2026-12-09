@@ -412,7 +412,16 @@ reconciliation children. A relative `--creds` path keeps its meaning from the or
 After `update --self` replaces the installation, its verified replacement waits
 for the recorded same-installation daemon to load the new version and its intended hosted Managers
 to answer. New startup progress renews the 120-second wait. A definitive refusal ends the wait
-immediately and reports its reason. It prints this wait before the continuity check. The daemon owns its automatic restart;
+immediately and reports its reason. When the background service stops a hosted Manager that made no
+startup progress for 90 seconds, the wait renews once for that stop and prints
+`the hosted Manager for <space> made no startup progress, so the background service is stopping it to start it again; this update waits for it`
+and how many of the two it has used.
+It renews for at most two such stops of one Manager. If the wait still ends after a stop, its
+failure adds `the background service restarted it <times> during this update`, where `<times>` is
+`once`, `twice` or a number followed by `times`. When more than one Manager was stopped, it adds
+`the background service restarted hosted Managers <n> times during this update` instead. The failure
+then asks you to run `cotal daemon status` and to run `cotal update` again when its hosted Managers answer.
+It prints this wait before the continuity check. The daemon owns its automatic restart;
 the updater does not start a competing native job. On Linux, after a manual update verifies and
 reconciles the replacement, it asks the prepared daemon to exit so systemd can start the new version.
 Hosted Managers can prepare the installed Claude Code connector during startup without waiting for

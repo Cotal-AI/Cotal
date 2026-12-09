@@ -1383,7 +1383,8 @@ A successful pinned Manager status probe clears a superseded `lastRefusal` from 
 a failure with an observed code or signal and recent stderr, and disappearance without an exit status.
 During startup, status includes elapsed seconds and the last startup line. The background service
 waits while startup work progresses. After 90 seconds without progress it stops the Manager and
-records the reason and last evidence in status and `manager.log`.
+records the reason and last evidence in status and `manager.log`. It then starts the Manager again
+by itself. An update that is waiting for that Manager renews its wait for the stop.
 During registration and goal recovery, startup lines report completed artifact checks, credential
 revocation and verified eviction, and predecessor goals examined.
 A Manager's `reason` never holds a command or a web address:
