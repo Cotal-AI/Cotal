@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { HostedAuthAccount, HostedAuthFixture } from "./_hosted-auth-fixture.js";
 import type { DecisionCut } from "../src/channel-tag-gates.js";
+import { transitionHeader } from "../src/channel-tag-log-records.js";
 import type { TagProfile } from "../src/channel-tag-profiles.js";
 import { agent, decide, decisionModule, memberKey, operationId, pin, reply, silent, type Creator, type Fixture } from "./_channel-tag-decision-fixture.js";
 import { alice, bob, child, effectFixture, fact, grant, rule, worker } from "./channel-tag-decision-effects.js";
@@ -464,6 +465,42 @@ async function expiryAndContinuity(broker: HostedAuthFixture, account: HostedAut
   }
 }
 
+type Handoff = { f: Fixture; original: Creator; basis: Awaited<ReturnType<typeof pin>>; before: Awaited<ReturnType<Fixture["read"]>>;
+  trace: Trace[]; paths: ReturnType<typeof pathAuthority>; controls: readonly Control[]; operation: Operation; decided: unknown };
+
+// Retire calls and installed controls are counted on the stand-in; the store and the retained log are read from the broker.
+async function earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided }: Handoff) {
+  const retires = () => trace.filter(([step]) => step === "retire").length;
+  const owners = async () => {
+    const cut = { snapshot: { head: (await f.read()).head } } as unknown as DecisionCut;
+    return controls.map((control) => paths.inspect(cut, control).owner);
+  };
+  assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") },
+    `an earlier terminal found at revalidation is handed off; retire calls on the stand-in: ${retires()}`);
+  assert.equal(retires(), 0, "count of retire calls on the stand-in: this invocation appended nothing, so it cleans nothing");
+  assert.equal(trace.filter(([step]) => step === "acquire").length, controls.length);
+  assert.deepEqual(await owners(), controls.map(() => operation), "stand-in: every acquired control is still installed and owned by this operation");
+  assert.deepEqual(f.relinquished, [original.attempt]);
+  assert.deepEqual(f.abandoned, [{ key: original.key, attempt: original.attempt, basis: before.position + 1 }], "one ticket for this key, attempt and basis");
+  assert.deepEqual(await f.read(), decided, "read from the broker: the store holds only the outside edit");
+  const { state } = await f.manager.streams.info(f.stream);
+  assert.deepEqual([state.messages, state.last_seq], [before.position + 1, before.position + 1], "read from the broker: no message after the outside edit");
+  const edit = await f.manager.streams.getMessage(f.stream, { seq: before.position + 1 });
+  assert(edit?.header?.get(transitionHeader)?.startsWith("external:"), "read from the broker: the one new message is the outside edit");
+  await assert.rejects(() => decide(f, original, basis), /ChannelTagDecisionRelinquished/);
+  const recover = decisionModule?.recoverStagedChannelTagWrite;
+  assert(recover, "the handed-off controls need C7 recovery");
+  const mark = trace.length;
+  const outcome = await recover(basis!, f.abandoned[0]!);
+  const added = trace.slice(mark);
+  const left = await owners();
+  assert.equal(outcome, "reconciled", "observed: recovery's answer for the emitted ticket");
+  assert.deepEqual(added, [["intents"], ...controls.map((intent) => ["inspect", intent]), ...controls.map((intent) => ["retire", intent, operation])],
+    "observed: stand-in calls recovery made, in order");
+  assert.deepEqual(left, controls.map(() => "absent"), "observed: stand-in controls still installed after recovery");
+  assert.deepEqual(await f.read(), decided, "observed: read from the broker after recovery");
+}
+
 async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
   const { controls, profile, rules, grants } = mixedInventory();
   for (const variant of ["owner", "ack", "ack-readable", "earlier-terminal"] as const) {
@@ -494,13 +531,15 @@ async function recovery(broker: HostedAuthFixture, account: HostedAuthAccount) {
       const decided = { position: before.position + (variant === "owner" ? 3 : variant === "earlier-terminal" ? 1 : 2), head: { ...before.head, fence: before.head.fence + 1, registrations: {
         [original.key]: { ...before.head.registrations[original.key], terminal },
       } } };
-      if (variant === "ack-readable" || variant === "earlier-terminal") {
-        assert.deepEqual(await decide(f, original, basis), { ...(variant === "earlier-terminal" ? { kind: "prior" } : { kind: "stopped", reason: "K" }),
-          terminal, application: reply(original.transportId, "K") });
+      if (variant === "earlier-terminal") {
+        await earlierTerminal({ f, original, basis, before, trace, paths, controls, operation, decided });
+        continue;
+      }
+      if (variant === "ack-readable") {
+        assert.deepEqual(await decide(f, original, basis), { kind: "stopped", reason: "K", terminal, application: reply(original.transportId, "K") });
         assert.deepEqual(await f.read(), decided);
-        assert.deepEqual(trace, [...selected, ...(variant === "earlier-terminal" ? controls.map((intent) => ["inspect", intent]) : []),
-          ...(variant === "earlier-terminal" ? controls : controls.slice(0, 2)).map((intent) => ["retire", intent, operation])]);
-        await assertNoEdit(f, before, variant === "earlier-terminal" ? 1 : 2);
+        assert.deepEqual(trace, [...selected, ...controls.slice(0, 2).map((intent) => ["retire", intent, operation])]);
+        await assertNoEdit(f, before, 2);
         continue;
       }
       assert.deepEqual(await decide(f, original, basis), { kind: "unresolved", application: reply(original.transportId, "U") });
